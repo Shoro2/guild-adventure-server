@@ -44,6 +44,24 @@ JUMP_WALK = 4.0
 JUMP_WALK_MIN = 200.0
 REPAIR_DETOUR = 4.0
 
+# Hand-verified broken travelnode links preserved across regenerations (from_node, to_node, comment).
+STATIC_UNLINKS = [
+    (78, 3464, 'Stormwind Trade District to Mirror Lake cuts across Stormwind gate canal instead of Valley of Heroes bridge'),
+    (3464, 382, 'Mirror Lake to Stormwind Trade District cuts across Stormwind gate canal instead of Valley of Heroes bridge'),
+    (2557, 2465, 'Valley of Heroes to Stormwind Harbor cuts across Stormwind gate canal'),
+]
+# Travel nodes whose walking links are left out of the road map (ga_road_unlink): dead-end or indoor nodes that caused
+# pass-through routes to walk into rooms or up onto ledges beside canals.
+#   128:  King Varian Wrynn (Stormwind Keep throne room; dead end linking only to 2890 and 382)
+#   2890: Stormwind City (Jelinek Sharpshear inside the Barber Shop, z=105.2 beside the canal wall)
+SKIP_NODES = {128, 2890}
+# Walking links added from the navmesh even when both ends are already connected (ga_road_link):
+#   (0, 78, 2465): Stormwind City innkeeper (Trade District plaza) <-> Stormwind Harbor (~903 yd along open streets
+#                  and the harbor ramp, replacing the unlinked Barber Shop 2890 links).
+CURATED_LINKS = [
+    (0, 78, 2465),
+]
+
 
 def query(args, sql):
     out = subprocess.run([MYSQL, f'--defaults-extra-file={args.cnf}', '-N', '-e', sql], capture_output=True, text=True,
@@ -107,8 +125,12 @@ def main():
     # Walking links only, as RoadMap::Load reads them (its routes ride no lifts and use no other links; a part joined
     # to the rest by a lift alone, Thunder Bluff on its mesa, gets no walk from the navmesh either).
     links = set()
+    skip_unlinked = []
     for a, b in query(args, f'SELECT node_id, to_node_id FROM {args.db}.playerbots_travelnode_link WHERE type = 1'):
         a, b = int(a), int(b)
+        if a in SKIP_NODES or b in SKIP_NODES:
+            skip_unlinked.append((a, b))
+            continue
         if a in nodes and b in nodes and nodes[a][1] == nodes[b][1]:
             links.add((a, b))
     # Links whose walked path jumps up or down (a height step of JUMP_YARDS or more within a short stretch) where the
@@ -126,7 +148,7 @@ def main():
         key = (int(a), int(b))
         if key in links:
             paths[key].append((float(x), float(y), float(z)))
-    unlinked = []  # (from node, to node)
+    unlinked = sorted(set(skip_unlinked))  # (from node, to node)
     found = []  # (map, from node, to node, walk yards, straight yards, points)
     repaired = set()
     for key in sorted(links):
@@ -155,6 +177,13 @@ def main():
                     print(f'map {nodes[a][1]}: repaired {nodes[a][0]} -> {nodes[b][0]}: {whole[0]:.0f} yd walked', file=sys.stderr)
             break
     links -= set(unlinked)
+    for map_id, a, b in CURATED_LINKS:
+        if a in nodes and b in nodes and nodes[a][1] == map_id and nodes[b][1] == map_id:
+            whole = walk(map_id, a, b)
+            if whole:
+                straight = math.dist(nodes[a][2:5], nodes[b][2:5])
+                found.append((map_id, a, b, whole[0], straight, whole[1]))
+                print(f'map {map_id}: curated {nodes[a][0]} -> {nodes[b][0]}: {whole[0]:.0f} yd walked', file=sys.stderr)
 
     parts = Parts()
     linked = set()
@@ -254,10 +283,17 @@ def main():
                   '    PRIMARY KEY (`from_node`, `to_node`)\n'
                   ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT=\'Guild Adventure: travel node links left out\';\n\n'
                   'DELETE FROM `ga_road_unlink`;\n')
-        if unlinked:
+        all_names = {int(nid): name for nid, name in query(args, f'SELECT id, name FROM {args.db}.playerbots_travelnode')} if unlinked else {}
+        unlink_rows = [(a, b, f"{all_names.get(a, str(a))} -> {all_names.get(b, str(b))}") for a, b in unlinked]
+        seen_unlinks = set(unlinked)
+        for a, b, comment in STATIC_UNLINKS:
+            if (a, b) not in seen_unlinks:
+                seen_unlinks.add((a, b))
+                unlink_rows.append((a, b, comment))
+        if unlink_rows:
             out.write('INSERT INTO `ga_road_unlink` (`from_node`, `to_node`, `comment`) VALUES\n')
-            out.write(',\n'.join(f"({a}, {b}, '{esc(nodes[a][0] + ' -> ' + nodes[b][0])}')" for a, b in unlinked) + ';\n')
-    print(f'{repairs} repaired walks, {len(found) - repairs} bridges between parts, {len(unlinked)} links left out; written to {OUT}',
+            out.write(',\n'.join(f"({a}, {b}, '{esc(comment)}')" for a, b, comment in unlink_rows) + ';\n')
+    print(f'{repairs} repaired walks, {len(found) - repairs} bridges between parts, {len(unlink_rows)} links left out; written to {OUT}',
           file=sys.stderr)
 
 

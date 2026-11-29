@@ -6,10 +6,11 @@ Your own World of Warcraft 3.3.5a client (build 12340). Guild Adventure contains
 from your client.
 
 - **Playing alone on your PC:** use the one-click installer of the repository `guild-adventure-local`. It sets up the
-  server, the database, your account and the addon, and gives you `Start.cmd` and `Stop.cmd`.
+  server, the database, your account and the addon, asks for your preferred XP, loot, gold and renown rates during
+  setup (Enter keeps the defaults 2, 2, 2 and 1.0), and gives you `Start.cmd` and `Stop.cmd`.
 - **Playing on a server someone runs:** ask them for the realmlist and an account, and copy the addon
   `addon/GuildAdventure` into your client's `Interface\AddOns` folder.
-- **Running a server yourself:** [docs/server-setup.md](../docs/server-setup.md).
+- **Running a server yourself:** [docker/README.md](../docker/README.md) (Docker Compose) or [docs/server-setup.md](../docs/server-setup.md) (Windows native).
 
 Make sure the addon **GuildAdventure** is enabled on the character screen (AddOns button, bottom left).
 

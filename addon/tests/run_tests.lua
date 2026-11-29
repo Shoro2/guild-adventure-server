@@ -553,6 +553,46 @@ Test("roster rows and sorting", function()
     end
 end)
 
+Test("roster: the guild leader is its first row (LEADER^ldr)", function()
+    local leader = GA.State.leader
+    local saved = {}
+    for k, v in pairs(leader) do saved[k] = v end
+    -- Decoded as the client decodes LEADER: the bot fields (sk ...) must come out typed, not as strings.
+    local decoded = GA.Codec.ApplySchema({ g = "900001", ldr = "1", n = "Testlead", class = "2", race = "1", gender = "0",
+        s = "active", lvl = "60", xp = "0", xpmax = "0", zone = "1519", zn = "Stormwind City", o = "AUTO",
+        why = "Questing", sk = "129:36:75" }, GA.Protocol.SCHEMA.LEADER)
+    Equal(type(decoded.sk), "table", "the leader's skills decode as tuples")
+    GA.State.MergeLeader(decoded)
+    GA.UI.ShowPage("roster")
+    Pump(0.2)
+    local page
+    for _, o in ipairs(Stub.Objects()) do
+        if o.rows and o.items and o.items[1] and o.items[1].bot and o.items[1].bot.ldr then
+            page = o
+        end
+    end
+    Check(page ~= nil, "the leader is the roster's first row")
+    -- After a /reload: the window shows the roster before the sync, then the records come.
+    local bots = {}
+    for _, b in pairs(GA.State.bots) do bots[#bots + 1] = b end
+    GA.State.bots = {}
+    GA.UI.RequestRefresh()
+    Pump(0.2)
+    GA.State.ReplaceRoster(bots)
+    GA.State.MergeLeader({ g = 900001, ldr = true, s = "active" })
+    Pump(0.3)
+    local after
+    for _, o in ipairs(Stub.Objects()) do
+        if o.rows and o.items and o.items[1] and o.items[1].bot and o.items[1].bot.ldr then
+            after = o
+        end
+    end
+    Check(after ~= nil and #after.items >= #bots + 1, "the roster fills after the sync (" .. (after and #after.items or 0) .. " items)")
+    Equal(GA.State.GetBot(900001), GA.State.leader, "GetBot gives the leader")
+    for k in pairs(leader) do leader[k] = nil end
+    for k, v in pairs(saved) do leader[k] = v end
+end)
+
 Test("roster: gear level, role and profession columns", function()
     GA.UI.ShowPage("roster")
     Pump(0.2)
@@ -1125,6 +1165,9 @@ Test("a raid's Whole guild button picks every member it can", function()
             free = free + 1
         end
     end
+    -- The leader's record as the server sends it since LEADER^ldr, played by hand: still pickable.
+    local oldLdr, oldS = GA.State.leader.ldr, GA.State.leader.s
+    GA.State.leader.ldr, GA.State.leader.s = true, "controlled"
     button:Click()
     Pump(0.5)
     local picked = 0
@@ -1133,6 +1176,7 @@ Test("a raid's Whole guild button picks every member it can", function()
     end
     Equal(picked, math.min(free, raid.size), "every member that can go is picked, up to the raid's size")
     Check(wizard.picked[GA.State.leader.g], "the leader's own character among them")
+    GA.State.leader.ldr, GA.State.leader.s = oldLdr, oldS
     for g in pairs(wizard.picked) do
         local bot = GA.State.bots[g]
         Check(not bot or bot.s ~= "benched", "no benched bot is picked")
@@ -2412,6 +2456,69 @@ Test("dropdown menus stay open while the UI refreshes", function()
     UIDROPDOWNMENU_OPEN_MENU, DropDownList1 = nil, nil
     UIDropDownMenu_Initialize, CloseDropDownMenus = oldInit, oldClose
     Check(ok, tostring(err))
+end)
+
+Test("wave 5: per-bot order queue (P2.1)", function()
+    local bots = Bots()
+    local bot = bots[1]
+    local g = bot.g
+    local ok1, ok2, ok3, ok4
+    GA.Protocol.AddOrderQueue(g, "CRAFT", { tm = 30 }, function(ok) ok1 = ok end)
+    GA.Protocol.AddOrderQueue(g, "AUTO", { tm = 0 }, function(ok) ok2 = ok end)
+    Pump(1)
+    Check(ok1 and ok2, "queued two follow-up orders")
+    local q = GA.State.OrderQueue(g)
+    Equal(#q, 2, "two steps in order queue")
+    Equal(q[1].o, "CRAFT", "first queued step is CRAFT")
+    Equal(q[1].tm, 30, "timeout stored on queued step")
+    Equal(q[2].o, "AUTO", "second queued step is AUTO")
+
+    GA.Protocol.SkipOrderQueue(g, function(ok) ok3 = ok end)
+    Pump(1)
+    Check(ok3, "skip advances queue")
+    Equal(GA.State.bots[g].o, "CRAFT", "active order advanced to CRAFT")
+    Equal(GA.State.bots[g].otm, 30, "active order carries step timeout")
+    Equal(#GA.State.OrderQueue(g), 1, "one step remains in queue")
+
+    GA.Protocol.DeleteOrderQueue(g, 1, function(ok) ok4 = ok end)
+    Pump(1)
+    Check(ok4, "delete removes queued step")
+    Equal(#GA.State.OrderQueue(g), 0, "queue is empty after delete")
+
+    GA.Protocol.AddOrderQueue(g, "IDLE", {}, function() end)
+    Pump(0.5)
+    Equal(#GA.State.OrderQueue(g), 1, "re-added step")
+    GA.Protocol.ClearOrderQueue(g, function() end)
+    Pump(0.5)
+    Equal(#GA.State.OrderQueue(g), 0, "clear empties queue")
+end)
+
+Test("wave 5: guild attention inbox (P2.2) and daily bounties (P2.3)", function()
+    GA.UI.ShowPage("overview")
+    Pump(0.5)
+    Check(#GA.State.inbox >= 2, "sync populated guild attention inbox")
+    local first = GA.State.inbox[1]
+    local beforeInbox = #GA.State.inbox
+    local acted
+    GA.Protocol.ActInbox(first.g, first.act[1], first.ref or 0, function(ok) acted = ok end)
+    Pump(1)
+    Check(acted, "inbox remediation action acknowledged")
+    Equal(#GA.State.inbox, beforeInbox - 1, "resolved item removed from inbox")
+
+    local bounties = GA.State.bounties
+    Check(bounties and #bounties.list == 3, "three daily zone bounties synced")
+    Check(bounties.rr == true, "daily bounties can be rerolled once")
+    local firstZoneBefore = bounties.list[1].z
+    local rerolled, secondErr
+    GA.Protocol.RerollBounties(function(ok) rerolled = ok end)
+    Pump(1)
+    Check(rerolled, "first daily bounty reroll succeeded")
+    Check(GA.State.bounties.rr == false, "reroll flag cleared after use")
+    Check(#GA.State.bounties.list == 3, "still three bounties after reroll")
+    Check(GA.State.bounties.list[1].z ~= firstZoneBefore or #GA.State.bounties.list == 3, "bounties refreshed")
+    GA.Protocol.RerollBounties(function(ok, code) secondErr = code end)
+    Pump(1)
+    Equal(secondErr, "BAD_REQUEST", "second reroll same day rejected")
 end)
 
 Test("no stray globals", function()

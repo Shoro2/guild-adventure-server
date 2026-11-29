@@ -3,8 +3,10 @@
  */
 
 #include "PathProbe.h"
+#include "DetourNavMesh.h"
 #include "DetourNavMeshQuery.h"
 #include "GuildAdventureSettings.h"
+#include "Log.h"
 #include "Map.h"
 #include "MapDefines.h"
 #include "Object.h"
@@ -16,7 +18,10 @@
 #include "WorldSession.h"
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <limits>
 #include <mutex>
+#include <queue>
 #include <unordered_map>
 
 using namespace GuildAdventure;
@@ -58,7 +63,7 @@ namespace
 
     void Sample(WorldObject const* source, Movement::PointsArray const& points, float fromEnds, PathReport& report)
     {
-        Map const* map = source->FindMap();
+        Map* map = source->FindMap();
         uint32 const phaseMask = source->GetPhaseMask();
         float const collisionHeight = source->GetCollisionHeight();
         // A swimmer's way under the floor of its water is inside the ground, however shallow. The core counts water down
@@ -244,6 +249,7 @@ bool GuildAdventure::PathEndsAt(WorldObject const* source, float destX, float de
         return true;
     EnsureNavmesh(source, source->GetPositionX(), source->GetPositionY(), destX, destY);
     PathGenerator path(source);
+    ApplyDryBias(source, path);
     if (!path.CalculatePath(destX, destY, destZ, false))
         return false;
     Movement::PointsArray const& points = path.GetPath();
@@ -307,6 +313,18 @@ namespace
     std::unordered_map<WalkKey, WalkAnswer, WalkKeyHash> walkCache;
     uint64 walkCachePurgeAt = 0;
 
+    struct CaveCacheEntry
+    {
+        bool found = false;
+        CaveRoute route;
+        uint64 expiresAt = 0;
+    };
+    constexpr std::size_t MaxCaveCacheEntries = 2048;
+    constexpr uint64 CaveYesTtlMs = 30 * MINUTE * IN_MILLISECONDS;
+    constexpr uint64 CaveNoTtlMs = 5 * MINUTE * IN_MILLISECONDS;
+    std::mutex caveCacheLock;
+    std::unordered_map<uint64, CaveCacheEntry> caveCache;
+
     int32 WalkCell(float coordinate) { return int32(std::floor(coordinate / CellYards)); }
 }
 
@@ -322,9 +340,13 @@ bool GuildAdventure::WalkReaches(WorldObject const* source, float x, float y, fl
     }
 
     // The path finder's filter for this walker (PathGenerator::CreateFilter / UpdateFilter): a headless session's
-    // character keeps off steep slopes; one in water may swim from where it is.
+    // character or a watched character (CP-14) keeps off steep slopes; one in water may swim from where it is.
     uint32 kind = player->GetPhaseMask() << 2;
-    if (player->GetSession() && player->GetSession()->IsHeadless())
+    if ((player->GetSession() && player->GetSession()->IsHeadless())
+#ifdef GUILDADVENTURE_CP14_BOT_PATH_FILTER
+        || player->UsesBotPathFilter()
+#endif
+    )
         kind |= 1;
     if (player->IsInWater() || player->IsUnderWater())
         kind |= 2;
@@ -375,8 +397,14 @@ std::size_t GuildAdventure::WalkCacheSize()
 
 void GuildAdventure::ClearWalkCache()
 {
-    std::lock_guard<std::mutex> guard(walkCacheLock);
-    walkCache.clear();
+    {
+        std::lock_guard<std::mutex> guard(walkCacheLock);
+        walkCache.clear();
+    }
+    {
+        std::lock_guard<std::mutex> guard(caveCacheLock);
+        caveCache.clear();
+    }
 }
 
 namespace
@@ -401,6 +429,7 @@ bool ComputeWalkReaches(WorldObject const* source, float x, float y, float z, fl
             return true;
         }
         PathGenerator path(source);
+        ApplyDryBias(source, path);
         if (!path.CalculatePath(x, y, z, destX, destY, destZ, false))
             return false;
         uint32 const type = path.GetPathType();
@@ -456,6 +485,7 @@ bool GuildAdventure::PathPointAhead(WorldObject const* source, float x, float y,
         return false;
     EnsureNavmesh(source, x, y, destX, destY);
     PathGenerator path(source);
+    ApplyDryBias(source, path);
     if (!path.CalculatePath(x, y, z, destX, destY, destZ, false))
         return false;
     Movement::PointsArray const& points = path.GetPath();
@@ -483,6 +513,7 @@ bool GuildAdventure::NavmeshStart(WorldObject const* source, float x, float y, f
         return false;
     EnsureNavmesh(source, x, y, towardX, towardY);
     PathGenerator path(source);
+    ApplyDryBias(source, path);
     if (!path.CalculatePath(x, y, z, towardX, towardY, towardZ, false) || (path.GetPathType() & PATHFIND_NOPATH) ||
         path.GetPath().size() < 2 || (path.GetPathType() & PATHFIND_NOT_USING_PATH))
         return false;
@@ -491,6 +522,388 @@ bool GuildAdventure::NavmeshStart(WorldObject const* source, float x, float y, f
     outY = first.y;
     outZ = first.z;
     return true;
+}
+
+void GuildAdventure::ApplyDryBias(WorldObject const* source, PathGenerator& path)
+{
+    if (!source)
+        return;
+    Map* map = source->FindMap();
+    if (!map || map->IsDungeon())
+        return;
+    Unit const* unit = source->ToUnit();
+    if (unit && (IsSwimming(unit) || IsDiving(unit)))
+        return;
+    // Prefer dry roads & bridges (e.g. Stormwind canals) over cutting through water, and keep out of magma/slime.
+    path.SetNavTerrainCost(NAV_WATER, 8.0f);
+    path.SetExcludeFlags(NAV_MAGMA | NAV_SLIME);
+}
+
+bool GuildAdventure::PathCutsDeepWater(WorldObject const* source, PathGenerator const& path)
+{
+    Movement::PointsArray const& pts = path.GetPath();
+    if (!source || pts.size() < 2)
+        return false;
+    Map* map = source->FindMap();
+    if (!map || map->IsDungeon())
+        return false;
+
+    uint32 const phaseMask = source->GetPhaseMask();
+    float const collHeight = source->GetCollisionHeight();
+    auto isDeepWater = [&](float px, float py, float pz) -> bool
+    {
+        float const probeZ = WaterProbeZ(map, px, py, pz);
+        if (!map->IsInWater(phaseMask, px, py, probeZ, collHeight))
+            return false;
+        LiquidData const liquid = map->GetLiquidData(phaseMask, px, py, probeZ + 0.5f, collHeight, {});
+        if (liquid.Status == LIQUID_MAP_UNDER_WATER || liquid.Status == LIQUID_MAP_IN_WATER)
+        {
+            float const floorZ = map->GetHeight(phaseMask, px, py, liquid.Level, true, 30.0f);
+            if (floorZ <= INVALID_HEIGHT + 100.0f || liquid.Level - floorZ >= 1.2f)
+                return true;
+        }
+        return false;
+    };
+
+    for (std::size_t i = 1; i < pts.size(); ++i)
+    {
+        G3D::Vector3 const& a = pts[i - 1];
+        G3D::Vector3 const& b = pts[i];
+        float const seg = (b - a).length();
+        int const steps = std::clamp(int(std::ceil(seg / 5.0f)), 1, 24);
+        for (int s = 1; s <= steps; ++s)
+        {
+            // Skip the very last endpoint (destination itself is checked by caller).
+            if (i + 1 == pts.size() && s == steps)
+                continue;
+            float const t = float(s) / float(steps);
+            float const px = a.x + (b.x - a.x) * t;
+            float const py = a.y + (b.y - a.y) * t;
+            float const pz = a.z + (b.z - a.z) * t;
+            if (isDeepWater(px, py, pz))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool GuildAdventure::IsUnderRoof(Map const* map, uint32 phaseMask, float x, float y, float z, float roofDelta)
+{
+    if (!map)
+        return false;
+    float const skyZ = map->GetHeight(phaseMask, x, y, MAX_HEIGHT, true, MAX_HEIGHT);
+    if (skyZ <= INVALID_HEIGHT + 100.0f)
+        return false;
+    return (skyZ - z) > roofDelta;
+}
+
+std::optional<CaveRoute> GuildAdventure::FindCaveNavRoute(WorldObject const* source, float tx, float ty, float tz)
+{
+    Map* map = source ? source->FindMap() : nullptr;
+    if (!map || map->IsDungeon())
+        return std::nullopt;
+
+    uint32 const mapId = source->GetMapId();
+    uint32 const phaseMask = source->GetPhaseMask();
+    float const collHeight = source->GetCollisionHeight();
+
+    uint64 const qx = uint64(int64(std::floor(tx / 6.0f))) & 0xFFFFFull;
+    uint64 const qy = uint64(int64(std::floor(ty / 6.0f))) & 0xFFFFFull;
+    uint64 const qz = uint64(int64(std::floor(tz / 6.0f))) & 0xFFFull;
+    uint64 const cacheKey = (uint64(mapId & 0xFFFu) << 52) | (qz << 40) | (qx << 20) | qy;
+    uint64 const now = Perf::NowMs();
+
+    {
+        std::lock_guard<std::mutex> guard(caveCacheLock);
+        auto it = caveCache.find(cacheKey);
+        if (it != caveCache.end() && now < it->second.expiresAt)
+            return it->second.found ? std::optional<CaveRoute>(it->second.route) : std::nullopt;
+    }
+
+    EnsureNavmesh(source, tx, ty, tx, ty);
+
+    auto isGenuineOpenSky = [&](float x, float y, float z) -> bool
+    {
+        float const skyZ = map->GetHeight(phaseMask, x, y, MAX_HEIGHT, true, MAX_HEIGHT);
+        if (skyZ <= INVALID_HEIGHT + 100.0f || (skyZ - z) > 3.8f)
+            return false;
+        if (map->IsUnderWater(phaseMask, x, y, z, collHeight))
+            return false;
+        return true;
+    };
+
+    auto polyCentroidWoW = [](dtMeshTile const* tile, dtPoly const* poly, float& ox, float& oy, float& oz) -> bool
+    {
+        if (!tile || !poly || poly->vertCount == 0)
+            return false;
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+        for (unsigned char v = 0; v < poly->vertCount; ++v)
+        {
+            float const* vp = &tile->verts[poly->verts[v] * 3];
+            // Detour (x, y, z) -> WoW (z, x, y)
+            sx += vp[2];
+            sy += vp[0];
+            sz += vp[1];
+        }
+        float const inv = 1.0f / float(poly->vertCount);
+        ox = sx * inv;
+        oy = sy * inv;
+        oz = sz * inv;
+        return true;
+    };
+
+    auto storeCache = [&](std::optional<CaveRoute> const& result)
+    {
+        std::lock_guard<std::mutex> guard(caveCacheLock);
+        if (caveCache.size() >= MaxCaveCacheEntries)
+            caveCache.clear();
+        CaveCacheEntry entry;
+        entry.found = result.has_value();
+        if (result)
+            entry.route = *result;
+        entry.expiresAt = now + (entry.found ? CaveYesTtlMs : CaveNoTtlMs);
+        caveCache[cacheKey] = std::move(entry);
+    };
+
+    // 1. Primary solver: Detour polygon-graph Dijkstra across intra-tile and cross-tile links.
+    dtNavMesh const* navMesh = map->GetMapCollisionData().GetMMapData().GetNavMesh();
+    dtNavMeshQuery const* navQuery = map->GetMapCollisionData().GetMMapData().GetNavMeshQuery();
+    if (navMesh && navQuery)
+    {
+        dtQueryFilter filter;
+        filter.setIncludeFlags(NAV_GROUND | NAV_WATER);
+        filter.setExcludeFlags(NAV_MAGMA | NAV_SLIME);
+
+        float const dtStart[3] = { ty, tz, tx };
+        float const extents[3] = { 4.0f, 6.0f, 4.0f };
+        dtPolyRef startPoly = 0;
+        float nearestPt[3] = { 0.0f, 0.0f, 0.0f };
+        if (dtStatusSucceed(navQuery->findNearestPoly(dtStart, extents, &filter, &startPoly, nearestPt)) &&
+            startPoly != 0 && std::fabs(nearestPt[1] - tz) <= 6.0f)
+        {
+            constexpr std::size_t MaxPolys = 4096;
+            std::unordered_map<dtPolyRef, dtPolyRef> parent;
+            std::unordered_map<dtPolyRef, float> bestDist;
+            std::unordered_map<dtPolyRef, bool> openSky;
+            std::unordered_map<dtPolyRef, CavePoint> centroid;
+            parent.reserve(1024);
+            bestDist.reserve(1024);
+            openSky.reserve(1024);
+            centroid.reserve(1024);
+
+            using PQItem = std::pair<float, dtPolyRef>;
+            std::priority_queue<PQItem, std::vector<PQItem>, std::greater<PQItem>> pq;
+
+            parent[startPoly] = 0;
+            bestDist[startPoly] = 0.0f;
+            openSky[startPoly] = false;
+            centroid[startPoly] = { nearestPt[2], nearestPt[0], nearestPt[1] };
+            pq.emplace(0.0f, startPoly);
+
+            dtPolyRef foundMouthPoly = 0;
+            while (!pq.empty() && parent.size() < MaxPolys)
+            {
+                auto const [curDist, curRef] = pq.top();
+                pq.pop();
+                if (auto dit = bestDist.find(curRef); dit != bestDist.end() && curDist > dit->second + 0.01f)
+                    continue;
+
+                dtMeshTile const* tile = nullptr;
+                dtPoly const* poly = nullptr;
+                if (dtStatusFailed(navMesh->getTileAndPolyByRef(curRef, &tile, &poly)) || !tile || !poly)
+                    continue;
+
+                bool const curOpen = openSky[curRef];
+                CavePoint const curPos = centroid[curRef];
+                for (unsigned int linkIdx = poly->firstLink; linkIdx != DT_NULL_LINK; linkIdx = tile->links[linkIdx].next)
+                {
+                    dtPolyRef const neiRef = tile->links[linkIdx].ref;
+                    if (!neiRef)
+                        continue;
+
+                    dtMeshTile const* neiTile = nullptr;
+                    dtPoly const* neiPoly = nullptr;
+                    if (dtStatusFailed(navMesh->getTileAndPolyByRef(neiRef, &neiTile, &neiPoly)) || !neiTile || !neiPoly)
+                        continue;
+                    if (neiPoly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION || (neiPoly->flags & NAV_GROUND) == 0)
+                        continue;
+
+                    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+                    if (!polyCentroidWoW(neiTile, neiPoly, cx, cy, cz))
+                        continue;
+
+                    float const step3D = std::sqrt(
+                        (cx - curPos.x) * (cx - curPos.x) +
+                        (cy - curPos.y) * (cy - curPos.y) +
+                        (cz - curPos.z) * (cz - curPos.z));
+                    float const nextDist = curDist + std::max(0.5f, step3D);
+                    if (auto dit = bestDist.find(neiRef); dit != bestDist.end() && nextDist >= dit->second - 0.01f)
+                        continue;
+
+                    bool const neiOpen = isGenuineOpenSky(cx, cy, cz);
+                    bestDist[neiRef] = nextDist;
+                    parent[neiRef] = curRef;
+                    openSky[neiRef] = neiOpen;
+                    centroid[neiRef] = { cx, cy, cz };
+
+                    // Two consecutive open-sky polygons prevent tiny cave skylights/holes from acting as entrances.
+                    if (curOpen && neiOpen)
+                    {
+                        foundMouthPoly = neiRef;
+                        break;
+                    }
+                    pq.emplace(nextDist, neiRef);
+                }
+                if (foundMouthPoly)
+                    break;
+            }
+
+            if (foundMouthPoly)
+            {
+                std::vector<CavePoint> rawPts;
+                dtPolyRef walk = foundMouthPoly;
+                std::size_t guard = 0;
+                while (walk && guard++ < MaxPolys)
+                {
+                    if (auto cit = centroid.find(walk); cit != centroid.end())
+                        rawPts.push_back(cit->second);
+                    auto pit = parent.find(walk);
+                    walk = pit != parent.end() ? pit->second : 0;
+                }
+                if (!rawPts.empty())
+                {
+                    CaveRoute route;
+                    route.entrance = rawPts.front();
+                    // Prefer Detour's string-pulled PathGenerator corridor from the cave mouth to the target over raw
+                    // triangle centroids (triangle centroids zig-zag left/right along straight tunnels).
+                    PathGenerator smooth(source);
+                    ApplyDryBias(source, smooth);
+                    if (smooth.CalculatePath(route.entrance.x, route.entrance.y, route.entrance.z, tx, ty, tz, false) &&
+                        !(smooth.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_SHORTCUT)) &&
+                        smooth.GetPath().size() >= 2)
+                    {
+                        Movement::PointsArray const& sp = smooth.GetPath();
+                        route.waypoints.push_back(route.entrance);
+                        CavePoint lastKept = route.entrance;
+                        float accum = 0.0f;
+                        for (std::size_t i = 1; i < sp.size(); ++i)
+                        {
+                            accum += (sp[i] - sp[i - 1]).length();
+                            float const dKept = std::hypot(sp[i].x - lastKept.x, sp[i].y - lastKept.y);
+                            float const dzKept = std::fabs(sp[i].z - lastKept.z);
+                            if (dKept >= 28.0f || dzKept >= 4.5f)
+                            {
+                                lastKept = { sp[i].x, sp[i].y, sp[i].z };
+                                route.waypoints.push_back(lastKept);
+                            }
+                        }
+                        if (std::hypot(tx - lastKept.x, ty - lastKept.y) > 4.0f || std::fabs(tz - lastKept.z) > 2.5f)
+                            route.waypoints.push_back({ tx, ty, tz });
+                        else
+                            route.waypoints.back() = { tx, ty, tz };
+                        route.pathLength = accum;
+                    }
+                    else
+                    {
+                        route.waypoints.push_back(rawPts.front());
+                        float accum = 0.0f;
+                        CavePoint lastKept = rawPts.front();
+                        for (std::size_t i = 1; i < rawPts.size(); ++i)
+                        {
+                            accum += std::hypot(rawPts[i].x - rawPts[i - 1].x, rawPts[i].y - rawPts[i - 1].y);
+                            float const dKept = std::hypot(rawPts[i].x - lastKept.x, rawPts[i].y - lastKept.y);
+                            float const dzKept = std::fabs(rawPts[i].z - lastKept.z);
+                            if (dKept >= 24.0f || dzKept >= 4.0f)
+                            {
+                                route.waypoints.push_back(rawPts[i]);
+                                lastKept = rawPts[i];
+                            }
+                        }
+                        if (std::hypot(tx - lastKept.x, ty - lastKept.y) > 4.0f || std::fabs(tz - lastKept.z) > 2.5f)
+                            route.waypoints.push_back({ tx, ty, tz });
+                        else
+                            route.waypoints.back() = { tx, ty, tz };
+                        route.pathLength = accum;
+                    }
+
+                    if (GetSettings().debug)
+                        LOG_INFO("module", "mod-guild-adventure: cave BFS solved ({:.1f}, {:.1f}, {:.1f}) -> mouth ({:.1f}, {:.1f}, {:.1f}) "
+                            "via {} waypoints (~{:.0f} yd, {} polys)", tx, ty, tz, route.entrance.x, route.entrance.y, route.entrance.z,
+                            route.waypoints.size(), route.pathLength, parent.size());
+                    std::optional<CaveRoute> res = std::move(route);
+                    storeCache(res);
+                    return res;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: radial outward PathGenerator trace when Detour poly-BFS cannot connect to open sky.
+    std::optional<CaveRoute> bestRoute;
+    float bestPathLen = std::numeric_limits<float>::max();
+    constexpr float Radii[] = { 65.0f, 115.0f, 165.0f, 220.0f };
+    constexpr int Angles = 16;
+    for (float radius : Radii)
+    {
+        for (int a = 0; a < Angles; ++a)
+        {
+            float const ang = float(a) * (2.0f * float(M_PI) / float(Angles));
+            float const ox = tx + std::cos(ang) * radius;
+            float const oy = ty + std::sin(ang) * radius;
+            float const oz = map->GetHeight(phaseMask, ox, oy, MAX_HEIGHT, true, MAX_HEIGHT);
+            if (oz <= INVALID_HEIGHT + 100.0f || map->IsUnderWater(phaseMask, ox, oy, oz, collHeight))
+                continue;
+
+            PathGenerator path(source);
+            ApplyDryBias(source, path);
+            if (!path.CalculatePath(tx, ty, tz, ox, oy, oz, false))
+                continue;
+            if (path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH))
+                continue;
+            Movement::PointsArray const& pts = path.GetPath();
+            if (pts.size() < 2)
+                continue;
+
+            float accumLen = 0.0f;
+            for (std::size_t i = 1; i < pts.size(); ++i)
+            {
+                accumLen += std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+                bool const prevRoof = IsUnderRoof(map, phaseMask, pts[i - 1].x, pts[i - 1].y, pts[i - 1].z, 6.0f);
+                bool const curRoof = IsUnderRoof(map, phaseMask, pts[i].x, pts[i].y, pts[i].z, 6.0f);
+                if (prevRoof && !curRoof)
+                {
+                    std::size_t const pickIdx =
+                        (i + 1 < pts.size() && !IsUnderRoof(map, phaseMask, pts[i + 1].x, pts[i + 1].y, pts[i + 1].z, 6.0f))
+                            ? (i + 1) : i;
+                    if (accumLen < bestPathLen)
+                    {
+                        bestPathLen = accumLen;
+                        CaveRoute r;
+                        r.entrance = { pts[pickIdx].x, pts[pickIdx].y, pts[pickIdx].z };
+                        r.pathLength = accumLen;
+                        CavePoint last = r.entrance;
+                        r.waypoints.push_back(last);
+                        for (int k = int(pickIdx) - 1; k >= 0; --k)
+                        {
+                            if (std::hypot(pts[k].x - last.x, pts[k].y - last.y) >= 12.0f || std::fabs(pts[k].z - last.z) >= 3.5f)
+                            {
+                                last = { pts[k].x, pts[k].y, pts[k].z };
+                                r.waypoints.push_back(last);
+                            }
+                        }
+                        r.waypoints.push_back({ tx, ty, tz });
+                        bestRoute = std::move(r);
+                    }
+                    break;
+                }
+            }
+        }
+        if (bestRoute)
+            break;
+    }
+
+    storeCache(bestRoute);
+    return bestRoute;
 }
 
 float GuildAdventure::WaterProbeZ(Map const* map, float x, float y, float z)

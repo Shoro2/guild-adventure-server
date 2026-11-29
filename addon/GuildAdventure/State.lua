@@ -65,6 +65,10 @@ function State.Reset()
     -- Bot behaviour settings (docs/bot-settings.md): the schema (SETDEFS) and the values (SETVALS / SETVAL).
     -- values[0] = the guild's own values, values[g] = one guild character's own values; each { [id] = value }.
     State.settings = { sv = 0, cats = {}, defs = {}, byId = {}, byKey = {}, values = { [0] = {} }, loaded = false }
+    -- Wave 5: per-bot order queues, guild attention inbox, daily zone bounties.
+    State.orderQueues = {}
+    State.inbox = {}
+    State.bounties = { day = 0, next = 0, rr = false, list = {} }
 end
 State.Reset()
 State.mode = "live" -- "live" | "mock"
@@ -1149,4 +1153,36 @@ function State.ChangedSettingCount(g)
         end
     end
     return count
+end
+
+-------------------------------------------------------------------------------
+-- Wave 5: Order queue (P2.1), Attention inbox (P2.2), Daily bounties (P2.3)
+-------------------------------------------------------------------------------
+
+function State.SetOrderQueue(g, list)
+    if not g then
+        return
+    end
+    State.orderQueues[g] = list or {}
+    GA.Fire("ORDER_QUEUE", g)
+end
+
+function State.OrderQueue(g)
+    return (g and State.orderQueues[g]) or {}
+end
+
+function State.ReplaceInbox(list)
+    State.inbox = list or {}
+    GA.Fire("INBOX")
+end
+
+function State.ReplaceBounties(meta, list)
+    meta = meta or {}
+    State.bounties = {
+        day = meta.day or 0,
+        next = meta.next or 0,
+        rr = meta.rr == true,
+        list = list or {},
+    }
+    GA.Fire("BOUNTIES")
 end

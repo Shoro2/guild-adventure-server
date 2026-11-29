@@ -8,17 +8,19 @@ Your bots look after themselves. This page says what they do on their own and ho
   drinking only for mana. They rest at a quiet spot, never in the water; in a dungeon where they stand.
 - **Food and drink:** from level 8 they buy food and drink at vendors; first they take one piece at a time out of the
   guild storage. Mages conjure their own. A bot without anything to drink goes to a vendor.
-- **Care in the open world:** they choose quest spots and grinding spots by what a fight there would cost them, keep
-  away from camps and strong creatures (elites, rares, creatures four or more levels above them, groups they cannot take),
-  and remember where they died. A bot that dies several times in a short while plays it safe for a while.
+- **Care in the open world:** they choose quest spots and grinding spots by what a fight there would cost them (preferring
+  outer-edge spawns over crowded camp interiors), flank enemy camps along safe bearings, keep away from camps and strong
+  creatures (elites, rares, creatures four or more levels above them, groups they cannot take), navigate out of caves and
+  over city bridges without cutting through canals, and remember where they died. A bot that dies several times in a short
+  while plays it safe for a while.
 - **Pulls:** a creature that stands with others is pulled carefully, with a ranged spell or weapon to the bot's side,
-  from the side away from its friends.
-- **In a fight:** they interrupt spellcasts, heal themselves when their class can, use a potion or a bandage when it gets
-  close, step out of poison and fire on the ground, and leave a fight they would lose and run until the creatures give
-  up.
+  from the side away from its friends, peeling isolated outer guards first when approaching a camp.
+- **In a fight:** they interrupt spellcasts, hold back open-world AoE and Charge when unengaged bystanders or crowd-controlled
+  targets would be hit, heal themselves when their class can, use a potion or a bandage when it gets close, step out of
+  poison and fire on the ground, and leave a fight they would lose and run until the creatures give up.
 - **Upkeep:** they repair and sell at a hub after handing in quests, or at once when their bags are full or their gear is
-  breaking; they put on better gear from loot, the guild storage and nearby vendors (the guild bank helps pay); they
-  learn their class spells in place at every level.
+  breaking; they put on better gear and upgrade smaller bags from inventory, the guild storage and nearby vendors (the
+  guild bank helps pay); they learn their class spells in place at every level.
 - **Guild chat:** at most one line of the bots' guild chat reaches you every 30 to 60 seconds.
 
 ## Bot settings

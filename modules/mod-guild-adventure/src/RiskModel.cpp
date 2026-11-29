@@ -1465,10 +1465,53 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
         return true;
     };
 
+    // Outer-edge spawn preference (P0.6): when the nearest spawn sits inside a local cluster of >= 4 spawns, penalize
+    // interior spawns so the bot picks perimeter spawns on its approach side instead of walking into the camp center.
+    constexpr float ClusterRadiusYards = 120.0f;
+    constexpr std::size_t ClusterMinSpawns = 4;
+    constexpr float InteriorPenaltyYards = 45.0f;
+    float clusterCx = 0.0f, clusterCy = 0.0f, clusterEdgeMinR = 0.0f;
+    bool hasLocalCluster = false;
+    {
+        std::vector<SpawnPoint const*> local;
+        for (SpawnPoint const& spawn : spawns)
+        {
+            if (spawn.mapId != player->GetMapId() || rt.IsAvoided(spawn))
+                continue;
+            if (Dist2d(spawn.x, spawn.y, nearest.x, nearest.y) <= ClusterRadiusYards)
+                local.push_back(&spawn);
+        }
+        if (local.size() >= ClusterMinSpawns)
+        {
+            for (SpawnPoint const* s : local)
+            {
+                clusterCx += s->x;
+                clusterCy += s->y;
+            }
+            clusterCx /= float(local.size());
+            clusterCy /= float(local.size());
+            std::vector<float> radii;
+            radii.reserve(local.size());
+            for (SpawnPoint const* s : local)
+                radii.push_back(Dist2d(s->x, s->y, clusterCx, clusterCy));
+            auto mid = radii.begin() + radii.size() / 2;
+            std::nth_element(radii.begin(), mid, radii.end());
+            clusterEdgeMinR = (*mid) * 0.95f;
+            hasLocalCluster = clusterEdgeMinR >= 8.0f;
+        }
+    }
+    auto edgePenalty = [&](SpawnPoint const& s) -> float
+    {
+        if (!hasLocalCluster)
+            return 0.0f;
+        return Dist2d(s.x, s.y, clusterCx, clusterCy) < clusterEdgeMinR ? InteriorPenaltyYards : 0.0f;
+    };
+
     float const nearestDistance = Dist2d(player->GetPositionX(), player->GetPositionY(), nearest.x, nearest.y);
     float nearestDanger = 0.0f;
     bool const nearestUsable = usable(nearest, nearestDanger);
-    if (nearestUsable && nearestDanger <= CalmDanger)
+    float const nearestEdgePen = edgePenalty(nearest);
+    if (nearestUsable && nearestDanger <= CalmDanger && nearestEdgePen <= 0.0f)
         return nearest;
 
     // The other spawns in reach, nearest first.
@@ -1494,7 +1537,7 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
     if (nearestUsable)
     {
         best = nearest;
-        bestCost = nearestDistance + nearestDanger * YardsPerDangerPoint;
+        bestCost = nearestDistance + nearestDanger * YardsPerDangerPoint + nearestEdgePen;
     }
     Region const region = GetRegion(player);
     for (auto const& [distance, spawn] : candidates)
@@ -1502,7 +1545,7 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
         float danger = 0.0f;
         if (!usable(*spawn, danger))
             continue;
-        float const cost = distance + danger * YardsPerDangerPoint;
+        float const cost = distance + danger * YardsPerDangerPoint + edgePenalty(*spawn);
         if (best && cost >= bestCost)
             continue;
         // Only spots the bot can walk to, and inside the zone the planner works in.

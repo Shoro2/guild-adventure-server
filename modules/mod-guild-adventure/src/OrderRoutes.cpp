@@ -13,10 +13,19 @@
 #include "DungeonNav.h"
 #include "BotDriver.h"
 #include "BotSettings.h"
+#include "CellImpl.h"
+#include "Creature.h"
+#include "DBCStores.h"
 #include "DatabaseEnv.h"
+#include "FightEscape.h"
+#include "GridNotifiers.h"
+#include "GridNotifiersImpl.h"
 #include "GroundGuard.h"
+#include "Group.h"
+#include "ObjectMgr.h"
 #include "PathProbe.h"
 #include "PathGenerator.h"
+#include "QuestDef.h"
 #include "GuildAdventureSettings.h"
 #include "Log.h"
 #include "MotionMaster.h"
@@ -200,12 +209,14 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
                 if (player->GetExactDist(edge.x, edge.y, edge.z) > BridgeEdge)
                 {
                     PathGenerator to(player);
+                    ApplyDryBias(player, to);
                     to.CalculatePath(edge.x, edge.y, edge.z, false);
                     if (!whole(to))
                         continue;
                 }
                 // ... and the target is reached from the other.
                 PathGenerator on(player);
+                ApplyDryBias(player, on);
                 on.CalculatePath(beyond.x, beyond.y, beyond.z, x, y, z, false);
                 if (!whole(on))
                     continue;
@@ -276,6 +287,7 @@ bool OrderService::ChainReaches(Player* player, float x, float y, float z, float
                 return false;
         }
         PathGenerator path(player);
+        ApplyDryBias(player, path);
         path.CalculatePath(cx, cy, cz, nx, ny, nz, false);
         Movement::PointsArray const& points = path.GetPath();
         if ((path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH)) || points.size() < 2)
@@ -733,6 +745,7 @@ bool OrderService::OwnStep(Player* player, BotTask& task, uint32 mapId, float x,
 
     EnsureNavmesh(player, player->GetPositionX(), player->GetPositionY(), x, y);
     PathGenerator path(player);
+    ApplyDryBias(player, path);
     path.CalculatePath(x, y, z, false);
     Movement::PointsArray const& points = path.GetPath();
     auto fail = [&](char const* what, float length)
@@ -754,14 +767,19 @@ bool OrderService::OwnStep(Player* player, BotTask& task, uint32 mapId, float x,
     constexpr uint32 NoWholePath = PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_SHORTCUT | PATHFIND_INCOMPLETE;
     if (((path.GetPathType() & NoWholePath) || points.size() < 2) && !player->GetTransport())
     {
-        NavPoint step;
-        float length = 0.0f;
         float const straight = player->GetExactDist(x, y, z);
-        if (sDungeonNav.PointAlong(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z,
-                StepYards, step, &length, nullptr, player->GetMap()) && !step.drop && length <= straight * 3.0f + 60.0f &&
-            player->GetExactDist(step.x, step.y, step.z) >= 3.0f)
+        // On dense city navmeshes (Stormwind), a 45-yd step can still hit the core's 148-polygon cap; fall back to a
+        // shorter 20-yd step along the same navmesh way before giving up.
+        for (float const stepAhead : { StepYards, 20.0f })
         {
+            NavPoint step;
+            float length = 0.0f;
+            if (!sDungeonNav.PointAlong(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z,
+                    stepAhead, step, &length, nullptr, player->GetMap()) || step.drop || length > straight * 3.0f + 60.0f ||
+                player->GetExactDist(step.x, step.y, step.z) < 3.0f)
+                continue;
             PathGenerator toStep(player);
+            ApplyDryBias(player, toStep);
             toStep.CalculatePath(step.x, step.y, step.z, false);
             if (!(toStep.GetPathType() & NoWholePath) && toStep.GetPath().size() >= 2)
             {
@@ -1354,6 +1372,8 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
         if (!sDungeonNav.PointAlong(player->GetMapId(), fromX, fromY, fromZ, x, y, z, AheadYards, point, &length, &top, map))
         {
             task.navActive = false;
+            if (!map->IsDungeon())
+                task.openWay = false;
             return false;
         }
         if (fromLanding && !point.drop && player->GetPositionZ() - fromZ > 2.5f && !player->IsInCombat())
@@ -1718,12 +1738,55 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
 {
     uint32 const now = getMSTime();
     BotTask& task = rt.task;
+    // Calm hold after a fast oscillation break so competing movement writers stop cleanly before replanning.
+    if (rt.osc.holdUntil && now < rt.osc.holdUntil)
+    {
+        BotDriver::PauseAI(player, 1000);
+        if (player->isMoving())
+            player->StopMoving();
+        return;
+    }
+    // Goal commitment & ping-pong tracking (P0.2): ignore rapid flip-backs (< 6 s) to a goal dropped moments ago
+    // while already moving smoothly along an active spline on the same task, and count A -> B -> A -> B ping-pongs
+    // within 20 s for StepOscillationBreaker.
+    if (mapId == player->GetMapId() && task.kind != TaskKind::None && getMSTimeDiff(task.startedAt, now) > 2 * IN_MILLISECONDS)
+    {
+        bool const sameGoal = rt.osc.goalSince != 0 &&
+            std::hypot(rt.osc.goalX - x, rt.osc.goalY - y) <= 14.0f &&
+            std::fabs(rt.osc.goalZ - z) <= 8.0f;
+        if (!sameGoal)
+        {
+            bool const moving = player->movespline && !player->movespline->Finalized();
+            bool const nearPrev = rt.osc.prevGoalLeftAt != 0 &&
+                std::hypot(rt.osc.prevGoalX - x, rt.osc.prevGoalY - y) <= 14.0f;
+            if (moving && !task.ownSteps && nearPrev && getMSTimeDiff(rt.osc.prevGoalLeftAt, now) < 6 * IN_MILLISECONDS)
+                return;
+            bool const returning = nearPrev && getMSTimeDiff(rt.osc.prevGoalLeftAt, now) < 20 * IN_MILLISECONDS;
+            rt.osc.returnStreak = returning ? uint8(std::min<uint32>(rt.osc.returnStreak + 1, 255)) : 0;
+            rt.osc.prevGoalX = rt.osc.goalX;
+            rt.osc.prevGoalY = rt.osc.goalY;
+            rt.osc.prevGoalLeftAt = rt.osc.goalSince != 0 ? std::max<uint32>(now, 1) : 0;
+            rt.osc.goalX = x;
+            rt.osc.goalY = y;
+            rt.osc.goalZ = z;
+            rt.osc.goalSince = std::max<uint32>(now, 1);
+            // Keep detour side lock while advancing along an active route so waypoint transitions do not flip sides.
+            if (!task.route.found || task.routeIndex + 1 >= task.route.points.size())
+            {
+                rt.osc.detourSide = 0;
+                rt.osc.detourSideUntil = 0;
+            }
+        }
+    }
     // Out of a room only a teleporter leads out of: to the teleporter first (LeaveLocalRoom changes the destination).
     if (mapId == player->GetMapId() && LeaveLocalRoom(player, rt, x, y, z))
         return;
     // A target on another level reached from a road node only: that node first (ViaRoadNode changes the destination).
     if (mapId == player->GetMapId())
         ViaRoadNode(player, rt, x, y, z);
+    // Proactive 3D cave routing: lead into a cave entrance before stepping toward an underground destination.
+    if (mapId == player->GetMapId())
+        StepCaveWay(player, rt, x, y, z);
     // Inside a dungeon along the whole navmesh's way (the core's path finder stops after 148 polygons).
     if (mapId == player->GetMapId() && ViaDungeonPath(player, rt, x, y, z))
         return;
@@ -1790,7 +1853,7 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
     // steps three times stays with them.
     constexpr float OwnStretch = 150.0f;
     constexpr uint8 OwnRoundsMax = 3;
-    if (task.ownSteps && task.ownRounds && task.ownRounds < OwnRoundsMax && !task.tookOver &&
+    if (task.ownSteps && task.ownRounds && task.ownRounds < OwnRoundsMax && !task.tookOver && !task.caveActive &&
         Dist2d(player, task.ownFromX, task.ownFromY) >= OwnStretch)
     {
         task.ownSteps = false;
@@ -1804,10 +1867,15 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
     // up a cliff; the bot stood four and a half minutes before the task ended, and the next task began at the same
     // place.
     constexpr uint8 OwnFailLimit = 3;
+    // Per-bot intermediate dry bridge waypoint (world-thread only) so WalkTo advances seamlessly at 18 yd
+    // without waiting for NewRpg to arrive and pause at the bridge corner.
+    static std::unordered_map<ObjectGuid, std::pair<float, float>> sDryBridgeWaypoints;
+
     auto go = [&](float px, float py, float pz)
     {
         if (task.ownSteps)
         {
+            sDryBridgeWaypoints.erase(player->GetGUID());
             if (OwnStep(player, task, mapId, px, py, pz))
             {
                 task.ownFailStreak = 0;
@@ -1870,7 +1938,94 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
             if (BotDriver::GetRpgState(player) == RpgState::GoCamp)
                 return;
         }
-        BotDriver::GoTo(player, mapId, px, py, pz, false);
+        // If NewRpg's unweighted MovePoint would cut through deep water (e.g. Stormwind canals — especially in watch
+        // mode where PathGenerator::CreateFilter skips the headless NAV_WATER cost), hard-exclude NAV_WATER to find a
+        // dry bridge route and steer NewRpg smoothly via the furthest dry bridge corner whose unweighted leg stays dry.
+        float goX = px, goY = py, goZ = pz;
+        if (!task.ownSteps && mapId == player->GetMapId() && !player->GetMap()->IsDungeon() && !IsSwimming(player) &&
+            !player->GetTransport() && player->GetExactDist2d(px, py) > 20.0f &&
+            !player->GetMap()->IsInWater(player->GetPhaseMask(), px, py, WaterProbeZ(player->GetMap(), px, py, pz),
+                player->GetCollisionHeight()))
+        {
+            PathGenerator rawPath(player);
+            if (rawPath.CalculatePath(px, py, pz, false) &&
+                !(rawPath.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH)) &&
+                PathCutsDeepWater(player, rawPath))
+            {
+                float const rawLen = rawPath.getPathLength();
+                Movement::PointsArray dryPts;
+                float dryLen = 0.0f;
+
+                PathGenerator dryCheck(player);
+                dryCheck.SetExcludeFlags(NAV_WATER | NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
+                if (dryCheck.CalculatePath(px, py, pz, false) &&
+                    !(dryCheck.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_SHORTCUT | PATHFIND_INCOMPLETE)) &&
+                    !PathCutsDeepWater(player, dryCheck) && dryCheck.GetPath().size() >= 2)
+                {
+                    dryLen = dryCheck.getPathLength();
+                    if (dryLen <= rawLen * 4.5f + 350.0f)
+                        dryPts = dryCheck.GetPath();
+                }
+                else
+                {
+                    // Dense cities like Stormwind frequently exceed PathGenerator's 74-poly limit when routing around a
+                    // canal over a bridge; fall back to DungeonNav's 65535-node NAV_GROUND-only query for complete bridge corners.
+                    std::vector<NavPoint> dryCorners;
+                    if (sDungeonNav.FindDryWay(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+                            px, py, pz, dryCorners, &dryLen) &&
+                        dryCorners.size() >= 2 && dryLen <= rawLen * 4.5f + 350.0f)
+                    {
+                        dryPts.push_back(G3D::Vector3(dryCorners[0].x, dryCorners[0].y, dryCorners[0].z));
+                        for (std::size_t ci = 1; ci < dryCorners.size(); ++ci)
+                        {
+                            G3D::Vector3 const a(dryCorners[ci - 1].x, dryCorners[ci - 1].y, dryCorners[ci - 1].z);
+                            G3D::Vector3 const b(dryCorners[ci].x, dryCorners[ci].y, dryCorners[ci].z);
+                            float const seg = (b - a).length();
+                            int const steps = std::max(1, int(std::ceil(seg / 10.0f)));
+                            for (int s = 1; s <= steps; ++s)
+                            {
+                                float const t = float(s) / float(steps);
+                                dryPts.push_back(a + (b - a) * t);
+                            }
+                        }
+                    }
+                }
+
+                if (dryPts.size() >= 2)
+                {
+                    // Pick the furthest point (10..85 yd) along the complete dry bridge path whose unweighted MovePoint stays dry.
+                    std::size_t pick = 0;
+                    float accum = 0.0f;
+                    for (std::size_t i = 1; i < dryPts.size(); ++i)
+                    {
+                        accum += (dryPts[i] - dryPts[i - 1]).length();
+                        if (accum >= 10.0f)
+                        {
+                            PathGenerator leg(player);
+                            if (leg.CalculatePath(dryPts[i].x, dryPts[i].y, dryPts[i].z, false) &&
+                                !(leg.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH)) &&
+                                !PathCutsDeepWater(player, leg))
+                                pick = i;
+                            else if (pick > 0)
+                                break;
+                        }
+                        if (accum >= 85.0f)
+                            break;
+                    }
+                    if (pick > 0)
+                    {
+                        goX = dryPts[pick].x;
+                        goY = dryPts[pick].y;
+                        goZ = dryPts[pick].z;
+                    }
+                }
+            }
+        }
+        if (goX != px || goY != py)
+            sDryBridgeWaypoints[player->GetGUID()] = { goX, goY };
+        else
+            sDryBridgeWaypoints.erase(player->GetGUID());
+        BotDriver::GoTo(player, mapId, goX, goY, goZ, false);
     };
 
     // Under water with a way to go to a place that is not under water: up to the surface first, once per task. From
@@ -1895,7 +2050,7 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
         }
     }
 
-    bool const mayRoute = settings.roadsEnable && mapId == player->GetMapId() && !player->GetTransport() && !task.routeBlocked;
+    bool const mayRoute = settings.roadsEnable && mapId == player->GetMapId() && !player->GetTransport() && !task.routeBlocked && !task.openWay;
     // A short walk goes straight, unless the path finder has no whole path for it (the destination is on another
     // level: the flight master on Stormwind's wall, 27 yd above the gate): then the road map is asked as well.
     // Asked again from where the bot stands every 40 yd of a straight walk: the walk NewRpg makes is not the path that
@@ -1993,6 +2148,34 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                 if (WalkReaches(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z))
                 {
                     task.route.found = false;
+                    return WalkTo(player, rt, mapId, x, y, z);
+                }
+            }
+            // A short walk the road map only reaches by a long detour — or by a single-node Euclidean guess with no
+            // road links when the core's 148-polygon path finder could not reach the target in one pass (inside a city
+            // whose travel nodes sit in a few hubs while the streets between districts have direct navmesh paths): ask
+            // the whole navmesh before taking the detour or climbing up to a single hub node like Stormwind's flight
+            // master roost.
+            bool const singleNodeShort = shortNoPath && task.route.nodes <= 1;
+            if (task.route.found && direct < ShortWalk && (task.route.length > direct * ShortWalkDetour || singleNodeShort) &&
+                !player->GetMap()->Instanceable() && task.OpenTryDue(player->GetPositionX(), player->GetPositionY()))
+            {
+                float length = 0.0f;
+                std::string navWhy;
+                std::vector<NavPoint> corners;
+                std::string unsafe;
+                if (sDungeonNav.FindWay(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z, &corners, &length,
+                        player->GetMap(), &navWhy) &&
+                    (singleNodeShort || length + 60.0f < task.route.length) &&
+                    length <= std::min(2500.0f, direct * 4.0f + 200.0f) &&
+                    NavWayIsSafe(player, rt, corners, unsafe))
+                {
+                    task.openWay = true;
+                    task.navActive = false;
+                    task.route.found = false;
+                    LOG_INFO(ActivityLog, "activity: {} takes the navmesh's way ({:.0f} yd, {:.0f} yd straight) towards {} instead of the road "
+                        "({}, {:.0f} yd)", player->GetName(), length, direct, task.targetName.empty() ? std::string("its target") : task.targetName,
+                        task.route.via, task.route.length);
                     return WalkTo(player, rt, mapId, x, y, z);
                 }
             }
@@ -2284,8 +2467,11 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                 RoutePoint const& current = points[std::size_t(task.routeTarget)];
                 moveOn = task.routeIndex >= std::size_t(task.routeTarget) || Dist2d(player, current.x, current.y) <= RetargetDistance;
             }
+            bool bridgeReady = false;
+            if (auto bit = sDryBridgeWaypoints.find(player->GetGUID()); bit != sDryBridgeWaypoints.end())
+                bridgeReady = Dist2d(player, bit->second.first, bit->second.second) <= 18.0f;
             bool const lost = BotDriver::GetRpgState(player) != RpgState::GoCamp && now - task.lastAssert >= AssertGapMs;
-            if (moveOn || lost || task.ownSteps)
+            if (moveOn || lost || bridgeReady || task.ownSteps)
             {
                 RoutePoint point = points[moveOn ? target : std::size_t(std::max<int32>(task.routeTarget, 0))];
                 if (moveOn)
@@ -2294,6 +2480,15 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                 std::size_t const toward = std::size_t(std::max<int32>(task.routeTarget, 0));
                 if (liftEntry && toward == liftStop && LiftLanding(player, task, point.x, point.y, point.z))
                     point = RoutePoint{ task.liftLandX, task.liftLandY, task.liftLandZ };
+                // A route that ends at a ship transport node in the water (e.g. Ship (The Bravery) at z = 0) while the
+                // task walks to the dry pier beside it: walk to the dry pier destination instead of the water node so
+                // the bot does not jump off the pier into the harbor on its final stretch.
+                else if (toward == last && std::fabs(x - point.x) + std::fabs(y - point.y) <= 50.0f)
+                {
+                    float const water = player->GetMap()->GetWaterLevel(point.x, point.y);
+                    if (water > INVALID_HEIGHT && point.z <= water + 1.5f && z >= water + 2.0f)
+                        point = RoutePoint{ x, y, z };
+                }
                 // A point of the road map under or over the ground the path finder walks on goes onto that ground: the
                 // road up to Thunder Bluff's Hunter Rise lies 3 yd under the ramp, the core's path to such a point ended
                 // short of it, the ground guard refused the climb ("no way leads back down"), and an undead warlock
@@ -2319,12 +2514,536 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
     }
 
     // Straight to the destination. Also when NewRpg still walks to a point of a route that was given up meanwhile.
+    bool bridgeReady = false;
+    if (auto bit = sDryBridgeWaypoints.find(player->GetGUID()); bit != sDryBridgeWaypoints.end())
+        bridgeReady = Dist2d(player, bit->second.first, bit->second.second) <= 18.0f;
     bool const otherTarget = std::fabs(task.walkX - x) + std::fabs(task.walkY - y) > 5.0f;
-    if (otherTarget || task.ownSteps || (BotDriver::GetRpgState(player) != RpgState::GoCamp && now - task.lastAssert >= AssertGapMs))
+    if (otherTarget || bridgeReady || task.ownSteps || (BotDriver::GetRpgState(player) != RpgState::GoCamp && now - task.lastAssert >= AssertGapMs))
     {
         go(x, y, z);
         task.lastAssert = now;
         task.walkX = x;
         task.walkY = y;
     }
+}
+
+namespace
+{
+    constexpr float CampPi = 3.14159265f;
+
+    float PointToSegmentDist2d(float px, float py, float ax, float ay, float bx, float by)
+    {
+        float const vx = bx - ax;
+        float const vy = by - ay;
+        float const lenSq = vx * vx + vy * vy;
+        float t = 0.0f;
+        if (lenSq > 0.0001f)
+            t = std::clamp(((px - ax) * vx + (py - ay) * vy) / lenSq, 0.0f, 1.0f);
+        float const cx = ax + vx * t;
+        float const cy = ay + vy * t;
+        return std::hypot(px - cx, py - cy);
+    }
+
+    bool IsQuestKillEntry(Quest const* quest, uint32 entry)
+    {
+        if (!quest || !entry)
+            return false;
+        for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+            if (quest->RequiredNpcOrGo[i] > 0 && uint32(quest->RequiredNpcOrGo[i]) == entry)
+                return true;
+        return false;
+    }
+
+    bool IsCampGuard(Player const* player, Creature const* creature, Quest const* quest, TaskKind kind, SpawnPoint const& spot)
+    {
+        if (!creature || !creature->IsAlive() || creature->IsPet() || creature->IsTotem() || creature->IsCritter() ||
+            creature->IsCivilian() || creature->IsInEvadeMode())
+            return false;
+        if (creature->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE))
+            return false;
+        if (!player->IsHostileTo(creature) || !player->IsValidAttackTarget(creature))
+            return false;
+        // Trivial grey mobs more than 6 levels below the bot do not require camp flanking or peeling.
+        if (int32(creature->GetLevel()) + 6 < int32(player->GetLevel()))
+            return false;
+        // On kill/drop objectives, the objective's own target creature is not a guard to flank away from.
+        if (kind == TaskKind::Objective && !spot.gameObject)
+            if ((spot.entry && creature->GetEntry() == spot.entry) || IsQuestKillEntry(quest, creature->GetEntry()))
+                return false;
+        return true;
+    }
+
+    struct CampAreaGuardCheck
+    {
+        Player const* player;
+        Quest const* quest;
+        TaskKind kind;
+        SpawnPoint spot;
+        float cx, cy, cz;
+        float radius;
+        float maxDz;
+
+        bool operator()(Creature* c) const
+        {
+            if (!IsCampGuard(player, c, quest, kind, spot))
+                return false;
+            if (std::fabs(c->GetPositionZ() - cz) > maxDz)
+                return false;
+            return std::hypot(c->GetPositionX() - cx, c->GetPositionY() - cy) <= radius;
+        }
+    };
+
+    struct HostileNearbyCheck
+    {
+        Player const* player;
+        float radius;
+        float maxDz;
+
+        bool operator()(Creature* c) const
+        {
+            if (!c || !c->IsAlive() || c->IsPet() || c->IsTotem() || c->IsCritter() || c->IsCivilian() || c->IsInEvadeMode())
+                return false;
+            if (c->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE))
+                return false;
+            if (!player->IsHostileTo(c) || !player->IsValidAttackTarget(c))
+                return false;
+            if (std::fabs(c->GetPositionZ() - player->GetPositionZ()) > maxDz)
+                return false;
+            return player->GetExactDist2d(c) <= radius;
+        }
+    };
+}
+
+void OrderService::StepCaveWay(Player* player, BotRuntime& rt, float& x, float& y, float& z)
+{
+    Map* map = player->GetMap();
+    BotTask& task = rt.task;
+    if (!map || map->IsDungeon() || map->IsBattlegroundOrArena() || player->GetTransport() || task.openWay)
+        return;
+
+    // Never treat capital cities or sanctuaries (e.g. Stormwind shops/forges/archways, Ironforge, Undercity) as wild
+    // caves: cities have full RoadMap/navmesh routing and overhead roofs/arches trigger false cave detours.
+    uint32 const destAreaId = map->GetAreaId(player->GetPhaseMask(), x, y, z);
+    if (AreaTableEntry const* destArea = destAreaId ? sAreaTableStore.LookupEntry(destAreaId) : nullptr)
+        if (destArea->flags & (AREA_FLAG_CAPITAL | AREA_FLAG_SLAVE_CAPITAL | AREA_FLAG_SLAVE_CAPITAL2 | AREA_FLAG_SANCTUARY))
+            return;
+
+    // Reset cached cave route when the task destination moves materially.
+    if (task.caveLooked && (Dist2d(x, y, task.caveForX, task.caveForY) > 8.0f || std::fabs(z - task.caveForZ) > 4.0f))
+    {
+        task.caveLooked = false;
+        task.caveActive = false;
+        task.caveWay.clear();
+        task.caveIndex = 0;
+    }
+
+    // Do not hijack long cross-city or cross-zone walks before RoadMap gets the bot near the destination.
+    float const d2 = Dist2d(player, x, y);
+    if (!task.caveActive && d2 > 200.0f)
+        return;
+
+    uint32 const phaseMask = player->GetPhaseMask();
+    if (!task.caveLooked)
+    {
+        task.caveLooked = true;
+        task.caveForX = x;
+        task.caveForY = y;
+        task.caveForZ = z;
+
+        if (IsUnderRoof(map, phaseMask, x, y, z, 7.0f))
+        {
+            float const dz = std::fabs(player->GetPositionZ() - z);
+            // Skip normal city shops, hallways, and archways that are already cleanly reachable on the same floor
+            // (prevents hijacking e.g. Stormwind vendors or the Deeprun Tram entrance when a direct dry path exists).
+            float directWalkLen = 0.0f;
+            bool const directReachable = dz <= 10.0f &&
+                WalkReaches(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z, &directWalkLen) &&
+                directWalkLen <= d2 * 2.5f + 80.0f;
+            bool const botUnderRoof = IsUnderRoof(map, phaseMask, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), 6.0f);
+            bool const alreadySameFloor = botUnderRoof && d2 <= 45.0f && dz <= 6.0f && PathEndsAt(player, x, y, z);
+            if (!directReachable && !alreadySameFloor && (!botUnderRoof || dz > 6.0f || d2 > 45.0f))
+            {
+                if (std::optional<CaveRoute> const cave = FindCaveNavRoute(player, x, y, z); cave && cave->waypoints.size() >= 2)
+                {
+                    task.caveWay.clear();
+                    task.caveWay.reserve(cave->waypoints.size());
+                    for (CavePoint const& wp : cave->waypoints)
+                        task.caveWay.push_back(RoutePoint{ wp.x, wp.y, wp.z });
+                    task.caveActive = true;
+                    task.caveIndex = 0;
+                    LOG_INFO(ActivityLog, "activity: {} routes to underground target ({:.0f}, {:.0f}, {:.0f}) via cave entrance ({:.0f}, {:.0f}, {:.0f}) ({} waypoints)",
+                        player->GetName(), x, y, z, cave->entrance.x, cave->entrance.y, cave->entrance.z, task.caveWay.size());
+                }
+            }
+        }
+    }
+
+    if (!task.caveActive || task.caveWay.empty())
+        return;
+
+    // If the bot is now close to the actual destination on the same floor with a direct path, finish cave guidance early.
+    if (d2 <= 60.0f && std::fabs(player->GetPositionZ() - z) <= 8.0f &&
+        WalkReaches(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z))
+    {
+        task.caveActive = false;
+        return;
+    }
+
+    // Advance past reached waypoints (and allow snapping onto a deeper tunnel waypoint if already inside).
+    bool const botUnderRoof = IsUnderRoof(map, phaseMask, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), 6.0f);
+    for (std::size_t i = task.caveIndex; i < task.caveWay.size(); ++i)
+    {
+        RoutePoint const& wp = task.caveWay[i];
+        float const reach = (i == 0 && !botUnderRoof) ? 14.0f : 12.0f;
+        if (Dist2d(player, wp.x, wp.y) <= reach && std::fabs(player->GetPositionZ() - wp.z) <= 6.0f)
+            task.caveIndex = i + 1;
+    }
+
+    if (task.caveIndex >= task.caveWay.size())
+    {
+        task.caveActive = false;
+        return;
+    }
+
+    // Look ahead up to 35 yd along the cave chain once past the entrance so OwnStep walks smoothly instead of stopping every 12 yd.
+    std::size_t targetIdx = task.caveIndex;
+    if (task.caveIndex > 0)
+    {
+        float ahead = 0.0f;
+        while (targetIdx + 1 < task.caveWay.size())
+        {
+            float const seg = Dist2d(task.caveWay[targetIdx].x, task.caveWay[targetIdx].y,
+                task.caveWay[targetIdx + 1].x, task.caveWay[targetIdx + 1].y);
+            if (ahead + seg > 35.0f)
+                break;
+            ahead += seg;
+            ++targetIdx;
+        }
+    }
+
+    RoutePoint const& next = task.caveWay[targetIdx];
+    x = next.x;
+    y = next.y;
+    z = next.z;
+
+    // Once past the cave entrance, step along the tunnel directly so NewRpg does not route back over the roof.
+    if (task.caveIndex > 0)
+    {
+        task.ownSteps = true;
+        task.ownFromX = player->GetPositionX();
+        task.ownFromY = player->GetPositionY();
+        task.route.found = false;
+    }
+}
+
+bool OrderService::StepCampApproach(Player* player, BotRuntime& rt, float fx, float fy, float fz)
+{
+    Map* map = player->GetMap();
+    BotTask& task = rt.task;
+    if (!map || map->IsDungeon() || map->IsBattlegroundOrArena() || player->IsInCombat() || player->GetTransport())
+        return false;
+    if (task.caveActive || task.openWay || !task.swim.empty())
+        return false;
+    if (Group const* grp = player->GetGroup(); grp && grp->GetMembersCount() >= 3)
+        return false;
+    if (task.kind != TaskKind::Interact && task.kind != TaskKind::TurnIn && task.kind != TaskKind::Pickup && task.kind != TaskKind::Objective)
+        return false;
+
+    BotTask::CampPlan& plan = task.campPlan;
+    if (plan.refuse || plan.stageReached)
+        return false;
+
+    float const distFinal = Dist2d(player, fx, fy);
+    if (distFinal > 95.0f || distFinal < 44.0f)
+        return false;
+
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    bool const needsPlan = !plan.plannedAt || plan.questId != task.questId ||
+        Dist2d(plan.fx, plan.fy, fx, fy) > 5.0f || getMSTimeDiff(plan.plannedAt, now) >= 90 * IN_MILLISECONDS;
+
+    if (needsPlan)
+    {
+        plan = BotTask::CampPlan();
+        plan.questId = task.questId;
+        plan.fx = fx;
+        plan.fy = fy;
+        plan.plannedAt = now;
+
+        Quest const* quest = task.questId ? sObjectMgr->GetQuestTemplate(task.questId) : nullptr;
+        std::list<Creature*> guards;
+        CampAreaGuardCheck check{ player, quest, task.kind, task.spot, fx, fy, fz, 70.0f, 16.0f };
+        Acore::CreatureListSearcher<CampAreaGuardCheck> searcher(player, guards, check);
+        Cell::VisitObjects(player, searcher, 170.0f);
+
+        uint32 guardsNearTarget = 0;
+        for (Creature const* g : guards)
+            if (Dist2d(g->GetPositionX(), g->GetPositionY(), fx, fy) <= 26.0f)
+                ++guardsNearTarget;
+        if (!guardsNearTarget)
+            return false;
+
+        uint32 const phaseMask = player->GetPhaseMask();
+        struct BearingCandidate
+        {
+            float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+            float ang = 0.0f;
+            float score = 0.0f;
+            uint32 outerLinked = 0;
+            uint32 strongestLevel = 0;
+            bool hasLethal = false;
+        };
+        std::vector<BearingCandidate> candidates;
+        candidates.reserve(12);
+
+        for (int b = 0; b < 12; ++b)
+        {
+            float const ang = float(b) * (2.0f * CampPi / 12.0f);
+            float const sx = fx + std::cos(ang) * 40.0f;
+            float const sy = fy + std::sin(ang) * 40.0f;
+            float const sz = map->GetHeight(phaseMask, sx, sy, fz + 12.0f, true, 35.0f);
+            if (sz <= INVALID_HEIGHT || std::fabs(sz - fz) > 20.0f)
+                continue;
+            if (map->IsInWater(phaseMask, sx, sy, sz, player->GetCollisionHeight()) || Escape::WaterDepth(player, sx, sy, sz) > 0.5f)
+                continue;
+
+            BearingCandidate cand;
+            cand.sx = sx;
+            cand.sy = sy;
+            cand.sz = sz;
+            cand.ang = ang;
+            for (Creature const* g : guards)
+            {
+                float const gx = g->GetPositionX();
+                float const gy = g->GetPositionY();
+                float const dTarget = Dist2d(gx, gy, fx, fy);
+                if (dTarget <= 12.0f)
+                    continue;
+                float const dStage = Dist2d(gx, gy, sx, sy);
+                float const dSeg = PointToSegmentDist2d(gx, gy, sx, sy, fx, fy);
+                if (dStage <= 16.0f || dSeg <= 18.0f)
+                {
+                    uint32 const str = Escape::StrengthOfCreature(g);
+                    bool const lethal = g->isElite() || int32(str) >= int32(player->GetLevel()) + 3;
+                    cand.score += lethal ? 100.0f : 1.0f;
+                    cand.hasLethal = cand.hasLethal || lethal;
+                    ++cand.outerLinked;
+                    cand.strongestLevel = std::max(cand.strongestLevel, str);
+                }
+            }
+            cand.score += 0.002f * Dist2d(player, sx, sy);
+            candidates.push_back(cand);
+        }
+
+        if (candidates.empty())
+            return false;
+
+        std::sort(candidates.begin(), candidates.end(), [](BearingCandidate const& a, BearingCandidate const& b)
+        {
+            return a.score < b.score;
+        });
+
+        BearingCandidate const* chosen = nullptr;
+        bool anySafeBearing = false;
+        for (BearingCandidate const& cand : candidates)
+        {
+            bool const bearable = !cand.hasLethal && (cand.outerLinked <= 3 ||
+                Risk::CanFight(player, rt, uint8(std::min<uint32>(cand.strongestLevel, 255)), 3));
+            if (bearable)
+                anySafeBearing = true;
+            if (!chosen && bearable && PathEndsAt(player, cand.sx, cand.sy, cand.sz))
+            {
+                chosen = &cand;
+                break;
+            }
+        }
+
+        if (!anySafeBearing)
+        {
+            plan.refuse = true;
+            LOG_INFO(ActivityLog, "activity: {} finds no safe flanking angle to {} ({} guards around target; every bearing has lethal or >3 linked guards)",
+                player->GetName(), task.targetName.empty() ? std::string("quest spot") : task.targetName, guardsNearTarget);
+            return false;
+        }
+        if (!chosen)
+            return false;
+
+        // Evaluate 55-yd outer ring danger to choose CW vs CCW arc.
+        float ringDanger[12] = {};
+        for (int b = 0; b < 12; ++b)
+        {
+            float const ang = float(b) * (2.0f * CampPi / 12.0f);
+            float const rx = fx + std::cos(ang) * 55.0f;
+            float const ry = fy + std::sin(ang) * 55.0f;
+            for (Creature const* g : guards)
+            {
+                if (Dist2d(g->GetPositionX(), g->GetPositionY(), rx, ry) <= 22.0f)
+                {
+                    uint32 const str = Escape::StrengthOfCreature(g);
+                    bool const lethal = g->isElite() || int32(str) >= int32(player->GetLevel()) + 3;
+                    ringDanger[b] += lethal ? 10.0f : 1.0f;
+                }
+            }
+        }
+
+        auto bearingOf = [](float ang)
+        {
+            float norm = std::fmod(ang, 2.0f * CampPi);
+            if (norm < 0.0f)
+                norm += 2.0f * CampPi;
+            return int(std::lround(norm / (2.0f * CampPi / 12.0f))) % 12;
+        };
+        int const startB = bearingOf(std::atan2(player->GetPositionY() - fy, player->GetPositionX() - fx));
+        int const endB = bearingOf(chosen->ang);
+        float ccwCost = 0.0f;
+        for (int b = startB; b != endB; b = (b + 1) % 12)
+            ccwCost += ringDanger[b] + 0.1f;
+        float cwCost = 0.0f;
+        for (int b = startB; b != endB; b = (b + 11) % 12)
+            cwCost += ringDanger[b] + 0.1f;
+
+        plan.stageX = chosen->sx;
+        plan.stageY = chosen->sy;
+        plan.stageZ = chosen->sz;
+        plan.stageAng = chosen->ang;
+        plan.arcDir = (ccwCost <= cwCost) ? 1 : -1;
+        plan.hasStage = true;
+        plan.progressX = player->GetPositionX();
+        plan.progressY = player->GetPositionY();
+        plan.progressSince = now;
+
+        LOG_INFO(ActivityLog, "activity: {} flanks {} ({} guards) via 40 yd bearing {:.0f} deg ({} arc)",
+            player->GetName(), task.targetName.empty() ? std::string("quest spot") : task.targetName,
+            guardsNearTarget, plan.stageAng * 180.0f / CampPi, plan.arcDir > 0 ? "CCW" : "CW");
+    }
+
+    if (!plan.hasStage)
+        return false;
+
+    // If an isolated outer guard is already right in front of us, peel it immediately.
+    if (Creature* outer = FindCampGuardToPeel(player, rt, fx, fy, fz); outer && player->GetExactDist2d(outer) <= 32.0f)
+    {
+        plan.stageReached = true;
+        return false;
+    }
+
+    if (Dist2d(player, plan.stageX, plan.stageY) <= 14.0f)
+    {
+        plan.stageReached = true;
+        return false;
+    }
+
+    // Anti-stuck safeguard: stop orbiting if geometry blocks progress for 6 seconds.
+    if (Dist2d(player, plan.progressX, plan.progressY) >= 3.0f)
+    {
+        plan.progressX = player->GetPositionX();
+        plan.progressY = player->GetPositionY();
+        plan.progressSince = now;
+    }
+    else if (getMSTimeDiff(plan.progressSince, now) >= 6 * IN_MILLISECONDS)
+    {
+        plan.stageReached = true;
+        return false;
+    }
+
+    float const curAng = std::atan2(player->GetPositionY() - fy, player->GetPositionX() - fx);
+    float delta = (plan.arcDir > 0) ? (plan.stageAng - curAng) : (curAng - plan.stageAng);
+    while (delta < 0.0f)
+        delta += 2.0f * CampPi;
+    while (delta >= 2.0f * CampPi)
+        delta -= 2.0f * CampPi;
+
+    float wx = plan.stageX, wy = plan.stageY, wz = plan.stageZ;
+    if (delta > 1.05f)
+    {
+        float const stepAng = curAng + float(plan.arcDir) * 0.85f;
+        float const orbitR = std::clamp(distFinal, 48.0f, 65.0f);
+        float const tx = fx + std::cos(stepAng) * orbitR;
+        float const ty = fy + std::sin(stepAng) * orbitR;
+        float const tz = map->GetHeight(player->GetPhaseMask(), tx, ty, player->GetPositionZ() + 12.0f, true, 35.0f);
+        if (tz > INVALID_HEIGHT && !map->IsInWater(player->GetPhaseMask(), tx, ty, tz, player->GetCollisionHeight()))
+        {
+            wx = tx;
+            wy = ty;
+            wz = tz;
+        }
+    }
+
+    if (OwnStep(player, task, player->GetMapId(), wx, wy, wz))
+        return true;
+    if ((wx != plan.stageX || wy != plan.stageY) && OwnStep(player, task, player->GetMapId(), plan.stageX, plan.stageY, plan.stageZ))
+        return true;
+
+    plan.stageReached = true;
+    return false;
+}
+
+Creature* OrderService::FindCampGuardToPeel(Player* player, BotRuntime const& rt, float fx, float fy, float fz) const
+{
+    Map* map = player->GetMap();
+    if (!map || map->IsDungeon() || map->IsBattlegroundOrArena() || !player->IsAlive() || player->IsInCombat() || rt.pull.active)
+        return nullptr;
+    if (Group const* grp = player->GetGroup(); grp && grp->GetMembersCount() >= 3)
+        return nullptr;
+
+    BotTask const& task = rt.task;
+    float const maxTargetDist = (task.kind == TaskKind::Objective) ? 45.0f : 75.0f;
+    float const distToFinal = Dist2d(player, fx, fy);
+    if (distToFinal > maxTargetDist)
+        return nullptr;
+
+    std::list<Creature*> nearby;
+    HostileNearbyCheck check{ player, 50.0f, 12.0f };
+    Acore::CreatureListSearcher<HostileNearbyCheck> searcher(player, nearby, check);
+    Cell::VisitObjects(player, searcher, 52.0f);
+    if (nearby.empty())
+        return nullptr;
+
+    uint32 const now = getMSTime();
+    Quest const* quest = task.questId ? sObjectMgr->GetQuestTemplate(task.questId) : nullptr;
+    Creature* best = nullptr;
+    float bestScore = 0.0f;
+
+    for (Creature* c : nearby)
+    {
+        float const dHero = player->GetExactDist2d(c);
+        if (dHero > 34.0f || std::fabs(c->GetPositionZ() - player->GetPositionZ()) > 10.0f)
+            continue;
+        if (!IsCampGuard(player, c, quest, task.kind, task.spot))
+            continue;
+        if (auto itr = rt.undyingFoes.find(c->GetGUID()); itr != rt.undyingFoes.end() && now < itr->second)
+            continue;
+        uint32 const str = Escape::StrengthOfCreature(c);
+        if (c->isElite() || str >= uint32(player->GetLevel()) + 4)
+            continue;
+        if (!player->IsWithinLOSInMap(c))
+            continue;
+
+        float const dTarget = Dist2d(c->GetPositionX(), c->GetPositionY(), fx, fy);
+        float const dSeg = PointToSegmentDist2d(c->GetPositionX(), c->GetPositionY(),
+            player->GetPositionX(), player->GetPositionY(), fx, fy);
+        bool const guardsTarget = dTarget <= 26.0f && std::fabs(c->GetPositionZ() - fz) <= 14.0f;
+        bool const blocksPath = dSeg <= 18.0f && dTarget < distToFinal + 6.0f;
+        if (!guardsTarget && !blocksPath)
+            continue;
+
+        uint32 pack = 0;
+        for (Creature const* other : nearby)
+        {
+            if (other == c)
+                continue;
+            float const dPair = c->GetExactDist2d(other);
+            if (dPair <= 12.0f || (dPair <= 16.0f && Escape::WouldAssist(other, c, player)))
+                ++pack;
+        }
+        if (!Risk::CanFight(player, rt, uint8(std::min<uint32>(str, 255)), uint8(std::min<uint32>(pack + 1, 255))))
+            continue;
+
+        float const score = dHero + float(pack) * 8.0f + (pack ? 15.0f : 0.0f);
+        if (!best || score < bestScore)
+        {
+            best = c;
+            bestScore = score;
+        }
+    }
+    return best;
 }

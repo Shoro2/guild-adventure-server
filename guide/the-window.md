@@ -8,7 +8,7 @@ unlocks them.
 
 | Tab | What you do there |
 |---|---|
-| **Overview** | Your guild at a glance: renown and its bar, bot slots, offline window, guild bank, the next unlocks, the latest events. The **leader panel** gives your own character an order (see [Orders](orders.md#your-leader)) |
+| **Overview** | Your guild at a glance: renown and its bar, bot slots, offline window, guild bank, the next unlocks, the latest events, the **Attention** inbox (bots that are stuck, have blocked quests, stalled farms, low durability or under-levelled gear, with quick action buttons) and **Daily bounties** (three daily zone contracts with **Send bot** and **Reroll**). The **leader panel** gives your own character an order (see [Orders](orders.md#your-leader)) |
 | **Roster** | All bots in a sortable, searchable table: name, level, gear level (iLvl), dungeon role, the two primary professions with their skill, zone, order, state and experience. **Play** takes a bot over. Free slots and the next slot step are listed at the end. Click a row for the bot's details |
 | **Recruitment** | Recruit a bot into a free slot ([Getting started](getting-started.md#your-first-bots)) |
 | **Progression** | The renown track and every unlock with what it needs; **Buy** for unlocks that cost gold ([Progression](progression.md)) |
@@ -35,7 +35,7 @@ The header shows its "why" line and the buttons **Take control**, **Bench** /
 
 | Sub-tab | What you do there |
 |---|---|
-| **Orders** | Give the bot an order, set its squad, its autopilot limits, the dungeon it leads or the item it farms ([Orders](orders.md)) |
+| **Orders** | Give the bot an order, manage its **order queue** (up to five queued orders with optional timeouts), set its squad, its autopilot limits, the dungeon it leads or the item it farms ([Orders](orders.md)) |
 | **Professions** | Its profession plan: two primary professions with a target rank, the secondary ones, its skill bars and which professions the guild already covers ([Professions](professions.md)) |
 | **Crafting** | Its recipes and how often its bags and the guild storage allow each; **Craft** makes them now |
 | **Character** | Its gear, gear level, readiness for the dungeons in its reach, its wand if it is a caster |

@@ -272,7 +272,7 @@ local function CreateMain()
     header:SetWidth(300)
     header:SetHeight(64)
     header:SetPoint("TOP", main, "TOP", 0, 12)
-    local title = W.Label(main, "Guild Adventure", "GameFontNormal", "CENTER")
+    local title = W.Label(main, "Guild Adventure v" .. GA.VERSION, "GameFontNormal", "CENTER")
     title:SetPoint("TOP", header, "TOP", 0, -14)
 
     local close = CreateFrame("Button", nil, main, "UIPanelCloseButton")
@@ -485,7 +485,8 @@ GA.OnInit(function()
 end)
 
 for _, event in ipairs({ "CONNECTION", "GUILD", "CONTROL", "ROSTER", "BOT", "LEADER", "ZONES", "UNLOCKS", "EVENTS", "AWAY",
-    "STORAGE", "LOOT", "LOOT_LOG", "RECIPES", "AUCTIONS", "PERKS", "MILESTONES", "SETTINGS", "DUNGEONS", "CRAFT_ORDERS", "FARM_ITEMS" }) do
+    "STORAGE", "LOOT", "LOOT_LOG", "RECIPES", "AUCTIONS", "PERKS", "MILESTONES", "SETTINGS", "DUNGEONS", "CRAFT_ORDERS",
+    "FARM_ITEMS", "ORDER_QUEUE", "INBOX", "BOUNTIES" }) do
     GA.On(event, UI.RequestRefresh)
 end
 

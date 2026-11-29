@@ -55,3 +55,18 @@ void GuildAdventure::PushNotice(uint32 ownerAccount, std::string const& message,
 {
     sGadvProtocol.PushNotice(ownerAccount, message, warning);
 }
+
+void GuildAdventure::PushOrderQueue(AdventureGuild const& guild, ObjectGuid bot)
+{
+    sGadvProtocol.PushOrderQueue(guild, bot);
+}
+
+void GuildAdventure::PushInbox(AdventureGuild const& guild)
+{
+    sGadvProtocol.PushInbox(guild);
+}
+
+void GuildAdventure::PushBounties(AdventureGuild& guild)
+{
+    sGadvProtocol.PushBounties(guild);
+}

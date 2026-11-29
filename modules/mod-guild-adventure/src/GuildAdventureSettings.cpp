@@ -80,7 +80,8 @@ void GuildAdventure::LoadSettings()
     settings.auctionMaxRules = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Auction.MaxRules", 100), 1, 1000);
     settings.autoLearnClassSpells = sConfigMgr->GetOption<bool>("GuildAdventure.AutoLearnClassSpells", true);
     settings.leaderOfflinePlay = sConfigMgr->GetOption<bool>("GuildAdventure.Leader.OfflinePlay", true);
-    settings.leaderWatchOnLogin = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Leader.WatchOnLogin", 1), 2);
+    settings.leaderWatchOnLogin = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Leader.WatchOnLogin", 2), 2);
+    settings.swapWatch = sConfigMgr->GetOption<bool>("GuildAdventure.Swap.Watch", true);
     settings.zonesWithinLevelCap = sConfigMgr->GetOption<bool>("GuildAdventure.Zones.WithinLevelCap", true);
     settings.questsFilter = sConfigMgr->GetOption<bool>("GuildAdventure.Quests.Filter", true);
     settings.questsLearnedBlockBots = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Quests.LearnedBlockBots", 2), 40);
@@ -251,6 +252,20 @@ void GuildAdventure::LoadSettings()
     settings.squadsPartnerMaxMinutes = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Squads.PartnerMaxMinutes", 60), 5, 600);
     settings.squadsPartnerRetryMinutes = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Squads.PartnerRetryMinutes", 30), 1, 600);
     settings.debug = sConfigMgr->GetOption<bool>("GuildAdventure.Debug", false);
+    {
+        uint32 const port = sConfigMgr->GetOption<uint32>("GuildAdventure.DebugHttp.Port", 0);
+        settings.debugHttpPort = (port >= 1024 && port <= 65535) ? uint16(port) : uint16(0);
+    }
+    settings.balanceDamageMult = std::clamp(sConfigMgr->GetOption<float>("GuildAdventure.Balance.DamageMultiplier", 1.0f), 0.1f, 2.0f);
+    settings.balanceHealMult = std::clamp(sConfigMgr->GetOption<float>("GuildAdventure.Balance.HealMultiplier", 1.0f), 0.1f, 2.0f);
+    settings.balanceCurveStartLevel = uint8(std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Balance.CurveStartLevel", 15), 1, 60));
+    settings.balanceCurveEndLevel = uint8(std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Balance.CurveEndLevel", 60), 1, 60));
+    if (settings.balanceCurveEndLevel < settings.balanceCurveStartLevel)
+        settings.balanceCurveEndLevel = settings.balanceCurveStartLevel;
+    if (std::fabs(settings.balanceDamageMult - 1.0f) >= 0.001f || std::fabs(settings.balanceHealMult - 1.0f) >= 0.001f)
+        LOG_INFO("module", "mod-guild-adventure: Vanilla balance curve active: lv1-{}=1.00 -> lv{} damage={:.2f}, heal={:.2f}",
+            uint32(settings.balanceCurveStartLevel), uint32(settings.balanceCurveEndLevel),
+            settings.balanceDamageMult, settings.balanceHealMult);
 
     // Account names: prefix + 5-digit owner id + 2-digit pool index must fit MAX_ACCOUNT_STR (16).
     if (settings.botAccountPrefix.empty() || settings.botAccountPrefix.size() > 9)

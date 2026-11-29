@@ -1,0 +1,68 @@
+diff --git a/src/Ai/World/Rpg/Action/NewRpgAction.cpp b/src/Ai/World/Rpg/Action/NewRpgAction.cpp
+index 27c0aa17..a3ed860f 100644
+--- a/src/Ai/World/Rpg/Action/NewRpgAction.cpp
++++ b/src/Ai/World/Rpg/Action/NewRpgAction.cpp
+@@ -376,13 +376,15 @@ bool NewRpgGoGrindAction::Execute(Event /*event*/)
+ 
+ bool NewRpgGoCampAction::Execute(Event /*event*/)
+ {
+-    if (SearchQuestGiverAndAcceptOrReward())
++    if (!directGoCamp_ && SearchQuestGiverAndAcceptOrReward())
+         return true;
+ 
+     if (auto* data = std::get_if<NewRpgInfo::GoCamp>(&botAI->rpgInfo.data))
+     {
+         if (MoveFarTo(data->pos))
+             return true;
++        if (directGoCamp_)
++            return false;
+         return MoveRandomNear(10.0f);
+     }
+ 
+diff --git a/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp b/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp
+index 0258bbb1..6c74ef90 100644
+--- a/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp
++++ b/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp
+@@ -40,6 +40,8 @@
+ #include "TravelMgr.h"
+ #include "G3D/Vector2.h"
+ 
++bool NewRpgBaseAction::directGoCamp_ = false;
++
+ bool NewRpgBaseAction::MoveFarTo(WorldPosition dest)
+ {
+     if (dest == WorldPosition())
+diff --git a/src/Ai/World/Rpg/Action/NewRpgBaseAction.h b/src/Ai/World/Rpg/Action/NewRpgBaseAction.h
+index b0f08628..672136ed 100644
+--- a/src/Ai/World/Rpg/Action/NewRpgBaseAction.h
++++ b/src/Ai/World/Rpg/Action/NewRpgBaseAction.h
+@@ -18,6 +18,10 @@
+ #include "QuestDef.h"
+ #include "TravelMgr.h"
+ 
++// Another module whose own order planner drives NewRpg's GoCamp walks may switch off the in-passing quest-giver
++// detour and the 360-degree random nudge on MoveFarTo failure (NewRpgBaseAction::SetDirectGoCamp).
++#define PLAYERBOTS_DIRECT_GOCAMP_HOOK 1
++
+ struct POIInfo
+ {
+     G3D::Vector2 pos;
+@@ -32,6 +36,9 @@ class NewRpgBaseAction : public MovementAction
+ public:
+     NewRpgBaseAction(PlayerbotAI* botAI, std::string name) : MovementAction(botAI, name) {}
+ 
++    // Set once at startup (false: stock NewRpg GoCamp behaviour).
++    static void SetDirectGoCamp(bool enable) { directGoCamp_ = enable; }
++
+ protected:
+     /* MOVEMENT RELATED */
+     bool MoveFarTo(WorldPosition dest);
+@@ -75,6 +82,8 @@ protected:
+     const uint32 questGiverGiveUpTime = 60 * IN_MILLISECONDS;
+     // A longer pause (combat, eating) starts the timer over.
+     const uint32 questGiverRetryGap = 5 * IN_MILLISECONDS;
++
++    static bool directGoCamp_;
+ };
+ 
+ #endif

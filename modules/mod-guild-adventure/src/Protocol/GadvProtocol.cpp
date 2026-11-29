@@ -49,7 +49,7 @@ using GuildAdventure::Gadv::Message;
 
 namespace
 {
-    constexpr char const* ModuleVersion = "0.2.0";
+    constexpr char const* ModuleVersion = "0.1.3";
     constexpr uint32 PartialTimeoutMs = 15 * IN_MILLISECONDS;
     constexpr std::size_t MaxPartials = 4;
     constexpr uint32 DeltaIntervalMs = 2000;
@@ -432,6 +432,18 @@ void GadvProtocol::HandleMessage(uint32 accountId, Player* player, Message const
         OnShoppingDelete(accountId, message);
     else if (op == "SHOP_SEARCH")
         OnShoppingSearch(accountId, *guild, message);
+    else if (op == "ORDER_QUEUE_ADD")
+        OnOrderQueueAdd(accountId, *guild, message);
+    else if (op == "ORDER_QUEUE_DEL")
+        OnOrderQueueDel(accountId, *guild, message);
+    else if (op == "ORDER_QUEUE_CLEAR")
+        OnOrderQueueClear(accountId, *guild, message);
+    else if (op == "ORDER_QUEUE_SKIP")
+        OnOrderQueueSkip(accountId, *guild, message);
+    else if (op == "INBOX_ACT")
+        OnInboxAct(accountId, *guild, message);
+    else if (op == "BOUNTY_REROLL")
+        OnBountyReroll(accountId, *guild, message);
     // Unknown opcodes are ignored (docs/protocol.md section 4).
 }
 
@@ -450,6 +462,7 @@ void GadvProtocol::OnHello(uint32 accountId, Player* player, AdventureGuild* gui
     // still showed the next dungeon as locked, the list had gone out while he was taken out of the dungeon.)
     link.sentDungeonRuns.clear();
     link.sentDungeonProgress = std::numeric_limits<uint32>::max();
+    link.sentInboxSig.clear();
 
     if (message.GetInt("v").value_or(0) < Gadv::MinClientVersion)
     {
@@ -564,6 +577,22 @@ void GadvProtocol::OnGet(uint32 accountId, Player* player, AdventureGuild& guild
         SendShopping(accountId);
     else if (what == "settings")
         SendSettings(accountId, guild, -1); // the schema always, then the values
+    else if (what == "orderqueue")
+    {
+        std::optional<int64> const g = message.GetInt("g");
+        ObjectGuid const guid = g ? ObjectGuid::Create<HighGuid::Player>(uint32(*g)) : ObjectGuid::Empty;
+        GuildBot const* bot = g ? guild.FindMember(guid) : nullptr;
+        if (!bot)
+        {
+            Error(accountId, r, "UNKNOWN_BOT", "No such guild character.");
+            return;
+        }
+        SendOrderQueue(accountId, *bot);
+    }
+    else if (what == "inbox")
+        SendInbox(accountId, guild, true);
+    else if (what == "bounties")
+        SendBounties(accountId, guild);
     else if (what == "recipes")
     {
         // The character the owner plays, or one of its guild bots in the world (g).
@@ -692,6 +721,10 @@ void GadvProtocol::OnOrderSet(uint32 accountId, AdventureGuild& guild, Message c
     }
     else
         order.farmTarget = 0;
+    order.timeoutMin = 0;
+    if (std::optional<int64> const tm = message.GetInt("tm"))
+        if (*tm >= 0 && *tm <= 1440)
+            order.timeoutMin = uint16(*tm);
     // How often the dungeon is run (1 = once); any other order ends a repeated one.
     // (runs: 0 = run after run until it is stopped.)
     uint32 const dungeonRuns = *type != OrderType::Dungeon ? 1 : message.GetInt("runs").value_or(1) == 0 ?
@@ -1049,6 +1082,203 @@ void GadvProtocol::OnUnlockBuy(uint32 accountId, AdventureGuild& guild, Message 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Wave 5 intents: order queue (P2.1), attention inbox (P2.2), daily zone bounties (P2.3)
+// ---------------------------------------------------------------------------------------------------------------
+
+void GadvProtocol::OnOrderQueueAdd(uint32 accountId, AdventureGuild& guild, Message const& message)
+{
+    std::optional<int64> const r = RequestId(message);
+    std::optional<int64> const g = message.GetInt("g");
+    ObjectGuid const guid = g ? ObjectGuid::Create<HighGuid::Player>(uint32(*g)) : ObjectGuid::Empty;
+    GuildBot* bot = g ? guild.FindPlanned(guid) : nullptr;
+    if (!bot)
+    {
+        Error(accountId, r, g ? "NOT_OWNER" : "BAD_REQUEST", "That character is not a planned guild bot.");
+        return;
+    }
+    if (!sProgressionService.HasFeature(guild, "orders"))
+    {
+        Error(accountId, r, "LOCKED", "Orders are not unlocked yet.");
+        return;
+    }
+    if (bot->orderQueue.size() >= GuildBot::MaxOrderQueue)
+    {
+        Error(accountId, r, "BAD_REQUEST", Acore::StringFormat("Order queue is full (max {} steps).", GuildBot::MaxOrderQueue));
+        return;
+    }
+
+    std::optional<OrderType> const type = OrderTypeFromToken(message.GetString("o"));
+    if (!type || !IsOrderImplemented(*type))
+    {
+        Error(accountId, r, "BAD_REQUEST", "Unknown or unavailable order type.");
+        return;
+    }
+
+    BotOrder step;
+    step.type = *type;
+    step.setAt = Now();
+
+    if (OrderNeedsZone(*type))
+    {
+        std::optional<int64> const zoneId = message.GetInt("zone");
+        ZoneTemplate const* zone = zoneId ? sGuildAdventureMgr.GetZone(uint32(*zoneId)) : nullptr;
+        if (!zone || !zone->AllowsTeam(guild.team) || !zone->AllowsOrder(*type))
+        {
+            Error(accountId, r, "ZONE_INVALID", "That zone is unknown, of the other faction or does not allow this order.");
+            return;
+        }
+        step.zoneId = zone->zoneId;
+    }
+    else if (*type == OrderType::Farm)
+    {
+        std::optional<int64> const item = message.GetInt("zone");
+        std::string why;
+        if (!item || *item <= 0 || !sOrderService.CheckFarmOrder(guild, uint32(*item), why))
+        {
+            Error(accountId, r, "FARM_INVALID", why.empty() ? "Pick an item to farm." : why + ".");
+            return;
+        }
+        std::optional<int64> const target = message.GetInt("n");
+        if (target && (*target < 0 || *target > MaxFarmTarget))
+        {
+            Error(accountId, r, "BAD_REQUEST", "Invalid target stock.");
+            return;
+        }
+        step.zoneId = uint32(*item);
+        step.farmTarget = target ? uint32(*target) : 0u;
+    }
+    else if (*type == OrderType::Dungeon)
+    {
+        std::optional<int64> const dungeonId = message.GetInt("zone");
+        if (!dungeonId || *dungeonId <= 0 || !sDungeons.GetPlan(uint32(*dungeonId)))
+        {
+            Error(accountId, r, "DUNGEON_INVALID", "Pick a supported dungeon.");
+            return;
+        }
+        step.zoneId = uint32(*dungeonId);
+    }
+
+    if (std::optional<int64> const tm = message.GetInt("tm"))
+    {
+        if (*tm < 0 || *tm > 1440)
+        {
+            Error(accountId, r, "BAD_REQUEST", "Timeout must be between 0 and 1440 minutes.");
+            return;
+        }
+        step.timeoutMin = uint16(*tm);
+    }
+
+    bot->orderQueue.push_back(std::move(step));
+    sGuildAdventureMgr.SaveOrderQueue(*bot);
+    PushBot(guild, guid, false);
+    SendOrderQueue(accountId, *bot);
+    Ack(accountId, r);
+}
+
+void GadvProtocol::OnOrderQueueDel(uint32 accountId, AdventureGuild& guild, Message const& message)
+{
+    std::optional<int64> const r = RequestId(message);
+    std::optional<int64> const g = message.GetInt("g");
+    std::optional<int64> const pos = message.GetInt("pos");
+    ObjectGuid const guid = g ? ObjectGuid::Create<HighGuid::Player>(uint32(*g)) : ObjectGuid::Empty;
+    GuildBot* bot = g ? guild.FindPlanned(guid) : nullptr;
+    if (!bot || !pos || *pos < 1 || std::size_t(*pos) > bot->orderQueue.size())
+    {
+        Error(accountId, r, "BAD_REQUEST", "Invalid bot or queue position.");
+        return;
+    }
+
+    bot->orderQueue.erase(bot->orderQueue.begin() + std::ptrdiff_t(*pos - 1));
+    sGuildAdventureMgr.SaveOrderQueue(*bot);
+    PushBot(guild, guid, false);
+    SendOrderQueue(accountId, *bot);
+    Ack(accountId, r);
+}
+
+void GadvProtocol::OnOrderQueueClear(uint32 accountId, AdventureGuild& guild, Message const& message)
+{
+    std::optional<int64> const r = RequestId(message);
+    std::optional<int64> const g = message.GetInt("g");
+    ObjectGuid const guid = g ? ObjectGuid::Create<HighGuid::Player>(uint32(*g)) : ObjectGuid::Empty;
+    GuildBot* bot = g ? guild.FindPlanned(guid) : nullptr;
+    if (!bot)
+    {
+        Error(accountId, r, "UNKNOWN_BOT", "No such guild character.");
+        return;
+    }
+
+    bot->orderQueue.clear();
+    sGuildAdventureMgr.SaveOrderQueue(*bot);
+    PushBot(guild, guid, false);
+    SendOrderQueue(accountId, *bot);
+    Ack(accountId, r);
+}
+
+void GadvProtocol::OnOrderQueueSkip(uint32 accountId, AdventureGuild& guild, Message const& message)
+{
+    std::optional<int64> const r = RequestId(message);
+    std::optional<int64> const g = message.GetInt("g");
+    ObjectGuid const guid = g ? ObjectGuid::Create<HighGuid::Player>(uint32(*g)) : ObjectGuid::Empty;
+    GuildBot* bot = g ? guild.FindPlanned(guid) : nullptr;
+    if (!bot)
+    {
+        Error(accountId, r, "UNKNOWN_BOT", "No such guild character.");
+        return;
+    }
+
+    if (!sOrderService.AdvanceOrderQueue(guild, *bot, "skipped by owner"))
+    {
+        if (bot->order.type != OrderType::Auto)
+        {
+            bot->order.type = OrderType::Auto;
+            bot->order.zoneId = 0;
+            bot->order.farmTarget = 0;
+            bot->order.timeoutMin = 0;
+            bot->order.setAt = Now();
+            sGuildAdventureMgr.SaveOrder(*bot);
+            sOrderService.OnOrderChanged(guild, *bot);
+            PushBot(guild, guid, false);
+        }
+        SendOrderQueue(accountId, *bot);
+    }
+    Ack(accountId, r);
+}
+
+void GadvProtocol::OnInboxAct(uint32 accountId, AdventureGuild& guild, Message const& message)
+{
+    std::optional<int64> const r = RequestId(message);
+    std::optional<int64> const g = message.GetInt("g");
+    std::string const action = message.GetString("act");
+    uint32 const refId = uint32(std::max<int64>(0, message.GetInt("ref").value_or(0)));
+    if (!g || action.empty())
+    {
+        Error(accountId, r, "BAD_REQUEST", "INBOX_ACT needs g and act.");
+        return;
+    }
+
+    ObjectGuid const guid = ObjectGuid::Create<HighGuid::Player>(uint32(*g));
+    std::string outMsg;
+    if (!sOrderService.ActOnAttention(guild, guid, action, refId, outMsg))
+    {
+        Error(accountId, r, "BAD_REQUEST", outMsg);
+        return;
+    }
+    Ack(accountId, r);
+}
+
+void GadvProtocol::OnBountyReroll(uint32 accountId, AdventureGuild& guild, Message const& message)
+{
+    std::optional<int64> const r = RequestId(message);
+    std::string error;
+    if (!sProgressionService.RerollDailyBounties(guild, false, error))
+    {
+        Error(accountId, r, "BAD_REQUEST", error);
+        return;
+    }
+    Ack(accountId, r);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Swaps
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -1225,6 +1455,8 @@ void GadvProtocol::SendSync(uint32 accountId, Player* player, AdventureGuild& gu
     SendDungeonRuns(accountId, guild, true);
     PushLeader(guild, true);
     SendEvents(accountId, guild);
+    SendInbox(accountId, guild, true);
+    SendBounties(accountId, guild);
     SendAway(accountId);
     SendSpecs(accountId);
     SendSettings(accountId, guild, _links[accountId].helloSettingsVersion);
@@ -1342,6 +1574,99 @@ void GadvProtocol::SendAway(uint32 accountId)
         .Set("d", summary->deaths));
 }
 
+void GadvProtocol::SendOrderQueue(uint32 accountId, GuildBot const& bot)
+{
+    std::vector<Message> records;
+    for (std::size_t i = 0; i < bot.orderQueue.size(); ++i)
+    {
+        BotOrder const& step = bot.orderQueue[i];
+        std::string targetName;
+        if (step.type == OrderType::Farm && step.zoneId)
+        {
+            if (ItemTemplate const* item = sObjectMgr->GetItemTemplate(step.zoneId))
+                targetName = item->Name1;
+        }
+        else if (step.type == OrderType::Dungeon && step.zoneId)
+        {
+            if (DungeonPlan const* plan = sDungeons.GetPlan(step.zoneId))
+                targetName = plan->name;
+        }
+        else if (step.zoneId)
+        {
+            ZoneTemplate const* z = sGuildAdventureMgr.GetZone(step.zoneId);
+            targetName = z ? z->name : GetAreaName(step.zoneId);
+        }
+        records.push_back(Message("OQUEUE")
+            .Set("pos", uint32(i + 1))
+            .Set("o", ToToken(step.type))
+            .Set("zone", step.zoneId)
+            .Set("zn", targetName)
+            .Set("n", step.type == OrderType::Farm ? step.farmTarget : 0u)
+            .Set("tm", uint32(step.timeoutMin)));
+    }
+    SendBlock(accountId, "ORDER_QUEUE", records, Message("ORDER_QUEUE_BEGIN").Set("g", bot.guid.GetCounter()));
+}
+
+void GadvProtocol::SendInbox(uint32 accountId, AdventureGuild const& guild, bool force)
+{
+    std::vector<OrderService::AttentionItem> const items = sOrderService.CollectAttention(guild);
+    std::string sig;
+    for (OrderService::AttentionItem const& item : items)
+    {
+        sig += item.id;
+        sig += '|';
+        sig += item.message;
+        sig += ';';
+    }
+    Link& link = _links[accountId];
+    if (!force && link.sentInboxSig == sig)
+        return;
+    link.sentInboxSig = std::move(sig);
+
+    std::vector<Message> records;
+    records.reserve(items.size());
+    for (OrderService::AttentionItem const& item : items)
+    {
+        records.push_back(Message("INBOX")
+            .Set("id", item.id)
+            .Set("g", item.bot.GetCounter())
+            .Set("bn", item.botName)
+            .Set("k", item.kind)
+            .Set("sev", uint32(item.severity))
+            .Set("msg", item.message)
+            .Set("ref", item.refId)
+            .Set("act", item.actions));
+    }
+    SendBlock(accountId, "INBOX", records, Message("INBOX_BEGIN"));
+}
+
+void GadvProtocol::SendBounties(uint32 accountId, AdventureGuild& guild)
+{
+    std::vector<GuildBounty> const& list = sProgressionService.EnsureDailyBounties(guild);
+    std::vector<Message> records;
+    records.reserve(list.size());
+    for (GuildBounty const& b : list)
+    {
+        ZoneTemplate const* z = sGuildAdventureMgr.GetZone(b.zoneId);
+        std::string const zoneName = z ? z->name : GetAreaName(b.zoneId);
+        records.push_back(Message("BOUNTY")
+            .Set("sl", uint32(b.slot))
+            .Set("k", b.kind)
+            .Set("z", b.zoneId)
+            .Set("zn", zoneName)
+            .Set("lv", uint32(b.minLevel))
+            .Set("p", b.progress)
+            .Set("t", b.target)
+            .Set("rp", b.renownReward)
+            .Set("gold", b.copperReward)
+            .Set("done", b.completed));
+    }
+    SendBlock(accountId, "BOUNTIES", records, Message("BOUNTIES_BEGIN")
+        .Set("day", ProgressionService::CurrentBountyDay())
+        .Set("next", ProgressionService::NextBountyReset())
+        .Set("rr", sProgressionService.CanRerollBounties(guild)));
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Pushes
 // ---------------------------------------------------------------------------------------------------------------
@@ -1368,6 +1693,26 @@ void GadvProtocol::PushNotice(uint32 ownerAccount, std::string const& message, b
 {
     if (FindConnectedLink(ownerAccount))
         Send(ownerAccount, Message("NOTICE").Set("msg", message).Set("kind", warning ? "warn" : "info"));
+}
+
+void GadvProtocol::PushOrderQueue(AdventureGuild const& guild, ObjectGuid botGuid)
+{
+    if (!FindConnectedLink(guild.ownerAccount))
+        return;
+    if (GuildBot const* bot = guild.FindMember(botGuid))
+        SendOrderQueue(guild.ownerAccount, *bot);
+}
+
+void GadvProtocol::PushInbox(AdventureGuild const& guild)
+{
+    if (FindConnectedLink(guild.ownerAccount))
+        SendInbox(guild.ownerAccount, guild, true);
+}
+
+void GadvProtocol::PushBounties(AdventureGuild& guild)
+{
+    if (FindConnectedLink(guild.ownerAccount))
+        SendBounties(guild.ownerAccount, guild);
 }
 
 void GadvProtocol::PushBotRemoved(AdventureGuild const& guild, ObjectGuid bot)
@@ -1420,6 +1765,7 @@ void GadvProtocol::PushBotDeltas()
                 PushBot(*guild, guid, false);
             PushLeader(*guild, false);
             SendDungeonRuns(account, *guild, false);
+            SendInbox(account, *guild, false);
         }
     }
 }
@@ -1455,6 +1801,7 @@ void GadvProtocol::OnPlayerLogout(uint32 accountId, ObjectGuid guid)
         itr->second.partialOrder.clear();
         itr->second.sentBots.clear();
         itr->second.sentLeader.clear();
+        itr->second.sentInboxSig.clear();
     }
 }
 
@@ -1598,7 +1945,8 @@ GadvProtocol::FieldMap GadvProtocol::BuildBotFields(AdventureGuild const& guild,
         .Set("ofn", order.type == OrderType::Farm ? order.farmTarget : 0u)
         .Set("ofs", order.type == OrderType::Farm ? sStorageService.GetStoredOfEntry(guild.ownerAccount, order.zoneId) : 0u)
         .Set("aa", bot.autoAdvance).Set("lc", order.levelCap).Set("cont", order.continent).Set("nd", order.noDungeons)
-        .Set("gcap", order.goldCap).Set("why", OrderWhy(guild, bot, state));
+        .Set("gcap", order.goldCap).Set("oq", uint32(bot.orderQueue.size())).Set("otm", uint32(order.timeoutMin))
+        .Set("why", OrderWhy(guild, bot, state));
 
     // Talent template (SpecService): role and name of the template the bot plays by, what is assigned (spt: 0 = default
     // of the class, 1 = manual, else a template id) and the talent points per tree while it is in the world.

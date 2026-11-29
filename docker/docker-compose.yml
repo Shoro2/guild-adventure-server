@@ -1,0 +1,115 @@
+# Guild Adventure Docker Compose stack
+#
+# Runs MySQL 8.4 + AzerothCore authserver + worldserver with mod-playerbots and
+# mod-guild-adventure using the exact commits pinned in tools/pins.json.
+#
+# Quick start:
+#   cp docker/.env.example docker/.env
+#   docker compose -f docker/docker-compose.yml --env-file docker/.env up -d --build
+#
+# See docker/README.md for client data, realmlist, and account creation steps.
+
+services:
+  ac-database:
+    image: mysql:8.4
+    container_name: ga-database
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${GA_MYSQL_ROOT_PASSWORD:-ga_root_change_me}
+      MYSQL_USER: ${GA_MYSQL_USER:-ga}
+      MYSQL_PASSWORD: ${GA_MYSQL_PASSWORD:-ga_pass_change_me}
+    volumes:
+      - ga-db-data:/var/lib/mysql
+      - ./sql/00-init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+    ports:
+      - "127.0.0.1:${GA_MYSQL_PORT:-3307}:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  ac-client-data-init:
+    image: alpine:3.20
+    container_name: ga-client-data-init
+    restart: "no"
+    environment:
+      CLIENT_DATA_URL: ${GA_CLIENT_DATA_URL:-https://github.com/wowgaming/client-data/releases/download/v20.0/data.zip}
+    volumes:
+      - ga-client-data:/data
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -d /data/dbc ] && [ -d /data/maps ] && [ -d /data/vmaps ] && [ -d /data/mmaps ]; then
+          echo "Client data already present in /data."
+          exit 0
+        fi
+        if [ "${GA_AUTO_DOWNLOAD_CLIENT_DATA:-0}" != "1" ]; then
+          echo "Client data missing in volume ga-client-data."
+          echo "Mount your extracted dbc/maps/vmaps/mmaps into /azerothcore/data, or set GA_AUTO_DOWNLOAD_CLIENT_DATA=1 in docker/.env."
+          exit 0
+        fi
+        apk add --no-cache curl unzip
+        curl -fL "$$CLIENT_DATA_URL" -o /tmp/data.zip
+        unzip -oq /tmp/data.zip -d /data
+        rm -f /tmp/data.zip
+        echo "Client data ready in /data."
+
+  ac-authserver:
+    build:
+      context: ..
+      dockerfile: docker/azerothcore.Dockerfile
+      args:
+        AC_USE_GA_FORK: ${GA_USE_GA_FORK:-0}
+    image: guild-adventure-ac:local
+    container_name: ga-authserver
+    restart: unless-stopped
+    depends_on:
+      ac-database:
+        condition: service_healthy
+    environment:
+      GA_SERVICE: authserver
+      GA_DB_HOST: ac-database
+      GA_DB_PORT: 3306
+      GA_DB_USER: ${GA_MYSQL_USER:-ga}
+      GA_DB_PASSWORD: ${GA_MYSQL_PASSWORD:-ga_pass_change_me}
+      GA_AUTH_PORT: ${GA_AUTH_PORT:-3725}
+    volumes:
+      - ./conf:/azerothcore/conf-overrides:ro
+      - ga-logs:/azerothcore/logs
+    ports:
+      - "${GA_AUTH_PORT:-3725}:${GA_AUTH_PORT:-3725}"
+
+  ac-worldserver:
+    image: guild-adventure-ac:local
+    container_name: ga-worldserver
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    depends_on:
+      ac-database:
+        condition: service_healthy
+      ac-client-data-init:
+        condition: service_completed_successfully
+    environment:
+      GA_SERVICE: worldserver
+      GA_DB_HOST: ac-database
+      GA_DB_PORT: 3306
+      GA_DB_USER: ${GA_MYSQL_USER:-ga}
+      GA_DB_PASSWORD: ${GA_MYSQL_PASSWORD:-ga_pass_change_me}
+      GA_WORLD_PORT: ${GA_WORLD_PORT:-8086}
+      GA_SOAP_PORT: ${GA_SOAP_PORT:-7880}
+    volumes:
+      - ./conf:/azerothcore/conf-overrides:ro
+      - ga-client-data:/azerothcore/data
+      - ga-logs:/azerothcore/logs
+    ports:
+      - "${GA_WORLD_PORT:-8086}:${GA_WORLD_PORT:-8086}"
+      - "127.0.0.1:${GA_SOAP_PORT:-7880}:${GA_SOAP_PORT:-7880}"
+      - "127.0.0.1:${GA_DEBUG_HTTP_PORT:-8089}:8089"
+
+volumes:
+  ga-db-data:
+  ga-client-data:
+  ga-logs:

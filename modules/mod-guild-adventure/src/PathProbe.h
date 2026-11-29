@@ -20,6 +20,7 @@
 #define MOD_GUILD_ADVENTURE_PATH_PROBE_H
 
 #include "Define.h"
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -100,6 +101,39 @@ namespace GuildAdventure
     // navmesh (the top platform of a zeppelin tower: the mesh begins on the landing below).
     bool NavmeshStart(WorldObject const* source, float x, float y, float z, float towardX, float towardY, float towardZ, float& outX,
         float& outY, float& outZ);
+
+    // Overland dry-bias for PathGenerator (P0.5): strongly prefers dry roads and city bridges over cutting across
+    // NAV_WATER and excludes magma/slime whenever the walker is not already swimming/diving and not in a dungeon.
+    void ApplyDryBias(WorldObject const* source, PathGenerator& path);
+
+    // True when an overland path dips into swimming-depth water along its interior points or long segments
+    // (used to stop unweighted MovePoint paths from plunging into Stormwind canals when a dry bridge path exists).
+    bool PathCutsDeepWater(WorldObject const* source, PathGenerator const& path);
+
+    // True when a roof or hillside surface lies more than `roofDelta` yards above (x, y, z) (caves, mines, barrow dens,
+    // multi-story interiors).
+    bool IsUnderRoof(Map const* map, uint32 phaseMask, float x, float y, float z, float roofDelta = 8.0f);
+
+    struct CavePoint
+    {
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+    };
+
+    struct CaveRoute
+    {
+        CavePoint entrance;
+        std::vector<CavePoint> waypoints; // ordered: [outdoor cave mouth, tunnel wp1, ..., target]
+        float pathLength = 0.0f;
+    };
+
+    // Proactive 3D cave / mine / interior route solver (P0.5): runs a sub-millisecond Detour polygon-graph Dijkstra
+    // outward from the indoor polygon containing (tx, ty, tz) until reaching two consecutive genuine open-sky polygons
+    // (filtering small ceiling holes), returning an ordered outdoor-mouth -> tunnel -> target waypoint chain. Falls
+    // back to radial outward PathGenerator probing if the local Detour tile is unavailable. Cached; cleared by
+    // ClearWalkCache().
+    std::optional<CaveRoute> FindCaveNavRoute(WorldObject const* source, float tx, float ty, float tz);
 
     // In water (swimming or under it) and under water, by the map. Player::IsInWater() is set from the client's
     // movement packets only, so for a character the server moves (a bot) it always says no.

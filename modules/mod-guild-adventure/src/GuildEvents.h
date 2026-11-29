@@ -23,6 +23,9 @@ namespace GuildAdventure
     void PushBotRemoved(AdventureGuild const& guild, ObjectGuid bot);
     void PushUnlocks(AdventureGuild const& guild);
     void PushNotice(uint32 ownerAccount, std::string const& message, bool warning);
+    void PushOrderQueue(AdventureGuild const& guild, ObjectGuid bot);
+    void PushInbox(AdventureGuild const& guild);
+    void PushBounties(AdventureGuild& guild);
 }
 
 #endif

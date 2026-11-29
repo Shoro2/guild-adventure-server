@@ -17,12 +17,29 @@
 #include "Define.h"
 #include "ObjectGuid.h"
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace GuildAdventure
 {
     struct AdventureGuild;
     struct UnlockTemplate;
+
+    // P2.3: Daily zone bounty / wanted contract (3 slots per guild per UTC day, ga_guild_bounty).
+    struct GuildBounty
+    {
+        uint32 dayKey = 0;
+        uint8 slot = 0;           // 1..3
+        std::string kind;         // "kill" or "quest"
+        uint32 zoneId = 0;
+        uint8 minLevel = 1;
+        uint32 target = 0;
+        uint32 progress = 0;
+        uint32 renownReward = 0;
+        uint32 copperReward = 0;
+        bool completed = false;
+        uint32 completedAt = 0;
+    };
 
     enum class UnlockState : uint8
     {
@@ -90,10 +107,26 @@ public:
     void SetSlots(GuildAdventure::AdventureGuild& guild, uint8 slots);
     void SetOfflineWindow(GuildAdventure::AdventureGuild& guild, uint16 minutes);
 
+    // P2.3: Daily zone bounties / wanted contracts.
+    void LoadBounties();
+    [[nodiscard]] static uint32 CurrentBountyDay();
+    [[nodiscard]] static uint32 NextBountyReset();
+    std::vector<GuildAdventure::GuildBounty> const& EnsureDailyBounties(GuildAdventure::AdventureGuild& guild);
+    [[nodiscard]] bool CanRerollBounties(GuildAdventure::AdventureGuild const& guild) const;
+    bool RerollDailyBounties(GuildAdventure::AdventureGuild& guild, bool ignoreLimit, std::string& error);
+    void OnBountyProgress(GuildAdventure::AdventureGuild& guild, ObjectGuid actorGuid, std::string const& kind,
+        uint32 zoneId, uint32 amount = 1);
+
 private:
     ProgressionService() = default;
 
     void RecalculateLevel(GuildAdventure::AdventureGuild& guild);
+    void GenerateBounties(GuildAdventure::AdventureGuild& guild, uint32 dayKey, bool keepCompleted);
+    void SaveBountyRow(uint32 ownerAccount, GuildAdventure::GuildBounty const& bounty) const;
+
+    std::unordered_map<uint32, std::vector<GuildAdventure::GuildBounty>> _bounties; // by owner_account
+    std::unordered_map<uint32, uint32> _rerolledDay;                                // owner_account -> last dayKey rerolled
+    uint32 _rerollSalt = 0;
 };
 
 #define sProgressionService ProgressionService::Instance()

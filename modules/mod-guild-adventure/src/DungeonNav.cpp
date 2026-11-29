@@ -497,10 +497,12 @@ namespace
 
     // One walk inside a part of the navmesh: its corners (world coordinates) appended, its yards added.
     bool Leg(dtNavMeshQuery* query, dtPolyRef fromRef, float const* from, dtPolyRef toRef, float const* to, std::vector<NavPoint>& corners,
-        float& walked)
+        float& walked, dtQueryFilter const* customFilter = nullptr)
     {
-        dtQueryFilter filter;
-        BotFilter(filter);
+        dtQueryFilter defaultFilter;
+        if (!customFilter)
+            BotFilter(defaultFilter);
+        dtQueryFilter const& filter = customFilter ? *customFilter : defaultFilter;
         static dtPolyRef polys[MaxPolys];
         int polyCount = 0;
         dtStatus const status = query->findPath(fromRef, toRef, from, to, &filter, polys, &polyCount, MaxPolys);
@@ -765,6 +767,66 @@ DungeonNav& DungeonNav::Instance()
 // A way that takes long, or waits long for the lock another thread holds, writes a line (at most one in 10 s): the
 // planner's step of a raid's leader in Zul'Gurub took a second, every ten seconds for twenty minutes, with no route
 // search and no walk of the path finder counted (Wartank, 2026-11-26/27), and nothing said what in it was slow.
+bool DungeonNav::FindDryWay(uint32 mapId, float fromX, float fromY, float fromZ, float toX, float toY, float toZ,
+    std::vector<NavPoint>& corners, float* length)
+{
+    corners.clear();
+    if (length)
+        *length = 0.0f;
+    if (!IsOpenWorld(mapId))
+        return false;
+
+    std::lock_guard<std::mutex> guard(lock);
+    OpenNav* open = LoadOpen(mapId);
+    if (!open || !open->query)
+        return false;
+    LoadOpenTiles(*open, fromX, fromY, toX, toY);
+
+    dtQueryFilter dryFilter;
+    dryFilter.setIncludeFlags(NAV_GROUND);
+    dryFilter.setExcludeFlags(NAV_WATER | NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
+
+    float const start[3] = { fromY, fromZ, fromX };
+    float const end[3] = { toY, toZ, toX };
+    float const extents[3] = { 3.0f, 5.0f, 3.0f };
+    dtPolyRef startRef = 0, endRef = 0;
+    float startNear[3], endNear[3];
+    open->query->findNearestPoly(start, extents, &dryFilter, &startRef, startNear);
+    open->query->findNearestPoly(end, extents, &dryFilter, &endRef, endNear);
+    if (!startRef || !endRef)
+        return false;
+    if (startNear[1] > fromZ + 1.5f)
+    {
+        constexpr int MaxNear = 32;
+        float const downExtents[3] = { 3.0f, 8.0f, 3.0f };
+        dtPolyRef nearRefs[MaxNear];
+        int nearCount = 0;
+        open->query->queryPolygons(start, downExtents, &dryFilter, nearRefs, &nearCount, MaxNear);
+        float best = 1e30f;
+        for (int i = 0; i < nearCount; ++i)
+        {
+            float point[3];
+            if (dtStatusFailed(open->query->closestPointOnPoly(nearRefs[i], start, point, nullptr)) || point[1] > fromZ + 1.5f)
+                continue;
+            if (float const away = dtVdist(start, point); away < best)
+            {
+                best = away;
+                startRef = nearRefs[i];
+                dtVcopy(startNear, point);
+            }
+        }
+    }
+
+    std::vector<NavPoint> way;
+    float walked = 0.0f;
+    if (!Leg(open->query, startRef, startNear, endRef, endNear, way, walked, &dryFilter) || way.size() < 2)
+        return false;
+    corners = std::move(way);
+    if (length)
+        *length = walked;
+    return true;
+}
+
 bool DungeonNav::FindWay(uint32 mapId, float fromX, float fromY, float fromZ, float toX, float toY, float toZ,
     std::vector<NavPoint>* corners, float* length, Map const* map, std::string* why, std::source_location where)
 {
@@ -1034,7 +1096,8 @@ bool DungeonNav::FindWayLocked(uint32 mapId, float fromX, float fromY, float fro
     return true;
 }
 
-bool DungeonNav::NearestOnMesh(uint32 mapId, float x, float y, float z, float radius, NavPoint& point)
+bool DungeonNav::NearestOnMesh(uint32 mapId, float x, float y, float z, float radius, NavPoint& point, bool dryOnly,
+    float maxHeight)
 {
     std::lock_guard<std::mutex> guard(lock);
     dtNavMeshQuery* query = nullptr;
@@ -1052,13 +1115,23 @@ bool DungeonNav::NearestOnMesh(uint32 mapId, float x, float y, float z, float ra
         return false;
     dtQueryFilter filter;
     BotFilter(filter);
+    if (dryOnly)
+    {
+        filter.setIncludeFlags(NAV_GROUND);
+        filter.setExcludeFlags(NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP | NAV_WATER);
+    }
+    float const vert = maxHeight > 0.0f ? maxHeight : radius;
     float const centre[3] = { y, z, x };
-    float const extents[3] = { radius, radius, radius };
+    float const extents[3] = { radius, vert, radius };
     dtPolyRef ref = 0;
     float nearest[3];
-    if (dtStatusFailed(query->findNearestPoly(centre, extents, &filter, &ref, nearest)) || !ref || dtVdist(centre, nearest) > radius)
+    if (dtStatusFailed(query->findNearestPoly(centre, extents, &filter, &ref, nearest)) || !ref)
         return false;
-    point = ToWorld(nearest);
+    NavPoint const found = ToWorld(nearest);
+    float const dx = found.x - x, dy = found.y - y, dz = std::fabs(found.z - z);
+    if (dx * dx + dy * dy > radius * radius || dz > vert)
+        return false;
+    point = found;
     return true;
 }
 
@@ -1162,7 +1235,8 @@ bool DungeonNav::PointAlong(uint32 mapId, float fromX, float fromY, float fromZ,
         float const leg = std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) + (b.z - a.z) * (b.z - a.z));
         if (passed + leg >= ahead)
         {
-            if (passed + leg <= ahead + 60.0f || leg <= 0.0f)
+            float const snap = std::min(60.0f, ahead);
+            if (passed + leg <= ahead + snap || leg <= 0.0f)
                 point = b;
             else
             {

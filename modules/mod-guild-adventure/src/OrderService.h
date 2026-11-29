@@ -255,6 +255,28 @@ namespace GuildAdventure
         bool bridgeFound = false;
         GuildAdventure::RoutePoint bridgeEdge;   // the point on the bot's side
         GuildAdventure::RoutePoint bridgeBeyond; // the point on the target's side
+        // Proactive 3D cave routing (OrderService::StepCaveWay, PathProbe::FindCaveNavRoute): when an open-world
+        // target sits under a roof/cave ceiling, routes through the cave entrance via Detour polygon-graph BFS.
+        bool caveLooked = false;
+        bool caveActive = false;
+        float caveForX = 0.0f, caveForY = 0.0f, caveForZ = 0.0f;
+        std::vector<GuildAdventure::RoutePoint> caveWay;
+        std::size_t caveIndex = 0;
+        // 12-bearing camp flanking and outer-guard peeling for guarded quest destinations (OrderService::StepCampApproach).
+        struct CampPlan
+        {
+            uint32 questId = 0;
+            float fx = 0.0f, fy = 0.0f;
+            float stageX = 0.0f, stageY = 0.0f, stageZ = 0.0f;
+            float stageAng = 0.0f;
+            int8 arcDir = 1;
+            bool hasStage = false;
+            bool stageReached = false;
+            bool refuse = false;
+            uint32 plannedAt = 0;
+            float progressX = 0.0f, progressY = 0.0f;
+            uint32 progressSince = 0;
+        } campPlan;
         // A walk shorter than Roads.MinDistance: whether the path finder has a whole path for it was looked up for this
         // destination (it gets a route when it has none: a flight master on the wall above the bot).
         bool dangerChecked = false;    // NPC task: the walk to the NPC was looked at for creatures far above the bot
@@ -383,6 +405,9 @@ namespace GuildAdventure
         VoyagePhase voyage = VoyagePhase::ToDock;
         uint32 phaseSince = 0;         // getMSTime()
         ObjectGuid ship;
+        // Deeprun Tram (map 369) ride state machine (OrderService::StepDeeprunTram).
+        uint8 tramStage = 0;           // 0: walk to map 0 entrance, 1: platform, 2: board car, 3: ride, 4: walk to exit
+        uint32 tramEnteredAt = 0;      // getMSTime() when bot entered map 369 (safety timeout)
     };
 
     struct BotRuntime
@@ -552,6 +577,7 @@ namespace GuildAdventure
         // Each time the zone rests twice as long; a level-up starts the count anew.
         std::unordered_map<uint32, std::pair<uint8, uint8>> zoneStrikes;
         uint32 lastCrossingAt = 0;     // getMSTime() when the bot last went ashore from a ship or zeppelin (0 = never)
+        uint32 lastTramAbortAt = 0;    // getMSTime() when a Deeprun Tram attempt aborted (brief cooldown against ping-pong)
         // A bot that has gone ashore stays on that side of the sea for an hour, whatever the other side seems to offer.
         static constexpr uint32 SeaCrossRestMs = 60 * 60 * 1000;
         [[nodiscard]] bool CrossedLately() const { return lastCrossingAt && getMSTimeDiff(lastCrossingAt, getMSTime()) < SeaCrossRestMs; }
@@ -806,6 +832,43 @@ namespace GuildAdventure
         float legHeading = 0.0f;
         bool hasLegHeading = false;
         ObjectGuid lastVictim;
+        // Real-time oscillation breaker & movement commitment locks: catches 3 heading reversals (dot < -0.5)
+        // within 9 s inside a 30 yd box or 3 rapid goal ping-pongs (A -> B -> A -> B within 20 s), pauses for
+        // 1.5 s, drops stale route/commit state, and escalates to own steps / noWay instead of waiting minutes.
+        struct Oscillation
+        {
+            uint32 mapId = 0;
+            float lastX = 0.0f, lastY = 0.0f;
+            uint32 lastMoveAt = 0;
+            float dirX = 0.0f, dirY = 0.0f;
+            uint32 reversalAt[2] = { 0, 0 };
+            float anchorX = 0.0f, anchorY = 0.0f;
+            float goalX = 0.0f, goalY = 0.0f, goalZ = 0.0f;
+            uint32 goalSince = 0;
+            float prevGoalX = 0.0f, prevGoalY = 0.0f;
+            uint32 prevGoalLeftAt = 0;
+            uint8 returnStreak = 0;
+            uint32 holdUntil = 0;          // getMSTime(): 1.5 s calm hold after an oscillation break
+            uint32 lastBreakAt = 0;
+            uint8 breaksInTask = 0;
+            int8 detourSide = 0;           // +1 left, -1 right: committed side for Escape pack detours
+            uint32 detourSideUntil = 0;    // getMSTime()
+            void ResetMotion()
+            {
+                dirX = dirY = 0.0f;
+                reversalAt[0] = reversalAt[1] = 0;
+            }
+            void ResetCommit()
+            {
+                ResetMotion();
+                goalSince = 0;
+                prevGoalLeftAt = 0;
+                returnStreak = 0;
+                detourSide = 0;
+                detourSideUntil = 0;
+            }
+        };
+        Oscillation osc;
         // The creature a quest's event brought that the bot last turned to (OrderService::DefendWard): one line per creature.
         ObjectGuid wardFoeAnnounced;
 
@@ -1025,6 +1088,7 @@ namespace GuildAdventure
             uint32 stoodWalkMs = 0;    // of that with a task that walks, its target more than 10 yd away, nothing waited for
             float walkedYards = 0.0f;  // yards it went on its own (teleports, flights and ships left out)
             uint32 turnBacks = 0;      // stretches of 15 yd out of a fight that turned back on the one before (> 150 degrees)
+            uint32 oscBreaks = 0;      // fast real-time oscillation breaks triggered (heading reversals or goal ping-pong)
             uint32 tasksBegun = 0;     // tasks begun (holds not counted)
             uint32 tasksQuick = 0;     // of them ended within 10 s
             uint32 targetSwitches = 0; // in a fight it turned to another creature while the one before was alive
@@ -1740,6 +1804,25 @@ public:
 
     // The order of a bot changed (protocol ORDER_SET, .ga bot order): forget the current plan.
     void OnOrderChanged(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot);
+    // Compact per-bot order queue (P2.1): pops the next queued step into bot.order, persists, notifies the planner
+    // and addon, and returns true. Returns false when bot.orderQueue is empty.
+    bool AdvanceOrderQueue(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, char const* reason);
+    // Guild "Attention Needed" inbox (P2.2): live diagnostics across active bots (stuck, blocked quests, stalled farm,
+    // low durability, gear gaps) plus one-click remediation actions (unstuck, retry_quest, abandon_quest, next_order).
+    struct AttentionItem
+    {
+        std::string id;
+        ObjectGuid bot;
+        std::string botName;
+        std::string kind;      // stuck, quest_block, farm_stalled, durability, gear
+        uint8 severity = 1;    // 2 = urgent, 1 = warning
+        std::string message;
+        uint32 refId = 0;      // quest id for quest_block, item id for farm_stalled
+        std::string actions;   // comma-separated: unstuck, retry_quest, abandon_quest, next_order
+    };
+    [[nodiscard]] std::vector<AttentionItem> CollectAttention(GuildAdventure::AdventureGuild const& guild) const;
+    bool ActOnAttention(GuildAdventure::AdventureGuild& guild, ObjectGuid botGuid, std::string const& action,
+        uint32 refId, std::string& outMessage);
     // Whether the bot may get the order DUNGEON for that dungeon (Readiness.h id); `error` says why not.
     bool CheckDungeonOrder(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, uint32 dungeonId,
         std::string& error) const;
@@ -1900,6 +1983,7 @@ private:
     void Sample(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::BotRuntime& rt);
     // How active the bot is: the seconds it stands, the yards it walks, its turns back and target switches (the status line).
     void TrackActivity(Player* player, GuildAdventure::BotRuntime& rt, bool busy);
+    bool StepOscillationBreaker(Player* player, GuildAdventure::BotRuntime& rt);
 
     // Orders
     void RunAdventure(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player,
@@ -2104,6 +2188,11 @@ private:
     bool StepVoyage(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player,
         GuildAdventure::BotRuntime& rt);
     void StartVoyage(Player* player, GuildAdventure::BotRuntime& rt, GuildAdventure::TravelLink const& link);
+    // Real Deeprun Tram ride (map 369) for Alliance bots crossing the Searing Gorge / Burning Steppes divide on map 0.
+    bool TryDeeprunTram(Player* player, GuildAdventure::BotRuntime& rt, uint32 destMap, float destX, float destY, float destZ,
+        bool afterRefusal = false);
+    bool StepDeeprunTram(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player,
+        GuildAdventure::BotRuntime& rt);
     // Grey and failed quests in the log (docs/orders.md "Grey and failed quests"): a quest that failed is given back
     // (FailQuest: taken again once), a quest that is grey for the character is abandoned (bot setting
     // Quests.AbandonGrey), a finished grey one only when its ender is not close by.
@@ -2216,6 +2305,15 @@ private:
     // in the water from which the path finder leads to the target, along a way through the water (a search over the
     // water around). True while it swims; once at the landing the walk goes on as usual.
     bool StepSwim(Player* player, GuildAdventure::BotTask& task, float x, float y, float z);
+    // Proactive 3D cave routing (OrderRoutes.cpp): detects targets under a roof/cave ceiling and rewrites (x, y, z)
+    // to the cave entrance / tunnel waypoints discovered by FindCaveNavRoute so the bot does not climb onto the roof.
+    void StepCaveWay(Player* player, GuildAdventure::BotRuntime& rt, float& x, float& y, float& z);
+    // 12-bearing camp flanking (OrderRoutes.cpp): when a guarded quest destination lies 44-95 yd away behind hostile
+    // guards, orbits a 40-yd staging ring on the safer CW/CCW arc to the safest approach angle before stepping in.
+    bool StepCampApproach(Player* player, GuildAdventure::BotRuntime& rt, float fx, float fy, float fz);
+    // Outside-in guard peeling (OrderRoutes.cpp): picks the closest isolated outer guard blocking the approach to a
+    // guarded quest destination so the bot clears guards one by one before interacting or handing in.
+    Creature* FindCampGuardToPeel(Player* player, GuildAdventure::BotRuntime const& rt, float fx, float fy, float fz) const;
     // A bot on a floor under water that the navmesh keeps apart from the water over it (the Undercity's canals): the
     // core keeps a swimmer near that floor and its paths start there, where none leads out. It swims out along the
     // path from the water's surface, to the shore and a few yards beyond. True while it does.

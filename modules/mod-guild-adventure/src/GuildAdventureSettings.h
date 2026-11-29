@@ -94,7 +94,8 @@ namespace GuildAdventure
         uint32 auctionMaxRules = 100;           // auction rules per guild
         bool autoLearnClassSpells = true;       // guild bots learn their class trainer's spells where they are (no trip)
         bool leaderOfflinePlay = true;          // a leader with an order plays on in the offline window, also after a restart
-        uint32 leaderWatchOnLogin = 1;          // logging into a leader with an order keeps the AI playing it (watch mode):
+        bool swapWatch = true;                  // a switch to a guild bot or the leader starts watch mode
+        uint32 leaderWatchOnLogin = 2;          // logging into a leader with an order keeps the AI playing it (watch mode):
                                                 // 0 never, 1 when it was playing by itself, 2 always
         bool zonesWithinLevelCap = true;        // only zones whose level range ends at or below the server's MaxPlayerLevel
         bool questsFilter = true;               // AI-played characters do not take quests the planner cannot finish (CP-9)
@@ -260,6 +261,13 @@ namespace GuildAdventure
         uint32 squadsPartnerMaxMinutes = 60;    // ... and after this long in any case
         uint32 squadsPartnerRetryMinutes = 30;  // a quest whose partners split without finishing it waits this long
         bool debug = false;
+        // Local-only (127.0.0.1) Boost.Beast JSON debug/blackbox HTTP RPC for dev & soak testing (0 = disabled).
+        uint16 debugHttpPort = 0;
+        // Optional Vanilla balance smoothstep S-curve for player/pet PvE damage & healing up to level 60 (1.0 = disabled).
+        float balanceDamageMult = 1.0f;
+        float balanceHealMult = 1.0f;
+        uint8 balanceCurveStartLevel = 15;
+        uint8 balanceCurveEndLevel = 60;
     };
 
     void LoadSettings();

@@ -291,6 +291,7 @@ Data.EVENT_COLORS = {
     PERK = "|cff40ffc0",
     GEAR = "|cffc0a060",
     FARM = "|cffff8040",
+    BOUNTY = "|cff00e5ff",
     RENOWN = "|cffffa040",
     RENOWN_LEVEL = "|cffff8000",
     UNLOCK = "|cffff8000",

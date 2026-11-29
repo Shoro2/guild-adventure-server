@@ -9234,6 +9234,55 @@ refused for a group on its way now goes to the last point of its route inside th
 (`travels only as far as ... in Westfall`) and works the zone from there; only when that way is refused too is the
 zone written off.
 
+**Stormwind city pathing (2026-11-28, player report).** A public-release player reported a level-15 paladin in Watch
+mode bouncing between the canal behind the Barber Shop and the Trade District, jittering "3 steps forward, 1 step back"
+in the Dwarven District, detouring into Stormwind Keep's throne room on the way to the Cathedral, and city guards stuck
+in falling loops over the canals. Five distinct causes were isolated and fixed:
+- *Watch-mode navmesh filter (core patch CP-14).* A watched character still sits on the owner's live client session
+  (`!session->IsHeadless()`), so `PathGenerator::CreateFilter()` gave it the permissive player filter (steep cliffs and
+  cheap canal water) instead of the strict bot filter. `GuildBotHolder::StartWatch` now sets `SetUseBotPathFilter(true)`
+  (cleared in `EndWatch`), and `PathProbe::WalkReaches` includes `UsesBotPathFilter()` in its cache key.
+- *Short city walks and single-node road guesses (`OrderRoutes.cpp`, `DungeonNav.cpp`).* Inside a dense city where the
+  core's 148-polygon path finder returns `shortNoPath`, `RoadMap::FindRoute` could pick a detouring hub route (`> 1.5x`)
+  or a 1-node Euclidean guess (`task.route.nodes <= 1`, e.g. `Stormwind City flightMaster` up on the ramp). `WalkTo` now
+  asks `sDungeonNav.FindWay()` + `NavWayIsSafe()` before accepting such a short walk (`< 1000 yd`), disables `mayRoute`
+  while `task.openWay` is active, clears `openWay` if `PointAlong` fails outside dungeons, retries `OwnStep` at `20 yd`
+  after `45 yd`, and bounds `DungeonNav::PointAlong` corner snapping to `std::min(60.0f, ahead)`.
+- *Stormwind road-graph cleanup (`tools/gen_road_links.py`, `ga_road_link.sql`).* Travel node `2890` ("Stormwind City")
+  sits indoors inside the Barber Shop at `(-8744.6, 657.8, 105.2)` 10 yd above the canal wall, and node `128` ("King
+  Varian Wrynn") is a dead-end throne-room leaf. `SKIP_NODES = {128, 2890}` now unlinks every `type = 1` walking link
+  touching either node (including links to blocked `entrance`/`exit` nodes so they cannot survive as 1-node routes), and
+  `CURATED_LINKS` replaces the Trade District ↔ Stormwind Harbor link with `78` (Stormwind City innkeeper) ↔ `2465`
+  (Stormwind Harbor, 903 yd via street and ramp). Regenerated `ga_road_link.sql`: 41 repaired walks, 4 bridges/curated
+  links, 295 unlinked.
+- *NewRpg GoCamp backwards jitter and passing quest-giver detours (`patches/mod-playerbots/0003-gocamp-direct-walk.patch`,
+  `BotDriver::ConfigureNewRpg`).* During planner-driven `NewRpgGoCampAction` walks, `MoveTo` sets
+  `lastdelayTime = min(5000, dist/speed*1000)` while `IsDuplicateMove` blocks re-issuing the same destination for
+  `5000 ms`; on any leg shorter than 35 yd on foot (56 yd mounted), `MoveTo` returned `false` as a duplicate move and
+  `NewRpgGoCampAction` fell through to `MoveRandomNear(10.0f)` (random 360-degree steps backwards, resetting the 3-yd
+  stall detector). Enabling `NewRpgBaseAction::SetDirectGoCamp(true)` at startup skips both `MoveRandomNear(10.0f)` and
+  80-yd passing quest-giver detours (`SearchQuestGiverAndAcceptOrReward`) during planner walks.
+- *Self-extracted Stormwind mmaps polygon overflow (core patch CP-15).* Upstream `mmaps-config.yaml` lowered
+  `walkableClimb` from `6` to `4` and `maxSimplificationError` from `1.8` to `0.8`. At `0.8`, Stormwind tile
+  `0004830.mmtile` generates 35,857 polygons, silently overflowing Detour's 15-bit `dtPoly::neis` index
+  (`DT_EXT_LINK = 0x8000 = 32,768`) and severing Cathedral Square (1-polygon island) and the Dwarven District (883-polygon
+  island) from the Trade District while trapping patrolling guards in falling loops. Restoring `6` and `1.8` brings
+  `0004830.mmtile` to 13,058 polygons in one connected 15,830-polygon Stormwind + Harbor mesh. Users who self-extracted
+  mmaps with the old config need to regenerate their mmaps after updating.
+- *Dry pier boarding & Watch-mode cross-map voyages (`DungeonNav.h/.cpp`, `OrderService.cpp`, `OrderRoutes.cpp`).*
+  Live testing Stormwind → Stormwind Harbor → *The Bravery* → Auberdine (Darkshore) showed two further issues:
+  (1) `TransportMgr`'s ship stop lies in the water at `z = 0`, so both `openWay` and `RoadMap` walks aimed at the water
+  coordinate on the final stretch and stepped off the side of Stormwind's pier into the harbor (`z = 1.3` / `-1.2`)
+  instead of walking out to the dry pier tip (`z = 5.6`). `DungeonNav::NearestOnMesh` now supports `dryOnly`
+  (`NAV_GROUND`, excluding `NAV_WATER`) and a vertical search bound `maxHeight`; `DockWalkSpot` resolves the nearest
+  dry pier or zeppelin platform spot beside `link.from`, `StepVoyage` walks to that dry spot (within `20 yd` of it and
+  within `DockReachedDistance` of the ship) and prefers `dryOnly` when disembarking, and `OrderRoutes.cpp` overrides a
+  route's final ship-water node with the dry pier destination. (2) During a cross-map boat loading screen in Watch
+  mode, `OrderService::Step` previously treated `!player->IsInWorld()` the same as `!player` and cancelled the active
+  voyage with `"the owner plays the bot"`. When `GetPlannedPlayer(guid)` is still non-null while `!IsInWorld()` or
+  `IsDuringRemoveFromWorld()`, `Step` now returns without clearing the running task so the voyage stays intact across
+  map transitions.
+
 **Groups far below the bot are no group it cannot take.** A level-46 warlock kept away from packs of three and four
 level-35 Kurzen Commandos, which cost it 10-20% a fight, until it used its hearthstone. Over the day's live fights
 none of 100 against four or more creatures more than eight levels below the bot was lost (19-35% of its health on
@@ -9805,6 +9854,103 @@ them per bot over a window, with the lines of walks that did not work (`is stuck
 refused ways, keep-aways, rescues, hearthstones), tasks that ended within 2 s, quests handed in and deaths; on a log
 from before the counters it reports those lines alone.
 
+### Paved roads, pool-aware gathering, bag upgrades, oscillation breaker, black box telemetry and local debug HTTP RPC (2026-11-28)
+
+- **Paved-road weighting, anti-shortcut and Stormwind canal unlinks** (`RoadMap.h/.cpp`, `ga_road_link.sql`): at load time
+  `RoadMap::Load` indexes friendly/neutral humanoid patrol waypoints (open-world maps 0, 1, 530, 571, non-triggers, not
+  hostile to both factions, 28-yd cells with 20-yd segment interpolation) from in-memory `ObjectMgr` + `WaypointMgr` data.
+  Walking links receive a `roadWeight` (`0.68x` when >= 65 % of sampled points overlap patrol cells, linear ramp from
+  `1.03x` down to `0.68x` for partial overlap, `1.05x` off-road). In `FindRoute`: when a close end node exists
+  (`<= 130 yd`), end legs longer than `160 yd` pay a `5.0x` penalty to prevent far off-road shortcuts; off-road links
+  with hostiles get a mild `1.25x`/`1.55x` nudge; non-camp paved-road crowds at or below `level + 3` pay `4.0x` instead of
+  the full `CrowdRefusedFactor` (`20.0x`), while camps and higher-level crowds keep the full penalty. Three Stormwind gate
+  canal links (`(78, 3464)`, `(3464, 382)`, `(2557, 2465)`) are added to `ga_road_unlink`.
+- **Map-wide pool-aware and respawn check** (`OrderService.cpp`, `IsSpawnDown`): always active. Before applying the
+  400-yd loaded-grid check, `IsSpawnDown` queries `Map::GetGORespawnTime` / `Map::GetCreatureRespawnTime` and
+  `sPoolMgr->IsPartOfAPool` + `map->GetPoolData().IsSpawnedObject` across the whole map so gathering and objective spot
+  selection never walk across a zone to an inactive pool slot or dead respawn timer.
+- **Automatic bag upgrades** (`OrderService.cpp`): `EquipBagFromInventory`, `TakeBagFromStorage` and `BuyBagAt` now
+  replace the smallest equipped plain bag with a strictly larger plain bag even when all four bag slots are occupied,
+  checking free space in the backpack and the remaining plain bags first (`CanRelocateBag`), moving items out safely
+  (`EmptyBagIntoOthers`), unequipping the smaller bag to inventory, equipping the upgrade, and restoring the previous bag
+  if equipping or buying fails.
+- **Active oscillation breaker and side/goal commitment locks** (`OrderService.h/.cpp`, `OrderRoutes.cpp`,
+  `FightEscape.cpp`): `StartPackDetour` locks its chosen left/right detour side for 7 seconds (`osc.detourSide`); `WalkTo`
+  applies a 6-second goal-commitment hysteresis and tracks 20-second A-B-A-B goal ping-pongs; `StepOscillationBreaker`
+  detects 3 heading reversals (`dot < -0.5` within 9 s inside a 30-yd box) or 3 goal ping-pongs, holds calmly for 1.5 s
+  (`osc.holdUntil`), records an `oscillation` Black Box incident, and escalates progressively per task (break #1 replans
+  the route, break #2 forces `ownSteps`, break #3 sets `noWay = true`).
+- **Per-Bot Black Box flight recorder and auto death triage** (`BotTelemetry.h/.cpp`, `JsonUtil.h`, `ga_telemetry.sql`):
+  every AI-played bot keeps in-memory ring buffers for 90 s of 1-Hz position/movement/writer samples, 80 planner
+  decisions and 80 combat events. On death (captured before `EndFight` clears fight state), oscillation breaks, or stuck
+  events, `BotTelemetry::RecordIncident` writes a JSON black-box snapshot (including a 60-yd live creature/player radar
+  and automatic root-cause tag such as `add_pull`, `overleveled_mob`, `elite_or_boss`, `low_hp_pull`,
+  `potion_ready_unused`, `drowned_or_fatigue`, or `combat_loss`) into `ga_bot_incident` (pruned after 30 days at startup
+  and every 6 hours). Level-ups record progression snapshots in `ga_bot_level_milestone`.
+- **Local test-only Debug HTTP RPC and zero-token watchdog** (`DebugHttpServer.h/.cpp`, `GuildAdventureSettings.*`,
+  `conf/mod_guild_adventure.conf.dist`, `tools/analysis/watch_bots.py`): disabled by default
+  (`GuildAdventure.DebugHttp.Port = 0`, valid 1024-65535). When enabled locally, a Boost.Beast server binds strictly to
+  `127.0.0.1` loopback and marshals all world-state reads onto the world thread via `ProcessWorldQueue()` (`GET
+  /debug/health`, `/debug/bots`, `/debug/bot/<guid>`, `/debug/bot/<guid>/blackbox`, `/debug/incidents`, `POST
+  /debug/route`). `tools/analysis/watch_bots.py` (Python stdlib only) polls the local endpoint and dumps blackbox JSON
+  files automatically on deaths, oscillation spikes or stuck bots.
+
+### 3D cave solver, overland dry-bias, camp flanking and generic combat safety guards (2026-11-28)
+
+- **Proactive 3D cave solver and overland dry-bias** (`PathProbe.h/.cpp`, `OrderService.h`, `OrderRoutes.cpp`):
+  `ApplyDryBias` raises `NAV_WATER` traversal cost (`12.0f`) and excludes `NAV_MAGMA | NAV_SLIME` on overland
+  `PathGenerator` walks (`PathEndsAt`, `ComputeWalkReaches`, `PathPointAhead`, `NavmeshStart`, `BridgeGap`,
+  `ChainReaches`, `OwnStep`) whenever the bot is not swimming/diving and not in a dungeon, steering bots across bridges
+  and dry roads instead of cutting through rivers or canals. `IsUnderRoof` detects underground/roofed destinations;
+  `FindCaveNavRoute` runs a cached Detour polygon-graph Dijkstra outward from the target's indoor polygon across
+  intra-tile and cross-tile links until reaching two consecutive genuine open-sky polygons (filtering ceiling holes),
+  with a radial `PathGenerator` fallback, and returns an ordered outdoor-entrance → tunnel → target waypoint chain.
+  `OrderService::StepCaveWay` invokes it ahead of `ViaDungeonPath` in `WalkTo`, routing bots into cave mouths and
+  enforcing `ownSteps` inside tunnels so NewRpg does not climb back onto the roof.
+- **Outer-edge spawn selection, 12-bearing camp flanking and outside-in guard peeling** (`RiskModel.cpp`,
+  `OrderService.h`, `OrderRoutes.cpp`, `OrderInteraction.cpp`, `OrderService.cpp`): `Risk::SaferSpot` computes the
+  centroid and median radius of local spawn clusters (`>= 4` spawns within `120 yd`) and applies an interior-cluster
+  penalty (`+45 yd`) so bots pick perimeter spawns on their approach side instead of walking into camp centers. For
+  guarded open-world `Interact`, `TurnIn`, `Pickup` and `Objective` destinations (`44-95 yd`, solo/duo),
+  `OrderService::StepCampApproach` evaluates 12 bearings on a 40-yd staging ring, picks the safest reachable bearing
+  (refusing spots where every bearing has lethal or `> 3` unmanageable linked guards) and orbits along the safer CW or
+  CCW 55-yd arc; `OrderService::FindCampGuardToPeel` peels the closest isolated outer guard blocking the approach via
+  `Escape::BeginPull` / `BotDriver::Attack` before stepping in.
+- **Generic combat safety layer** (`GroundGuard.h/.cpp`, `BotDriver.cpp`): `GroundGuard::MayLeap` refuses open-world
+  `Charge` / `Intercept` / `Feral Charge` casts when unengaged non-trivial packmates stand within `16 yd` of the
+  landing spot; `GroundGuard::MayCastOffensiveAoe` hooks `ALLSPELLHOOK_ON_SPELL_CHECK_CAST` for all open-world AI
+  characters and blocks harmful AoE / cone / chain casts that would hit unengaged bystanders, break damage-breakable
+  crowd control (`HasBreakableByDamageCrowdControlAura`), or whiff a PB-AoE with no engaged enemy in range;
+  `GuildStableTargetAction` wraps `dps aoe`, `attack least hp target`, `dps assist`, `tank assist` and
+  `aggressive target` in `BotDriver::GuardConsumables` to suppress combat target switches within `5 %` HP of a valid,
+  reachable, un-CC'd target (exempting urgent caster interrupts and dungeon tanks).
+
+### Deeprun Tram travel, optional Vanilla balance curve and BRD door/brazier fixes (2026-11-28)
+
+- **Real Deeprun Tram travel across Map 369** (`WorldIndex.h/.cpp`, `OrderService.h/.cpp`): Alliance bots on Eastern
+  Kingdoms crossing the Searing Gorge / Burning Steppes divide (`X < -6800` ↔ `X > -6200`) now select
+  `WorldIndex::DeeprunTramLink` (`OrderService::TryDeeprunTram`) whenever no flight path is booked (and during dock
+  walks in `StepVoyage::ToDock` or after dangerous-walk refusal), while `ChooseZone` scores cross-divide zones by
+  their tram-adjusted distance. `OrderService::StepDeeprunTram` walks to the Stormwind/Ironforge portal on Map 0,
+  enters Map 369, walks to the East-track platform (`X = 14`), waits for and boards an East-track subway car
+  (`176081`/`176080`/`176085`), rides to the destination station, disembarks and exits back onto Map 0 (with a 3-min
+  safety timeout, `CheckStranded` + `StepStrayLiftPassenger` exemptions for Map 369, and automatic recovery if a bot
+  starts inside Map 369 without a tram task).
+- **Optional Vanilla balance smoothstep curve** (`GuildAdventureSettings.h/.cpp`, `GuildAdventureWorldScript.cpp`,
+  `conf/mod_guild_adventure.conf.dist`): adds `GuildAdventure.Balance.DamageMultiplier` (default `1.0`),
+  `HealMultiplier` (default `1.0`), `CurveStartLevel` (`15`) and `CurveEndLevel` (`60`). Disabled by default (fast
+  no-op at `1.0`); when set below `1.0` (e.g. `0.75`/`0.80`), `GuildAdventureVanillaBalanceScript` (`UnitScript`)
+  scales player/pet outgoing PvE damage and healing smoothly along a cubic smoothstep S-curve up to level 60 and
+  reloads live on `.reload config`.
+- **Blackrock Depths door and Lyceum brazier fixes** (`OrderDungeons.cpp`, `ga_dungeon_events.sql`):
+  `OpenDungeonDoor` (used by `OpenDoorsInTheWay` and `StepThroughDoor`) properly opens BRD Grim Guzzler Bar Door
+  (`170571`) via `GO_STATE_ACTIVE_ALTERNATIVE` + `TYPE_BAR = DONE`, triggers `Giant Door Mechanism` (`161461`) for
+  East Garrison `Giant Doors` (`157923`), and lights both Lyceum `Shadowforge Braziers` (`174744`/`174745`) +
+  `TYPE_LYCEUM = DONE` for the Golem Room doors (`170573`/`170574`). `useObjects` now calls
+  `GameObjectAI::GossipHello(player, false)` before `GameObject::Use(player)` (matching client
+  `HandleGameObjectUseOpcode`), and `ga_dungeon_events.sql` registers the Lyceum Shadowforge Braziers (`174744,174745`)
+  for Magmus (`9938`) in BRD Upper City (`276`).
+
 ## Playerbots settings
 
 Written by `tools\configure-server.ps1`; the module warns at startup when they differ:
@@ -9839,6 +9985,7 @@ Written by `tools\configure-server.ps1`; the module warns at startup when they d
 | `.ga squad [character]` | the squads of that character's guild: leader, members with level and squad state (GM, also console) |
 | `.ga admin squad <bot> <leader \| none>` | the bot follows that guild bot of its guild as a squad member, or leaves its squad (§ Squads) |
 | `.ga admin boost <character> <level>` | test aid for runs at levels no test bot has reached: sets the level of an AI-played character and gives it bags, uncommon gear of that level, ammunition and some money (playerbots' factory); spells, skills and talents follow from the level-up as in play. Never for a guild bot in play |
+| `.ga admin blackbox <bot> [json \| save]` | inspects the bot's live Black Box flight recorder summary (or dumps raw JSON / persists a manual snapshot row in `ga_bot_incident`) |
 
 The `admin` commands are administrator-only and run from the console / SOAP.
 
@@ -9876,10 +10023,11 @@ The `admin` commands are administrator-only and run from the console / SOAP.
   spawn); only the quests in the log are checked against what the planner can build a task for (review H5 follow-up).
 - `nd` / `gcap` limits become meaningful with dungeons (M8) and bigger spending (M7); until then the addon offers them
   but the planner does not read them (review, the design log §2.4).
-- Routes: the Deeprun Tram and the walking links of other kinds in playerbots' graph (teleporters, transports) are
-  not used; the walk to the first node and from the last one is a straight navmesh walk whose danger only enters the
-  cost; the zone choice of AUTO does not know routes yet, it learns that a zone is out of reach when the travel is
-  refused; objective and grind walks inside a zone are NewRpg's and take no route.
+- Routes: the walking links of other kinds in playerbots' graph (teleporters, transports) are
+  not used (the Alliance Deeprun Tram on Map 369 is handled directly by `OrderService::TryDeeprunTram` /
+  `StepDeeprunTram`); the walk to the first node and from the last one is a straight navmesh walk whose danger only
+  enters the cost; the zone choice of AUTO does not know routes yet, it learns that a zone is out of reach when the
+  travel is refused; objective and grind walks inside a zone are NewRpg's and take no route.
 - Ground guard: NPCs behind a teleporter (the trainers and quest NPCs in the sanctum of Stormwind's wizard tower) are
   not reached: the walk ends on the tower above them, the turn-in is given up. Leaving through the teleporter works.
   Chase and follow movements (`MoveChase`, `MoveFollow`) are not checked, only point movements, which is what
@@ -9922,3 +10070,8 @@ The `admin` commands are administrator-only and run from the console / SOAP.
 | 2026-11-12 | **Rest, provisions, fight metrics** (branch `claude/project-thread-xovemk`, § Rest and provisions). | T1 (MSVC, `bq`, 0 warnings); T2 (dev instance `bq`, no client): two runs without a client (SOAP `.ga admin login`, 11 bots of two guilds, 18 and 10 minutes): 324 fights, one of them begun below half health (a bot logged in between murlocs; before, bots pulled at any health), 107 rests; every bot that had no food or drink (Priestholy, Magefrost, Duduheal, Probemage ...) bought some at its first vendor, innkeepers included; Priestholy died 4 times in the first run (once on its food trip into Redridge, fixed since; three times at level-10 murlocs and prowlers) and not once in the second (10 fights, 10 rests with food and drink). The deaths that remain (in both runs Roguecombat 7, Priestholy 4, Magefrost 1 of the eight level 7-10 bots) fall on fights against two or more foes in murloc camps and caves and on foes above the bot's level, and are the next packages' matter; the death count of these short runs (24-27 per hour for the eight bots) lies inside the spread of the live server's windows that morning (19 and 49 per hour), so no fewer deaths are claimed yet |
 | 2026-11-12 | **Class abilities and the hunter's first pet** (branch `claude/project-thread-xovemk`, § Class abilities; `ClassAbilities.cpp`, `ga_class_ability`). | T1 (MSVC, `bq`, 0 warnings); T2 (dev instance `bq`, no client): the DB updater applied `ga_class_ability.sql` ("loaded 34 class abilities"); five of the owner's cloned bots were set to level 10 with `.character level`, then `.ga admin login`: Hunterbm (night elf) got the five pet spells and a Nightsaber Stalker, Probehunter (dwarf, level 20, never had a pet) the spells and an Ice Claw Bear (`character_pet` rows at level 10 and 20), Wartank Defensive Stance, Taunt and Sunder Armor, Duduheal Bear Form, Growl and Maul, Warlockdot Summon Voidwalker, Shamanheal the Fire Totem and Searing Totem (it had the earth ones from its own quest); all in `character_spell` / the bags after `.saveall`; the hunters' next five fights ended at 100 % health (the pet takes the foe), `Errors.log` without a new line |
 | 2026-11-12 | **Risk-aware quest and grind spots, deaths by place and foe** (branch `claude/project-thread-xovemk`, § Risk; `RiskModel.cpp`). | T1 (MSVC, `bq`, 0 warnings); T2 (dev instance `bq`, no client): four runs of 8 to 15 minutes without a client (11 bots of two guilds): the set-aside lines appear ("the foes there are level 18: the place is set aside until level 17", "2 deaths at this place", "4 deaths in 20 min: plays it safe"); a staged death loop (Probemage, level 14, put into Darkshire and killed three times) ends with "taken home" at its bind point in Northshire; the watchdog freed Hunterbm and Wartank, which had stood for 15 minutes near a "Timberling Sprouts" spawn. **Not shown: fewer deaths.** The eight level 10-12 bots died 4 times in 15 minutes, once in 9, 6 times in 8 and 8 times in 12 (about 26 per hour over 44 minutes), as often as with rest and provisions alone and inside the spread of the live server (19-49 per hour). What kills them now are pairs of mobs at their own level in camps ("The People's Militia", "Rat Catching"), fought with starter weapons and a healing spec; the pack limit of 3 danger points does not exclude pairs. Gear from the guild storage and spec templates are the next packages |
+| 2026-11-28 | **Stormwind city pathing fixes** (core branch `fix/cp14-watch-bot-path-filter` CP-14 & CP-15 + module branch `fix/stormwind-pathing`, § [quote left out]). | T1 (MSVC 2022 `RelWithDebInfo` on `sw` dev instance, `-Tools maps-only`, 0 errors, 0 warnings; `apply-playerbots-patches.ps1 -Check` clean); T2 (`sw` dev instance with SOAP + `ga-probe` client, level-15 human paladin `Probeguild` in Watch mode + headless mage `Boatbot`): 6-tile Stormwind `mmaps_generator` test proves CP-15 (`walkableClimb: 6`, `maxSimplificationError: 1.8`) drops `0004830.mmtile` from 35,857 (>32,768 overflow) to 13,058 polygons in one 15,830-polygon connected mesh; Watch ON/OFF toggles strict bot navmesh filter (`.ga admin path`); RoadMap routes Dwarven Bridge -> Cathedral via Trade District (686 yd, zero node 128/2890) and all five Stormwind districts (Gate 1410 yd, Trade 1363 yd, Dwarven 991 yd, Cathedral 783 yd, Harbor 360 yd) cleanly to `Ship (The Bravery)`; live Watch-mode turn-ins all succeeded cleanly: Quest 135 Gate -> Mathias Shaw in 138 s (no cliff, no Flight Master tower), Quest 1338 Barber Shop -> Furen Longbeard in 62 s (zero canal jumps), Quest 1097 Furen -> Grimand Elmore in 39 s (strictly monotonic, zero jitter), Quest 1641 Grimand -> Duthorian Rall Cathedral in 66 s (no Stormwind Keep); live Stormwind -> Stormwind Harbor -> *The Bravery* -> Darkshore voyages passed for both Watch mode (`Probeguild` from Trade District: waited/boarded dry at `(-8644.0, 1329.0, 5.5)`, crossed map 0 -> 1 without dropping the voyage task, ashore in Auberdine in 315 s, picked up 7 Darkshore quests and completed `Bashal'Aran` explore) and headless (`Boatbot` from Stormwind Gate: waited/boarded dry at `(-8644.7, 1333.7, 5.8)`, ashore in Auberdine in 551 s, `0 turns back`, started Darkshore quests); zero runtime errors in `Errors.log` |
+| 2026-11-28 | **Paved roads, pool-aware gathering, bag upgrades, oscillation breaker, black box telemetry and local debug HTTP RPC** (branch `claude/azi-waves1-2-70d27334`). | T1 (all 95 `mod-guild-adventure` `.cpp` files compiled with MSVC 2022 `RelWithDebInfo` flags, 0 errors, 0 warnings in new/modified code; `py_compile` clean on `tools/analysis/watch_bots.py` and `tools/gen_road_links.py`). Live server / soak verification (T2) owed |
+| 2026-11-28 | **3D cave solver, overland dry-bias, outer-edge spawns, 12-bearing camp flanking/peeling and generic combat safety guards (Wave 3)** (branch `claude/azi-wave3-70d27334`). | T1 (all 95 `mod-guild-adventure` `.cpp` files compiled with MSVC 2022 `RelWithDebInfo` flags, 0 errors, 0 warnings in new/modified code; all new external symbols verified in `.obj`). Live server / soak verification (T2) owed |
+| 2026-11-28 | **Deeprun Tram travel, optional Vanilla balance curve and BRD door/brazier fixes (Wave 4)** (branch `claude/azi-wave4-70d27334`). | T1 (all 95 `mod-guild-adventure` `.cpp` files compiled with MSVC 2022 `RelWithDebInfo` flags, 0 errors, 0 warnings in new/modified code; all new external symbols verified in `.obj`). Live server / soak verification (T2) owed |
+| 2026-11-28 | **Compact per-bot order queue (`P2.1`), guild attention inbox (`P2.2`), daily zone bounties (`P2.3`) and Docker Compose stack (`P2.4`) (Wave 5)** (branch `claude/azi-wave5-70d27334`). | T1 (all 95 `mod-guild-adventure` `.cpp` files compiled with MSVC 2022 `RelWithDebInfo` flags; addon offline tests 906/906 PASS; Docker YAML + public export check clean). Live server / Docker runtime verification (T2) owed |

@@ -131,9 +131,10 @@ namespace GuildAdventure
     // open-world maps, e.g. the Dark Portal).
     struct TravelLink
     {
-        uint32 transportEntry = 0;     // ship / zeppelin (0 for a portal)
-        uint32 areaTrigger = 0;        // portal (0 for a ship)
+        uint32 transportEntry = 0;     // ship / zeppelin (0 for a portal or tram)
+        uint32 areaTrigger = 0;        // portal (0 for a ship or tram)
         uint32 gameObject = 0;         // a teleporter players click (an Orb of Translocation): its entry; walked to like a portal
+        bool tram = false;             // Deeprun Tram (map 369) between Stormwind and Ironforge
         float triggerRadius = 0.0f;
         char faction = 'C';            // 'A', 'H', 'C'
         std::string name;              // the ship's name
@@ -262,6 +263,9 @@ public:
     // A region no zone within the server's level cap lies in (Outland and Northrend at a cap of 60): a route may end
     // there, never pass through it.
     [[nodiscard]] bool IsRegionBeyondCap(GuildAdventure::Region region) const;
+    // Alliance Deeprun Tram link between Stormwind and Ironforge (map 369); kept out of the cross-region BFS because
+    // both ends lie in Eastern Kingdoms, selected by OrderService when crossing the Searing Gorge / Burning Steppes divide.
+    [[nodiscard]] static GuildAdventure::TravelLink DeeprunTramLink(bool toIronforge);
     [[nodiscard]] std::vector<GuildAdventure::TravelLink> const& GetTravelLinks() const { return _links; }
 
     // A teleporter next to a position: an area trigger within `range` that teleports to another spot of the same map

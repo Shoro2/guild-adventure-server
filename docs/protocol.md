@@ -1170,6 +1170,14 @@ message. The addon tests check against them; the module's tests should too.
 
 ---
 
+## 11b. Order queue, guild attention inbox and daily zone bounties
+
+- **Per-bot order queue:** `BOT` adds `oq` (queued step count, 0-5) and `otm` (optional active-step timeout in minutes, 0 = none). `GET^what=orderqueue^g=<guid>` returns block `ORDER_QUEUE` (`ORDER_QUEUE_BEGIN^g=<guid>^n=<count>`, records `OQUEUE^pos=<1..5>^o=<token>^zone=<id>^zn=<name>^n=<farmTarget>^tm=<timeoutMin>`, `ORDER_QUEUE_END`). Client intents: `ORDER_QUEUE_ADD` (`g, o, zone, n, tm`), `ORDER_QUEUE_DEL` (`g, pos`), `ORDER_QUEUE_CLEAR` (`g`), `ORDER_QUEUE_SKIP` (`g`).
+- **Guild attention inbox:** sent during `SendSync`, on `GET^what=inbox`, and pushed on delta ticks whenever the set changes. Block `INBOX` (`INBOX_BEGIN^n=<count>`, records `INBOX^id=<key>^g=<guid>^bn=<botName>^k=<stuck|quest_block|farm_stalled|durability|gear>^sev=<1|2>^msg=<text>^ref=<id>^act=<csv actions>`, `INBOX_END`). Client intent: `INBOX_ACT` (`g, act=<unstuck|retry_quest|abandon_quest|next_order>, ref=<id>`).
+- **Daily zone bounties:** 3 guild contracts per UTC day (`kill` or `quest` targets in faction-allowed zones). Sent during `SendSync`, on `GET^what=bounties`, and pushed on progress milestones/completion. Block `BOUNTIES` (`BOUNTIES_BEGIN^day=<utcDay>^next=<unixReset>^rr=<bool canReroll>^n=<count>`, records `BOUNTY^sl=<1..3>^k=<kill|quest>^z=<zoneId>^zn=<zoneName>^lv=<minLevel>^p=<progress>^t=<target>^rp=<renown>^gold=<copper>^done=<bool>`, `BOUNTIES_END`). Client intent: `BOUNTY_REROLL` (rerolls open contracts once per UTC day). Event type `BOUNTY` announces completion.
+
+---
+
 ## 12. Mock server
 
 `addon/GuildAdventure/MockServer.lua` implements the server side of this spec inside the client

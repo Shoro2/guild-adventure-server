@@ -6,8 +6,10 @@
 #include "BotSettings.h"
 #include "CharacterCache.h"
 #include "DatabaseEnv.h"
+#include "GameTime.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "GuildBank.h"
 #include "GuildBudget.h"
 #include "GuildEvents.h"
@@ -16,6 +18,8 @@
 #include "Player.h"
 #include "StringFormat.h"
 #include <algorithm>
+#include <cmath>
+#include <random>
 
 using namespace GuildAdventure;
 
@@ -350,4 +354,306 @@ void ProgressionService::SetOfflineWindow(AdventureGuild& guild, uint16 minutes)
     sGuildAdventureMgr.SaveGuild(guild);
     PushGuildState(guild);
     PushUnlocks(guild);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// P2.3: Daily zone bounties / wanted contracts
+// ---------------------------------------------------------------------------------------------------------------
+
+uint32 ProgressionService::CurrentBountyDay()
+{
+    return uint32(GameTime::GetGameTime().count() / DAY);
+}
+
+uint32 ProgressionService::NextBountyReset()
+{
+    return (CurrentBountyDay() + 1) * DAY;
+}
+
+void ProgressionService::LoadBounties()
+{
+    _bounties.clear();
+    uint32 const today = CurrentBountyDay();
+    QueryResult result = CharacterDatabase.Query("SELECT owner_account, day_key, slot, kind, zone_id, min_level, target, "
+        "progress, renown_reward, copper_reward, completed, completed_at FROM ga_guild_bounty WHERE day_key = {} "
+        "ORDER BY owner_account, slot ASC", today);
+    if (!result)
+        return;
+
+    do
+    {
+        Field* fields = result->Fetch();
+        uint32 const owner = fields[0].Get<uint32>();
+        GuildBounty b;
+        b.dayKey = fields[1].Get<uint32>();
+        b.slot = fields[2].Get<uint8>();
+        b.kind = fields[3].Get<std::string>();
+        b.zoneId = fields[4].Get<uint32>();
+        b.minLevel = fields[5].Get<uint8>();
+        b.target = fields[6].Get<uint32>();
+        b.progress = fields[7].Get<uint32>();
+        b.renownReward = fields[8].Get<uint32>();
+        b.copperReward = fields[9].Get<uint32>();
+        b.completed = fields[10].Get<uint8>() != 0;
+        b.completedAt = fields[11].Get<uint32>();
+        _bounties[owner].push_back(std::move(b));
+    } while (result->NextRow());
+}
+
+void ProgressionService::SaveBountyRow(uint32 ownerAccount, GuildBounty const& bounty) const
+{
+    std::string kindEsc = bounty.kind;
+    CharacterDatabase.EscapeString(kindEsc);
+    CharacterDatabase.Execute("REPLACE INTO ga_guild_bounty (owner_account, day_key, slot, kind, zone_id, min_level, "
+        "target, progress, renown_reward, copper_reward, completed, completed_at) VALUES ({}, {}, {}, '{}', {}, {}, {}, {}, {}, {}, {}, {})",
+        ownerAccount, bounty.dayKey, uint32(bounty.slot), kindEsc, bounty.zoneId, uint32(bounty.minLevel),
+        bounty.target, bounty.progress, bounty.renownReward, bounty.copperReward, uint32(bounty.completed ? 1 : 0),
+        bounty.completedAt);
+}
+
+void ProgressionService::GenerateBounties(AdventureGuild& guild, uint32 dayKey, bool keepCompleted)
+{
+    std::vector<GuildBounty> existing;
+    if (keepCompleted)
+    {
+        auto itr = _bounties.find(guild.ownerAccount);
+        if (itr != _bounties.end())
+            for (GuildBounty const& b : itr->second)
+                if (b.dayKey == dayKey && b.completed)
+                    existing.push_back(b);
+    }
+
+    // Determine guild active level range from roster bots (fallback to leader level).
+    uint8 minLvl = 255;
+    uint8 maxLvl = 0;
+    uint32 sumLvl = 0;
+    uint32 lvlCount = 0;
+    for (auto const& [guid, bot] : guild.bots)
+    {
+        if (bot.state != BotState::Active)
+            continue;
+        Player* p = ObjectAccessor::FindConnectedPlayer(guid);
+        uint8 const lvl = p ? p->GetLevel() : bot.snapshot.level;
+        minLvl = std::min(minLvl, lvl);
+        maxLvl = std::max(maxLvl, lvl);
+        sumLvl += lvl;
+        ++lvlCount;
+    }
+    if (!lvlCount)
+    {
+        uint8 const leaderLvl = std::max<uint8>(1, guild.leaderPlan.snapshot.level);
+        minLvl = leaderLvl;
+        maxLvl = leaderLvl;
+        sumLvl = leaderLvl;
+        lvlCount = 1;
+    }
+    uint8 const avgLvl = uint8(std::clamp<uint32>(sumLvl / lvlCount, 1, 60));
+    uint8 const lowBand = minLvl > 3 ? uint8(minLvl - 3) : 1;
+    uint8 const highBand = uint8(std::min<uint32>(60, uint32(maxLvl) + 4));
+
+    // Candidate zones: faction-allowed LEVEL_ZONE templates, avoiding already-completed bounty zones.
+    std::vector<ZoneTemplate const*> matching;
+    std::vector<ZoneTemplate const*> fallback;
+    auto zoneUsed = [&](uint32 zid)
+    {
+        for (GuildBounty const& b : existing)
+            if (b.zoneId == zid)
+                return true;
+        return false;
+    };
+    for (ZoneTemplate const& z : sGuildAdventureMgr.GetZones())
+    {
+        if (!z.AllowsTeam(guild.team) || !z.AllowsOrder(OrderType::LevelZone) || zoneUsed(z.zoneId))
+            continue;
+        if (z.maxLevel >= lowBand && z.minLevel <= highBand)
+            matching.push_back(&z);
+        else
+            fallback.push_back(&z);
+    }
+
+    uint32 const seed = (guild.ownerAccount * 2654435761u) ^ (dayKey * 40503u) ^ (++_rerollSalt * 2246822519u);
+    std::mt19937 rng(seed);
+    std::shuffle(matching.begin(), matching.end(), rng);
+    std::sort(fallback.begin(), fallback.end(), [avgLvl](ZoneTemplate const* a, ZoneTemplate const* b)
+    {
+        int const midA = (int(a->minLevel) + int(a->maxLevel)) / 2;
+        int const midB = (int(b->minLevel) + int(b->maxLevel)) / 2;
+        return std::abs(midA - int(avgLvl)) < std::abs(midB - int(avgLvl));
+    });
+    for (ZoneTemplate const* z : fallback)
+        if (matching.size() < 6)
+            matching.push_back(z);
+
+    std::vector<GuildBounty> result;
+    result.reserve(3);
+    auto findCompletedSlot = [&](uint8 slot) -> GuildBounty const*
+    {
+        for (GuildBounty const& b : existing)
+            if (b.slot == slot)
+                return &b;
+        return nullptr;
+    };
+
+    std::size_t pickIdx = 0;
+    for (uint8 slot = 1; slot <= 3; ++slot)
+    {
+        if (GuildBounty const* kept = findCompletedSlot(slot))
+        {
+            result.push_back(*kept);
+            continue;
+        }
+        if (pickIdx >= matching.size())
+            break;
+        ZoneTemplate const* z = matching[pickIdx++];
+        GuildBounty b;
+        b.dayKey = dayKey;
+        b.slot = slot;
+        b.zoneId = z->zoneId;
+        b.minLevel = z->minLevel;
+        if (slot == 2)
+        {
+            b.kind = "quest";
+            b.target = z->minLevel >= 30 ? 4u : 3u;
+        }
+        else if (slot == 1)
+        {
+            b.kind = "kill";
+            b.target = 15u + std::min<uint32>(15u, z->minLevel / 4u);
+        }
+        else
+        {
+            b.kind = "kill";
+            b.target = 20u + std::min<uint32>(20u, z->minLevel / 3u);
+        }
+        uint32 const scaleLvl = std::max<uint32>(1u, (uint32(z->minLevel) + uint32(z->maxLevel)) / 2u);
+        b.renownReward = 10u + (scaleLvl / 3u);
+        b.copperReward = std::max<uint32>(2500u, scaleLvl * 500u);
+        result.push_back(std::move(b));
+    }
+
+    _bounties[guild.ownerAccount] = result;
+    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+    trans->Append("DELETE FROM ga_guild_bounty WHERE owner_account = {} AND (day_key = {} OR day_key < {})",
+        guild.ownerAccount, dayKey, dayKey > 7 ? dayKey - 7 : 0u);
+    for (GuildBounty const& b : result)
+    {
+        std::string kindEsc = b.kind;
+        CharacterDatabase.EscapeString(kindEsc);
+        trans->Append("INSERT INTO ga_guild_bounty (owner_account, day_key, slot, kind, zone_id, min_level, target, "
+            "progress, renown_reward, copper_reward, completed, completed_at) VALUES ({}, {}, {}, '{}', {}, {}, {}, {}, {}, {}, {}, {})",
+            guild.ownerAccount, b.dayKey, uint32(b.slot), kindEsc, b.zoneId, uint32(b.minLevel),
+            b.target, b.progress, b.renownReward, b.copperReward, uint32(b.completed ? 1 : 0), b.completedAt);
+    }
+    CharacterDatabase.CommitTransaction(trans);
+}
+
+std::vector<GuildBounty> const& ProgressionService::EnsureDailyBounties(AdventureGuild& guild)
+{
+    uint32 const today = CurrentBountyDay();
+    auto& list = _bounties[guild.ownerAccount];
+    if (list.empty() || list.front().dayKey != today)
+        GenerateBounties(guild, today, false);
+    return _bounties[guild.ownerAccount];
+}
+
+bool ProgressionService::CanRerollBounties(AdventureGuild const& guild) const
+{
+    uint32 const today = CurrentBountyDay();
+    auto rr = _rerolledDay.find(guild.ownerAccount);
+    if (rr != _rerolledDay.end() && rr->second == today)
+        return false;
+    auto itr = _bounties.find(guild.ownerAccount);
+    if (itr != _bounties.end() && !itr->second.empty() && itr->second.front().dayKey == today)
+    {
+        bool anyOpen = false;
+        for (GuildBounty const& b : itr->second)
+            if (!b.completed)
+                anyOpen = true;
+        return anyOpen;
+    }
+    return true;
+}
+
+bool ProgressionService::RerollDailyBounties(AdventureGuild& guild, bool ignoreLimit, std::string& error)
+{
+    EnsureDailyBounties(guild);
+    uint32 const today = CurrentBountyDay();
+    if (!ignoreLimit)
+    {
+        auto rr = _rerolledDay.find(guild.ownerAccount);
+        if (rr != _rerolledDay.end() && rr->second == today)
+        {
+            error = "You already rerolled today's bounties.";
+            return false;
+        }
+    }
+    bool anyOpen = false;
+    for (GuildBounty const& b : _bounties[guild.ownerAccount])
+        if (!b.completed)
+            anyOpen = true;
+    if (!anyOpen && !ignoreLimit)
+    {
+        error = "All daily bounties are already completed.";
+        return false;
+    }
+    if (!ignoreLimit)
+        _rerolledDay[guild.ownerAccount] = today;
+    GenerateBounties(guild, today, !ignoreLimit);
+    PushBounties(guild);
+    return true;
+}
+
+void ProgressionService::OnBountyProgress(AdventureGuild& guild, ObjectGuid actorGuid, std::string const& kind,
+    uint32 zoneId, uint32 amount)
+{
+    if (!zoneId || !amount)
+        return;
+
+    EnsureDailyBounties(guild);
+    auto itr = _bounties.find(guild.ownerAccount);
+    if (itr == _bounties.end())
+        return;
+
+    bool shouldPush = false;
+    for (GuildBounty& b : itr->second)
+    {
+        if (b.completed || b.zoneId != zoneId || b.kind != kind)
+            continue;
+
+        uint32 const before = b.progress;
+        b.progress = std::min(b.target, b.progress + amount);
+        if (b.progress == before)
+            continue;
+
+        bool const finishedNow = b.progress >= b.target;
+        if (finishedNow)
+        {
+            b.completed = true;
+            b.completedAt = uint32(GameTime::GetGameTime().count());
+        }
+        SaveBountyRow(guild.ownerAccount, b);
+
+        if (finishedNow)
+        {
+            ZoneTemplate const* z = sGuildAdventureMgr.GetZone(b.zoneId);
+            std::string const zoneName = z ? z->name : GetAreaName(b.zoneId);
+            if (b.copperReward)
+                GuildBank::Deposit(guild.ownerAccount, b.copperReward,
+                    Acore::StringFormat("daily bounty in {}", zoneName.empty() ? "a zone" : zoneName));
+            RecordEvent(guild, "BOUNTY", actorGuid,
+                Acore::StringFormat("Daily bounty completed in {} (+{} renown, {}).",
+                    zoneName.empty() ? "a zone" : zoneName, b.renownReward, Copper(b.copperReward)),
+                0, b.zoneId, int32(b.renownReward));
+            if (b.renownReward)
+                AddRenown(guild, int32(b.renownReward));
+            shouldPush = true;
+        }
+        else if (kind == "quest" || before == 0 || (b.progress % 5 == 0))
+        {
+            shouldPush = true;
+        }
+    }
+
+    if (shouldPush)
+        PushBounties(guild);
 }

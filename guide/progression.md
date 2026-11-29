@@ -94,9 +94,20 @@ button beside **Buy** buys a rank with gold instead (100 gold per point by defau
 | Gills | 100 | Breathe under water |
 | Feather Light | 100 | No fall damage |
 | Reagent-Free | 150 | Class spells need no reagents |
+| Shared Maps | 150 | A flight path one character of the guild discovers is known by all guild members of its faction |
 | Cartographers | 250 | Every flight path of your faction is known |
 | Instant Flights | 400 | Flights from a flight master land at once |
 
 Some servers give every flight path and instant flights to everybody anyway; the last two perks change nothing there.
 
 **Material Haulers is the first perk to buy**: without it, what your bots loot stays in their bags.
+
+## Daily bounties
+
+Every day (UTC) your guild receives three **daily bounties** on the **Overview** tab: zone-specific kill or quest
+contracts matched to your faction and guild level.
+
+- Progress counts automatically from both your bots and your guild leader.
+- Completing a bounty automatically awards **guild renown** and deposits **gold** into the guild bank.
+- **Send bot** sends an available bot straight to the bounty's zone, and **Reroll** replaces unfinished bounties once
+  per day.

@@ -100,9 +100,18 @@ GuildAdventure.Leader.OfflinePlay = 1
 #                     1 - when the leader was playing by itself at the login (offline window,
 #                         after a restart)
 #                     2 - at every login into a leader with an order
-#        Default:     1
+#        Default:     2
 
-GuildAdventure.Leader.WatchOnLogin = 1
+GuildAdventure.Leader.WatchOnLogin = 2
+
+#
+#    GuildAdventure.Swap.Watch
+#        Description: A switch to a guild bot, or back to a leader with an order, starts in
+#                     watch mode: the AI plays the character on and the client watches until
+#                     the owner presses "Take over" on the control bar.
+#        Default:     1 - (Enabled)
+
+GuildAdventure.Swap.Watch = 1
 
 #
 #    GuildAdventure.AutoAdvanceDefault
@@ -1904,3 +1913,32 @@ GuildAdventure.Perf.SlowTickMs = 50
 #        Default:     0 - (Disabled)
 
 GuildAdventure.Debug = 0
+
+#
+#    GuildAdventure.DebugHttp.Port
+#        Description: Local-only (127.0.0.1 loopback) HTTP JSON endpoint for local development and
+#                     unattended soak-test monitoring (tools/analysis/watch_bots.py): exposes
+#                     /debug/health, /debug/bots, /debug/bot/<guid>, /debug/bot/<guid>/blackbox,
+#                     /debug/incidents and POST /debug/route. Always disabled by default (0); never
+#                     binds to external interfaces. Valid ports when enabled: 1024-65535 (e.g. 8089).
+#        Default:     0 - (Disabled)
+
+GuildAdventure.DebugHttp.Port = 0
+
+#
+#    GuildAdventure.Balance.DamageMultiplier
+#    GuildAdventure.Balance.HealMultiplier
+#    GuildAdventure.Balance.CurveStartLevel
+#    GuildAdventure.Balance.CurveEndLevel
+#        Description: Optional smoothstep S-curve scaling player and pet outgoing PvE damage and
+#                     healing for levels <= 60 (to offset WotLK 3.3.5a talent/spell power creep in
+#                     Classic content, e.g. DamageMultiplier = 0.75, HealMultiplier = 0.80). Levels
+#                     1..CurveStartLevel stay at 1.0x and ease smoothly to the configured multiplier
+#                     by CurveEndLevel. Set both multipliers to 1.0 (default) to disable completely.
+#                     Live-reloadable via ".reload config".
+#        Default:     1.0, 1.0, 15, 60
+
+GuildAdventure.Balance.DamageMultiplier = 1.0
+GuildAdventure.Balance.HealMultiplier = 1.0
+GuildAdventure.Balance.CurveStartLevel = 15
+GuildAdventure.Balance.CurveEndLevel = 60

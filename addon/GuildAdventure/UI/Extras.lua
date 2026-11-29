@@ -729,7 +729,9 @@ local function RefreshDungeons(f)
     end
     local own = OwnRow()
     for g in pairs(wizard.picked) do
-        local bot = State.GetBot(g) or (own and own.g == g and own) or nil
+        -- The leader's own row first: State.GetBot gives the leader's bot record too (LEADER^ldr), which is "controlled"
+        -- while the owner plays him and would unpick him at every refresh.
+        local bot = (own and own.g == g and own) or State.GetBot(g)
         if not bot or BotBlocked(bot) then
             wizard.picked[g] = nil
         end

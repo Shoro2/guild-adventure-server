@@ -541,13 +541,14 @@ local function CreateOrders(parent)
     -- Autopilot limits (feature auto_limits)
     local limits = W.Panel(f, 0.3)
     limits:SetPoint("TOPLEFT", left, "TOPRIGHT", 12, 0)
-    limits:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -8, 36)
+    limits:SetPoint("RIGHT", f, "RIGHT", -8, 0)
+    limits:SetHeight(162)
     f.limits = limits
     local limitsTitle = W.Header(limits, "Autopilot limits")
-    limitsTitle:SetPoint("TOPLEFT", limits, "TOPLEFT", 10, -10)
+    limitsTitle:SetPoint("TOPLEFT", limits, "TOPLEFT", 10, -8)
 
     local lcLabel = W.Label(limits, "Level cap (0 = none)", "GameFontNormalSmall")
-    lcLabel:SetPoint("TOPLEFT", limitsTitle, "BOTTOMLEFT", 0, -14)
+    lcLabel:SetPoint("TOPLEFT", limitsTitle, "BOTTOMLEFT", 0, -10)
     f.levelCap = W.EditBox(limits, 40, true, 2)
     f.levelCap:SetPoint("LEFT", lcLabel, "RIGHT", 12, 0)
     -- the client fires OnTextChanged one frame after SetText too, so only a value that
@@ -561,7 +562,7 @@ local function CreateOrders(parent)
     end)
 
     local contLabel = W.Label(limits, "Stay on", "GameFontNormalSmall")
-    contLabel:SetPoint("TOPLEFT", lcLabel, "BOTTOMLEFT", 0, -16)
+    contLabel:SetPoint("TOPLEFT", lcLabel, "BOTTOMLEFT", 0, -12)
     f.contDD = W.DropDown(limits, 140, function()
         local items = {}
         for _, c in ipairs(Data.CONTINENTS) do
@@ -579,10 +580,10 @@ local function CreateOrders(parent)
         f.draft.nd = W.IsChecked(self)
         f.dirty = true
     end)
-    f.noDungeons:SetPoint("TOPLEFT", contLabel, "BOTTOMLEFT", -4, -14)
+    f.noDungeons:SetPoint("TOPLEFT", contLabel, "BOTTOMLEFT", -4, -10)
 
     local goldLabel = W.Label(limits, "Max gold per trip (0 = no limit)", "GameFontNormalSmall")
-    goldLabel:SetPoint("TOPLEFT", f.noDungeons, "BOTTOMLEFT", 4, -10)
+    goldLabel:SetPoint("TOPLEFT", f.noDungeons, "BOTTOMLEFT", 4, -8)
     f.goldCap = W.EditBox(limits, 60, true, 6)
     f.goldCap:SetPoint("LEFT", goldLabel, "RIGHT", 12, 0)
     f.goldCap:SetScript("OnTextChanged", function(self)
@@ -593,9 +594,92 @@ local function CreateOrders(parent)
         end
     end)
     f.limitsNote = W.Label(limits, "", "GameFontDisableSmall")
-    f.limitsNote:SetPoint("BOTTOMLEFT", limits, "BOTTOMLEFT", 10, 10)
+    f.limitsNote:SetPoint("BOTTOMLEFT", limits, "BOTTOMLEFT", 10, 6)
     f.limitsNote:SetPoint("RIGHT", limits, "RIGHT", -10, 0)
     f.limitsLock = W.LockedOverlay(limits)
+
+    -- Compact per-bot order queue (P2.1, up to 5 follow-up steps)
+    local qpanel = W.Panel(f, 0.3)
+    qpanel:SetPoint("TOPLEFT", limits, "BOTTOMLEFT", 0, -8)
+    qpanel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -8, 36)
+    f.queuePanel = qpanel
+    f.queueTitle = W.Label(qpanel, "Order queue (0 / 5)", "GameFontNormalSmall")
+    f.queueTitle:SetPoint("TOPLEFT", qpanel, "TOPLEFT", 10, -8)
+    f.queueClear = W.Button(qpanel, "Clear", 48, 18, function()
+        local bot = CurrentBot()
+        if bot then
+            Protocol.ClearOrderQueue(bot.g, UI.RequestCallback("Cleared order queue.", function() UI.RequestRefresh() end))
+        end
+    end)
+    f.queueClear:SetPoint("TOPRIGHT", qpanel, "TOPRIGHT", -6, -5)
+    f.queueSkip = W.Button(qpanel, "Next", 48, 18, function()
+        local bot = CurrentBot()
+        if bot then
+            Protocol.SkipOrderQueue(bot.g, UI.RequestCallback("Advanced to next order.", function() UI.RequestRefresh() end))
+        end
+    end)
+    f.queueSkip:SetPoint("RIGHT", f.queueClear, "LEFT", -4, 0)
+
+    local tmLabel = W.Label(qpanel, "Timeout (min)", "GameFontDisableSmall")
+    tmLabel:SetPoint("TOPLEFT", f.queueTitle, "BOTTOMLEFT", 0, -8)
+    f.queueTimeout = W.EditBox(qpanel, 44, true, 4)
+    f.queueTimeout:SetPoint("LEFT", tmLabel, "RIGHT", 6, 0)
+    W.SetEditText(f.queueTimeout, 0)
+    f.queueAdd = W.Button(qpanel, "Add to queue", 92, 18, function()
+        local bot = CurrentBot()
+        if not bot or not f.draft then
+            return
+        end
+        local d = f.draft
+        local opts = { tm = f.queueTimeout:GetNumber() or 0 }
+        if Data.ORDERS[d.o] and Data.ORDERS[d.o].needsDungeon then
+            if not d.zone or not State.dungeons[d.zone] then
+                UI.Notify("Pick a dungeon first.", true)
+                return
+            end
+            opts.zone = d.zone
+        elseif TargetKind(d.o) == "item" then
+            if not d.zone then
+                UI.Notify("Pick an item first: search for it by name.", true)
+                return
+            end
+            opts.zone = d.zone
+            opts.n = d.count or 0
+        elseif d.o == "LEVEL_ZONE" or (Data.ORDERS[d.o] and Data.ORDERS[d.o].needsZone) then
+            if not d.zone then
+                UI.Notify("Pick a zone first.", true)
+                return
+            end
+            opts.zone = d.zone
+        end
+        Protocol.AddOrderQueue(bot.g, d.o, opts, UI.RequestCallback("Added step to " .. (bot.n or "bot") .. "'s queue.", function()
+            UI.RequestRefresh()
+        end))
+    end)
+    f.queueAdd:SetPoint("LEFT", f.queueTimeout, "RIGHT", 8, 0)
+
+    f.queueRows = {}
+    for i = 1, 5 do
+        local row = CreateFrame("Frame", nil, qpanel)
+        row:SetHeight(16)
+        row:SetPoint("TOPLEFT", tmLabel, "BOTTOMLEFT", 0, -6 - (i - 1) * 18)
+        row:SetPoint("RIGHT", qpanel, "RIGHT", -8, 0)
+        row.text = W.Label(row, "", "GameFontHighlightSmall")
+        row.text:SetPoint("LEFT", row, "LEFT", 0, 0)
+        row.text:SetPoint("RIGHT", row, "RIGHT", -24, 0)
+        row.del = W.Button(row, "X", 20, 16, function()
+            local bot = CurrentBot()
+            if bot then
+                Protocol.DeleteOrderQueue(bot.g, i, UI.RequestCallback(nil, function() UI.RequestRefresh() end))
+            end
+        end)
+        row.del:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+        row:Hide()
+        f.queueRows[i] = row
+    end
+    f.queueEmpty = W.Label(qpanel, "No queued steps. Add follow-up orders (e.g. Farm -> Craft -> Auto).", "GameFontDisableSmall")
+    f.queueEmpty:SetPoint("TOPLEFT", tmLabel, "BOTTOMLEFT", 0, -10)
+    f.queueEmpty:SetPoint("RIGHT", qpanel, "RIGHT", -10, 0)
 
     f.apply = W.Button(f, "Apply order", 120, 22, function()
         local bot = CurrentBot()
@@ -669,6 +753,9 @@ local function RefreshOrders(f, bot)
         current = current .. " in " .. bot.ozn .. (bot.aa and " (auto-advance)" or "")
     elseif bot.o == "AUTO" and bot.lc and bot.lc > 0 then
         current = current .. " (cap " .. bot.lc .. ")"
+    end
+    if (bot.otm or 0) > 0 then
+        current = current .. " |cff9d9d9d(timeout " .. bot.otm .. "m)|r"
     end
     f.current:SetText(current)
 
@@ -858,6 +945,43 @@ local function RefreshOrders(f, bot)
     f.squadInfo:SetText(info)
 
     W.SetEnabled(f.apply, State.IsConnected() and State.IsOrderAllowed(d.o))
+    -- Per-bot order queue (P2.1)
+    if State.IsConnected() and f.queueFetchedGuid ~= bot.g then
+        f.queueFetchedGuid = bot.g
+        Protocol.Get("orderqueue", bot.g)
+    end
+    local queue = State.OrderQueue(bot.g)
+    f.queueTitle:SetText(string.format("Order queue (%d / 5)", #queue))
+    local canQueue = State.IsConnected() and State.IsOrderAllowed(d.o) and #queue < 5
+    W.SetEnabled(f.queueAdd, canQueue)
+    W.SetEnabled(f.queueClear, State.IsConnected() and #queue > 0)
+    W.SetEnabled(f.queueSkip, State.IsConnected() and (#queue > 0 or bot.o ~= "AUTO"))
+    for i = 1, 5 do
+        local row = f.queueRows[i]
+        local step = queue[i]
+        if step then
+            local label = string.format("%d. %s", i, Data.OrderLabel(step.o))
+            if step.zn and step.zn ~= "" then
+                label = label .. ": " .. step.zn
+            end
+            if step.o == "FARM" and (step.n or 0) > 0 then
+                label = label .. " (x" .. step.n .. ")"
+            end
+            if (step.tm or 0) > 0 then
+                label = label .. " [" .. step.tm .. "m]"
+            end
+            row.text:SetText(label)
+            W.SetEnabled(row.del, State.IsConnected())
+            row:Show()
+        else
+            row:Hide()
+        end
+    end
+    if #queue == 0 then
+        f.queueEmpty:Show()
+    else
+        f.queueEmpty:Hide()
+    end
     f.pendingNote:SetText(f.dirty and "|cffffd100Unsaved changes|r" or "")
     f.loading = false
 end

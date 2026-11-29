@@ -13,7 +13,7 @@ local Codec, Transport, Data = GA.Codec, GA.Transport, GA.Data
 Mock.TICK = 4            -- seconds between simulation steps
 Mock.LATENCY = 0.1       -- simulated round trip
 Mock.ZONE_VERSION = 1
-Mock.SERVER_VERSION = "mock-0.1.0"
+Mock.SERVER_VERSION = "mock-0.1.3"
 Mock.LEADER_GUID = 1
 Mock.MAX_SLOTS = 39
 Mock.MAX_LEVEL = 80
@@ -1141,6 +1141,8 @@ local function SendSettings(clientSv)
     Reply("SETVALS_END", {})
 end
 
+local SendOrderQueue, SendInbox, SendBounties
+
 local function Sync(clientZv, clientSv)
     Reply("WELCOME", { v = GA.PROTOCOL_VERSION, min = 1, srv = Mock.SERVER_VERSION, now = time(), zv = Mock.ZONE_VERSION })
     Reply("STATE", StateFields())
@@ -1154,6 +1156,8 @@ local function Sync(clientZv, clientSv)
     SendDungeonRuns()
     Reply("LEADER", LeaderFields())
     SendEvents()
+    SendInbox()
+    SendBounties()
     if S.away then
         SendAway()
     end
@@ -1256,6 +1260,12 @@ INTENTS.GET = function(f)
         SendRoleGear(Codec.Int(f.g, 0))
     elseif what == "plan" then
         SendPlan(Codec.Int(f.g, 0))
+    elseif what == "orderqueue" then
+        SendOrderQueue(Codec.Int(f.g, 0))
+    elseif what == "inbox" then
+        SendInbox()
+    elseif what == "bounties" then
+        SendBounties()
     elseif what == "fightprofiles" then
         SendFightProfilesLater(Codec.Int(f.g, 0))
     elseif what == "fightprofile" then
@@ -2580,6 +2590,225 @@ end
 
 INTENTS.AWAY_ACK = function()
     S.away = nil
+end
+
+-- Wave 5 mock handlers: per-bot order queue (P2.1), guild attention inbox (P2.2), daily zone bounties (P2.3)
+local function BotQueue(bot)
+    bot.orderQueue = bot.orderQueue or {}
+    return bot.orderQueue
+end
+
+SendOrderQueue = function(g)
+    local bot = S.bots[g]
+    local q = bot and BotQueue(bot) or {}
+    Reply("ORDER_QUEUE_BEGIN", { g = g, n = #q })
+    for i, step in ipairs(q) do
+        Reply("OQUEUE", { pos = i, o = step.o, zone = step.zone or 0, zn = step.zn or "", n = step.n or 0, tm = step.tm or 0 })
+    end
+    Reply("ORDER_QUEUE_END", {})
+end
+
+local function EnsureMockInbox()
+    if S.inbox then
+        return S.inbox
+    end
+    S.inbox = {}
+    local guids = SortedGuids()
+    if guids[1] and S.bots[guids[1]] then
+        local b1 = S.bots[guids[1]]
+        S.inbox[#S.inbox + 1] = {
+            id = "stuck:" .. b1.g, g = b1.g, bn = b1.n, k = "stuck", sev = 2,
+            msg = b1.n .. " appears stuck (no movement)", ref = 0, act = { "unstuck" },
+        }
+    end
+    if guids[2] and S.bots[guids[2]] then
+        local b2 = S.bots[guids[2]]
+        S.inbox[#S.inbox + 1] = {
+            id = "qblk:" .. b2.g .. ":85", g = b2.g, bn = b2.n, k = "quest_block", sev = 2,
+            msg = b2.n .. " blocked on \"Lost Necklace\": too many deaths", ref = 85, act = { "retry_quest", "abandon_quest" },
+        }
+    end
+    return S.inbox
+end
+
+SendInbox = function()
+    local list = EnsureMockInbox()
+    Reply("INBOX_BEGIN", { n = #list })
+    for _, item in ipairs(list) do
+        Reply("INBOX", item)
+    end
+    Reply("INBOX_END", {})
+end
+
+local function BuildMockBounties(offset)
+    local zones = {}
+    for _, z in ipairs(Mock.ZONES) do
+        if ZoneAllowedForFaction(z) then
+            zones[#zones + 1] = z
+        end
+    end
+    local list = {}
+    for slot = 1, math.min(3, #zones) do
+        local z = zones[((slot - 1 + (offset or 0)) % #zones) + 1]
+        local isQuest = slot == 2
+        list[#list + 1] = {
+            sl = slot, k = isQuest and "quest" or "kill", z = z.id, zn = z.n, lv = z.min,
+            p = slot == 1 and 5 or 0, t = isQuest and 3 or (15 + slot * 5),
+            rp = 12 + slot * 2, gold = 5000 + slot * 2500, done = false,
+        }
+    end
+    return list
+end
+
+local function EnsureMockBounties()
+    if not S.bounties then
+        S.bounties = BuildMockBounties(0)
+        S.bountyRerolled = false
+    end
+    return S.bounties
+end
+
+SendBounties = function()
+    local list = EnsureMockBounties()
+    local day = math.floor(time() / 86400)
+    Reply("BOUNTIES_BEGIN", { day = day, next = (day + 1) * 86400, rr = not S.bountyRerolled, n = #list })
+    for _, b in ipairs(list) do
+        Reply("BOUNTY", b)
+    end
+    Reply("BOUNTIES_END", {})
+end
+
+INTENTS.ORDER_QUEUE_ADD = function(f)
+    local r = Codec.Int(f.r)
+    local bot = S.bots[Codec.Int(f.g, 0)]
+    if not bot then
+        return ReplyError(r, "UNKNOWN_BOT", "Unknown bot.")
+    end
+    local q = BotQueue(bot)
+    if #q >= 5 then
+        return ReplyError(r, "BAD_REQUEST", "Order queue is full (max 5 steps).")
+    end
+    local order = f.o
+    if not Data.ORDERS[order] then
+        return ReplyError(r, "BAD_REQUEST", "Unknown order type.")
+    end
+    local zoneId, zn = Codec.Int(f.zone, 0), ""
+    if order == "LEVEL_ZONE" then
+        local zone = ZONE_BY_ID[zoneId]
+        if not zone or not ZoneAllowedForFaction(zone) then
+            return ReplyError(r, "ZONE_INVALID", "Pick a zone your faction can level in.")
+        end
+        zn = zone.n
+    elseif order == "FARM" then
+        for _, item in ipairs(Mock.FARM_ITEMS) do
+            if item.item == zoneId then
+                zn = item.n
+            end
+        end
+        if zn == "" then
+            return ReplyError(r, "FARM_INVALID", "No creature drops that item.")
+        end
+    elseif order == "DUNGEON" then
+        for _, d in ipairs(Mock.DUNGEONS) do
+            if d.id == zoneId then
+                zn = d.n
+            end
+        end
+    else
+        zoneId = 0
+    end
+    q[#q + 1] = { o = order, zone = zoneId, zn = zn, n = math.max(0, Codec.Int(f.n, 0)), tm = math.max(0, Codec.Int(f.tm, 0)) }
+    bot.oq = #q
+    MarkBot(bot)
+    FlushDirty()
+    SendOrderQueue(bot.g)
+    Ack(r)
+end
+
+INTENTS.ORDER_QUEUE_DEL = function(f)
+    local r = Codec.Int(f.r)
+    local bot = S.bots[Codec.Int(f.g, 0)]
+    local pos = Codec.Int(f.pos, 0)
+    local q = bot and BotQueue(bot)
+    if not bot or pos < 1 or pos > #q then
+        return ReplyError(r, "BAD_REQUEST", "Invalid bot or queue position.")
+    end
+    table.remove(q, pos)
+    bot.oq = #q
+    MarkBot(bot)
+    FlushDirty()
+    SendOrderQueue(bot.g)
+    Ack(r)
+end
+
+INTENTS.ORDER_QUEUE_CLEAR = function(f)
+    local r = Codec.Int(f.r)
+    local bot = S.bots[Codec.Int(f.g, 0)]
+    if not bot then
+        return ReplyError(r, "UNKNOWN_BOT", "Unknown bot.")
+    end
+    bot.orderQueue = {}
+    bot.oq = 0
+    MarkBot(bot)
+    FlushDirty()
+    SendOrderQueue(bot.g)
+    Ack(r)
+end
+
+INTENTS.ORDER_QUEUE_SKIP = function(f)
+    local r = Codec.Int(f.r)
+    local bot = S.bots[Codec.Int(f.g, 0)]
+    if not bot then
+        return ReplyError(r, "UNKNOWN_BOT", "Unknown bot.")
+    end
+    local q = BotQueue(bot)
+    if #q > 0 then
+        local step = table.remove(q, 1)
+        bot.o, bot.oz, bot.ozn = step.o, step.zone or 0, step.zn or ""
+        bot.ofn = step.o == "FARM" and (step.n or 0) or 0
+        bot.otm = step.tm or 0
+        bot.oq = #q
+    else
+        bot.o, bot.oz, bot.ozn, bot.ofn, bot.otm = "AUTO", 0, "", 0, 0
+    end
+    UpdateWhy(bot)
+    MarkBot(bot)
+    FlushDirty()
+    SendOrderQueue(bot.g)
+    Ack(r)
+end
+
+INTENTS.INBOX_ACT = function(f)
+    local r = Codec.Int(f.r)
+    local g = Codec.Int(f.g, 0)
+    local act = tostring(f.act or "")
+    local ref = Codec.Int(f.ref, 0)
+    if not S.bots[g] or act == "" then
+        return ReplyError(r, "BAD_REQUEST", "Invalid bot or action.")
+    end
+    local list = EnsureMockInbox()
+    for i = #list, 1, -1 do
+        local item = list[i]
+        if item.g == g and ((act == "unstuck" and item.k == "stuck")
+            or ((act == "retry_quest" or act == "abandon_quest") and item.k == "quest_block" and item.ref == ref)
+            or (act == "next_order" and item.k == "farm_stalled")) then
+            table.remove(list, i)
+        end
+    end
+    SendInbox()
+    Ack(r)
+end
+
+INTENTS.BOUNTY_REROLL = function(f)
+    local r = Codec.Int(f.r)
+    EnsureMockBounties()
+    if S.bountyRerolled then
+        return ReplyError(r, "BAD_REQUEST", "You already rerolled today's bounties.")
+    end
+    S.bountyRerolled = true
+    S.bounties = BuildMockBounties(3)
+    SendBounties()
+    Ack(r)
 end
 
 function Mock.HandleMessage(encoded)

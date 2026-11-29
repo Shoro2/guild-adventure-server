@@ -32,6 +32,7 @@
 
 #include "CharacterCache.h"
 #include "BotSettings.h"
+#include "BotTelemetry.h"
 #include "Chat.h"
 #include "CommandScript.h"
 #include "ControlSwapService.h"
@@ -270,9 +271,11 @@ public:
             { "takequest", HandleAdminTakeQuest, SEC_ADMINISTRATOR, Console::Yes },
             { "boost",   HandleAdminBoost,   SEC_ADMINISTRATOR, Console::Yes },
             { "squad",   HandleAdminSquad,   SEC_ADMINISTRATOR, Console::Yes },
-            { "gear",    HandleAdminGear,    SEC_ADMINISTRATOR, Console::Yes },
-            { "spot",    HandleAdminSpot,    SEC_ADMINISTRATOR, Console::Yes },
-            { "unlock",  HandleAdminUnlock,  SEC_ADMINISTRATOR, Console::Yes }
+            { "gear",     HandleAdminGear,     SEC_ADMINISTRATOR, Console::Yes },
+            { "spot",     HandleAdminSpot,     SEC_ADMINISTRATOR, Console::Yes },
+            { "unlock",   HandleAdminUnlock,   SEC_ADMINISTRATOR, Console::Yes },
+            { "blackbox", HandleAdminBlackbox, SEC_ADMINISTRATOR, Console::Yes },
+            { "bounties", HandleAdminBounties, SEC_ADMINISTRATOR, Console::Yes }
         };
         static ChatCommandTable gaTable =
         {
@@ -1237,6 +1240,63 @@ public:
             return false;
         }
         handler->PSendSysMessage("{} Bot slots now {}, offline window {} min.", result.message, guild->unlockedSlots, guild->offlineWindowMin);
+        return true;
+    }
+
+    static bool HandleAdminBlackbox(ChatHandler* handler, PlayerIdentifier target, Optional<std::string> mode)
+    {
+        Player* player = ObjectAccessor::FindConnectedPlayer(target.GetGUID());
+        if (!player)
+        {
+            handler->SendErrorMessage(Acore::StringFormat("{} is not online.", target.GetName()), false);
+            return false;
+        }
+        BotRuntime const* rt = sOrderService.GetRuntime(player->GetGUID());
+        std::string modeLower = mode.value_or("");
+        std::transform(modeLower.begin(), modeLower.end(), modeLower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (modeLower == "json")
+        {
+            handler->SendSysMessage(sBotTelemetry.BuildBlackboxJson(player, rt, "command", "", nullptr));
+            return true;
+        }
+        if (modeLower == "save" && rt)
+        {
+            sBotTelemetry.RecordIncident(player, *rt, "manual", "admin_command",
+                Acore::StringFormat("Manual snapshot of {} via .ga admin blackbox", player->GetName()), nullptr, 0);
+            handler->PSendSysMessage("Saved blackbox snapshot of {} to ga_bot_incident.", player->GetName());
+        }
+        for (std::string const& line : sBotTelemetry.DescribeSummary(player, rt))
+            handler->SendSysMessage(line);
+        return true;
+    }
+
+    static bool HandleAdminBounties(ChatHandler* handler, PlayerIdentifier leader, Optional<std::string> action)
+    {
+        AdventureGuild* guild = GuildOfLeader(handler, leader);
+        if (!guild)
+            return false;
+        if (action && StringEqualI(*action, "reroll"))
+        {
+            std::string error;
+            if (!sProgressionService.RerollDailyBounties(*guild, true, error))
+            {
+                handler->SendErrorMessage(error, false);
+                return false;
+            }
+            handler->PSendSysMessage("Rerolled daily bounties for {}'s guild.", leader.GetName());
+        }
+        auto const& list = sProgressionService.EnsureDailyBounties(*guild);
+        handler->PSendSysMessage("Daily bounties for {}'s guild (UTC day {}):", leader.GetName(),
+            ProgressionService::CurrentBountyDay());
+        for (GuildBounty const& b : list)
+        {
+            ZoneTemplate const* z = sGuildAdventureMgr.GetZone(b.zoneId);
+            std::string const zoneName = z ? z->name : GetAreaName(b.zoneId);
+            handler->PSendSysMessage("  [{}] {} in {} (min lvl {}): {}/{} | +{} renown, {} | {}",
+                uint32(b.slot), b.kind, zoneName.empty() ? std::to_string(b.zoneId) : zoneName,
+                uint32(b.minLevel), b.progress, b.target, b.renownReward,
+                GuildBudget::MoneyText(b.copperReward), b.completed ? "DONE" : "open");
+        }
         return true;
     }
 

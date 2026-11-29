@@ -143,13 +143,16 @@ void OrderService::RunFarm(AdventureGuild& guild, GuildBot& bot, Player* player,
         {
             std::string const itemName = ItemName(item);
             LOG_INFO(ActivityLog, "activity: {} has farmed {} up to the target stock ({} of {} in the guild storage, {} looted under "
-                "this order): its order is the autopilot again", bot.name, itemName, stock, bot.order.farmTarget, rt.farm.looted);
+                "this order)", bot.name, itemName, stock, bot.order.farmTarget, rt.farm.looted);
+            if (AdvanceOrderQueue(guild, bot, "farm target reached"))
+                return;
             RecordEvent(guild, "FARM", bot.guid, Acore::StringFormat("{} has farmed {} up to the target stock ({} of {} in the guild "
                 "storage) and is back on the autopilot.", bot.name, itemName, stock, bot.order.farmTarget), player->GetLevel(),
                 player->GetZoneId());
             bot.order.type = OrderType::Auto;
             bot.order.zoneId = 0;
             bot.order.farmTarget = 0;
+            bot.order.timeoutMin = 0;
             sGuildAdventureMgr.SaveOrder(bot);
             OnOrderChanged(guild, bot);
             PushBot(guild, bot.guid, false);

@@ -36,6 +36,7 @@ INSERT INTO `ga_dungeon_event_template` (`dungeon_id`, `before_boss`, `npc_entry
 (14, 7079, 7998, 0, 7361, 1, 600, '', 0, 'Gnomeregan: Blastmaster Emi Shortfuse walks from tunnel to tunnel and blasts them shut, Grubbis comes at the end'),
 (20, 7357, 0, 0, 7355, 0, 600, '148917', 0, 'Razorfen Downs: the gong brings two waves of spiders and then Tuten''kash (its SmartAI: a group per use, the gong unusable until it is dead); before Mordresh Fire Eye'),
 (28, 0, 0, 0, 8580, 0, 0, '148830,148831,148832,148833,148834,148835', 0, 'Sunken Temple: the six Atal''ai statues around the pit, in the order the Altar of Hakkar shows (instance data 10 counts them), bring Atal''alarion into the phase of the players'),
+(276, 0, 0, 0, 9938, 0, 0, '174744,174745', 0, 'Blackrock Depths, upper city: the two Shadowforge Braziers of the Lyceum open the Golem Room doors to Magmus'),
 (50, 0, 0, 0, 14020, 0, 0, '179148', 0, 'Blackwing Lair: Chromaggus is immune to everything behind his door until the lever beside it is used (go_chromaggus_lever: he walks out and attacks its user)');
 
 -- The raids (docs/orders.md "Raid runs").

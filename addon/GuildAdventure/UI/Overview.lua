@@ -5,6 +5,14 @@ local UI = GA.UI
 local W = UI.W
 local Data = GA.Data
 local State = GA.State
+local Protocol = GA.Protocol
+
+local ACTION_LABELS = {
+    unstuck = "Unstuck",
+    retry_quest = "Retry",
+    abandon_quest = "Abandon",
+    next_order = "Next",
+}
 
 -- A label/value line. It is a frame (not a font string) so it can carry a tooltip.
 local function StatRow(parent, label, anchor, yOffset)
@@ -43,6 +51,129 @@ local function UpdateEventRow(row, event)
     row.event = event
     row.time:SetText(Data.FormatAgo(State.ServerNow() - (event.t or 0)))
     row.text:SetText((Data.EVENT_COLORS[event.type] or "|cffcccccc") .. (event.msg or "") .. "|r")
+end
+
+local function CreateInboxRow(list)
+    local row = CreateFrame("Frame", nil, list)
+    row.text = W.Label(row, "", "GameFontHighlightSmall")
+    row.text:SetPoint("LEFT", row, "LEFT", 4, 0)
+    row.text:SetPoint("RIGHT", row, "RIGHT", -136, 0)
+    row.btn2 = W.Button(row, "", 62, 20, function(self)
+        local item = row.item
+        if item and self.action then
+            Protocol.ActInbox(item.g, self.action, item.ref or 0, UI.RequestCallback("Action applied.", function()
+                UI.RequestRefresh()
+            end))
+        end
+    end)
+    row.btn2:SetPoint("RIGHT", row, "RIGHT", -2, 0)
+    row.btn1 = W.Button(row, "", 62, 20, function(self)
+        local item = row.item
+        if item and self.action then
+            Protocol.ActInbox(item.g, self.action, item.ref or 0, UI.RequestCallback("Action applied.", function()
+                UI.RequestRefresh()
+            end))
+        end
+    end)
+    row.btn1:SetPoint("RIGHT", row.btn2, "LEFT", -4, 0)
+    row:EnableMouse(true)
+    W.SetTooltip(row, function(self)
+        return self.item and (self.item.bn or "Guild alert") or nil
+    end, function(self)
+        return self.item and { self.item.msg or "" } or nil
+    end)
+    return row
+end
+
+local function UpdateInboxRow(row, item)
+    row.item = item
+    local prefix = (item.sev or 1) >= 2 and "|cffff5050[!]|r " or "|cffffd100[~]|r "
+    row.text:SetText(prefix .. (item.msg or ""))
+    local acts = item.act or {}
+    if acts[1] and acts[1] ~= "" then
+        row.btn1.action = acts[1]
+        row.btn1:SetText(ACTION_LABELS[acts[1]] or acts[1])
+        W.SetEnabled(row.btn1, State.IsConnected())
+        row.btn1:Show()
+    else
+        row.btn1.action = nil
+        row.btn1:Hide()
+    end
+    if acts[2] and acts[2] ~= "" then
+        row.btn2.action = acts[2]
+        row.btn2:SetText(ACTION_LABELS[acts[2]] or acts[2])
+        W.SetEnabled(row.btn2, State.IsConnected())
+        row.btn2:Show()
+    else
+        row.btn2.action = nil
+        row.btn2:Hide()
+    end
+    if acts[1] and not acts[2] then
+        row.btn1:ClearAllPoints()
+        row.btn1:SetPoint("RIGHT", row, "RIGHT", -2, 0)
+    else
+        row.btn1:ClearAllPoints()
+        row.btn1:SetPoint("RIGHT", row.btn2, "LEFT", -4, 0)
+    end
+end
+
+local function PickBotForBounty(bounty)
+    local best, bestScore = nil, 999999
+    local targetLvl = (bounty.lv or 1) + 3
+    for _, bot in pairs(State.bots) do
+        if bot.s == "active" then
+            local diff = math.abs((bot.lvl or 1) - targetLvl)
+            local busyPenalty = (bot.o == "IDLE" or bot.o == "AUTO") and 0 or 100
+            local score = busyPenalty + diff
+            if score < bestScore then
+                best, bestScore = bot, score
+            end
+        end
+    end
+    return best
+end
+
+local function CreateBountyRow(list)
+    local row = CreateFrame("Frame", nil, list)
+    row.title = W.Label(row, "", "GameFontHighlightSmall")
+    row.title:SetPoint("TOPLEFT", row, "TOPLEFT", 4, -3)
+    row.title:SetPoint("RIGHT", row, "RIGHT", -76, 0)
+    row.reward = W.Label(row, "", "GameFontDisableSmall")
+    row.reward:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -2)
+    row.reward:SetPoint("RIGHT", row, "RIGHT", -76, 0)
+    row.send = W.Button(row, "Send bot", 68, 20, function()
+        local b = row.bounty
+        if not b then
+            return
+        end
+        local bot = PickBotForBounty(b)
+        if not bot then
+            UI.Notify("No active guild bot available to send.", true)
+            return
+        end
+        Protocol.SetOrder(bot.g, "LEVEL_ZONE", { zone = b.z, aa = true },
+            UI.RequestCallback("Sent " .. (bot.n or "bot") .. " to " .. (b.zn or "zone") .. ".", function()
+                UI.RequestRefresh()
+            end))
+    end)
+    row.send:SetPoint("RIGHT", row, "RIGHT", -2, 0)
+    return row
+end
+
+local function UpdateBountyRow(row, b)
+    row.bounty = b
+    local verb = b.k == "quest" and "Complete" or "Slay"
+    local noun = b.k == "quest" and "quests" or "creatures"
+    local prog = b.done and "|cff40ff40Completed|r" or string.format("|cffffd100%d / %d|r", b.p or 0, b.t or 0)
+    row.title:SetText(string.format("%s %d %s in %s  (%s)", verb, b.t or 0, noun, b.zn or "?", prog))
+    row.reward:SetText(string.format("Lvl %d+  -  Reward: |cffffa040+%d Renown|r, %s",
+        b.lv or 1, b.rp or 0, Data.FormatMoney(b.gold or 0)))
+    if b.done then
+        row.send:Hide()
+    else
+        W.SetEnabled(row.send, State.IsConnected() and State.IsOrderAllowed("LEVEL_ZONE"))
+        row.send:Show()
+    end
 end
 
 local function Create(parent)
@@ -111,20 +242,61 @@ local function Create(parent)
     end)
     f.awayButton:SetPoint("LEFT", f.recruitButton, "RIGHT", 6, 0)
 
-    -- right column: the leader (its order, UI/LeaderPanel.lua), then the event feed
+    -- right column: the leader (its order, UI/LeaderPanel.lua), then Events / Attention Inbox / Daily Bounties
     f.leader = UI.CreateLeaderPanel(f)
     f.leader:SetPoint("TOPLEFT", left, "TOPRIGHT", 10, 0)
     f.leader:SetPoint("RIGHT", f, "RIGHT", -4, 0)
     local feed = W.Panel(f)
     feed:SetPoint("TOPLEFT", f.leader, "BOTTOMLEFT", 0, -8)
     feed:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -4, 4)
-    local feedTitle = W.Label(feed, "Recent events", "GameFontNormal")
-    feedTitle:SetPoint("TOPLEFT", feed, "TOPLEFT", 10, -8)
+    f.feedMode = "events"
+
+    local function SetFeedMode(mode)
+        f.feedMode = mode
+        if mode == "inbox" and State.IsConnected() then
+            Protocol.Get("inbox")
+        elseif mode == "bounties" and State.IsConnected() then
+            Protocol.Get("bounties")
+        end
+        UI.RequestRefresh()
+    end
+    f.SetFeedMode = SetFeedMode
+
+    f.modeEvents = W.Button(feed, "Events", 66, 20, function() SetFeedMode("events") end)
+    f.modeEvents:SetPoint("TOPLEFT", feed, "TOPLEFT", 8, -6)
+    f.modeInbox = W.Button(feed, "Attention (0)", 102, 20, function() SetFeedMode("inbox") end)
+    f.modeInbox:SetPoint("LEFT", f.modeEvents, "RIGHT", 4, 0)
+    f.modeBounties = W.Button(feed, "Bounties (0/3)", 106, 20, function() SetFeedMode("bounties") end)
+    f.modeBounties:SetPoint("LEFT", f.modeInbox, "RIGHT", 4, 0)
+    f.bountyReroll = W.Button(feed, "Reroll", 54, 20, function()
+        Protocol.RerollBounties(UI.RequestCallback("Daily bounties rerolled.", function()
+            UI.RequestRefresh()
+        end))
+    end)
+    f.bountyReroll:SetPoint("TOPRIGHT", feed, "TOPRIGHT", -8, -6)
+    f.bountyReroll:Hide()
+
     f.events = W.ScrollList(feed, { rowHeight = 18, createRow = CreateEventRow, updateRow = UpdateEventRow })
-    f.events:SetPoint("TOPLEFT", feed, "TOPLEFT", 6, -26)
+    f.events:SetPoint("TOPLEFT", feed, "TOPLEFT", 6, -30)
     f.events:SetPoint("BOTTOMRIGHT", feed, "BOTTOMRIGHT", -6, 6)
     f.noEvents = W.Label(feed, "Nothing happened yet.", "GameFontDisableSmall", "CENTER")
-    f.noEvents:SetPoint("CENTER", feed, "CENTER", 0, 0)
+    f.noEvents:SetPoint("CENTER", feed, "CENTER", 0, -10)
+
+    f.inboxList = W.ScrollList(feed, { rowHeight = 26, createRow = CreateInboxRow, updateRow = UpdateInboxRow })
+    f.inboxList:SetPoint("TOPLEFT", feed, "TOPLEFT", 6, -30)
+    f.inboxList:SetPoint("BOTTOMRIGHT", feed, "BOTTOMRIGHT", -6, 6)
+    f.inboxList:Hide()
+    f.noInbox = W.Label(feed, "All guild bots are running smoothly.", "GameFontDisableSmall", "CENTER")
+    f.noInbox:SetPoint("CENTER", feed, "CENTER", 0, -10)
+    f.noInbox:Hide()
+
+    f.bountyList = W.ScrollList(feed, { rowHeight = 36, createRow = CreateBountyRow, updateRow = UpdateBountyRow })
+    f.bountyList:SetPoint("TOPLEFT", feed, "TOPLEFT", 6, -30)
+    f.bountyList:SetPoint("BOTTOMRIGHT", feed, "BOTTOMRIGHT", -6, 6)
+    f.bountyList:Hide()
+    f.noBounties = W.Label(feed, "No daily bounties active yet.", "GameFontDisableSmall", "CENTER")
+    f.noBounties:SetPoint("CENTER", feed, "CENTER", 0, -10)
+    f.noBounties:Hide()
 
     return f
 end
@@ -193,11 +365,48 @@ local function Refresh(f)
     W.SetEnabled(f.recruitButton, State.HasFeature("recruit") and State.FreeSlots() > 0)
     W.SetEnabled(f.awayButton, State.away ~= nil or UI.lastAway ~= nil)
 
-    f.events:SetItems(State.events)
-    if #State.events == 0 then
-        f.noEvents:Show()
+    local inboxCount = #State.inbox
+    local bounties = State.bounties.list or {}
+    local bountiesDone = 0
+    for i = 1, #bounties do
+        if bounties[i].done then
+            bountiesDone = bountiesDone + 1
+        end
+    end
+    f.modeEvents:SetText(f.feedMode == "events" and "|cffffd100Events|r" or "Events")
+    local inboxTag = inboxCount > 0 and string.format("|cffff6040Attention (%d)|r", inboxCount) or "Attention (0)"
+    f.modeInbox:SetText(f.feedMode == "inbox" and ("|cffffd100" .. string.format("Attention (%d)", inboxCount) .. "|r") or inboxTag)
+    local bountyLabel = string.format("Bounties (%d/%d)", bountiesDone, #bounties)
+    f.modeBounties:SetText(f.feedMode == "bounties" and ("|cffffd100" .. bountyLabel .. "|r") or bountyLabel)
+
+    f.events:Hide()
+    f.noEvents:Hide()
+    f.inboxList:Hide()
+    f.noInbox:Hide()
+    f.bountyList:Hide()
+    f.noBounties:Hide()
+    f.bountyReroll:Hide()
+
+    if f.feedMode == "inbox" then
+        f.inboxList:Show()
+        f.inboxList:SetItems(State.inbox)
+        if inboxCount == 0 then
+            f.noInbox:Show()
+        end
+    elseif f.feedMode == "bounties" then
+        f.bountyList:Show()
+        f.bountyList:SetItems(bounties)
+        f.bountyReroll:Show()
+        W.SetEnabled(f.bountyReroll, State.IsConnected() and State.bounties.rr == true)
+        if #bounties == 0 then
+            f.noBounties:Show()
+        end
     else
-        f.noEvents:Hide()
+        f.events:Show()
+        f.events:SetItems(State.events)
+        if #State.events == 0 then
+            f.noEvents:Show()
+        end
     end
 end
 

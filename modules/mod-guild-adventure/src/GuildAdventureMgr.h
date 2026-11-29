@@ -66,6 +66,7 @@ namespace GuildAdventure
         bool noDungeons = false;  // AUTO limit
         uint64 goldCap = 0;       // AUTO limit, copper per trip, 0 = no limit
         uint32 farmTarget = 0;    // FARM: the stock of the item in the guild storage at which the order ends, 0 = none
+        uint16 timeoutMin = 0;    // optional step timeout in minutes (0 = none; advances queue or returns to AUTO)
         uint32 setAt = 0;
     };
 
@@ -111,6 +112,8 @@ namespace GuildAdventure
         uint32 deaths = 0;
         uint32 quests = 0;
         BotOrder order;
+        static constexpr std::size_t MaxOrderQueue = 5;
+        std::vector<BotOrder> orderQueue;                   // queued next orders (queue_pos 1..MaxOrderQueue)
         ProfessionPlan professions;
         std::unordered_map<uint32, QuestBlock> questBlocks; // by quest id
 
@@ -260,6 +263,7 @@ public:
     void AddBot(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot bot);
     void SaveBot(GuildAdventure::AdventureGuild const& guild, GuildAdventure::GuildBot const& bot) const;
     void SaveOrder(GuildAdventure::GuildBot const& bot) const;
+    void SaveOrderQueue(GuildAdventure::GuildBot const& bot) const;
     // The leader goes back to "hold" (no order): its order row and its quest blocks are deleted.
     void ClearLeaderOrder(GuildAdventure::AdventureGuild& guild) const;
     void SaveProfessions(GuildAdventure::GuildBot const& bot) const;

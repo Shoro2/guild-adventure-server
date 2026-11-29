@@ -20,7 +20,9 @@
 
 class PathGenerator;
 class Player;
+class Spell;
 class SpellInfo;
+class Unit;
 
 namespace GuildAdventure
 {
@@ -61,9 +63,12 @@ public:
     // a walk to a point without either is refused (EndsOffTheNavmesh), so no task should lead there.
     static bool HasGroundAt(Player* player, float x, float y, float z);
     // Map thread (the spell check): a charge or leap of an AI-played character (Charge, Intercept, Feral Charge) moves
-    // it too, and the core starts it with no point movement the guard is asked about. False refuses the spell: it would
-    // end where the path finder has no walkable ground.
-    bool MayLeap(Player* player, SpellInfo const* spell, float x, float y, float z, char const* targetName);
+    // it too, and the core starts it with no point movement the guard is asked about. False refuses the spell when it
+    // would end off walkable navmesh or land inside unengaged open-world packmates.
+    bool MayLeap(Player* player, SpellInfo const* spell, float x, float y, float z, char const* targetName, Unit const* target = nullptr);
+    // Map thread (the spell check): generic offensive AoE / chain guard for open-world AI characters. Blocks casts that
+    // would hit unengaged bystanders, break damage-breakable CC on engaged foes, or whiff with no engaged foe in range.
+    bool MayCastOffensiveAoe(Player* player, Spell* spell);
 
     // World thread: the refusals of a character within the last `windowMs`, and forgets them when `take` is set.
     GuildAdventure::GroundRefusals GetRefusals(ObjectGuid guid, uint32 windowMs, bool take);
@@ -89,6 +94,7 @@ private:
     std::unordered_map<ObjectGuid, uint32> _passUntil; // getMSTime()
     std::unordered_map<ObjectGuid, uint32> _freeUntil; // getMSTime()
     std::unordered_map<ObjectGuid, uint32> _leapLoggedAt; // getMSTime()
+    std::unordered_map<ObjectGuid, uint32> _aoeLoggedAt; // getMSTime()
 
     // The last movement the guard let through, per character: for the log line of a bot found under the ground.
     struct Passed

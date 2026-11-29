@@ -220,6 +220,7 @@ private:
         float campY[2] = { 0.0f, 0.0f };
         uint32 firstPoint = 0, pointCount = 0; // into _points
         uint32 lift = 0;                   // a ride on a lift: its game object's entry (the two points are its stops)
+        float roadWeight = 1.0f;           // < 1.0 along paved roads (friendly/neutral humanoid patrol paths), > 1.0 off-road
     };
     struct Hostile
     {

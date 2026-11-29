@@ -87,6 +87,7 @@ Region GuildAdventure::GetRegionAt(uint32 mapId, float x, float y, float z)
     switch (mapId)
     {
         case 0:
+        case 369: // Deeprun Tram (Stormwind <-> Ironforge transit corridor)
             return Region::EasternKingdoms;
         case 1:
             // Teldrassil lies north-west of Darkshore (x above 7800); Rut'theran Village is at sea level, the top of the
@@ -129,6 +130,7 @@ Region GuildAdventure::GetRegion(uint32 mapId, uint32 zoneId)
     switch (mapId)
     {
         case 0:
+        case 369: // Deeprun Tram (Stormwind <-> Ironforge transit corridor)
             return Region::EasternKingdoms;
         case 1:
             // Teldrassil, Darnassus (Rut'theran Village is part of Teldrassil)
@@ -1047,6 +1049,25 @@ void WorldIndex::IndexTransports()
         LOG_INFO("module", "mod-guild-adventure: {} teleporters players click (an Orb of Translocation ...) are travel links", orbs);
 
     ResolveLinkRegions();
+}
+
+TravelLink WorldIndex::DeeprunTramLink(bool toIronforge)
+{
+    // Verified AzerothCore areatrigger_teleport coordinates on Map 0 (just outside triggers 2173 / 2175):
+    // Stormwind Dwarven District tram entrance (-8364.57, 535.98, 91.80) <-> Ironforge Tinker Town (-4838.95, -1318.46, 501.87).
+    TransportStop const stormwind{ 0, -8364.57f, 535.981f, 91.797f };
+    TransportStop const ironforge{ 0, -4838.95f, -1318.46f, 501.868f };
+    TravelLink link;
+    link.tram = true;
+    link.faction = 'A';
+    link.name = "the Deeprun Tram";
+    link.from = toIronforge ? stormwind : ironforge;
+    link.to = toIronforge ? ironforge : stormwind;
+    link.fromRegion = Region::EasternKingdoms;
+    link.toRegion = Region::EasternKingdoms;
+    link.fromName = toIronforge ? "Stormwind" : "Ironforge";
+    link.toName = toIronforge ? "Ironforge" : "Stormwind";
+    return link;
 }
 
 void WorldIndex::ResolveLinkRegions() const

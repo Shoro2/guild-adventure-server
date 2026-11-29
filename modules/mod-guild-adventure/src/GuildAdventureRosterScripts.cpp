@@ -12,8 +12,10 @@
  */
 
 #include "Chat.h"
+#include "BotTelemetry.h"
 #include "ClassAbilities.h"
 #include "ControlSwapService.h"
+#include "DebugHttpServer.h"
 #include "GadvProtocol.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureMgr.h"
@@ -47,15 +49,20 @@ using namespace GuildAdventure;
 
 namespace
 {
-    // GuildAdventure.Leader.WatchOnLogin: does a login into this character keep its auto mode on (watch mode)? Only the
-    // leader with an order; 1 = when the AI was playing it at the login, 2 = at every login.
+    // Does a login into this character, or a switch to it, keep its auto mode on (watch mode)? The leader with an order by
+    // GuildAdventure.Leader.WatchOnLogin (1 = when the AI was playing it, 2 = always); a guild bot the owner switches to
+    // by GuildAdventure.Swap.Watch (the owner, 2026-11-28: [quote left out]). A leader without an order has nothing to watch.
     bool WatchOnLeaderLogin(uint32 account, ObjectGuid guid, bool wasAIPlaying)
     {
+        AdventureGuild const* guild = sGuildAdventureMgr.FindGuild(account);
+        if (!guild)
+            return false;
+        if (guild->leader != guid)
+            return wasAIPlaying && GetSettings().swapWatch && guild->FindBot(guid) != nullptr;
         uint32 const mode = GetSettings().leaderWatchOnLogin;
         if (!mode || (mode == 1 && !wasAIPlaying))
             return false;
-        AdventureGuild const* guild = sGuildAdventureMgr.FindGuild(account);
-        return guild && guild->leader == guid && guild->leaderPlanned;
+        return guild->leaderPlanned;
     }
 
     enum class HookType : uint8
@@ -108,13 +115,21 @@ namespace
         {
             // A leader with an order: its planner looks at the zones again after a level-up (no renown, no event:
             // the leader's own progress is not the guild's roster progress).
-            if (event.type == HookType::LevelChanged && event.value > event.oldValue)
-                if (AdventureGuild* leaderGuild = sGuildAdventureMgr.FindGuildOfLeader(event.guid))
-                    if (leaderGuild->leaderPlanned)
-                    {
-                        leaderGuild->leaderPlan.snapshot.level = uint8(event.value);
-                        sOrderService.OnLevelUp(*leaderGuild, leaderGuild->leaderPlan, uint8(event.value));
-                    }
+            if (AdventureGuild* leaderGuild = sGuildAdventureMgr.FindGuildOfLeader(event.guid))
+            {
+                if (event.type == HookType::LevelChanged && event.value > event.oldValue && leaderGuild->leaderPlanned)
+                {
+                    leaderGuild->leaderPlan.snapshot.level = uint8(event.value);
+                    sOrderService.OnLevelUp(*leaderGuild, leaderGuild->leaderPlan, uint8(event.value));
+                }
+                else if (event.type == HookType::QuestDone || event.type == HookType::CreatureKill)
+                {
+                    if (Player* leaderPlayer = ObjectAccessor::FindConnectedPlayer(event.guid))
+                        if (uint32 const leaderZone = leaderPlayer->GetZoneId())
+                            sProgressionService.OnBountyProgress(*leaderGuild, event.guid,
+                                event.type == HookType::QuestDone ? "quest" : "kill", leaderZone, 1);
+                }
+            }
             return;
         }
 
@@ -150,6 +165,8 @@ namespace
                     Acore::StringFormat("{} completed a quest.", bot->name) :
                     Acore::StringFormat("{} completed \"{}\".", bot->name, title), bot->snapshot.level, zoneId, points);
                 sProgressionService.AwardForEvent(*guild, "QUEST_DONE", bot->guid);
+                if (zoneId)
+                    sProgressionService.OnBountyProgress(*guild, bot->guid, "quest", zoneId, 1);
                 break;
             }
             case HookType::Died:
@@ -166,6 +183,8 @@ namespace
                 ++bot->kills;
                 if (bot->kills % 25 == 0)
                     sGuildAdventureMgr.SaveBot(*guild, *bot);
+                if (zoneId)
+                    sProgressionService.OnBountyProgress(*guild, bot->guid, "kill", zoneId, 1);
                 break;
             default:
                 break;
@@ -243,6 +262,7 @@ namespace
                     break;
                 }
                 case HookType::Logout:
+                    sBotTelemetry.Forget(event.guid);
                     if (!event.headless)
                         sGadvProtocol.OnPlayerLogout(event.accountId, event.guid);
                     break;
@@ -368,7 +388,8 @@ public:
     GuildAdventureRosterWorldScript() : WorldScript("GuildAdventureRosterWorldScript", {
         WORLDHOOK_ON_AFTER_CONFIG_LOAD,
         WORLDHOOK_ON_STARTUP,
-        WORLDHOOK_ON_UPDATE
+        WORLDHOOK_ON_UPDATE,
+        WORLDHOOK_ON_SHUTDOWN
     }) { }
 
     void OnAfterConfigLoad(bool /*reload*/) override
@@ -380,7 +401,9 @@ public:
     {
         sGuildAdventureMgr.LoadTemplates();
         sGuildAdventureMgr.LoadState();
+        sProgressionService.LoadBounties();
         sGuildAdventureMgr.PruneEventLog(GetSettings().eventLogKeepDays);
+        sBotTelemetry.PruneOldIncidents(GetSettings().eventLogKeepDays);
         sWorldIndex.Build();
         sRoadMap.Load();
         sProfessions.Load();
@@ -439,6 +462,8 @@ public:
             if (Player* leader = ObjectAccessor::FindConnectedPlayer(event.to))
                 sRosterService.OnOwnerCharacterLogin(leader);
         });
+        if (uint16 const debugPort = GetSettings().debugHttpPort; debugPort != 0)
+            sDebugHttpServer.Start(debugPort);
         _started = true;
     }
 
@@ -454,6 +479,7 @@ public:
         sRosterService.Update(diff);
         sOfflineService.Update(diff);
         sOrderService.Update(diff);
+        sDebugHttpServer.ProcessWorldQueue();
 
         // The event log is trimmed at startup and a few times a day (GuildAdventure.EventLog.KeepDays).
         _pruneTimer += diff;
@@ -461,7 +487,13 @@ public:
         {
             _pruneTimer = 0;
             sGuildAdventureMgr.PruneEventLog(GetSettings().eventLogKeepDays);
+            sBotTelemetry.PruneOldIncidents(GetSettings().eventLogKeepDays);
         }
+    }
+
+    void OnShutdown() override
+    {
+        sDebugHttpServer.Stop();
     }
 
 private:

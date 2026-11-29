@@ -23,6 +23,7 @@ For a single-player installation on one Windows PC there is a separate repositor
 | `addon/GuildAdventure` | The client addon (Interface 30300): the management UI |
 | `patches/azerothcore` | One patch file against `mod-playerbots/azerothcore-wotlk`, branch `Playerbot`, at the commit in `tools/pins.json` (what each part does: `docs/core-patches.md`) |
 | `patches/mod-playerbots` | Patches for the pinned `mod-playerbots` commit |
+| `docker` | Self-contained Docker Compose setup (MySQL 8.4 + AzerothCore Clang/Ninja/ccache build) |
 | `tools` | Windows PowerShell scripts that set up, build, configure and start a server; generators and analysis scripts |
 | `guide` | The player guide: every feature explained from the player's side |
 | `docs` | The technical documentation: how each system works inside, setup, core patches, the addon protocol |
@@ -37,6 +38,7 @@ The documentation has two parts:
 
 - **[Player guide](guide/README.md)**: how to play, every tab of the window, orders, taking control, progression,
   storage and gold, professions, talents and fight profiles, dungeons and raids, bot behaviour.
+- **[Changelog](CHANGELOG.md)**: release history and notable changes per version.
 - **[Technical documentation](docs/README.md)**: how the server works inside, setting up a server, the core patches,
   the addon protocol, performance.
 
@@ -47,10 +49,9 @@ own guild, but that is untested. Classic content up to level 60.
 
 ## Setting up a server
 
-Windows: [docs/server-setup.md](docs/server-setup.md). Elsewhere the module is an ordinary AzerothCore module: apply
-`patches/azerothcore/0001-guild-adventure-core.patch` to the pinned core commit, add `mod-playerbots` (with the patches
-in `patches/mod-playerbots`), the modules listed in `tools/pins.json` and `modules/mod-guild-adventure` under the
-core's `modules/` folder, and build as AzerothCore documents.
+- **Docker (Linux / macOS / Windows):** [docker/README.md](docker/README.md) (`docker compose -f docker/docker-compose.yml up -d --build`).
+- **Windows (native):** [docs/server-setup.md](docs/server-setup.md).
+- **Manual build:** apply `patches/azerothcore/0001-guild-adventure-core.patch` to the pinned core commit, add `mod-playerbots` (with the patches in `patches/mod-playerbots`), the modules listed in `tools/pins.json` and `modules/mod-guild-adventure` under the core's `modules/` folder, and build as AzerothCore documents.
 
 ## License
 

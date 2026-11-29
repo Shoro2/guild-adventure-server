@@ -1350,10 +1350,116 @@ void RoadMap::Load()
         }
     }
 
+    // Score walking links by how closely they follow paved roads (friendly/neutral humanoid patrol paths in
+    // waypoint_data — guards, couriers, merchants). Excludes patrols hostile to both Alliance and Horde so monster
+    // camps never get road discounts.
+    uint32 pavedLinks = 0;
+    {
+        constexpr float RoadCellYards = 28.0f;
+        constexpr float RoadInterpStep = 20.0f;
+        auto roadCellKey = [](uint32 mapId, int32 cx, int32 cy) -> uint64
+        {
+            return (uint64(mapId & 0xFFFF) << 44) |
+                   (uint64(uint32(cx + 0x200000) & 0x3FFFFF) << 22) |
+                   uint64(uint32(cy + 0x200000) & 0x3FFFFF);
+        };
+        std::unordered_set<uint64> roadCells;
+        roadCells.reserve(65536);
+        auto markRoadPoint = [&](uint32 mapId, float x, float y)
+        {
+            int32 const cx = int32(std::floor(x / RoadCellYards));
+            int32 const cy = int32(std::floor(y / RoadCellYards));
+            for (int32 dx = -1; dx <= 1; ++dx)
+                for (int32 dy = -1; dy <= 1; ++dy)
+                    roadCells.insert(roadCellKey(mapId, cx + dx, cy + dy));
+        };
+
+        FactionTemplateEntry const* alliance = sFactionTemplateStore.LookupEntry(1);
+        FactionTemplateEntry const* horde = sFactionTemplateStore.LookupEntry(2);
+        for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+        {
+            if (!IsOpenWorldMap(data.mapid) || !(data.phaseMask & PHASEMASK_NORMAL))
+                continue;
+            CreatureTemplate const* cinfo = sObjectMgr->GetCreatureTemplate(data.id);
+            if (!cinfo || cinfo->type != CREATURE_TYPE_HUMANOID || (cinfo->flags_extra & CREATURE_FLAG_EXTRA_TRIGGER))
+                continue;
+            if (alliance && horde)
+            {
+                FactionTemplateEntry const* ft = sFactionTemplateStore.LookupEntry(cinfo->faction);
+                if (!ft || (ft->IsHostileTo(*alliance) && ft->IsHostileTo(*horde)))
+                    continue;
+            }
+            CreatureAddon const* addon = sObjectMgr->GetCreatureAddon(spawnId);
+            WaypointPath const* path = addon && addon->path_id ? sWaypointMgr->GetPath(addon->path_id) : nullptr;
+            if (!path || path->Nodes.empty())
+                continue;
+            bool hasPrev = false;
+            float prevX = 0.0f, prevY = 0.0f;
+            for (WaypointNode const& wn : path->Nodes)
+            {
+                markRoadPoint(data.mapid, wn.X, wn.Y);
+                if (hasPrev)
+                {
+                    float const seg = Dist2d(prevX, prevY, wn.X, wn.Y);
+                    if (seg > RoadInterpStep && seg < 200.0f)
+                    {
+                        uint32 const steps = uint32(seg / RoadInterpStep);
+                        for (uint32 s = 1; s < steps; ++s)
+                        {
+                            float const t = float(s) / float(steps);
+                            markRoadPoint(data.mapid, prevX + (wn.X - prevX) * t, prevY + (wn.Y - prevY) * t);
+                        }
+                    }
+                }
+                prevX = wn.X;
+                prevY = wn.Y;
+                hasPrev = true;
+            }
+        }
+
+        if (!roadCells.empty())
+        {
+            for (Link& link : _links)
+            {
+                if (link.lift || link.pointCount < 2 || link.from >= _nodes.size())
+                    continue;
+                uint32 const mapId = _nodes[link.from].mapId;
+                uint32 sampled = 0;
+                uint32 onRoad = 0;
+                uint32 const step = link.pointCount > 40 ? 2u : 1u;
+                for (uint32 p = 0; p < link.pointCount; p += step)
+                {
+                    RoutePoint const& pt = _points[link.firstPoint + p];
+                    int32 const cx = int32(std::floor(pt.x / RoadCellYards));
+                    int32 const cy = int32(std::floor(pt.y / RoadCellYards));
+                    ++sampled;
+                    if (roadCells.count(roadCellKey(mapId, cx, cy)) > 0)
+                        ++onRoad;
+                }
+                float const frac = sampled > 0 ? float(onRoad) / float(sampled) : 0.0f;
+                if (frac >= 0.65f)
+                {
+                    link.roadWeight = 0.68f;
+                    ++pavedLinks;
+                }
+                else if (frac > 0.0f)
+                {
+                    link.roadWeight = 1.03f - (0.35f * (frac / 0.65f));
+                    if (frac >= 0.35f)
+                        ++pavedLinks;
+                }
+                else
+                {
+                    link.roadWeight = 1.05f;
+                }
+            }
+        }
+    }
+
     LOG_INFO("module", "mod-guild-adventure: road map: {} nodes ({} left out because a bot could not walk to them), {} walking "
-        "links with {} path points, {} links with holes in their path and {} across the open sea left out, {} more count as "
-        "swims, {} points of patrols on the danger map ({} ms)",
-        _nodes.size(), remembered, usable, _points.size(), broken, sea, swims, _patrolPoints, GetMSTimeDiffToNow(start));
+        "links ({} paved-road) with {} path points, {} links with holes in their path and {} across the open sea left out, {} "
+        "more count as swims, {} points of patrols on the danger map ({} ms)",
+        _nodes.size(), remembered, usable, pavedLinks, _points.size(), broken, sea, swims, _patrolPoints, GetMSTimeDiffToNow(start));
 }
 
 bool RoadMap::OnDungeonGround(Node const& node) const
@@ -1697,11 +1803,16 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         startDanger[node] = danger;
         open.emplace(cost[node], node);
     }
+    bool const hasCloseEnd = !ends.empty() && ends.front().first <= 130.0f;
     for (auto const& [distance, node] : ends)
     {
         uint8 danger = 0, crowdLevel = 0;
         endCost[node] = legCost(_nodes[node].x, _nodes[node].y, _nodes[node].z, toX, toY, toZ, danger,
             _nodes[node].transport && (toZ > WaterSlack || distance <= DeckNear));
+        // When a walkable road node already exists within 130 yd of the destination, heavily penalize far off-road
+        // end legs (> 160 yd) so Dijkstra stays on streets/roads instead of cutting across cliffs or canals.
+        if (hasCloseEnd && distance > 160.0f)
+            endCost[node] *= 5.0f;
         uint8 const crowd = CrowdAlong(mapId, toX, toY, _nodes[node].x, _nodes[node].y, team, crowdLevel, NoHeight, NoHeight, EndStretch);
         std::pair<uint8, uint8> camp;
         bool const camped = legCamp(_nodes[node].x, _nodes[node].y, toX, toY, 0.0f, destCamp ? EndStretch : 0.0f, camp);
@@ -1734,11 +1845,20 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
             Link const& link = _links[linkId];
             if (_nodes[link.to].blocked || nodeInCamp(_nodes[link.to]))
                 continue;
-            // (A group standing on the link costs only when the walker cannot take it. Any group of three used to cost
-            // half the link's length more for each: three level-7 murlocs at Crystal Lake sent a level-12 character
-            // from Westbrook Garrison to the Eastvale Logging Camp in an arc over Northshire instead of along the road.)
-            float const crowded = (linkInCamp(link) || refuses(link.crowd[team], link.crowdLevel[team])) ? CrowdRefusedFactor : 1.0f;
-            float const next = nodeCost + (link.distance + link.swim * (SwimFactor - 1.0f)) *
+            // (A group standing on the link costs only when the walker cannot take it. On paved main highways with
+            // only moderate roadside mobs (<= level + 3 and not a camp), use a moderate 4x deterrent instead of
+            // CrowdRefusedFactor so bots stay on main roads instead of detouring thousands of yards off-road.)
+            bool const isPaved = !link.lift && link.roadWeight < 0.99f;
+            bool const inCamp = linkInCamp(link);
+            bool const isCrowded = inCamp || refuses(link.crowd[team], link.crowdLevel[team]);
+            float const crowded = !isCrowded ? 1.0f
+                : ((isPaved && !inCamp && int32(link.crowdLevel[team]) <= int32(level) + 3) ? 4.0f : CrowdRefusedFactor);
+            float const roadMult = link.lift ? 1.0f : link.roadWeight;
+            // Off-road links near hostile spawns aggro and dismount travellers; nudge Dijkstra onto clean paved roads.
+            float offRoadHostileMult = 1.0f;
+            if (!link.lift && !isPaved && link.danger[team] > 0)
+                offRoadHostileMult = (int32(link.danger[team]) + 6 >= int32(level)) ? 1.55f : 1.25f;
+            float const next = nodeCost + (link.distance * roadMult * offRoadHostileMult + link.swim * (SwimFactor - 1.0f)) *
                 DangerFactor(int32(link.danger[team]) - int32(level)) * crowded * (linkAvoided(link) ? AvoidedFactor : 1.0f);
             if (next < cost[link.to])
             {

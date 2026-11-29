@@ -79,6 +79,10 @@ public:
     // outside the addon (character empty = the guild's), and the schema to every connected addon after a config reload.
     void PushSettingValues(uint32 ownerAccount, ObjectGuid character);
     void PushSettingDefs();
+    // Wave 5: per-bot order queue (P2.1), guild attention inbox (P2.2), daily zone bounties (P2.3).
+    void PushOrderQueue(GuildAdventure::AdventureGuild const& guild, ObjectGuid bot);
+    void PushInbox(GuildAdventure::AdventureGuild const& guild);
+    void PushBounties(GuildAdventure::AdventureGuild& guild);
 
 private:
     GadvProtocol() = default;
@@ -109,6 +113,7 @@ private:
         int64 helloSettingsVersion = 0;             // HELLO^sv: the settings schema the addon has cached
         std::string sentDungeonRuns;                // the last DRUNS block, as text (sent again when it changes)
         uint32 sentDungeonProgress = 0;             // OrderService::GetDungeonProgressVersion when DUNGEONS last went out
+        std::string sentInboxSig;                   // last INBOX signature pushed on delta ticks
     };
 
     struct Inbound
@@ -194,6 +199,13 @@ private:
     void OnShoppingSet(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnShoppingDelete(uint32 accountId, Message const& message);
     void OnShoppingSearch(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    // Wave 5: order queue (P2.1), attention inbox (P2.2), daily zone bounties (P2.3)
+    void OnOrderQueueAdd(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnOrderQueueDel(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnOrderQueueClear(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnOrderQueueSkip(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnInboxAct(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnBountyReroll(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
 
     // Swaps (ControlSwapService listener)
     void OnSwapEvent(GuildAdventure::SwapEvent const& event);
@@ -224,6 +236,9 @@ private:
     void SendSettingValues(uint32 accountId, GuildAdventure::AdventureGuild const& guild);
     Message BuildSettingValues(uint32 ownerAccount, ObjectGuid character) const;
     void SendMilestones(uint32 accountId, GuildAdventure::AdventureGuild const& guild);
+    void SendOrderQueue(uint32 accountId, GuildAdventure::GuildBot const& bot);
+    void SendInbox(uint32 accountId, GuildAdventure::AdventureGuild const& guild, bool force);
+    void SendBounties(uint32 accountId, GuildAdventure::AdventureGuild& guild);
     void SendBlock(uint32 accountId, std::string const& name, std::vector<Message> const& records, Message begin);
     void PushBotDeltas();
 

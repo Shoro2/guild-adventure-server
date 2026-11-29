@@ -29,6 +29,8 @@
 #include "Log.h"
 #include "LootObjectStack.h"
 #include "MotionMaster.h"
+#include "MoveSpline.h"
+#include "NewRpgBaseAction.h"
 #include "NewRpgInfo.h"
 #include "NonCombatActions.h"
 #include "PaladinActions.h"
@@ -268,8 +270,11 @@ namespace
     // Horde test guild, stood 31 to 54 s in five minutes so, between its spawns of "Dream Dust in the Swamp", 2026-11-27).
     void WakeForNewWay(PlayerbotAI* ai, Player* bot)
     {
-        constexpr uint32 MoveWaitMs = 5500; // just above Playerbots.MaxWaitForMove (5000)
-        if (bot->IsInCombat() || bot->IsNonMeleeSpellCast(false) || !bot->IsAlive())
+        // mod-playerbots' GetReactDelay() returns 100 * urand(20, 200) = 2-20 s whenever PLAYER_FLAGS_RESTING is set
+        // (every capital city & inn, including watch mode where HasGameClientMaster() is false because master == none).
+        // Wake any non-module delay up to 20.5 s when giving the bot a new destination.
+        constexpr uint32 MoveWaitMs = 20500;
+        if (bot->IsInCombat() || bot->IsNonMeleeSpellCast(false) || !bot->IsAlive() || bot->IsSitState())
             return;
         uint32 const delay = NextCheckPeek::Of(ai);
         if (!delay || delay > MoveWaitMs)
@@ -281,6 +286,55 @@ namespace
                 return;
         }
         ai->SetNextCheckDelay(0);
+    }
+}
+
+void BotDriver::WakeFromIdleYield(Player* bot, bool watched)
+{
+    if (!bot || !bot->IsAlive() || bot->IsInCombat() || bot->IsNonMeleeSpellCast(false) ||
+        bot->IsInFlight() || bot->GetTransport() || bot->IsSitState() || bot->GetLootGUID())
+        return;
+    PlayerbotAI* ai = GetAI(bot);
+    if (!ai)
+        return;
+
+    RpgState const state = GetRpgState(bot);
+    bool const pureMove = state == RpgState::GoCamp || state == RpgState::GoGrind;
+    bool const questOrNpc = state == RpgState::DoQuest || state == RpgState::WanderNpc;
+    if (!pureMove && !questOrNpc)
+        return;
+
+    uint32 const delay = NextCheckPeek::Of(ai);
+    if (!delay)
+        return;
+    {
+        std::lock_guard<std::mutex> guard(moduleHoldLock);
+        if (auto const found = moduleHolds.find(bot->GetGUID()); found != moduleHolds.end() &&
+            int32(found->second - getMSTime()) > 0)
+            return;
+    }
+
+    bool const splineDone = !bot->isMoving() || !bot->movespline || bot->movespline->Finalized();
+    if (pureMove)
+    {
+        if (splineDone)
+        {
+            uint32 const cap = watched ? 200u : 400u;
+            if (delay > cap)
+                ai->SetNextCheckDelay(cap);
+        }
+        else if (delay > 5500u)
+        {
+            // Strictly above MaxWaitForMove (5000 ms): came from PLAYER_FLAGS_RESTING GetReactDelay() (up to 20 s).
+            ai->SetNextCheckDelay(watched ? 500u : 1000u);
+        }
+    }
+    else if (questOrNpc && delay > 2500u)
+    {
+        // Preserve normal 1-2 s loot/interaction delays while crushing 2.5-20 s resting-city sleeps.
+        uint32 const cap = splineDone ? (watched ? 300u : 800u) : 1500u;
+        if (delay > cap)
+            ai->SetNextCheckDelay(cap);
     }
 }
 
@@ -1465,6 +1519,17 @@ void BotDriver::LoadStatWeights()
 #endif
 }
 
+void BotDriver::ConfigureNewRpg()
+{
+#ifdef PLAYERBOTS_DIRECT_GOCAMP_HOOK
+    NewRpgBaseAction::SetDirectGoCamp(true);
+    LOG_INFO("module", "mod-guild-adventure: NewRpg GoCamp direct walk enabled (patch 0003: no quest-giver detours or random fallback nudges)");
+#else
+    LOG_WARN("module", "mod-guild-adventure: mod-playerbots has no direct GoCamp hook (patch 0003: "
+        "tools/apply-playerbots-patches.ps1): GoCamp walks may detour to nearby quest givers");
+#endif
+}
+
 void BotDriver::SetRoleMode(ObjectGuid bot, uint8 role)
 {
     std::unique_lock<std::shared_mutex> lock(roleModeLock);
@@ -2324,6 +2389,49 @@ namespace
         uint32 _noteAt = 0;
     };
 
+    // Combat target-switching hysteresis (P1.1): once a bot is fighting a valid, reachable, un-CC'd target in combat,
+    // suppress switching to another mob whose health percentage is within 5% of the current target (unless the
+    // candidate is casting a spell and the current target is not). Dungeon tanks keep full threat-based switching.
+    template<class Base>
+    class GuildStableTargetAction : public Base
+    {
+    public:
+        explicit GuildStableTargetAction(PlayerbotAI* botAI) : Base(botAI) { }
+
+        bool isUseful() override
+        {
+            Player* self = this->bot;
+            PlayerbotAI* ai = this->botAI;
+            if (self && ai && self->IsInCombat())
+            {
+                Map const* map = self->FindMap();
+                bool const dungeonTank = map && map->IsDungeon() && ai->HasStrategy("tank", BOT_STATE_COMBAT);
+                if (!dungeonTank)
+                {
+                    AiObjectContext* ctx = ai->GetAiObjectContext();
+                    Unit* cur = ctx ? ctx->GetValue<Unit*>("current target")->Get() : nullptr;
+                    if (cur && cur->IsAlive() && cur->IsInWorld() && cur->IsInCombat() &&
+                        self->IsValidAttackTarget(cur) && self->IsWithinLOSInMap(cur) &&
+                        !cur->HasBreakableByDamageCrowdControlAura())
+                    {
+                        auto* candVal = ctx->GetValue<Unit*>(this->GetTargetName());
+                        Unit* cand = candVal ? candVal->Get() : nullptr;
+                        if (cand && cand != cur && cand->IsAlive())
+                        {
+                            bool const inReach = BotDriver::FightsInMelee(self) ?
+                                self->IsWithinMeleeRange(cur) :
+                                (self->GetDistance(cur) <= BotDriver::StandRange(self) + 5.0f);
+                            bool const urgentCast = cand->IsNonMeleeSpellCast(false) && !cur->IsNonMeleeSpellCast(false);
+                            if (inReach && !urgentCast && std::fabs(cand->GetHealthPct() - cur->GetHealthPct()) <= 5.0f)
+                                return false;
+                        }
+                    }
+                }
+            }
+            return Base::isUseful();
+        }
+    };
+
     // The actions a bot's context has made (AiObjectContext keeps the list protected; a pointer to the member named
     // through a derived class is the language's own way to it).
     struct ContextAccess : AiObjectContext
@@ -2373,6 +2481,19 @@ void BotDriver::GuardConsumables(Player* bot)
         RetiredActions().emplace_back(flee);
         created["flee"] = new GuildFleeAction(ai);
     }
+    auto wrapStableTarget = [&]<class Wrapped>(char const* name)
+    {
+        if (Action* act = context->GetAction(name); act && !dynamic_cast<Wrapped*>(act))
+        {
+            RetiredActions().emplace_back(act);
+            created[name] = new Wrapped(ai);
+        }
+    };
+    wrapStableTarget.template operator()<GuildStableTargetAction<DpsAoeAction>>("dps aoe");
+    wrapStableTarget.template operator()<GuildStableTargetAction<AttackLeastHpTargetAction>>("attack least hp target");
+    wrapStableTarget.template operator()<GuildStableTargetAction<DpsAssistAction>>("dps assist");
+    wrapStableTarget.template operator()<GuildStableTargetAction<TankAssistAction>>("tank assist");
+    wrapStableTarget.template operator()<GuildStableTargetAction<AggressiveTargetAction>>("aggressive target");
     if (bot->getClass() == CLASS_MAGE)
     {
         if (Action* blink = context->GetAction("blink back"); blink && !dynamic_cast<GuildBlinkBackAction*>(blink))

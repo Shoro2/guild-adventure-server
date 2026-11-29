@@ -305,6 +305,8 @@ void GuildAdventureMgr::LoadTemplates()
     sSpecService.Load();
     // The stat weights items are judged by, from the wowbot335 research (ga_stat_weight; mod-playerbots patch 0002).
     BotDriver::LoadStatWeights();
+    // Planner-directed GoCamp walks skip in-passing quest-giver detours and random fallback nudges (patch 0003).
+    BotDriver::ConfigureNewRpg();
     // The guilds' fight profiles, the bots' assignments and their own option values (ga_fight_*).
     sFightProfileStore.Load();
     // Where guild characters died, so those places stay set aside across a restart (ga_bot_death_place).
@@ -578,8 +580,8 @@ void GuildAdventureMgr::LoadLeaders()
 
 void GuildAdventureMgr::LoadOrders()
 {
-    QueryResult result = CharacterDatabase.Query("SELECT bot_guid, order_type, zone_id, level_cap, continent, no_dungeons, "
-        "gold_cap, set_at FROM ga_bot_order WHERE queue_pos = 0");
+    QueryResult result = CharacterDatabase.Query("SELECT bot_guid, queue_pos, order_type, zone_id, level_cap, continent, no_dungeons, "
+        "gold_cap, set_at FROM ga_bot_order ORDER BY bot_guid, queue_pos ASC");
     if (!result)
         return;
 
@@ -587,14 +589,15 @@ void GuildAdventureMgr::LoadOrders()
     {
         Field* fields = result->Fetch();
         ObjectGuid const guid = ObjectGuid::Create<HighGuid::Player>(fields[0].Get<uint32>());
+        uint8 const queuePos = fields[1].Get<uint8>();
         AdventureGuild* guild = FindGuildOfMember(guid);
-        if (guild && guid == guild->leader)
+        if (guild && guid == guild->leader && queuePos == 0)
             guild->leaderPlanned = true; // the leader has an order row: the planner plays it
         GuildBot* bot = guild ? guild->FindPlanned(guid) : nullptr;
         if (!bot)
             continue;
 
-        std::string const token = fields[1].Get<std::string>();
+        std::string const token = fields[2].Get<std::string>();
         std::optional<OrderType> type = OrderTypeFromToken(token);
         if (!type)
         {
@@ -602,13 +605,19 @@ void GuildAdventureMgr::LoadOrders()
             type = OrderType::Auto;
         }
 
-        bot->order.type = *type;
-        bot->order.zoneId = fields[2].Get<uint32>();
-        bot->order.levelCap = fields[3].Get<uint8>();
-        bot->order.continent = fields[4].Get<int16>();
-        bot->order.noDungeons = fields[5].Get<bool>();
-        bot->order.goldCap = fields[6].Get<uint64>();
-        bot->order.setAt = fields[7].Get<uint32>();
+        BotOrder loaded;
+        loaded.type = *type;
+        loaded.zoneId = fields[3].Get<uint32>();
+        loaded.levelCap = fields[4].Get<uint8>();
+        loaded.continent = fields[5].Get<int16>();
+        loaded.noDungeons = fields[6].Get<bool>();
+        loaded.goldCap = fields[7].Get<uint64>();
+        loaded.setAt = fields[8].Get<uint32>();
+
+        if (queuePos == 0)
+            bot->order = std::move(loaded);
+        else if (bot->orderQueue.size() < GuildBot::MaxOrderQueue)
+            bot->orderQueue.push_back(std::move(loaded));
     } while (result->NextRow());
 
     // The target stock of farm orders (ga_bot_farm).
@@ -623,6 +632,34 @@ void GuildAdventureMgr::LoadOrders()
             if (bot && bot->order.type == OrderType::Farm)
                 bot->order.farmTarget = fields[1].Get<uint32>();
         } while (farm->NextRow());
+    }
+
+    // Optional per-step queue metadata (farm target for queued steps, step timeout for current/queued steps).
+    if (QueryResult meta = CharacterDatabase.Query("SELECT bot_guid, queue_pos, farm_target, timeout_min FROM ga_bot_order_queue_meta"))
+    {
+        do
+        {
+            Field* fields = meta->Fetch();
+            ObjectGuid const guid = ObjectGuid::Create<HighGuid::Player>(fields[0].Get<uint32>());
+            uint8 const queuePos = fields[1].Get<uint8>();
+            uint32 const farmTarget = fields[2].Get<uint32>();
+            uint16 const timeoutMin = fields[3].Get<uint16>();
+            AdventureGuild* guild = FindGuildOfMember(guid);
+            GuildBot* bot = guild ? guild->FindPlanned(guid) : nullptr;
+            if (!bot)
+                continue;
+            if (queuePos == 0)
+            {
+                bot->order.timeoutMin = timeoutMin;
+            }
+            else if (queuePos <= bot->orderQueue.size())
+            {
+                BotOrder& step = bot->orderQueue[queuePos - 1];
+                if (step.type == OrderType::Farm)
+                    step.farmTarget = farmTarget;
+                step.timeoutMin = timeoutMin;
+            }
+        } while (meta->NextRow());
     }
 }
 
@@ -807,15 +844,44 @@ void GuildAdventureMgr::SaveOrder(GuildBot const& bot) const
             bot.guid.GetCounter(), bot.order.farmTarget, bot.order.setAt);
     else
         CharacterDatabase.Execute("DELETE FROM ga_bot_farm WHERE bot_guid = {}", bot.guid.GetCounter());
+    if (bot.order.timeoutMin)
+        CharacterDatabase.Execute("REPLACE INTO ga_bot_order_queue_meta (bot_guid, queue_pos, farm_target, timeout_min) VALUES ({}, 0, {}, {})",
+            bot.guid.GetCounter(), bot.order.type == OrderType::Farm ? bot.order.farmTarget : 0u, uint32(bot.order.timeoutMin));
+    else
+        CharacterDatabase.Execute("DELETE FROM ga_bot_order_queue_meta WHERE bot_guid = {} AND queue_pos = 0", bot.guid.GetCounter());
+}
+
+void GuildAdventureMgr::SaveOrderQueue(GuildBot const& bot) const
+{
+    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+    uint32 const low = bot.guid.GetCounter();
+    trans->Append("DELETE FROM ga_bot_order WHERE bot_guid = {} AND queue_pos > 0", low);
+    trans->Append("DELETE FROM ga_bot_order_queue_meta WHERE bot_guid = {} AND queue_pos > 0", low);
+    std::size_t const count = std::min(bot.orderQueue.size(), GuildBot::MaxOrderQueue);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        BotOrder const& step = bot.orderQueue[i];
+        uint32 const pos = uint32(i + 1);
+        trans->Append("INSERT INTO ga_bot_order (bot_guid, queue_pos, order_type, zone_id, level_cap, continent, "
+            "no_dungeons, gold_cap, set_at) VALUES ({}, {}, '{}', {}, {}, {}, {}, {}, {})",
+            low, pos, ToToken(step.type), step.zoneId, uint32(step.levelCap), int32(step.continent),
+            uint32(step.noDungeons ? 1 : 0), step.goldCap, step.setAt);
+        if ((step.type == OrderType::Farm && step.farmTarget) || step.timeoutMin)
+            trans->Append("INSERT INTO ga_bot_order_queue_meta (bot_guid, queue_pos, farm_target, timeout_min) VALUES ({}, {}, {}, {})",
+                low, pos, step.type == OrderType::Farm ? step.farmTarget : 0u, uint32(step.timeoutMin));
+    }
+    CharacterDatabase.CommitTransaction(trans);
 }
 
 void GuildAdventureMgr::ClearLeaderOrder(AdventureGuild& guild) const
 {
     guild.leaderPlanned = false;
     guild.leaderPlan.order = BotOrder();
+    guild.leaderPlan.orderQueue.clear();
     guild.leaderPlan.questBlocks.clear();
     CharacterDatabase.Execute("DELETE FROM ga_bot_order WHERE bot_guid = {}", guild.leader.GetCounter());
     CharacterDatabase.Execute("DELETE FROM ga_bot_farm WHERE bot_guid = {}", guild.leader.GetCounter());
+    CharacterDatabase.Execute("DELETE FROM ga_bot_order_queue_meta WHERE bot_guid = {}", guild.leader.GetCounter());
     CharacterDatabase.Execute("DELETE FROM ga_bot_quest_block WHERE bot_guid = {}", guild.leader.GetCounter());
 }
 

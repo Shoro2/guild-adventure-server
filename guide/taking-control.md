@@ -26,9 +26,11 @@ Good to know:
 
 While you play a bot you can let the AI play it on with its order and just watch: press **Watch** on the control bar
 (or `/ga watch`, or its key binding). The character stays yours on the screen; its movement keys are locked while the
-AI plays. **Take over** gives you the controls back at once. Switching to another character ends watch mode.
+AI plays. **Take over** gives you the controls back at once.
 
-Your leader can be watched too once it has an order other than **Hold position**.
+Watch mode starts automatically when you log in and whenever you switch to a bot or to your leader, as long as your
+leader has an order other than **Hold position**. When your leader is on **Hold position**, you stay in manual control
+immediately.
 
 ## Playing along in a dungeon run
 

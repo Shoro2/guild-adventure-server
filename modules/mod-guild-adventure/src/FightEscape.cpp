@@ -2365,6 +2365,16 @@ namespace
             points[0] = { cx + nx * side * radius, cy + ny * side * radius };
             points[1] = { cx - nx * side * radius, cy - ny * side * radius };
         }
+        // Side-commitment lock (7 s): prefer the left/right side picked on the previous detour so consecutive
+        // lookaheads around the same pack do not flip left -> right -> left every tick.
+        uint32 const now = getMSTime();
+        auto sideOf = [&](std::pair<float, float> const& point) -> int8
+        {
+            return ((point.first - px) * nx + (point.second - py) * ny) >= 0.0f ? int8(1) : int8(-1);
+        };
+        if (rt.osc.detourSide != 0 && rt.osc.detourSideUntil && now < rt.osc.detourSideUntil)
+            if (sideOf(points[0]) != rt.osc.detourSide && sideOf(points[1]) == rt.osc.detourSide)
+                std::swap(points[0], points[1]);
         for (std::pair<float, float> const& point : points)
         {
             float wx = point.first;
@@ -2398,7 +2408,9 @@ namespace
             escape.aside = true;
             escape.pack = true;
             escape.detour = true;
-            escape.startedAt = getMSTime();
+            escape.startedAt = now;
+            rt.osc.detourSide = sideOf(point);
+            rt.osc.detourSideUntil = now + 7 * IN_MILLISECONDS;
             escape.mapId = player->GetMapId();
             escape.fromX = cx;
             escape.fromY = cy;

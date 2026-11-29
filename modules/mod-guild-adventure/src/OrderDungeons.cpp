@@ -255,6 +255,60 @@ namespace
         float _range;
     };
 
+    // Opens a closed dungeon door with Blackrock Depths instance-state awareness (P1.5):
+    // - Grim Guzzler Bar Door (170571): smashes open via GO_STATE_ACTIVE_ALTERNATIVE + TYPE_BAR = DONE so it stays open.
+    // - East Garrison Giant Doors (157923): also activates Giant Door Mechanism (161461) if nearby.
+    // - Lyceum Golem Room doors (170573 / 170574): lights both Shadowforge Braziers (174744 / 174745) + TYPE_LYCEUM = DONE.
+    void OpenDungeonDoor(GameObject* door, Player* player)
+    {
+        if (!door || !player)
+            return;
+        if (player->GetMapId() == 230) // Blackrock Depths
+        {
+            constexpr uint32 BrdBarDoor = 170571;
+            constexpr uint32 BrdBarKegShot = 170607;
+            constexpr uint32 BrdGiantDoors = 157923;
+            constexpr uint32 BrdGiantDoorMechanism = 161461;
+            constexpr uint32 BrdGolemRoomN = 170573;
+            constexpr uint32 BrdGolemRoomS = 170574;
+            constexpr uint32 BrdBrazierS = 174744;
+            constexpr uint32 BrdBrazierN = 174745;
+            constexpr uint32 BrdTypeBar = 3;    // instance_blackrock_depths::TYPE_BAR
+            constexpr uint32 BrdTypeLyceum = 5; // instance_blackrock_depths::TYPE_LYCEUM
+
+            InstanceScript* inst = player->GetInstanceScript();
+            uint32 const entry = door->GetEntry();
+            if (entry == BrdBarDoor)
+            {
+                if (GameObject* keg = player->FindNearestGameObject(BrdBarKegShot, 40.0f))
+                    keg->SetGoState(GO_STATE_ACTIVE);
+                door->SetGoState(GO_STATE_ACTIVE_ALTERNATIVE);
+                if (inst && inst->GetData(BrdTypeBar) != DONE)
+                    inst->SetData(BrdTypeBar, DONE);
+                return;
+            }
+            if (entry == BrdGiantDoors)
+            {
+                if (GameObject* mech = player->FindNearestGameObject(BrdGiantDoorMechanism, 40.0f))
+                    mech->UseDoorOrButton(0, false, player);
+                door->UseDoorOrButton(0, false, player);
+                return;
+            }
+            if (entry == BrdGolemRoomN || entry == BrdGolemRoomS)
+            {
+                if (GameObject* brS = player->FindNearestGameObject(BrdBrazierS, 120.0f))
+                    brS->SetGoState(GO_STATE_ACTIVE);
+                if (GameObject* brN = player->FindNearestGameObject(BrdBrazierN, 120.0f))
+                    brN->SetGoState(GO_STATE_ACTIVE);
+                if (inst && inst->GetData(BrdTypeLyceum) != DONE)
+                    inst->SetData(BrdTypeLyceum, DONE);
+                door->UseDoorOrButton(0, false, player);
+                return;
+            }
+        }
+        door->UseDoorOrButton(0, false, player);
+    }
+
     // A creature of a boss's room that is not in a fight yet and that the group can fight (OrderService::RunDungeon:
     // the room is cleared before the boss is pulled).
     // The radius a boss's own script calls for help in when it is pulled (its SmartAI "on aggro: call for help"), 0
@@ -870,7 +924,7 @@ bool OrderService::StepThroughDoor(GuildBot const& bot, Player* player, BotRunti
     }
     if (!found)
         return false;
-    door->UseDoorOrButton(0, false, player);
+    OpenDungeonDoor(door, player);
     LOG_INFO(ActivityLog, "activity: {}'s group opens {} in {} and steps through it on its way to {}", bot.name, doorName, plan.name, toName);
     TakeGuestAlong(bot, player, x, y, z, Acore::StringFormat("through {}", doorName));
     for (Player* member : group)
@@ -8749,7 +8803,7 @@ void OrderService::OpenDoorsInTheWay(GuildBot const& bot, Player* player, BotRun
         constexpr uint32 GordokCourtyardDoor = 177219, GordokInnerDoor = 177217;
         if (tribute && (object->GetEntry() == GordokCourtyardDoor || object->GetEntry() == GordokInnerDoor))
             continue;
-        object->UseDoorOrButton(0, false, player);
+        OpenDungeonDoor(object, player);
         LOG_INFO(ActivityLog, "activity: {}'s group opens {} in its way in {} (at {:.0f}, {:.0f}, {:.0f})", bot.name,
             object->GetGOInfo() ? object->GetGOInfo()->name : std::string("a door"), dungeon, object->GetPositionX(),
             object->GetPositionY(), object->GetPositionZ());
@@ -9122,11 +9176,15 @@ void OrderService::EndDungeonRun(AdventureGuild& guild, GuildBot& bot, Player* p
         rt.dungeon.repeat = true;
         return;
     }
-    // The order is done: a group of the run window gets back what its bots were, else the autopilot again.
-    if (!DisbandDungeonGroup(guild, bot, true))
+    // The order is done: a group of the run window gets back what its bots were, else advance queue or return to autopilot.
+    bool const hadGroup = DisbandDungeonGroup(guild, bot, true);
+    if (!bot.orderQueue.empty() && AdvanceOrderQueue(guild, bot, "dungeon runs finished"))
+        return;
+    if (!hadGroup)
     {
         bot.order.type = OrderType::Auto;
         bot.order.zoneId = 0;
+        bot.order.timeoutMin = 0;
     }
     sGuildAdventureMgr.SaveOrder(bot);
     OnOrderChanged(guild, bot);
@@ -10415,9 +10473,12 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                         plan->name, boss.name);
                     player->AttackStop();
                     player->StopMoving();
-                    object->Use(player);
-                    // (And the report a client sends after its use: Chromaggus's lever acts on it alone, and four uses did
-                    // nothing, 2026-11-22.)
+                    // Mirror WorldSession::HandleGameObjectUseOpcode: GossipHello(player, false) before Use(), then
+                    // reportUse(true) after Use() so both button scripts (go_shadowforge_brazier) and report-use levers fire.
+                    if (GameObjectAI* ai = object->AI())
+                        ai->GossipHello(player, false);
+                    if (object->IsInWorld())
+                        object->Use(player);
                     if (object->IsInWorld())
                         if (GameObjectAI* ai = object->AI())
                             ai->GossipHello(player, true);

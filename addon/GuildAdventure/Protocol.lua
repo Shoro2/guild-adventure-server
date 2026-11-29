@@ -22,7 +22,7 @@ Protocol.SCHEMA = {
         guild = "str", fac = "str", rl = "int", rp = "int", rn = "int", rt = "int",
         slots = "int", used = "int", max = "int", ow = "int", owmax = "int", bank = "int", tax = "int",
         ulgold = "int", ulfrom = "str",
-        feat = "list", orders = "list", dk = "bool", ach = "int", achp = "int", achr = "int", gp = "int", gps = "int", gpg = "int",
+        feat = "list", orders = "list", dk = "bool", ach = "int", achp = "int", achr = "int", gp = "int", gps = "int", gpg = "int", gpgold = "int",
         stk = "int", sti = "int", ms = "int", msa = "int", msp = "int", msr = "int",
     },
     CONTROL_STATE = { leader = "int", ln = "str", g = "int", cn = "str", busy = "bool", path = "str", watch = "bool" },
@@ -31,7 +31,7 @@ Protocol.SCHEMA = {
         g = "int", n = "str", race = "int", class = "int", gender = "int", slot = "int",
         lvl = "int", xp = "int", xpmax = "int", s = "str", zone = "int", zn = "str", map = "int",
         o = "str", oz = "int", ozn = "str", aa = "bool", lc = "int", cont = "int", nd = "bool",
-        ofn = "int", ofs = "int",
+        ofn = "int", ofs = "int", oq = "int", otm = "int",
         gcap = "int", why = "str", hp = "int", dead = "bool", combat = "bool", gold = "int",
         role = "str", spec = "str", spt = "int", tal = "str", p1 = "int", p2 = "int", t1 = "int", t2 = "int",
         sec = "intlist", sk = "tuples", kills = "int", deaths = "int", quests = "int",
@@ -154,7 +154,23 @@ Protocol.SCHEMA = {
     MILESTONES_BEGIN = { n = "int" },
     MILESTONE = { s = "str", k = "str", grp = "str", sub = "int", n = "str", v = "int", th = "intlist", pt = "intlist",
         act = "int", got = "int" },
+    -- Wave 5: per-bot order queue (P2.1), guild attention inbox (P2.2), daily zone bounties (P2.3)
+    ORDER_QUEUE_BEGIN = { g = "int", n = "int" },
+    OQUEUE = { pos = "int", o = "str", zone = "int", zn = "str", n = "int", tm = "int" },
+    INBOX_BEGIN = { n = "int" },
+    INBOX = { id = "str", g = "int", bn = "str", k = "str", sev = "int", msg = "str", ref = "int", act = "list" },
+    BOUNTIES_BEGIN = { day = "int", next = "int", rr = "bool", n = "int" },
+    BOUNTY = { sl = "int", k = "str", z = "int", zn = "str", lv = "int", p = "int", t = "int", rp = "int", gold = "int", done = "bool" },
 }
+
+-- The guild leader's record carries every field of a bot's record (LEADER^ldr): the keys LEADER does not type take
+-- BOT's types (sk, dr, fp ... arrived as strings and broke the roster after a /reload).
+Protocol.SCHEMA.LEADER.ldr = "bool"
+for key, kind in pairs(Protocol.SCHEMA.BOT) do
+    if Protocol.SCHEMA.LEADER[key] == nil then
+        Protocol.SCHEMA.LEADER[key] = kind
+    end
+end
 
 -- Record opcode -> block it belongs to while that block is open.
 local RECORD_BLOCK = {
@@ -193,6 +209,9 @@ local RECORD_BLOCK = {
     FIT = "FITEMS",
     FTRIG = "FTRIGS",
     SHOP_ITEM = "SHOP_ITEMS",
+    OQUEUE = "ORDER_QUEUE",
+    INBOX = "INBOX",
+    BOUNTY = "BOUNTIES",
 }
 
 local openBlocks = {}
@@ -450,6 +469,15 @@ local BLOCK_COMMIT = {
     SETVALS = function(block)
         State.ReplaceSettingValues(block.items)
     end,
+    ORDER_QUEUE = function(block)
+        State.SetOrderQueue(block.meta.g, block.items)
+    end,
+    INBOX = function(block)
+        State.ReplaceInbox(block.items)
+    end,
+    BOUNTIES = function(block)
+        State.ReplaceBounties(block.meta, block.items)
+    end,
 }
 
 local HANDLERS = {}
@@ -623,8 +651,38 @@ function Protocol.SetOrder(g, order, opts, cb)
     opts = opts or {}
     return Protocol.Request("ORDER_SET", {
         g = g, o = order, zone = opts.zone, aa = opts.aa, lc = opts.lc, cont = opts.cont,
-        nd = opts.nd, gcap = opts.gcap, runs = opts.runs, n = opts.n,
+        nd = opts.nd, gcap = opts.gcap, runs = opts.runs, n = opts.n, tm = opts.tm,
     }, cb)
+end
+
+-- Per-bot order queue (P2.1): append a step (up to 5), remove by 1-based position, clear or skip to next.
+function Protocol.AddOrderQueue(g, order, opts, cb)
+    opts = opts or {}
+    return Protocol.Request("ORDER_QUEUE_ADD", {
+        g = g, o = order, zone = opts.zone, n = opts.n, tm = opts.tm,
+    }, cb)
+end
+
+function Protocol.DeleteOrderQueue(g, pos, cb)
+    return Protocol.Request("ORDER_QUEUE_DEL", { g = g, pos = pos }, cb)
+end
+
+function Protocol.ClearOrderQueue(g, cb)
+    return Protocol.Request("ORDER_QUEUE_CLEAR", { g = g }, cb)
+end
+
+function Protocol.SkipOrderQueue(g, cb)
+    return Protocol.Request("ORDER_QUEUE_SKIP", { g = g }, cb)
+end
+
+-- Guild "Attention Needed" inbox (P2.2): unstuck, retry_quest, abandon_quest, next_order.
+function Protocol.ActInbox(g, action, ref, cb)
+    return Protocol.Request("INBOX_ACT", { g = g, act = action, ref = ref or 0 }, cb)
+end
+
+-- Daily zone bounties (P2.3): reroll open daily contracts (once per day).
+function Protocol.RerollBounties(cb)
+    return Protocol.Request("BOUNTY_REROLL", {}, cb)
 end
 
 function Protocol.SetBotState(g, state, cb)

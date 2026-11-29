@@ -162,7 +162,7 @@ index 324b3d2fe..f3a60824c 100644
          stmt->SetData(2, (int64)itr->second);
          trans->Append(stmt);
 diff --git a/src/server/game/Entities/Player/Player.h b/src/server/game/Entities/Player/Player.h
-index 5a29ac7b4..04b975625 100644
+index 5a29ac7b4..d1c554361 100644
 --- a/src/server/game/Entities/Player/Player.h
 +++ b/src/server/game/Entities/Player/Player.h
 @@ -1120,6 +1120,24 @@ public:
@@ -200,7 +200,7 @@ index 5a29ac7b4..04b975625 100644
      void SendTransferAborted(uint32 mapid, TransferAbortReason reason, uint8 arg = 0);
      void SendInstanceResetWarning(uint32 mapid, Difficulty difficulty, uint32 time, bool onEnterMap);
  
-@@ -2032,6 +2051,10 @@ public:
+@@ -2032,6 +2051,16 @@ public:
      [[nodiscard]] WorldSession* GetSession() const { return m_session; }
      void SetSession(WorldSession* sess) { m_session = sess; }
  
@@ -208,16 +208,23 @@ index 5a29ac7b4..04b975625 100644
 +    // GetSession()->GetAccountId() while another account's session controls the character.
 +    [[nodiscard]] uint32 GetCharacterAccountId() const;
 +
++    // GuildAdventure: CP-14 - use the bot navmesh filter (exclude steep slopes, magma and slime; prefer ground over
++    // water) even while the character runs its AI on a real client session (watch mode).
++#define GUILDADVENTURE_CP14_BOT_PATH_FILTER 1
++    [[nodiscard]] bool UsesBotPathFilter() const { return m_useBotPathFilter; }
++    void SetUseBotPathFilter(bool enable) { m_useBotPathFilter = enable; }
++
      void BuildCreateUpdateBlockForPlayer(UpdateData* data, Player* target) override;
      void DestroyForPlayer(Player* target, bool onDeath = false) const override;
      void SendLogXPGain(uint32 GivenXP, Unit* victim, uint32 BonusXP, bool recruitAFriend = false, float group_rate = 1.0f);
-@@ -2910,6 +2933,9 @@ protected:
+@@ -2910,6 +2939,10 @@ protected:
      uint32 m_resurrectHealth, m_resurrectMana;
  
      WorldSession* m_session;
 +    uint32 m_characterAccountId; // GuildAdventure: see GetCharacterAccountId()
 +    uint32 m_deferredUpdateDiff = 0; // GuildAdventure: CP-11, see TakeBotUpdate()
 +    uint32 m_botUpdatePhase = 0xFFFFFFFF; // GuildAdventure: CP-11
++    bool m_useBotPathFilter = false; // GuildAdventure: CP-14, see UsesBotPathFilter()
  
      typedef std::list<Channel*> JoinedChannelsList;
      JoinedChannelsList m_channels;
@@ -323,6 +330,20 @@ index ba4c57ed8..9d0fa1896 100644
  
          if (_updatableObjectListRecheckTimer.Passed())
          {
+diff --git a/src/server/game/Movement/MovementGenerators/PathGenerator.cpp b/src/server/game/Movement/MovementGenerators/PathGenerator.cpp
+index c2332e914..1a9e3e43b 100644
+--- a/src/server/game/Movement/MovementGenerators/PathGenerator.cpp
++++ b/src/server/game/Movement/MovementGenerators/PathGenerator.cpp
+@@ -771,7 +771,8 @@ void PathGenerator::CreateFilter()
+         // they keep off steep mountainsides and follow gentle ground/roads. Real players are unchanged and
+         // may still path across steep terrain.
+         Player const* player = _source->ToPlayer();
+-        if (player && player->GetSession() && player->GetSession()->IsHeadless())
++        // GuildAdventure: CP-14 - watched guild characters run the bot AI on a client session (!IsHeadless())
++        if (player && ((player->GetSession() && player->GetSession()->IsHeadless()) || player->UsesBotPathFilter()))
+         {
+             includeFlags |= (NAV_GROUND | NAV_WATER);
+             excludeFlags |= (NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
 diff --git a/src/server/game/Movement/MovementGenerators/PointMovementGenerator.cpp b/src/server/game/Movement/MovementGenerators/PointMovementGenerator.cpp
 index 994babe1e..44e5d827d 100644
 --- a/src/server/game/Movement/MovementGenerators/PointMovementGenerator.cpp
@@ -913,3 +934,29 @@ index 4b6bf0075..492c4f597 100644
      MAX_NUM_SERVER_CONFIGS
  };
  
+diff --git a/src/tools/mmaps_generator/mmaps-config.yaml b/src/tools/mmaps_generator/mmaps-config.yaml
+index e6d82ebb8..e66fa19d7 100644
+--- a/src/tools/mmaps_generator/mmaps-config.yaml
++++ b/src/tools/mmaps_generator/mmaps-config.yaml
+@@ -65,7 +65,8 @@ mmapsConfig:
+     #
+     # Vanilla WotLK uses 6, which allows creatures to "jump" over fences.
+     # Classic WotLK uses 4, which forces creatures to walk around fences.
+-    walkableClimb: 4
++    # GuildAdventure: CP-15 - keep AC Data v20's 6 (4 broke direct canal bridge steps in Stormwind).
++    walkableClimb: 6
+ 
+     # Minimum distance (in cell units) around walkable surfaces.
+     # Helps prevent NPCs from clipping into walls and narrow gaps.
+@@ -84,7 +85,10 @@ mmapsConfig:
+ 
+     # Tolerance for how much a polygon can deviate from the original geometry when simplified.
+     # Higher values produce simpler (faster) meshes but can reduce accuracy.
+-    maxSimplificationError: 0.8
++    # GuildAdventure: CP-15 - keep AC Data v20's 1.8: 0.8 produces 35,857 polygons in Stormwind tile 0004830.mmtile,
++    # overflowing Detour's 15-bit dtPoly::neis index (DT_EXT_LINK = 0x8000 = 32,768) and severing Cathedral Square
++    # and the Dwarven District into disconnected islands.
++    maxSimplificationError: 1.8
+ 
+     # You can override any global parameter for a specific map by specifying its map ID.
+     # Inside each map override, you can also override parameters per individual tile,

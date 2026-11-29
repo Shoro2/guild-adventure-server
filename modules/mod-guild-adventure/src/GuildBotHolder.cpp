@@ -465,6 +465,9 @@ bool GuildBotHolder::StartWatch(Player* player)
         botAI->ApplyInstanceStrategies(player->GetMapId());
 
     entry.watched = true;
+#ifdef GUILDADVENTURE_CP14_BOT_PATH_FILTER
+    player->SetUseBotPathFilter(true);
+#endif
     RefreshWatchedNow();
     entry.watchTeleporting = player->IsBeingTeleported();
     entry.watchCrowdControlled = IsCrowdControlled(player);
@@ -496,6 +499,10 @@ bool GuildBotHolder::StopWatch(Player* player, bool restoreClientControl)
 void GuildBotHolder::EndWatch(Player* player, Entry& entry, bool restoreClientControl)
 {
     entry.watched = false;
+#ifdef GUILDADVENTURE_CP14_BOT_PATH_FILTER
+    if (player)
+        player->SetUseBotPathFilter(false);
+#endif
     RefreshWatchedNow();
 
     if (PlayerbotAI* botAI = GET_PLAYERBOT_AI(player))

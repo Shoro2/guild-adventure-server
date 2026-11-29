@@ -5,6 +5,7 @@
 #include "OrderService.h"
 #include "Ammunition.h"
 #include "BotSettings.h"
+#include "BotTelemetry.h"
 #include "ClassAbilities.h"
 #include "DeathKnights.h"
 #include "FightProfiles.h"
@@ -39,6 +40,7 @@
 #include "ObjectMgr.h"
 #include "Pet.h"
 #include "Player.h"
+#include "PoolMgr.h"
 #include "QuestDef.h"
 #include "QuestEvents.h"
 #include "QuestPartners.h"
@@ -710,24 +712,180 @@ namespace
 
     // Bags (the maintainers, 2026-11-14, from the storage work's bag check: one of the owner's new recruits, level 12,
     // had no bag at all, sixteen slots full of quest items and two Skinning Knives; nothing gave a guild bot bags). A
-    // character with an empty bag slot puts the largest plain bag it can use on: out of the guild storage first, else
-    // bought at a vendor it visits, within the guild's budget (GuildBudget).
-    uint8 EmptyBagSlot(Player* player)
-    {
-        for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
-            if (!player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
-                return slot;
-        return 0;
-    }
-
+    // character puts the largest plain bag it can use on — filling empty bag slots first, and upgrading smaller
+    // equipped plain bags once enough free slots exist elsewhere to relocate their contents safely: from its own bags
+    // first, else out of the guild storage, else bought at a vendor it visits, within the guild's budget (GuildBudget).
     bool IsPlainBag(ItemTemplate const* proto)
     {
         return proto && proto->Class == ITEM_CLASS_CONTAINER && proto->SubClass == ITEM_SUBCLASS_CONTAINER && proto->ContainerSlots > 0;
     }
 
+    uint8 TargetBagSlot(Player* player, uint32& outCurrentSlots)
+    {
+        outCurrentSlots = 0;
+        for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
+            if (!player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                return slot;
+        uint8 smallestSlot = 0;
+        uint32 smallestSlots = 0xFFFFFFFF;
+        for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
+        {
+            Bag* bag = player->GetBagByPos(slot);
+            if (!bag)
+                continue;
+            ItemTemplate const* proto = bag->GetTemplate();
+            if (!IsPlainBag(proto))
+                continue;
+            if (proto->ContainerSlots < smallestSlots)
+            {
+                smallestSlots = proto->ContainerSlots;
+                smallestSlot = slot;
+            }
+        }
+        if (smallestSlot)
+            outCurrentSlots = smallestSlots;
+        return smallestSlot;
+    }
+
+    uint32 CountOtherFreeBagSlots(Player* player, uint8 excludeBag)
+    {
+        uint32 freeSlots = 0;
+        for (uint8 s = INVENTORY_SLOT_ITEM_START; s < INVENTORY_SLOT_ITEM_END; ++s)
+            if (!player->GetItemByPos(INVENTORY_SLOT_BAG_0, s))
+                ++freeSlots;
+        for (uint8 b = INVENTORY_SLOT_BAG_START; b < INVENTORY_SLOT_BAG_END; ++b)
+        {
+            if (b == excludeBag)
+                continue;
+            Bag* bag = player->GetBagByPos(b);
+            if (!bag || !IsPlainBag(bag->GetTemplate()))
+                continue;
+            freeSlots += bag->GetFreeSlots();
+        }
+        return freeSlots;
+    }
+
+    uint16 FindOtherFreeBagSlot(Player* player, uint8 excludeBag)
+    {
+        for (uint8 s = INVENTORY_SLOT_ITEM_START; s < INVENTORY_SLOT_ITEM_END; ++s)
+            if (!player->GetItemByPos(INVENTORY_SLOT_BAG_0, s))
+                return uint16((INVENTORY_SLOT_BAG_0 << 8) | s);
+        for (uint8 b = INVENTORY_SLOT_BAG_START; b < INVENTORY_SLOT_BAG_END; ++b)
+        {
+            if (b == excludeBag)
+                continue;
+            Bag* bag = player->GetBagByPos(b);
+            if (!bag || !IsPlainBag(bag->GetTemplate()))
+                continue;
+            for (uint8 s = 0; s < bag->GetBagSize(); ++s)
+                if (!bag->GetItemByPos(s))
+                    return uint16((b << 8) | s);
+        }
+        return uint16((NULL_BAG << 8) | NULL_SLOT);
+    }
+
+    bool CanRelocateBag(Player* player, uint8 bagSlot, uint32 extraFreeNeeded)
+    {
+        Bag* bag = player->GetBagByPos(bagSlot);
+        if (!bag)
+            return true;
+        uint32 occupied = 0;
+        for (uint8 s = 0; s < bag->GetBagSize(); ++s)
+            if (bag->GetItemByPos(s))
+                ++occupied;
+        return CountOtherFreeBagSlots(player, bagSlot) >= occupied + extraFreeNeeded;
+    }
+
+    bool EmptyBagIntoOthers(Player* player, uint8 bagSlot, uint32 extraFreeNeeded)
+    {
+        Bag* bag = player->GetBagByPos(bagSlot);
+        if (!bag)
+            return true;
+        std::vector<uint8> occupied;
+        for (uint8 s = 0; s < bag->GetBagSize(); ++s)
+            if (bag->GetItemByPos(s))
+                occupied.push_back(s);
+        if (CountOtherFreeBagSlots(player, bagSlot) < occupied.size() + extraFreeNeeded)
+            return false;
+        for (uint8 s : occupied)
+        {
+            uint16 const dst = FindOtherFreeBagSlot(player, bagSlot);
+            if (dst == uint16((NULL_BAG << 8) | NULL_SLOT))
+                return false;
+            player->SwapItem(uint16((bagSlot << 8) | s), dst);
+        }
+        return bag->IsEmpty();
+    }
+
+    bool UnequipBagToInventory(Player* player, uint8 bagSlot, uint16& outStoredPos)
+    {
+        outStoredPos = 0;
+        if (!player->GetItemByPos(INVENTORY_SLOT_BAG_0, bagSlot))
+            return true;
+        if (!EmptyBagIntoOthers(player, bagSlot, 1))
+            return false;
+        uint16 const freeSlot = FindOtherFreeBagSlot(player, bagSlot);
+        if (freeSlot == uint16((NULL_BAG << 8) | NULL_SLOT))
+            return false;
+        player->SwapItem(uint16((INVENTORY_SLOT_BAG_0 << 8) | bagSlot), freeSlot);
+        if (player->GetItemByPos(INVENTORY_SLOT_BAG_0, bagSlot))
+            return false;
+        outStoredPos = freeSlot;
+        return true;
+    }
+
+    std::string EquipBagFromInventory(Player* player)
+    {
+        if (player->IsInCombat())
+            return std::string();
+        uint32 currentSlots = 0;
+        uint8 const slot = TargetBagSlot(player, currentSlots);
+        if (!slot)
+            return std::string();
+        ObjectGuid bestGuid;
+        uint32 bestSlots = currentSlots;
+        std::string bestName;
+        auto consider = [&](Item* item)
+        {
+            if (!item)
+                return;
+            ItemTemplate const* proto = item->GetTemplate();
+            if (!IsPlainBag(proto) || player->CanUseItem(proto) != EQUIP_ERR_OK)
+                return;
+            if (proto->ContainerSlots > bestSlots)
+            {
+                bestSlots = proto->ContainerSlots;
+                bestGuid = item->GetGUID();
+                bestName = proto->Name1;
+            }
+        };
+        for (uint8 s = INVENTORY_SLOT_ITEM_START; s < INVENTORY_SLOT_ITEM_END; ++s)
+            consider(player->GetItemByPos(INVENTORY_SLOT_BAG_0, s));
+        for (uint8 b = INVENTORY_SLOT_BAG_START; b < INVENTORY_SLOT_BAG_END; ++b)
+            if (Bag* bag = player->GetBagByPos(b))
+                for (uint8 s = 0; s < bag->GetBagSize(); ++s)
+                    consider(bag->GetItemByPos(s));
+        if (!bestGuid)
+            return std::string();
+        if (currentSlots > 0 && !EmptyBagIntoOthers(player, slot, 0))
+            return std::string();
+        Item* bestItem = player->GetItemByGuid(bestGuid);
+        if (!bestItem || bestItem->GetBagSlot() == slot)
+            return std::string();
+        player->SwapItem(bestItem->GetPos(), uint16((INVENTORY_SLOT_BAG_0 << 8) | slot));
+        Item const* equipped = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        if (!equipped || equipped->GetGUID() != bestGuid)
+            return std::string();
+        return currentSlots ? Acore::StringFormat("{} ({} slots, replaced {}-slot bag)", bestName, bestSlots, currentSlots) :
+            Acore::StringFormat("{} ({} slots)", bestName, bestSlots);
+    }
+
     std::string TakeBagFromStorage(Player* player)
     {
-        uint8 const slot = EmptyBagSlot(player);
+        if (player->IsInCombat())
+            return std::string();
+        uint32 currentSlots = 0;
+        uint8 const slot = TargetBagSlot(player, currentSlots);
         uint32 const owner = slot ? sStorageService.GetOwnerOf(player) : 0;
         if (!owner)
             return std::string();
@@ -738,7 +896,7 @@ namespace
             if (stored.itemClass != ITEM_CLASS_CONTAINER || stored.subClass != ITEM_SUBCLASS_CONTAINER || !stored.amount)
                 continue;
             ItemTemplate const* proto = sObjectMgr->GetItemTemplate(stored.entry);
-            if (!IsPlainBag(proto) || player->CanUseItem(proto) != EQUIP_ERR_OK)
+            if (!IsPlainBag(proto) || player->CanUseItem(proto) != EQUIP_ERR_OK || proto->ContainerSlots <= currentSlots)
                 continue;
             if (!best || proto->ContainerSlots > best->ContainerSlots)
             {
@@ -746,24 +904,47 @@ namespace
                 bestProperty = stored.randomProperty;
             }
         }
-        uint16 dest = 0;
-        if (!best || player->CanEquipNewItem(slot, dest, best->ItemId, false) != EQUIP_ERR_OK)
+        if (!best)
             return std::string();
+        if (currentSlots > 0 && !CanRelocateBag(player, slot, 1))
+            return std::string();
+        uint16 oldBagPos = 0;
+        if (currentSlots > 0 && !UnequipBagToInventory(player, slot, oldBagPos))
+            return std::string();
+        auto restoreOldBag = [&]()
+        {
+            if (oldBagPos && !player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                player->SwapItem(oldBagPos, uint16((INVENTORY_SLOT_BAG_0 << 8) | slot));
+        };
+        uint16 dest = 0;
+        if (player->CanEquipNewItem(slot, dest, best->ItemId, false) != EQUIP_ERR_OK)
+        {
+            restoreOldBag();
+            return std::string();
+        }
         // Straight into the bag slot (a full backpack takes nothing out of the storage).
         if (!sStorageService.Remove(owner, best->ItemId, bestProperty, 1))
+        {
+            restoreOldBag();
             return std::string();
+        }
         if (!player->EquipNewItem(dest, best->ItemId, true))
         {
             sStorageService.Add(owner, best, bestProperty, 1);
+            restoreOldBag();
             return std::string();
         }
         sStorageService.Touch(player);
-        return Acore::StringFormat("{} ({} slots)", best->Name1, uint32(best->ContainerSlots));
+        return currentSlots ? Acore::StringFormat("{} ({} slots, replaced {}-slot bag)", best->Name1, uint32(best->ContainerSlots),
+            currentSlots) : Acore::StringFormat("{} ({} slots)", best->Name1, uint32(best->ContainerSlots));
     }
 
     std::string BuyBagAt(Player* player, Creature* vendor)
     {
-        uint8 const slot = vendor ? EmptyBagSlot(player) : 0;
+        if (!vendor || player->IsInCombat())
+            return std::string();
+        uint32 currentSlots = 0;
+        uint8 const slot = TargetBagSlot(player, currentSlots);
         VendorItemData const* items = slot ? vendor->GetVendorItems() : nullptr;
         if (!items)
             return std::string();
@@ -775,7 +956,8 @@ namespace
             if (!item || item->ExtendedCost)
                 continue;
             ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item->item);
-            if (!IsPlainBag(proto) || player->CanUseItem(proto) != EQUIP_ERR_OK || !proto->BuyPrice)
+            if (!IsPlainBag(proto) || player->CanUseItem(proto) != EQUIP_ERR_OK || !proto->BuyPrice ||
+                proto->ContainerSlots <= currentSlots)
                 continue;
             if (!best || proto->ContainerSlots > best->ContainerSlots)
             {
@@ -784,6 +966,8 @@ namespace
             }
         }
         if (!best)
+            return std::string();
+        if (currentSlots > 0 && !CanRelocateBag(player, slot, 1))
             return std::string();
         uint32 const price = std::max<uint32>(1, uint32(std::floor(best->BuyPrice * player->GetReputationPriceDiscount(vendor))));
         GuildBudget::Grant grant;
@@ -796,6 +980,13 @@ namespace
                 return Acore::StringFormat("no {} ({}): it cannot pay it and the guild's budget does not allow it", best->Name1,
                     GuildBudget::MoneyText(price));
         }
+        uint16 oldBagPos = 0;
+        if (currentSlots > 0 && !UnequipBagToInventory(player, slot, oldBagPos))
+        {
+            if (booked)
+                GuildBudget::Cancel(player, price, grant);
+            return std::string();
+        }
         uint32 const moneyBefore = player->GetMoney();
         player->BuyItemFromVendorSlot(vendor->GetGUID(), bestSlot, best->ItemId, 1, INVENTORY_SLOT_BAG_0, slot);
         Item const* put = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
@@ -803,10 +994,14 @@ namespace
         {
             if (booked)
                 GuildBudget::Cancel(player, price, grant);
+            if (oldBagPos && !player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                player->SwapItem(oldBagPos, uint16((INVENTORY_SLOT_BAG_0 << 8) | slot));
             return std::string();
         }
         uint32 const paid = moneyBefore > player->GetMoney() ? moneyBefore - player->GetMoney() : 0;
-        return Acore::StringFormat("{} ({} slots; {}{})", best->Name1, uint32(best->ContainerSlots), GuildBudget::MoneyText(paid),
+        return currentSlots ? Acore::StringFormat("{} ({} slots, replaced {}-slot bag; {}{})", best->Name1, uint32(best->ContainerSlots),
+            currentSlots, GuildBudget::MoneyText(paid), booked ? ", the guild helped to pay" : "") :
+            Acore::StringFormat("{} ({} slots; {}{})", best->Name1, uint32(best->ContainerSlots), GuildBudget::MoneyText(paid),
             booked ? ", the guild helped to pay" : "");
     }
 
@@ -1350,9 +1545,29 @@ namespace
         if (!spawn.spawnId || spawn.mapId != player->GetMapId())
             return false;
         float const distance = Dist2d(player, spawn);
+        Map* map = player->GetMap();
+        // Up again by the time the bot is there (on foot, to be on the safe side) is as good as up.
+        time_t const arrival = GameTime::GetGameTime().count() + time_t(distance / 7.0f) + 5;
+        // Map-wide respawn & pool check (works without a loaded grid): prevents gatherers and questers from
+        // walking across a zone to pooled mineral veins, herbs, chests, or spawns that are currently unspawned.
+        if (spawn.gameObject)
+        {
+            if (map->GetGORespawnTime(spawn.spawnId) > arrival)
+                return true;
+            if (sPoolMgr->IsPartOfAPool<GameObject>(spawn.spawnId) &&
+                !map->GetPoolData().IsSpawnedObject<GameObject>(spawn.spawnId))
+                return true;
+        }
+        else
+        {
+            if (map->GetCreatureRespawnTime(spawn.spawnId) > arrival)
+                return true;
+            if (sPoolMgr->IsPartOfAPool<Creature>(spawn.spawnId) &&
+                !map->GetPoolData().IsSpawnedObject<Creature>(spawn.spawnId))
+                return true;
+        }
         if (distance > DownLookYards)
             return false;
-        Map* map = player->GetMap();
         time_t respawn = 0;
         if (spawn.gameObject)
         {
@@ -1372,8 +1587,7 @@ namespace
                 return false;
             respawn = bounds.first->second->GetRespawnTime();
         }
-        // Up again by the time the bot is there (on foot, to be on the safe side) is as good as up.
-        return respawn > GameTime::GetGameTime().count() + time_t(distance / 7.0f) + 5;
+        return respawn > arrival;
     }
 
     // The spawns without the ones that are down; `buffer` holds the copy when one had to be made.
@@ -1662,6 +1876,48 @@ namespace
         x = ship->GetPositionX();
         y = ship->GetPositionY();
         z = ship->GetPositionZ() + 6.0f;
+    }
+
+    // A dry boarding spot on the pier or zeppelin platform beside a transport's stop: a ship's TransportMgr stop
+    // lies in the water at z = 0, and walking to that water coordinate sends bots off the side of the Stormwind Harbor
+    // pier into the water instead of out along the dry planks.
+    bool DockWalkSpot(Player const* player, TransportStop const& stop, float& x, float& y, float& z)
+    {
+        x = stop.x;
+        y = stop.y;
+        z = stop.z;
+        Map const* map = player && player->GetMapId() == stop.mapId ? player->GetMap() : nullptr;
+        float const water = map ? map->GetWaterLevel(stop.x, stop.y) : INVALID_HEIGHT;
+        bool const inWater = water > INVALID_HEIGHT && stop.z <= water + 1.5f;
+        NavPoint pier;
+        if (inWater)
+        {
+            if (sDungeonNav.NearestOnMesh(stop.mapId, stop.x, stop.y, water + 5.5f, 35.0f, pier, true, 4.0f) &&
+                pier.z >= water + 2.0f)
+            {
+                x = pier.x;
+                y = pier.y;
+                z = pier.z;
+                return true;
+            }
+            if (sDungeonNav.NearestOnMesh(stop.mapId, stop.x, stop.y, water + 2.5f, 35.0f, pier, true, 2.0f) &&
+                pier.z >= water + 0.5f)
+            {
+                x = pier.x;
+                y = pier.y;
+                z = pier.z;
+                return true;
+            }
+            return false;
+        }
+        if (sDungeonNav.NearestOnMesh(stop.mapId, stop.x, stop.y, stop.z, 35.0f, pier, true, 12.0f))
+        {
+            x = pier.x;
+            y = pier.y;
+            z = pier.z;
+            return true;
+        }
+        return false;
     }
 
     // A spot on the pier next to the docked ship: the first point towards the nearest friendly NPC of the harbour that
@@ -3284,6 +3540,49 @@ void OrderService::StepFast(ObjectGuid guid, BotRuntime& rt)
             // the stars fell on what stood 30 yd around it while it moved in its fight).
             if (sGuildBotHolder.IsAIPlayed(standing->GetGUID()))
             {
+                // Never glide across swimming-depth water on a mount or a stale dry-land run spline: server-driven
+                // characters do not send client water packets, so a MovePoint started on land keeps MOVE_RUN / mount
+                // speed straight through canals unless we dismount, set MOVEMENTFLAG_SWIMMING, and break the run spline.
+                // Require genuine submersion (>= 0.8 yd below water surface, >= 1.2 yd deep) so canal curbstones never stutter.
+                if (standing->IsAlive() && !standing->GetTransport() && !standing->IsInFlight() && !standing->IsFlying() &&
+                    !standing->HasUnitMovementFlag(MOVEMENTFLAG_WATERWALKING))
+                {
+                    Map* standMap = standing->GetMap();
+                    bool trulySwimming = false;
+                    if (standMap && IsSwimming(standing))
+                    {
+                        float const probeZ = WaterProbeZ(standMap, standing->GetPositionX(), standing->GetPositionY(), standing->GetPositionZ());
+                        LiquidData const liq = standMap->GetLiquidData(standing->GetPhaseMask(), standing->GetPositionX(),
+                            standing->GetPositionY(), probeZ + 0.5f, standing->GetCollisionHeight(), {});
+                        if ((liq.Status == LIQUID_MAP_IN_WATER || liq.Status == LIQUID_MAP_UNDER_WATER) &&
+                            liq.Level - standing->GetPositionZ() >= 0.8f)
+                        {
+                            float const floorZ = standMap->GetHeight(standing->GetPhaseMask(), standing->GetPositionX(),
+                                standing->GetPositionY(), liq.Level, true, 30.0f);
+                            trulySwimming = floorZ <= INVALID_HEIGHT + 100.0f || liq.Level - floorZ >= 1.2f;
+                        }
+                    }
+                    if (trulySwimming)
+                    {
+                        if (standing->IsMounted())
+                            standing->RemoveAurasByType(SPELL_AURA_MOUNTED);
+                        if (!standing->HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING))
+                        {
+                            standing->AddUnitMovementFlag(MOVEMENTFLAG_SWIMMING);
+                            if (standing->movespline && !standing->movespline->Finalized() &&
+                                rt.task.wadeUntil == 0 && rt.task.swim.empty())
+                            {
+                                standing->StopMoving();
+                                standing->GetMotionMaster()->Clear();
+                            }
+                        }
+                    }
+                    else if (standing->HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING) && !IsSwimming(standing))
+                        standing->RemoveUnitMovementFlag(MOVEMENTFLAG_SWIMMING);
+                }
+                if (rt.task.kind != TaskKind::None && !rt.task.ownSteps)
+                    BotDriver::WakeFromIdleYield(standing, sGuildBotHolder.IsWatched(standing->GetGUID()));
+
                 // Bloodlord Mandokir's Threatening Gaze (Zul'Gurub): when it runs out on a member that gained any
                 // threat on him meanwhile (a blow, a spell, a heal), he charges it and kills it with Guillotine, and
                 // every kill makes him stronger (Level Up). A member he watches does nothing until the gaze is gone:
@@ -3670,7 +3969,9 @@ void OrderService::Step(AdventureGuild& guild, GuildBot& bot)
     // AI-driven, or controlled in watch mode (the owner's client watches the AI play it, docs/take-control.md §5.12):
     // both are planned the same way.
     Player* player = sGuildBotHolder.GetPlannedPlayer(guid);
-    if (!player || !player->IsInWorld() || player->IsDuringRemoveFromWorld())
+    if (player && (!player->IsInWorld() || player->IsDuringRemoveFromWorld()))
+        return; // mid-teleport / cross-map loading screen (e.g. a ship or portal): keep the running task until it arrives
+    if (!player)
     {
         // Offline or controlled: keep sampling a controlled bot, forget the plan of an offline one.
         if (Player* controlled = ObjectAccessor::FindConnectedPlayer(guid))
@@ -3808,7 +4109,29 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
 {
     Sample(bot, player, rt);
     TrackActivity(player, rt, false);
+    sBotTelemetry.SampleTick(player, rt, getMSTime());
     TrackBreath(player, rt);
+    // P2.1: Optional per-step timeout on the active order (advances the order queue or returns to AUTO).
+    if (bot.order.timeoutMin > 0 && bot.order.setAt > 0 && !player->IsInCombat())
+    {
+        uint32 const elapsed = Now() >= bot.order.setAt ? Now() - bot.order.setAt : 0u;
+        if (elapsed >= uint32(bot.order.timeoutMin) * MINUTE)
+        {
+            if (AdvanceOrderQueue(guild, bot, "step timed out"))
+                return;
+            bot.order.type = OrderType::Auto;
+            bot.order.zoneId = 0;
+            bot.order.farmTarget = 0;
+            bot.order.timeoutMin = 0;
+            bot.order.setAt = Now();
+            sGuildAdventureMgr.SaveOrder(bot);
+            OnOrderChanged(guild, bot);
+            PushBot(guild, bot.guid, false);
+            RecordEvent(guild, "ORDER", bot.guid, Acore::StringFormat("{}'s order timed out; back on autopilot.", bot.name),
+                player->GetLevel(), player->GetZoneId());
+            return;
+        }
+    }
     // The piece of gear its crafting queue made for the guild (the queue has ended: UpdateGuildBot skips a crafting bot).
     if (rt.gearCraftItem)
         FinishGearCraft(bot, player, rt);
@@ -4114,6 +4437,9 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
     // A squad member runs with its leader when the leader runs.
     if (StepSquadFlee(player, rt))
         return;
+    // Active real-time oscillation breaker (P0.2): stops 3-reversal heading loops and goal ping-pongs early.
+    if (StepOscillationBreaker(player, rt))
+        return;
 
     uint32 const zone = player->GetZoneId();
     if (!rt.lastZone)
@@ -4290,9 +4616,12 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
         return;
     }
     // On a lift without a ride of its own (StepStrayLiftPassenger): off at the platform's next stop.
+    // Never treat the Deeprun Tram's StaticTransport cars on map 369 as a stray lift.
+    bool const activeTram = rt.task.kind == TaskKind::Voyage && rt.task.link.tram;
     if (Transport* transport = player->GetTransport())
     {
-        if (transport->IsStaticTransport() && !(rt.task.liftAt && rt.task.liftRiding) && StepStrayLiftPassenger(player, rt, transport))
+        if (transport->IsStaticTransport() && player->GetMapId() != 369 && !activeTram &&
+            !(rt.task.liftAt && rt.task.liftRiding) && StepStrayLiftPassenger(player, rt, transport))
         {
             rt.lastZone = zone;
             return;
@@ -4300,10 +4629,24 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
     }
     else
         rt.strayLiftSince = 0;
-    // On a ship the voyage task keeps running (it waits for the other dock); anything else on a transport, a taxi or
-    // a teleport is waited out.
-    bool const onVoyage = rt.task.kind == TaskKind::Voyage && player->GetTransport() && !player->IsBeingTeleported() &&
-        !player->IsInCombat();
+    // Stranded inside the Deeprun Tram (map 369) without a tram voyage (e.g. after a restart or order switch):
+    // automatically exit to the nearer capital station (Ironforge at Y~10, Stormwind at Y~2491).
+    if (player->GetMapId() == 369 && !activeTram && !player->IsBeingTeleported() &&
+        bot.order.type != OrderType::Follow && !rt.squad.following)
+    {
+        bool const toIronforge = player->GetPositionY() < 1250.0f;
+        TravelLink const tram = WorldIndex::DeeprunTramLink(toIronforge);
+        StartVoyage(player, rt, tram);
+        float const exitY = toIronforge ? 10.26f : 2490.91f;
+        rt.task.tramEnteredAt = std::max<uint32>(getMSTime(), 1);
+        rt.task.tramStage = (std::fabs(player->GetPositionY() - exitY) <= 90.0f && !player->GetTransport()) ? 4 :
+            (player->GetTransport() ? 3 : 1);
+        rt.task.shoreLeave = true;
+    }
+    // On a ship or Deeprun Tram the voyage task keeps running (it waits for the other dock/station); anything else on
+    // a transport, a taxi or a teleport is waited out.
+    bool const onVoyage = rt.task.kind == TaskKind::Voyage && (player->GetTransport() || (rt.task.link.tram && player->GetMapId() == 369)) &&
+        !player->IsBeingTeleported() && !player->IsInCombat();
     if (!onVoyage && (player->IsInCombat() || player->IsInFlight() || player->IsBeingTeleported() || player->GetTransport()))
     {
         if (rt.rest.active)
@@ -4436,7 +4779,10 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
             StorageSupply::UseBuffs(player);
         // A rogue's poisons out of the guild storage (RoguePoisons.h; a line per take).
         Poisons::TakeFromStorage(player);
-        // A bag for an empty bag slot out of the guild storage.
+        // A bag it carries (looted or crafted) goes on first, then a bag out of the guild storage (filling empty
+        // slots or upgrading a smaller equipped plain bag).
+        if (std::string const bag = EquipBagFromInventory(player); !bag.empty())
+            LOG_INFO(ActivityLog, "activity: {} put on a bag from its inventory: {}", bot.name, bag);
         if (std::string const bag = TakeBagFromStorage(player); !bag.empty())
             LOG_INFO(ActivityLog, "activity: {} put on a bag out of the guild storage: {}", bot.name, bag);
         // Armour it carries goes on where it wears nothing (GearUpkeep.h).
@@ -5229,6 +5575,133 @@ void OrderService::TrackActivity(Player* player, BotRuntime& rt, bool busy)
     rt.activityAt = now;
     rt.activityX = x;
     rt.activityY = y;
+}
+
+bool OrderService::StepOscillationBreaker(Player* player, BotRuntime& rt)
+{
+    uint32 const now = getMSTime();
+    if (rt.osc.holdUntil)
+    {
+        if (now < rt.osc.holdUntil)
+        {
+            if (player->isMoving())
+                player->StopMoving();
+            BotDriver::PauseAI(player, 1000);
+            return true;
+        }
+        rt.osc.holdUntil = 0;
+    }
+
+    // Do not break during combat, rest, casting, flight, transports/lifts, dungeons, escapes, or idle holds.
+    if (!player || !player->IsInWorld() || !player->IsAlive() || player->IsInCombat() ||
+        rt.rest.active || rt.escape.active || rt.pull.active || rt.squad.following ||
+        player->IsNonMeleeSpellCast(false) || player->IsInFlight() || player->GetTransport() ||
+        rt.task.liftAt || !rt.task.swim.empty() || rt.task.wadeUntil ||
+        rt.task.kind == TaskKind::None || rt.task.kind == TaskKind::Hold || rt.task.kind == TaskKind::Fish ||
+        (player->GetMap() && player->GetMap()->IsDungeon()))
+    {
+        rt.osc.ResetMotion();
+        return false;
+    }
+
+    float const px = player->GetPositionX();
+    float const py = player->GetPositionY();
+    if (rt.osc.mapId != player->GetMapId())
+    {
+        rt.osc.mapId = player->GetMapId();
+        rt.osc.lastX = px;
+        rt.osc.lastY = py;
+        rt.osc.lastMoveAt = now;
+        rt.osc.ResetCommit();
+        return false;
+    }
+
+    bool headingOsc = false;
+    float const dx = px - rt.osc.lastX;
+    float const dy = py - rt.osc.lastY;
+    float const step = std::hypot(dx, dy);
+    if (step < 3.0f)
+    {
+        if (rt.osc.lastMoveAt && getMSTimeDiff(rt.osc.lastMoveAt, now) > 4000)
+            rt.osc.dirX = rt.osc.dirY = 0.0f;
+    }
+    else
+    {
+        bool const hadDir = rt.osc.dirX != 0.0f || rt.osc.dirY != 0.0f;
+        bool const teleported = step > 40.0f;
+        bool const reversed = hadDir && !teleported && (dx * rt.osc.dirX + dy * rt.osc.dirY) / step < -0.5f;
+        rt.osc.lastX = px;
+        rt.osc.lastY = py;
+        rt.osc.lastMoveAt = now;
+        rt.osc.dirX = teleported ? 0.0f : dx / step;
+        rt.osc.dirY = teleported ? 0.0f : dy / step;
+        if (reversed)
+        {
+            if (!rt.osc.reversalAt[0] || getMSTimeDiff(rt.osc.reversalAt[0], now) > 9000 ||
+                std::hypot(px - rt.osc.anchorX, py - rt.osc.anchorY) > 30.0f)
+            {
+                rt.osc.reversalAt[0] = std::max<uint32>(now, 1);
+                rt.osc.reversalAt[1] = 0;
+                rt.osc.anchorX = px;
+                rt.osc.anchorY = py;
+            }
+            else if (!rt.osc.reversalAt[1])
+                rt.osc.reversalAt[1] = std::max<uint32>(now, 1);
+            else
+            {
+                rt.osc.reversalAt[0] = rt.osc.reversalAt[1] = 0;
+                headingOsc = true;
+            }
+        }
+    }
+
+    bool const goalPingPong = rt.osc.returnStreak >= 3;
+    if (!headingOsc && !goalPingPong)
+        return false;
+    if (rt.osc.lastBreakAt && getMSTimeDiff(rt.osc.lastBreakAt, now) < 10 * IN_MILLISECONDS)
+        return false;
+
+    ++rt.window.oscBreaks;
+    ++rt.total.oscBreaks;
+    ++rt.osc.breaksInTask;
+    rt.osc.lastBreakAt = now;
+
+    char const* reason = goalPingPong ? "goal ping-pong" : "heading reversals";
+    char const* tag = goalPingPong ? "goal_ping_pong" : "heading_reversals";
+    std::string const summary = Acore::StringFormat("{} during {} (target {}, route {}/{}, ownSteps={}, break #{})",
+        reason, ToString(rt.task.kind), rt.task.targetName.empty() ? "-" : rt.task.targetName,
+        rt.task.routeIndex, rt.task.route.points.size(), rt.task.ownSteps ? 1 : 0, uint32(rt.osc.breaksInTask));
+
+    LOG_INFO(ActivityLog, "activity: {} oscillation break ({}) at ({:.0f}, {:.0f}, {:.0f}) map {}: {}",
+        player->GetName(), reason, px, py, player->GetPositionZ(), player->GetMapId(), summary);
+
+    sBotTelemetry.RecordEvent(player->GetGUID(), now, "oscillation_break", summary);
+    sBotTelemetry.RecordIncident(player, rt, "oscillation", tag, summary, nullptr, 60000);
+
+    player->StopMoving();
+    player->GetMotionMaster()->Clear();
+    BotDriver::Rest(player);
+    BotDriver::PauseAI(player, 1500);
+    rt.osc.ResetCommit();
+    rt.osc.holdUntil = now + 1500;
+
+    // Force a clean replan of the current walk; escalate to own steps on break #2, and end the task as noWay on #3.
+    rt.task.walkX = rt.task.walkY = 0.0f;
+    rt.task.lastAssert = 0;
+    rt.task.routeTarget = -1;
+    rt.task.routePlanned = false;
+    rt.task.nextRoutePlan = now + 1500;
+    if (rt.osc.breaksInTask == 2 && !rt.task.ownSteps)
+    {
+        rt.task.ownSteps = true;
+        rt.task.ownFromX = px;
+        rt.task.ownFromY = py;
+        rt.task.ownStepAt = 0;
+        ++rt.task.ownRounds;
+    }
+    else if (rt.osc.breaksInTask >= 3)
+        rt.task.noWay = true;
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -6414,7 +6887,21 @@ uint32 OrderService::ChooseZone(AdventureGuild const& guild, GuildBot const& bot
             }
         }
         candidate.quests = candidate.sea && crossedLately ? 0 : CountEligibleQuests(player, zone.zoneId, candidate.sea);
-        float const distance = (legs == 0 && hub->mapId == player->GetMapId()) ? Dist2d(player, hub->x, hub->y) : 0.0f;
+        float distance = (legs == 0 && hub->mapId == player->GetMapId()) ? Dist2d(player, hub->x, hub->y) : 0.0f;
+        // Fresh low-level Alliance characters on Eastern Kingdoms (before knowing flight paths) can ride the Deeprun Tram
+        // across the Searing Gorge / Burning Steppes divide.
+        if (legs == 0 && level < 48 && guild.team == TEAM_ALLIANCE && player->GetMapId() == 0 && hub->mapId == 0)
+        {
+            bool const southToNorth = player->GetPositionX() < -6800.0f && hub->x > -6200.0f;
+            bool const northToSouth = player->GetPositionX() > -6200.0f && hub->x < -6800.0f;
+            if (southToNorth || northToSouth)
+            {
+                TravelLink const tram = WorldIndex::DeeprunTramLink(southToNorth);
+                float const tramDist = Dist2d(player, tram.from.x, tram.from.y) +
+                    Dist2d(tram.to.x, tram.to.y, hub->x, hub->y) + 400.0f;
+                distance = std::min(distance, tramDist);
+            }
+        }
         candidate.cost = distance + float(legs) * VoyageLegCost;
         candidate.early = level < zone.minLevel + ZoneComfortLevels;
         candidate.deaths = CountGuildDeaths(guild.ownerAccount, zone.zoneId, level > 1 ? uint8(level - 1) : level);
@@ -6590,6 +7077,9 @@ void OrderService::CheckOutleveled(AdventureGuild& guild, GuildBot& bot, Player*
     rt.reportedOutleveled = zone->zoneId;
     RecordEvent(guild, "ZONE_DONE", bot.guid, Acore::StringFormat("{} out-levelled {}.", bot.name, zone->name),
         player->GetLevel(), zone->zoneId);
+
+    if (AdvanceOrderQueue(guild, bot, "zone out-levelled"))
+        return;
 
     if (!bot.autoAdvance)
         return;
@@ -7405,7 +7895,13 @@ void OrderService::StartTask(Player* player, BotRuntime& rt, BotTask task)
     task.lastAssert = 0;
     rt.task = std::move(task);
     rt.stuckSince = 0; // UpdateStuck starts both of its clocks on its first call for this task
+    rt.osc.ResetCommit();
+    rt.osc.breaksInTask = 0;
     rt.taskQuestMark = rt.task.questId ? QuestMark(player, rt.task.questId) : 0;
+    if (rt.task.kind != TaskKind::Hold)
+        sBotTelemetry.RecordEvent(player->GetGUID(), now, "start_task",
+            Acore::StringFormat("{} q={} target={}", ToString(rt.task.kind), rt.task.questId,
+                rt.task.targetName.empty() ? "-" : rt.task.targetName));
     if (rt.task.kind != TaskKind::Hold)
     {
         rt.idleHolds = 0;
@@ -7439,11 +7935,15 @@ void OrderService::ClearTask(BotRuntime& rt, uint32 waitMs, char const* outcome)
         ++rt.total.tasksQuick;
     }
     if (rt.task.kind != TaskKind::None && rt.task.kind != TaskKind::Hold)
+    {
+        sBotTelemetry.RecordEvent(rt.guid, getMSTime(), "end_task",
+            Acore::StringFormat("{} ({})", ToString(rt.task.kind), outcome ? outcome : "over"));
         LOG_INFO(ActivityLog, "activity: {} ends {}{} after {} s{}{}: {}", rt.name, ToString(rt.task.kind),
             rt.task.questId ? Acore::StringFormat(" quest {}", rt.task.questId) : "",
             getMSTimeDiff(rt.task.startedAt, getMSTime()) / IN_MILLISECONDS,
             rt.task.deaths ? Acore::StringFormat(", deaths {}", rt.task.deaths) : "",
             rt.task.unreachable ? ", target not reached" : "", outcome ? outcome : "over");
+    }
     // A journey that ended before its flight (stuck on the way to the master, its walk refused): the next task may fly. Its
     // gap held back every other journey for five minutes, "no flight: it has just flown for another task", and Ashmire,
     // which had flown nowhere, had seven tasks in Stranglethorn Vale refused one after the other in 16 s for the same pair
@@ -7634,6 +8134,19 @@ void OrderService::OnDied(AdventureGuild& guild, GuildBot& bot, Player* player, 
     ++rt.window.deaths;
     ++rt.total.deaths;
     uint8 const foesAtOnce = rt.fight.active ? rt.fight.foes : 0;
+    // Capture live killer and persist Black Box incident BEFORE EndFight clears fight state.
+    {
+        Creature* killer = nullptr;
+        for (Unit* atk : player->getAttackers())
+            if (Creature* c = atk ? atk->ToCreature() : nullptr)
+                if (!killer || (rt.lastFoeEntry && c->GetEntry() == rt.lastFoeEntry))
+                    killer = c;
+        std::string const autoTag = sBotTelemetry.ClassifyDeathAutoTag(player, rt, killer);
+        std::string const deathSummary = Acore::StringFormat("Died lv{} in {} during {} ({})",
+            uint32(level), ZoneName(player->GetZoneId()), ToString(rt.task.kind),
+            killer ? Acore::StringFormat("killer {} lv{}", killer->GetName(), uint32(killer->GetLevel())) : std::string(autoTag));
+        sBotTelemetry.RecordIncident(player, rt, "death", autoTag, deathSummary, killer, 0);
+    }
     EndFight(player, rt, true);
 
     CreatureTemplate const* foe = rt.lastFoeEntry ? sObjectMgr->GetCreatureTemplate(rt.lastFoeEntry) : nullptr;
@@ -9249,11 +9762,14 @@ void OrderService::RunProfessions(AdventureGuild& guild, GuildBot& bot, Player* 
             "again{}", bot.name, skills.empty() ? "none learned" : skills,
             capped ? Acore::StringFormat("; at the level cap it grinds and looks at its professions again in {} min",
                 CapCraftRetryMs / (MINUTE * IN_MILLISECONDS)) : std::string());
+        if (AdvanceOrderQueue(guild, bot, "profession work done"))
+            return;
         RecordEvent(guild, "ZONE_DONE", bot.guid, Acore::StringFormat("{} has nothing left to craft or gather for its professions and "
             "is back on the autopilot ({}).", bot.name, skills.empty() ? "no profession learned" : skills), player->GetLevel(),
             player->GetZoneId());
         bot.order.type = OrderType::Auto;
         bot.order.zoneId = 0;
+        bot.order.timeoutMin = 0;
         sGuildAdventureMgr.SaveOrder(bot);
         OnOrderChanged(guild, bot);
         return;
@@ -11073,6 +11589,10 @@ bool OrderService::CheckStranded(GuildBot const& /*bot*/, Player* player, BotRun
     // Standing this long with a task that walks: is the bot off the navmesh?
     constexpr uint32 OffMeshMs = 30 * IN_MILLISECONDS;
 
+    // Deeprun Tram (map 369) has its own 3-minute timeout and exit handling in StepDeeprunTram.
+    if (player->GetMapId() == 369)
+        return false;
+
     uint32 const now = getMSTime();
     auto rescue = [&](char const* what, float minDistance) { return Rescue(player, rt, what, minDistance); };
 
@@ -11492,6 +12012,7 @@ bool OrderService::UpdateStuck(Player* player, BotRuntime& rt, float targetX, fl
     // way out per task (GroundWayOut).
     constexpr uint32 GroundPassWindowMs = 3 * MINUTE * IN_MILLISECONDS;
     if (stuck)
+    {
         LOG_INFO(ActivityLog, "activity: {} is stuck at ({:.0f}, {:.0f}) map {}, {:.0f} yd from its target (task {}): {}{}{}", player->GetName(),
             player->GetPositionX(), player->GetPositionY(), player->GetMapId(), distance, ToString(rt.task.kind),
             DescribeStandstill(player),
@@ -11502,6 +12023,10 @@ bool OrderService::UpdateStuck(Player* player, BotRuntime& rt, float targetX, fl
                     player->GetExactDist(rt.task.ownStepX, rt.task.ownStepY, rt.task.ownStepZ),
                     player->movespline->Finalized() ? "ended" : "running") : std::string()) : std::string(),
             rt.task.route.found ? "; on the route " + rt.task.route.via : std::string());
+        std::string const stuckSummary = Acore::StringFormat("Stuck {:.0f} yd from target during {} ({})",
+            distance, ToString(rt.task.kind), rt.task.targetName.empty() ? "-" : rt.task.targetName);
+        sBotTelemetry.RecordIncident(player, rt, "stuck", rt.task.noWay ? "no_way" : "stuck_timeout", stuckSummary, nullptr, 60000);
+    }
     GroundRefusals const cancelled = stuck && !rt.task.groundPass ?
         sGroundGuard.GetRefusals(player->GetGUID(), GroundPassWindowMs, false) : GroundRefusals();
     if (cancelled.lastAt && getMSTimeDiff(cancelled.lastAt, now) <= GroundPassWindowMs)
@@ -12004,6 +12529,29 @@ bool OrderService::StepNpcTask(Player* player, BotRuntime& rt, bool& done)
         {
             task.unreachable = true;
             return false;
+        }
+        if (task.kind == TaskKind::Pickup || task.kind == TaskKind::TurnIn)
+        {
+            if (StepCampApproach(player, rt, task.spot.x, task.spot.y, task.spot.z))
+            {
+                rt.why = Acore::StringFormat("Flanking guards around {}", task.targetName);
+                return true;
+            }
+            if (task.campPlan.refuse)
+            {
+                task.unreachable = true;
+                return false;
+            }
+            if (!player->IsInCombat() && !rt.pull.active)
+                if (Creature* guard = FindCampGuardToPeel(player, rt, task.spot.x, task.spot.y, task.spot.z))
+                {
+                    LOG_INFO(ActivityLog, "activity: {} peels outer guard {} (level {}) on approach to {}", player->GetName(),
+                        guard->GetName(), uint32(guard->GetLevel()), task.targetName);
+                    if (!Escape::BeginPull(player, rt, guard))
+                        BotDriver::Attack(player, guard);
+                    rt.why = Acore::StringFormat("Clearing guard {} near {}", guard->GetName(), task.targetName);
+                    return true;
+                }
         }
         WalkTo(player, rt, task.spot.mapId, task.spot.x, task.spot.y, task.spot.z);
         return true;
@@ -13548,6 +14096,9 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                     rt.why = Acore::StringFormat("Travelling to {}: on the way to the flight master", task.targetName);
                     return true;
                 }
+                if (!task.hasFlightVia && !task.retreat && !task.fetchSquad && !task.gatherRound && !task.hubFocus &&
+                    TryDeeprunTram(player, rt, task.spot.mapId, task.spot.x, task.spot.y, task.spot.z))
+                    return true;
             }
             if (task.hasFlightVia)
             {
@@ -13641,6 +14192,9 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                         task.route = RoadRoute();
                         return true;
                     }
+                    if (!task.retreat && !task.fetchSquad && !task.gatherRound && !task.hubFocus &&
+                        TryDeeprunTram(player, rt, task.spot.mapId, task.spot.x, task.spot.y, task.spot.z, true))
+                        return true;
                 }
                 // A travel into a zone whose way passes the zone before the group: it goes as far into the zone as the way is
                 // free and works the zone from there. The zone was written off and the bot crossed the sea: a level-14 human
@@ -13934,6 +14488,28 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                     ClearTask(rt, 5 * IN_MILLISECONDS, "objective spot not reached");
                     return false;
                 }
+                if (StepCampApproach(player, rt, task.spot.x, task.spot.y, task.spot.z))
+                {
+                    rt.why = Acore::StringFormat("Flanking camp of \"{}\"", QuestTitle(task.questId));
+                    return true;
+                }
+                if (task.campPlan.refuse)
+                {
+                    rt.AddAvoidArea(task.spot.mapId, task.spot.x, task.spot.y, 255, AvoidSpawnMs, false);
+                    rt.Avoid(task.spot, AvoidSpawnMs);
+                    ClearTask(rt, 5 * IN_MILLISECONDS, "guarded camp too dangerous");
+                    return false;
+                }
+                if (!player->IsInCombat() && !rt.pull.active)
+                    if (Creature* guard = FindCampGuardToPeel(player, rt, task.spot.x, task.spot.y, task.spot.z))
+                    {
+                        LOG_INFO(ActivityLog, "activity: {} peels outer guard {} (level {}) on approach to quest {} \"{}\"", bot.name,
+                            guard->GetName(), uint32(guard->GetLevel()), task.questId, QuestTitle(task.questId));
+                        if (!Escape::BeginPull(player, rt, guard))
+                            BotDriver::Attack(player, guard);
+                        rt.why = Acore::StringFormat("Clearing guard {} for \"{}\"", guard->GetName(), QuestTitle(task.questId));
+                        return true;
+                    }
                 WalkTo(player, rt, task.spot.mapId, task.spot.x, task.spot.y, task.spot.z);
                 // A way far around (the spot lies behind a mountain: 8300 yd of route to the naga of the Zoram Strand,
                 // 690 yd away from Stonetalon Peak), or past creatures far above the bot: the spot is set aside.
@@ -14750,6 +15326,8 @@ bool OrderService::StepVoyage(AdventureGuild& guild, GuildBot& bot, Player* play
     uint32 const now = getMSTime();
     BotTask& task = rt.task;
     TravelLink const& link = task.link;
+    if (link.tram)
+        return StepDeeprunTram(guild, bot, player, rt);
     MotionTransport* ship = FindShip(player->GetMap(), link.transportEntry);
 
     auto setPhase = [&](VoyagePhase phase)
@@ -14890,14 +15468,19 @@ bool OrderService::StepVoyage(AdventureGuild& guild, GuildBot& bot, Player* play
     {
         case VoyagePhase::ToDock:
         {
+            float dockX = link.from.x, dockY = link.from.y, dockZ = link.from.z;
+            bool const hasPier = DockWalkSpot(player, link.from, dockX, dockY, dockZ);
             float const distance = Dist2d(player, link.from.x, link.from.y);
-            if (player->GetMapId() == link.from.mapId && distance <= DockReachedDistance)
+            // When a dry pier/platform spot is known beside the stop, walk onto that dry spot (within 20 yd of it and
+            // well inside DockReachedDistance of the ship) so the bot waits on dry planks instead of in the water.
+            if (player->GetMapId() == link.from.mapId && distance <= DockReachedDistance &&
+                (!hasPier || Dist2d(player, dockX, dockY) <= 20.0f))
             {
                 BotDriver::Rest(player);
                 setPhase(VoyagePhase::Wait);
                 return true;
             }
-            if (UpdateStuck(player, rt, task.hasFlightVia ? task.flightVia.x : link.from.x, task.hasFlightVia ? task.flightVia.y : link.from.y))
+            if (UpdateStuck(player, rt, task.hasFlightVia ? task.flightVia.x : dockX, task.hasFlightVia ? task.flightVia.y : dockY))
             {
                 OnTravelStuck(bot, rt, distance);
                 return false;
@@ -14915,7 +15498,9 @@ bool OrderService::StepVoyage(AdventureGuild& guild, GuildBot& bot, Player* play
             {
                 task.flightTried = true;
                 rt.nextFlightCheck = now + FlightCheckMs;
-                if (TryFlight(player, rt, link.from.mapId, link.from.x, link.from.y, link.from.z))
+                if (TryFlight(player, rt, link.from.mapId, dockX, dockY, dockZ))
+                    return true;
+                if (!task.hasFlightVia && TryDeeprunTram(player, rt, link.from.mapId, link.from.x, link.from.y, link.from.z))
                     return true;
             }
             if (task.hasFlightVia)
@@ -14928,11 +15513,11 @@ bool OrderService::StepVoyage(AdventureGuild& guild, GuildBot& bot, Player* play
                     return true;
                 }
                 rt.nextFlightCheck = now + FlightCheckMs;
-                if (TryFlight(player, rt, link.from.mapId, link.from.x, link.from.y, link.from.z))
+                if (TryFlight(player, rt, link.from.mapId, dockX, dockY, dockZ))
                     return true;
                 task.hasFlightVia = false; // no flight after all: on foot
             }
-            WalkTo(player, rt, link.from.mapId, link.from.x, link.from.y, link.from.z);
+            WalkTo(player, rt, link.from.mapId, dockX, dockY, dockZ);
             if (int const gate = gateWalk(Acore::StringFormat("the dock in {}", link.fromName),
                     Acore::StringFormat("the dock in {}", link.fromName)))
                 return gate == 1;
@@ -14955,10 +15540,12 @@ bool OrderService::StepVoyage(AdventureGuild& guild, GuildBot& bot, Player* play
                 setPhase(VoyagePhase::Board);
                 return true;
             }
-            // Too far from the pier (pushed away by a fight): walk back.
+            // Too far from the pier (pushed away by a fight): walk back onto the dry pier spot.
             if (Dist2d(player, link.from.x, link.from.y) > DockReachedDistance && now - task.lastAssert >= AssertGapMs)
             {
-                BotDriver::GoTo(player, link.from.mapId, link.from.x, link.from.y, link.from.z, false);
+                float dockX = link.from.x, dockY = link.from.y, dockZ = link.from.z;
+                DockWalkSpot(player, link.from, dockX, dockY, dockZ);
+                BotDriver::GoTo(player, link.from.mapId, dockX, dockY, dockZ, false);
                 task.lastAssert = now;
             }
             return true;
@@ -15077,7 +15664,8 @@ bool OrderService::StepVoyage(AdventureGuild& guild, GuildBot& bot, Player* play
                 // the zeppelin's own stop in the air 8 yd above the platform, the path finder's search did not reach the
                 // platform from there, and eleven bots in two days were rescued from that spot.)
                 NavPoint landing;
-                if (sDungeonNav.NearestOnMesh(player->GetMapId(), x, y, z, 25.0f, landing))
+                if (sDungeonNav.NearestOnMesh(player->GetMapId(), x, y, z, 25.0f, landing, true) ||
+                    sDungeonNav.NearestOnMesh(player->GetMapId(), x, y, z, 25.0f, landing))
                 {
                     x = landing.x;
                     y = landing.y;
@@ -15093,6 +15681,282 @@ bool OrderService::StepVoyage(AdventureGuild& guild, GuildBot& bot, Player* play
             return true;
         }
     }
+    return false;
+}
+
+bool OrderService::TryDeeprunTram(Player* player, BotRuntime& rt, uint32 destMap, float destX, float destY, float /*destZ*/,
+    bool afterRefusal)
+{
+    if (!player || player->GetTeamId() != TEAM_ALLIANCE || player->GetMapId() != 0 || destMap != 0)
+        return false;
+    if (player->GetTransport() || player->IsInFlight() || player->IsInCombat() || rt.task.hasFlightVia)
+        return false;
+
+    uint32 const now = getMSTime();
+    if (rt.lastTramAbortAt && getMSTimeDiff(rt.lastTramAbortAt, now) < MINUTE * IN_MILLISECONDS)
+        return false;
+
+    // Only cross the Searing Gorge / Burning Steppes mountain divide (~X = -6600).
+    bool const southToNorth = player->GetPositionX() < -6800.0f && destX > -6200.0f;
+    bool const northToSouth = player->GetPositionX() > -6200.0f && destX < -6800.0f;
+    if (!southToNorth && !northToSouth)
+        return false;
+
+    TravelLink const tram = WorldIndex::DeeprunTramLink(southToNorth);
+
+    // Always prioritize flight paths over the Deeprun Tram: if the character already knows an affordable flight chain
+    // connecting Stormwind and Ironforge, never divert to the tram (the tram is for fresh/low-level characters without
+    // known flight paths across the mountain divide).
+    uint32 const fromNode = sObjectMgr->GetNearestTaxiNode(tram.from.x, tram.from.y, tram.from.z, 0, TEAM_ALLIANCE);
+    uint32 const toNode = sObjectMgr->GetNearestTaxiNode(tram.to.x, tram.to.y, tram.to.z, 0, TEAM_ALLIANCE);
+    if (fromNode && toNode && fromNode != toNode)
+    {
+        uint32 flightCost = 0;
+        if (FlightRoute(player, fromNode, toNode, flightCost).size() >= 2 && player->GetMoney() >= flightCost)
+            return false;
+    }
+
+    float const toEnter = Dist2d(player, tram.from.x, tram.from.y);
+    float const fromExit = Dist2d(tram.to.x, tram.to.y, destX, destY);
+    float const direct = Dist2d(player, destX, destY);
+    bool const lowLevel = player->GetLevel() < 48;
+    bool const worthIt = afterRefusal || (lowLevel && toEnter + fromExit <= direct * 1.8f + 1800.0f);
+    if (!worthIt)
+        return false;
+
+    bool const errand = rt.task.errand;
+    uint32 const questId = rt.task.questId;
+    bool const partnerMeet = rt.task.partnerMeet;
+    StartVoyage(player, rt, tram);
+    rt.task.errand = errand;
+    rt.task.questId = questId;
+    rt.task.partnerMeet = partnerMeet;
+    rt.task.tramStage = 0;
+    rt.task.tramEnteredAt = 0;
+    LOG_INFO(ActivityLog, "activity: {} takes the Deeprun Tram from {} to {} instead of crossing Burning Steppes / Searing Gorge "
+        "({:.0f} + {:.0f} yd vs {:.0f} yd straight)", player->GetName(), tram.fromName, tram.toName, toEnter, fromExit, direct);
+    return true;
+}
+
+bool OrderService::StepDeeprunTram(AdventureGuild& guild, GuildBot& bot, Player* player, BotRuntime& rt)
+{
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    BotTask& task = rt.task;
+    TravelLink const& link = task.link;
+    bool const toIF = link.to.x > -6600.0f;
+
+    // Verified AzerothCore Map 369 interior coordinates (Stormwind end Y~2491, Ironforge end Y~9).
+    float const inStartX = toIF ? 68.30f : 69.25f;
+    float const inStartY = toIF ? 2490.91f : 10.26f;
+    float const inStartZ = -4.30f;
+    float const boardY = toIF ? 2490.7f : 8.4f;
+    float const destY = toIF ? 8.4f : 2490.7f;
+    float const exitPortalX = toIF ? 69.25f : 68.30f;
+    float const exitPortalY = toIF ? 10.26f : 2490.91f;
+    float const exitPortalZ = -4.30f;
+    float const exitOrient = toIF ? 1.42f : 2.25f;
+
+    auto finishOnMap0 = [&](char const* why)
+    {
+        if (Transport* t = player->GetTransport())
+            t->RemovePassenger(player, true);
+        if (player->GetMapId() != 0 || Dist2d(player, link.to.x, link.to.y) > 80.0f)
+            player->TeleportTo(0, link.to.x, link.to.y, link.to.z, exitOrient);
+        if (!task.shoreLeave)
+            RecordEvent(guild, "ZONE_CHANGE", bot.guid, Acore::StringFormat("{} arrived in {} on the Deeprun Tram.", bot.name, link.toName),
+                player->GetLevel(), player->GetZoneId());
+        LOG_INFO(ActivityLog, "activity: {} finished Deeprun Tram ride -> {} ({})", bot.name, link.toName, why);
+        ClearTask(rt, 0, "arrived by Deeprun Tram");
+        return false;
+    };
+
+    if (player->IsBeingTeleported())
+    {
+        rt.why = Acore::StringFormat("Travelling to {}: riding the Deeprun Tram", link.toName);
+        return true;
+    }
+
+    // Stage 0: on Map 0, walk to the Deeprun Tram portal in Stormwind or Ironforge.
+    if (player->GetMapId() == 0)
+    {
+        if (task.tramStage >= 3 && Dist2d(player, link.to.x, link.to.y) <= 90.0f)
+            return finishOnMap0("portal_exit");
+
+        float const distance = Dist2d(player, link.from.x, link.from.y);
+        if (distance <= 12.0f)
+        {
+            player->StopMoving();
+            BotDriver::Rest(player);
+            task.tramStage = 1;
+            task.tramEnteredAt = now;
+            task.lastAssert = now;
+            player->TeleportTo(369, inStartX, inStartY, inStartZ, 3.12f);
+            LOG_INFO(ActivityLog, "activity: {} enters the Deeprun Tram heading to {}", bot.name, link.toName);
+            rt.why = Acore::StringFormat("Travelling to {}: entering the Deeprun Tram", link.toName);
+            return true;
+        }
+        if (UpdateStuck(player, rt, link.from.x, link.from.y))
+        {
+            rt.lastTramAbortAt = now;
+            OnTravelStuck(bot, rt, distance);
+            return false;
+        }
+        WalkTo(player, rt, link.from.mapId, link.from.x, link.from.y, link.from.z);
+        int32 const level = int32(player->GetLevel());
+        bool const group = task.route.found && RoadMap::GroupCounts(task.route.crowd, task.route.crowdLevel, level) &&
+            !Risk::CanFight(player, rt, task.route.crowdLevel, task.route.crowd);
+        bool const town = task.route.found && task.route.danger >= RoadMap::TownDanger &&
+            !sRoadMap.InHostileTown(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetTeamId());
+        bool const danger = !town && task.route.found && int32(task.route.danger) - level > RouteMaxDanger &&
+            int32(sRoadMap.DangerAlong(player->GetMapId(), player->GetPositionX(), player->GetPositionY(),
+                player->GetPositionX(), player->GetPositionY(), player->GetTeamId())) - level <= RouteMaxDanger;
+        if (group && WidenTravelStart(player, task, "the Deeprun Tram"))
+            return true;
+        if (group || town || danger)
+        {
+            rt.lastTramAbortAt = now;
+            BotDriver::Rest(player);
+            ClearTask(rt, 5 * IN_MILLISECONDS, "way to Deeprun Tram too dangerous");
+            rt.why = Acore::StringFormat("The way to the Deeprun Tram in {} is too dangerous", link.fromName);
+            return false;
+        }
+        rt.why = Acore::StringFormat("Travelling to {}: walking to the Deeprun Tram in {} ({})", link.toName, link.fromName,
+            RoughDistance(distance));
+        return true;
+    }
+
+    // Stages 1..4: inside Map 369 (Deeprun Tram instance).
+    if (player->GetMapId() == 369)
+    {
+        if (!task.tramEnteredAt)
+            task.tramEnteredAt = now;
+        if (getMSTimeDiff(task.tramEnteredAt, now) > 3 * MINUTE * IN_MILLISECONDS)
+            return finishOnMap0("timeout");
+
+        if (BotDriver::GetRpgState(player) != RpgState::Rest)
+            BotDriver::Rest(player);
+        BotDriver::PauseAI(player, 2 * IN_MILLISECONDS);
+        sGroundGuard.FreeFor(player->GetGUID(), 3 * IN_MILLISECONDS);
+
+        auto moveInside = [&](float tx, float ty, float tz)
+        {
+            if (!player->isMoving() || now - task.lastAssert >= 2 * IN_MILLISECONDS)
+            {
+                player->GetMotionMaster()->MovePoint(0, tx, ty, tz);
+                task.lastAssert = now;
+            }
+        };
+
+        // Stage 1: walk from entrance ramp to East-track boarding platform (X=14, Y=boardY).
+        if (task.tramStage <= 1)
+        {
+            if (Dist2d(player, 14.0f, boardY) <= 6.5f)
+            {
+                player->StopMoving();
+                task.tramStage = 2;
+            }
+            else
+            {
+                moveInside(14.0f, boardY, inStartZ);
+                rt.why = Acore::StringFormat("Travelling to {}: walking to the Deeprun Tram platform", link.toName);
+                return true;
+            }
+        }
+
+        // Stage 2: wait for an East-track subway car (176081 center, 176080/176085 ends) docked at boardY.
+        if (task.tramStage == 2)
+        {
+            Transport* car = nullptr;
+            if (Map* map = player->GetMap())
+            {
+                for (Transport* one : map->GetAllTransports())
+                {
+                    if (!one || !one->IsInWorld())
+                        continue;
+                    uint32 const entry = one->GetEntry();
+                    if (entry != 176081 && entry != 176080 && entry != 176085)
+                        continue;
+                    if (std::fabs(one->GetPositionX() - 4.5f) <= 6.0f && std::fabs(one->GetPositionY() - boardY) <= 4.5f)
+                    {
+                        car = one;
+                        if (entry == 176081)
+                            break;
+                    }
+                }
+            }
+            if (car)
+            {
+                if (player->GetTransport() == car)
+                {
+                    task.ship = car->GetGUID();
+                    task.tramStage = 3;
+                    rt.why = Acore::StringFormat("Travelling to {}: riding the Deeprun Tram", link.toName);
+                    return true;
+                }
+                if (Dist2d(player, car->GetPositionX(), car->GetPositionY()) <= 4.5f)
+                {
+                    car->AddPassenger(player, true);
+                    task.ship = car->GetGUID();
+                    task.tramStage = 3;
+                    LOG_INFO(ActivityLog, "activity: {} boards Deeprun Tram car {} heading to {}", bot.name, car->GetEntry(), link.toName);
+                    rt.why = Acore::StringFormat("Travelling to {}: riding the Deeprun Tram", link.toName);
+                    return true;
+                }
+                if (now - task.lastAssert >= 2 * IN_MILLISECONDS)
+                {
+                    player->StopMoving();
+                    player->GetMotionMaster()->Clear();
+                    BotDriver::Hop(player, car->GetPositionX(), car->GetPositionY(), -3.7f);
+                    task.ship = car->GetGUID();
+                    task.lastAssert = now;
+                }
+                rt.why = Acore::StringFormat("Travelling to {}: boarding the Deeprun Tram", link.toName);
+                return true;
+            }
+            rt.why = Acore::StringFormat("Travelling to {}: waiting for the Deeprun Tram", link.toName);
+            return true;
+        }
+
+        // Stage 3: riding the tram across the underwater tunnel until the destination station.
+        if (task.tramStage == 3)
+        {
+            Transport* riding = player->GetTransport();
+            float const curY = riding ? riding->GetPositionY() : player->GetPositionY();
+            if (std::fabs(curY - destY) <= 4.5f)
+            {
+                if (riding)
+                    BotDriver::LeaveTransport(player);
+                player->StopMoving();
+                player->GetMotionMaster()->Clear();
+                BotDriver::Hop(player, 14.0f, destY, -4.0f);
+                task.tramStage = 4;
+                task.ship.Clear();
+                task.lastAssert = 0;
+                LOG_INFO(ActivityLog, "activity: {} disembarks the Deeprun Tram at {} station", bot.name, link.toName);
+                rt.why = Acore::StringFormat("Travelling to {}: leaving the Deeprun Tram", link.toName);
+                return true;
+            }
+            // Slipped off at the departure station before the car left: re-board cleanly.
+            if (!riding && std::fabs(player->GetPositionY() - boardY) <= 40.0f)
+            {
+                task.tramStage = 1;
+                task.ship.Clear();
+                return true;
+            }
+            rt.why = Acore::StringFormat("Travelling to {}: riding the Deeprun Tram", link.toName);
+            return true;
+        }
+
+        // Stage 4: walk from the destination platform up the ramp to the exit portal.
+        if (Dist2d(player, exitPortalX, exitPortalY) <= 10.0f)
+            return finishOnMap0("arrived");
+        moveInside(exitPortalX, exitPortalY, exitPortalZ);
+        rt.why = Acore::StringFormat("Travelling to {}: exiting the Deeprun Tram into {}", link.toName, link.toName);
+        return true;
+    }
+
+    // Unexpected map (e.g. hearthed or summoned elsewhere mid-trip): end the tram task cleanly.
+    ClearTask(rt, 0, "left Deeprun Tram route");
     return false;
 }
 
@@ -15240,12 +16104,16 @@ void OrderService::OnLevelUp(AdventureGuild& /*guild*/, GuildBot& bot, uint8 lev
     if (itr == _runtime.end())
         return;
     BotRuntime& rt = itr->second;
+    uint8 const oldLevel = rt.lastLevel ? rt.lastLevel : (level > 1 ? uint8(level - 1) : uint8(1));
     rt.lastLevel = level;
     rt.zoneChosenAt = 0;    // AUTO: look at the zones again
     rt.nextUpkeepCheck = 0; // trainer
     rt.nextClassAbilities = 0;
     rt.nextSpec = 0;
     rt.syncStrategies = true;
+
+    if (Player* lvlPlayer = sGuildBotHolder.GetPlannedPlayer(bot.guid))
+        sBotTelemetry.RecordLevelMilestone(lvlPlayer, bot, rt, oldLevel);
 
     // Class spells come at once, not with the next plan (a bot in the middle of a long task would wait minutes).
     Player* player = sBotSettings.IsOn(bot.guid, Setting::AutoLearnClassSpells) ? sGuildBotHolder.GetPlannedPlayer(bot.guid) : nullptr;
@@ -15675,4 +16543,286 @@ std::vector<std::pair<std::string, std::string>> OrderService::DescribeNext(Obje
     if (places)
         lines.emplace_back("aside", Acore::StringFormat("{} place{} set aside (deaths, packs, no way)", places, places == 1 ? "" : "s"));
     return lines;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// P2.1: Compact per-bot order queue & P2.2: Guild "Attention Needed" inbox
+// ---------------------------------------------------------------------------------------------------------------
+
+bool OrderService::AdvanceOrderQueue(AdventureGuild& guild, GuildBot& bot, char const* reason)
+{
+    if (bot.orderQueue.empty())
+        return false;
+
+    BotOrder next = std::move(bot.orderQueue.front());
+    bot.orderQueue.erase(bot.orderQueue.begin());
+
+    // Keep AUTO limits from the previous order if the queued AUTO step has defaults.
+    if (next.type == OrderType::Auto && !next.levelCap && next.continent < 0 && !next.noDungeons && !next.goldCap)
+    {
+        next.levelCap = bot.order.levelCap;
+        next.continent = bot.order.continent;
+        next.noDungeons = bot.order.noDungeons;
+        next.goldCap = bot.order.goldCap;
+    }
+
+    next.setAt = Now();
+    bot.order = std::move(next);
+    sGuildAdventureMgr.SaveOrder(bot);
+    sGuildAdventureMgr.SaveOrderQueue(bot);
+    OnOrderChanged(guild, bot);
+
+    std::string detail;
+    if (bot.order.type == OrderType::LevelZone && bot.order.zoneId)
+        detail = " (" + ZoneName(bot.order.zoneId) + ")";
+    else if (bot.order.type == OrderType::Farm && bot.order.zoneId)
+    {
+        ItemTemplate const* item = sObjectMgr->GetItemTemplate(bot.order.zoneId);
+        detail = item ? (" (" + item->Name1 + ")") : "";
+    }
+    else if (bot.order.type == OrderType::Dungeon && bot.order.zoneId)
+    {
+        DungeonPlan const* plan = sDungeons.GetPlan(bot.order.zoneId);
+        detail = plan ? (" (" + plan->name + ")") : "";
+    }
+
+    LOG_INFO(ActivityLog, "activity: {} advances order queue -> {}{} ({}; {} step{} left)", bot.name,
+        ToToken(bot.order.type), detail, reason ? reason : "done", bot.orderQueue.size(), bot.orderQueue.size() == 1 ? "" : "s");
+    RecordEvent(guild, "ORDER", bot.guid, Acore::StringFormat("{} advanced to queued order {}{} ({}).", bot.name,
+        ToToken(bot.order.type), detail, reason ? reason : "done"), bot.snapshot.level,
+        bot.order.type == OrderType::LevelZone ? bot.order.zoneId : 0u);
+    PushBot(guild, bot.guid, false);
+    PushOrderQueue(guild, bot.guid);
+    return true;
+}
+
+std::vector<OrderService::AttentionItem> OrderService::CollectAttention(AdventureGuild const& guild) const
+{
+    std::vector<AttentionItem> items;
+    uint32 const now = getMSTime();
+
+    auto inspectBot = [&](GuildBot const& bot)
+    {
+        if (bot.state == BotState::Benched)
+            return;
+
+        Player* player = ObjectAccessor::FindConnectedPlayer(bot.guid);
+        BotRuntime const* rt = GetRuntime(bot.guid);
+        uint32 const low = bot.guid.GetCounter();
+
+        // 1. Stuck or oscillating (urgent)
+        if (player && rt && bot.order.type != OrderType::Idle && !rt->rest.active && !player->IsInCombat())
+        {
+            bool const oscillating = rt->osc.breaksInTask >= 2;
+            bool const stalled = rt->stuckSince != 0 && rt->task.kind != TaskKind::None && rt->task.kind != TaskKind::Hold &&
+                getMSTimeDiff(rt->stuckSince, now) >= 120 * IN_MILLISECONDS;
+            if (oscillating || stalled)
+            {
+                AttentionItem item;
+                item.id = Acore::StringFormat("stuck:{}", low);
+                item.bot = bot.guid;
+                item.botName = bot.name;
+                item.kind = "stuck";
+                item.severity = 2;
+                item.message = Acore::StringFormat("{} appears stuck ({})", bot.name,
+                    rt->why.empty() ? (oscillating ? "oscillating" : "no movement") : rt->why);
+                item.actions = "unstuck";
+                items.push_back(std::move(item));
+            }
+        }
+
+        // 2. Blocked quests (urgent; newest 3 per bot)
+        if (!bot.questBlocks.empty())
+        {
+            std::vector<std::pair<uint32, QuestBlock const*>> blocked;
+            for (auto const& [questId, blk] : bot.questBlocks)
+                if (blk.blocked)
+                    blocked.emplace_back(questId, &blk);
+            std::sort(blocked.begin(), blocked.end(), [](auto const& a, auto const& b)
+            {
+                return a.second->updatedAt > b.second->updatedAt;
+            });
+            if (blocked.size() > 3)
+                blocked.resize(3);
+            for (auto const& [questId, blk] : blocked)
+            {
+                AttentionItem item;
+                item.id = Acore::StringFormat("qblk:{}:{}", low, questId);
+                item.bot = bot.guid;
+                item.botName = bot.name;
+                item.kind = "quest_block";
+                item.severity = 2;
+                item.refId = questId;
+                item.message = Acore::StringFormat("{} blocked on \"{}\"{}", bot.name, QuestTitle(questId),
+                    blk->reason.empty() ? "" : ": " + blk->reason);
+                item.actions = "retry_quest,abandon_quest";
+                items.push_back(std::move(item));
+            }
+        }
+
+        // 3. Stalled farm order (warning)
+        if (bot.order.type == OrderType::Farm && rt && rt->farm.problem != 0)
+        {
+            ItemTemplate const* tpl = sObjectMgr->GetItemTemplate(bot.order.zoneId);
+            std::string const itemName = tpl ? tpl->Name1 : Acore::StringFormat("item {}", bot.order.zoneId);
+            AttentionItem item;
+            item.id = Acore::StringFormat("farm:{}:{}", low, bot.order.zoneId);
+            item.bot = bot.guid;
+            item.botName = bot.name;
+            item.kind = "farm_stalled";
+            item.severity = 1;
+            item.refId = bot.order.zoneId;
+            item.message = Acore::StringFormat("{} cannot farm {} right now", bot.name, itemName);
+            item.actions = "next_order";
+            items.push_back(std::move(item));
+        }
+
+        // 4. Low durability (warning)
+        if (player && player->GetLevel() >= 5)
+        {
+            uint32 const minDur = MinDurabilityPercent(player);
+            if (minDur <= 20)
+            {
+                AttentionItem item;
+                item.id = Acore::StringFormat("dur:{}", low);
+                item.bot = bot.guid;
+                item.botName = bot.name;
+                item.kind = "durability";
+                item.severity = 1;
+                item.message = Acore::StringFormat("{} has low gear durability ({}%)", bot.name, minDur);
+                items.push_back(std::move(item));
+            }
+        }
+
+        // 5. Under-leveled gear (warning)
+        if (player)
+        {
+            if (std::string const warn = Gear::Warning(player); !warn.empty())
+            {
+                AttentionItem item;
+                item.id = Acore::StringFormat("gear:{}", low);
+                item.bot = bot.guid;
+                item.botName = bot.name;
+                item.kind = "gear";
+                item.severity = 1;
+                item.message = Acore::StringFormat("{} needs gear upgrade: {}", bot.name, warn);
+                items.push_back(std::move(item));
+            }
+        }
+    };
+
+    for (auto const& [guid, bot] : guild.bots)
+        inspectBot(bot);
+    if (guild.leaderPlanned)
+        inspectBot(guild.leaderPlan);
+
+    std::sort(items.begin(), items.end(), [](AttentionItem const& a, AttentionItem const& b)
+    {
+        if (a.severity != b.severity)
+            return a.severity > b.severity;
+        if (a.botName != b.botName)
+            return a.botName < b.botName;
+        return a.id < b.id;
+    });
+    if (items.size() > 24)
+        items.resize(24);
+    return items;
+}
+
+bool OrderService::ActOnAttention(AdventureGuild& guild, ObjectGuid botGuid, std::string const& action,
+    uint32 refId, std::string& outMessage)
+{
+    GuildBot* bot = guild.FindPlanned(botGuid);
+    if (!bot)
+    {
+        outMessage = "Unknown guild bot.";
+        return false;
+    }
+
+    Player* player = ObjectAccessor::FindConnectedPlayer(botGuid);
+    BotRuntime* rt = FindRuntime(botGuid);
+
+    if (action == "unstuck")
+    {
+        if (rt)
+        {
+            ClearTask(*rt, 0, "unstuck from inbox");
+            rt->osc.ResetCommit();
+            rt->osc.breaksInTask = 0;
+            rt->osc.holdUntil = 0;
+            rt->stuckSince = 0;
+            rt->waitUntil = 0;
+            rt->unreachableZones.clear();
+            rt->travelStuckCount = 0;
+        }
+        if (player && !player->IsInCombat())
+            BotDriver::Rest(player);
+        outMessage = Acore::StringFormat("Reset stuck state for {}.", bot->name);
+        LOG_INFO(ActivityLog, "activity: {} unstuck from guild inbox", bot->name);
+        PushBot(guild, bot->guid, false);
+        PushInbox(guild);
+        return true;
+    }
+    if (action == "retry_quest")
+    {
+        if (!refId)
+        {
+            outMessage = "Missing quest id.";
+            return false;
+        }
+        bot->questBlocks.erase(refId);
+        sGuildAdventureMgr.SaveQuestBlock(*bot, refId);
+        if (rt)
+        {
+            rt->dangerousQuests.erase(refId);
+            rt->questDeaths.erase(refId);
+            rt->questMisses.erase(refId);
+            if (rt->task.questId == refId)
+                ClearTask(*rt, 0, "quest retried from inbox");
+        }
+        outMessage = Acore::StringFormat("Retrying \"{}\" for {}.", QuestTitle(refId), bot->name);
+        LOG_INFO(ActivityLog, "activity: {} quest {} unblocked from guild inbox", bot->name, refId);
+        PushInbox(guild);
+        return true;
+    }
+    if (action == "abandon_quest")
+    {
+        if (!refId)
+        {
+            outMessage = "Missing quest id.";
+            return false;
+        }
+        if (player)
+            BotDriver::AbandonQuest(player, refId);
+        bot->questBlocks.erase(refId);
+        sGuildAdventureMgr.SaveQuestBlock(*bot, refId);
+        if (rt && rt->task.questId == refId)
+            ClearTask(*rt, 0, "quest abandoned from inbox");
+        outMessage = Acore::StringFormat("Abandoned \"{}\" for {}.", QuestTitle(refId), bot->name);
+        LOG_INFO(ActivityLog, "activity: {} quest {} abandoned from guild inbox", bot->name, refId);
+        PushInbox(guild);
+        return true;
+    }
+    if (action == "next_order")
+    {
+        if (!AdvanceOrderQueue(guild, *bot, "skipped from inbox"))
+        {
+            bot->order.type = OrderType::Auto;
+            bot->order.zoneId = 0;
+            bot->order.farmTarget = 0;
+            bot->order.timeoutMin = 0;
+            bot->order.setAt = Now();
+            sGuildAdventureMgr.SaveOrder(*bot);
+            OnOrderChanged(guild, *bot);
+            PushBot(guild, bot->guid, false);
+            RecordEvent(guild, "ORDER", bot->guid, Acore::StringFormat("{} returned to autopilot from inbox.", bot->name),
+                bot->snapshot.level, 0);
+        }
+        outMessage = Acore::StringFormat("Advanced order for {}.", bot->name);
+        PushInbox(guild);
+        return true;
+    }
+
+    outMessage = "Unknown inbox action.";
+    return false;
 }

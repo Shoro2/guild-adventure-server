@@ -27,8 +27,9 @@ A bot on the Autopilot:
 - **quests**: takes the quests of the givers it meets, works their objectives (killing, collecting, using items and
   objects, escorts and quest events), hands them in, and leaves alone quests it cannot finish;
 - **grinds** when no quest for its level is left nearby, on creatures of about its level or a little below;
-- **travels** like a player: on foot along roads, by flight path, ship, zeppelin and portal, and by hearthstone when it
-  is far from home; it makes the inn of a hub it hands quests in at its home;
+- **travels** like a player: on foot along paved roads and city bridges, by flight path, ship, zeppelin, portal and
+  Deeprun Tram (between Stormwind and Ironforge when no flight path is known), and by hearthstone when it is far from
+  home; it makes the inn of a hub it hands quests in at its home;
 - **looks after itself**: rests and eats and drinks between fights, sells and repairs at a hub after handing in quests
   (or at once when its bags are full or its gear is breaking), buys food and drink from level 8, takes better gear and
   consumables out of the guild storage;
@@ -42,6 +43,16 @@ A bot on the Autopilot:
 **At level 60** a bot does its remaining quests, then goes into the profession mode until both primary professions of
 its plan reach their target (300 if you set none), and after that grinds creatures of level 50 to 60. It looks at its
 professions again every half hour.
+
+## Order queue
+
+Each bot can hold a queue of up to **five** follow-up orders in its **Orders** sub-tab, each with an optional timeout in
+minutes.
+
+- Add the current order choice to the queue instead of replacing what the bot is doing right now.
+- When the active order finishes (for example a zone is out-levelled, a farm stock is reached, professions hit their
+  target or a dungeon run ends) or its timeout expires, the bot automatically promotes the next queued step.
+- **Skip** moves to the next queued order at once; individual steps can be removed or the whole queue cleared.
 
 ## Farm item
 
@@ -84,7 +95,8 @@ Your own character can have an order too, on the **Overview** tab's leader panel
 - **Autopilot**, **Level in zone**, **Idle** or **Follow**: the AI plays your leader with that order whenever you are
   not playing it yourself: while you play a bot, in watch mode, and in the offline window after you log out.
 
-When you log in to a leader the AI was playing, it goes on playing in watch mode until you press **Take over**.
+When you log in to your leader or switch back to it while it has an active order (anything other than **Hold
+position**), watch mode starts automatically so the AI keeps playing until you press **Take over**.
 
 ## Offline play
 

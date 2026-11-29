@@ -4,6 +4,10 @@
 
 #include "GroundGuard.h"
 #include "BotDriver.h"
+#include "CellImpl.h"
+#include "Creature.h"
+#include "GridNotifiers.h"
+#include "GridNotifiersImpl.h"
 #include "GuildAdventureSettings.h"
 #include "Log.h"
 #include "Map.h"
@@ -13,9 +17,13 @@
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
+#include "SpellAuraDefines.h"
 #include "SpellInfo.h"
 #include "StringFormat.h"
 #include "Timer.h"
+#include <algorithm>
+#include <cmath>
+#include <list>
 
 using namespace GuildAdventure;
 
@@ -348,21 +356,231 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
     return false;
 }
 
-bool GroundGuard::MayLeap(Player* player, SpellInfo const* spell, float x, float y, float z, char const* targetName)
+bool GroundGuard::MayLeap(Player* player, SpellInfo const* spell, float x, float y, float z, char const* targetName, Unit const* target)
 {
     if (!GetSettings().pathsStayOnGround || !player || !spell || !player->IsInWorld())
         return true;
     if (!BotDriver::GetAI(player) || player->GetTransport() || !player->IsAlive() || player->IsInFlight() || player->IsFlying() ||
         player->GetVehicle() || IsSwimming(player))
         return true;
-    if (!EndsOffTheNavmesh(player, x, y, z))
+
+    auto logLeap = [&](std::string const& message)
+    {
+        uint32 const now = getMSTime();
+        bool log = false;
+        {
+            std::lock_guard lock(_lock);
+            uint32& loggedAt = _leapLoggedAt[player->GetGUID()];
+            if (!loggedAt || getMSTimeDiff(loggedAt, now) > LogGapMs)
+            {
+                loggedAt = now;
+                log = true;
+            }
+        }
+        if (log)
+            LOG_INFO(ActivityLog, "{}", message);
+    };
+
+    if (EndsOffTheNavmesh(player, x, y, z))
+    {
+        ++_refused;
+        logLeap(Acore::StringFormat("activity: {} does not cast {} at {} ({:.0f}, {:.0f}, {:.0f}): the path finder has no walkable ground there "
+            "(it would leap {:.0f} yd onto it)", player->GetName(), spell->SpellName[0], targetName, x, y, z, player->GetExactDist(x, y, z)));
+        return false;
+    }
+
+    // Charge-in-pack guard (P1.1): refuse open-world Charge / Intercept / Feral Charge when unengaged packmates stand
+    // within 16 yd of the landing point so melee openers do not leap headfirst into extra mobs.
+    Map const* map = player->FindMap();
+    bool const isCharge = spell->HasEffect(SPELL_EFFECT_CHARGE) || spell->HasEffect(SPELL_EFFECT_CHARGE_DEST);
+    if (isCharge && map && !map->IsDungeon() && !map->IsBattlegroundOrArena())
+    {
+        constexpr float ChargePackRadius = 16.0f;
+        constexpr float ChargePackDz = 10.0f;
+        float const searchRange = std::min(player->GetExactDist2d(x, y) + ChargePackRadius + 4.0f, 70.0f);
+        struct ChargePackCheck
+        {
+            Player const* player;
+            Unit const* target;
+            float x, y, z;
+            bool operator()(Creature* c) const
+            {
+                if (!c || c == target || !c->IsAlive() || c->IsInCombat() || c->IsPet() || c->IsTotem() || c->IsCritter() ||
+                    c->IsCivilian() || c->IsInEvadeMode())
+                    return false;
+                if (c->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE))
+                    return false;
+                if (int32(c->GetLevel()) + 6 < int32(player->GetLevel()))
+                    return false;
+                if (std::fabs(c->GetPositionZ() - z) > ChargePackDz)
+                    return false;
+                if (std::hypot(c->GetPositionX() - x, c->GetPositionY() - y) > ChargePackRadius)
+                    return false;
+                return player->IsHostileTo(c) || (target && c->GetFaction() == target->GetFaction() && player->IsValidAttackTarget(c));
+            }
+        };
+        Creature* packmate = nullptr;
+        ChargePackCheck check{ player, target, x, y, z };
+        Acore::CreatureSearcher<ChargePackCheck> searcher(player, packmate, check);
+        Cell::VisitObjects(player, searcher, searchRange);
+        if (packmate)
+        {
+            ++_refused;
+            logLeap(Acore::StringFormat("activity: {} does not cast {} at {}: unengaged packmate {} (level {}) stands {:.0f} yd from landing",
+                player->GetName(), spell->SpellName[0], targetName, packmate->GetName(), uint32(packmate->GetLevel()),
+                std::hypot(packmate->GetPositionX() - x, packmate->GetPositionY() - y)));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool GroundGuard::MayCastOffensiveAoe(Player* player, Spell* spell)
+{
+    if (!player || !spell || !player->IsInWorld() || !player->IsAlive() || !BotDriver::GetAI(player))
         return true;
+    Map const* map = player->FindMap();
+    if (!map || map->IsDungeon() || map->IsBattlegroundOrArena())
+        return true;
+    SpellInfo const* info = spell->GetSpellInfo();
+    if (!info || info->IsPositive() || info->IsPassive())
+        return true;
+
+    bool isPbaoe = false;
+    bool isCone = false;
+    bool isTargetAoe = false;
+    bool dealsDamage = false;
+    float aoeRadius = 0.0f;
+
+    for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+    {
+        SpellEffectInfo const& eff = info->Effects[i];
+        if (!eff.Effect)
+            continue;
+        if (eff.Effect == SPELL_EFFECT_SCHOOL_DAMAGE || eff.Effect == SPELL_EFFECT_WEAPON_DAMAGE ||
+            eff.Effect == SPELL_EFFECT_WEAPON_PERCENT_DAMAGE || eff.Effect == SPELL_EFFECT_NORMALIZED_WEAPON_DMG ||
+            eff.Effect == SPELL_EFFECT_HEALTH_LEECH || eff.Effect == SPELL_EFFECT_ENVIRONMENTAL_DAMAGE ||
+            (eff.Effect == SPELL_EFFECT_APPLY_AURA &&
+                (eff.ApplyAuraName == SPELL_AURA_PERIODIC_DAMAGE || eff.ApplyAuraName == SPELL_AURA_PERIODIC_LEECH)))
+            dealsDamage = true;
+
+        uint32 const tA = eff.TargetA.GetTarget();
+        uint32 const tB = eff.TargetB.GetTarget();
+        auto checkTarget = [&](uint32 t)
+        {
+            switch (t)
+            {
+                case TARGET_UNIT_SRC_AREA_ENEMY:
+                    isPbaoe = true;
+                    break;
+                case TARGET_UNIT_CONE_ENEMY_24:
+                case TARGET_UNIT_CONE_ENEMY_54:
+                case TARGET_UNIT_CONE_ENEMY_104:
+                    isCone = true;
+                    break;
+                case TARGET_UNIT_DEST_AREA_ENEMY:
+                case TARGET_DEST_DYNOBJ_ENEMY:
+                    isTargetAoe = true;
+                    break;
+                default:
+                    break;
+            }
+        };
+        checkTarget(tA);
+        checkTarget(tB);
+        if (eff.ChainTarget > 1 && (tA == TARGET_UNIT_TARGET_ENEMY || tB == TARGET_UNIT_TARGET_ENEMY))
+            isTargetAoe = true;
+
+        if (isPbaoe || isCone || isTargetAoe)
+            aoeRadius = std::max(aoeRadius, eff.CalcRadius(player));
+    }
+
+    if (!isPbaoe && !isCone && !isTargetAoe)
+        return true;
+
+    aoeRadius = std::clamp(aoeRadius > 0.1f ? aoeRadius : 8.0f, 5.0f, 16.0f);
+    float const scanRadius = std::min(aoeRadius + 4.0f, 20.0f);
+
+    float cx = player->GetPositionX();
+    float cy = player->GetPositionY();
+    float cz = player->GetPositionZ();
+    Unit const* primaryTarget = spell->m_targets.GetUnitTarget();
+    if (!isPbaoe && !isCone)
+    {
+        if (primaryTarget)
+        {
+            cx = primaryTarget->GetPositionX();
+            cy = primaryTarget->GetPositionY();
+            cz = primaryTarget->GetPositionZ();
+        }
+        else if (spell->m_targets.HasDst())
+        {
+            if (WorldLocation const* dst = spell->m_targets.GetDstPos())
+            {
+                cx = dst->GetPositionX();
+                cy = dst->GetPositionY();
+                cz = dst->GetPositionZ();
+            }
+        }
+    }
+
+    float const searchRange = std::min(player->GetExactDist2d(cx, cy) + scanRadius + 4.0f, 65.0f);
+    struct AoeNearbyCheck
+    {
+        Player const* player;
+        float cx, cy, cz, radius;
+        bool operator()(Creature* c) const
+        {
+            if (!c || !c->IsAlive() || c->IsPet() || c->IsTotem() || c->IsCritter() || c->IsInEvadeMode())
+                return false;
+            if (c->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE))
+                return false;
+            if (!player->IsValidAttackTarget(c))
+                return false;
+            if (std::fabs(c->GetPositionZ() - cz) > 8.0f)
+                return false;
+            return std::hypot(c->GetPositionX() - cx, c->GetPositionY() - cy) <= radius;
+        }
+    };
+
+    std::list<Creature*> creatures;
+    AoeNearbyCheck check{ player, cx, cy, cz, scanRadius };
+    Acore::CreatureListSearcher<AoeNearbyCheck> searcher(player, creatures, check);
+    Cell::VisitObjects(player, searcher, searchRange);
+
+    bool hasLiveEnemyInRange = false;
+    Creature const* ccVictim = nullptr;
+    Creature const* bystander = nullptr;
+
+    for (Creature const* c : creatures)
+    {
+        if (isCone && !player->HasInArc(float(M_PI), c))
+            continue;
+        float const dist = std::hypot(c->GetPositionX() - cx, c->GetPositionY() - cy);
+        if (c->IsInCombat())
+        {
+            if (dist <= aoeRadius + 2.0f)
+                hasLiveEnemyInRange = true;
+            if (dealsDamage && !ccVictim && c->HasBreakableByDamageCrowdControlAura())
+                ccVictim = c;
+        }
+        else if (c != primaryTarget)
+        {
+            if (!bystander)
+                bystander = c;
+        }
+    }
+
+    bool const whiffPbaoe = isPbaoe && !isCone && !isTargetAoe && player->IsInCombat() && !hasLiveEnemyInRange;
+    if (!ccVictim && !bystander && !whiffPbaoe)
+        return true;
+
     ++_refused;
     uint32 const now = getMSTime();
     bool log = false;
     {
         std::lock_guard lock(_lock);
-        uint32& loggedAt = _leapLoggedAt[player->GetGUID()];
+        uint32& loggedAt = _aoeLoggedAt[player->GetGUID()];
         if (!loggedAt || getMSTimeDiff(loggedAt, now) > LogGapMs)
         {
             loggedAt = now;
@@ -370,8 +588,19 @@ bool GroundGuard::MayLeap(Player* player, SpellInfo const* spell, float x, float
         }
     }
     if (log)
-        LOG_INFO(ActivityLog, "activity: {} does not cast {} at {} ({:.0f}, {:.0f}, {:.0f}): the path finder has no walkable ground there "
-            "(it would leap {:.0f} yd onto it)", player->GetName(), spell->SpellName[0], targetName, x, y, z, player->GetExactDist(x, y, z));
+    {
+        if (ccVictim)
+            LOG_INFO(ActivityLog, "activity: {} does not cast {}: {} (level {}) has breakable crowd control within {:.0f} yd",
+                player->GetName(), info->SpellName[0], ccVictim->GetName(), uint32(ccVictim->GetLevel()),
+                std::hypot(ccVictim->GetPositionX() - cx, ccVictim->GetPositionY() - cy));
+        else if (bystander)
+            LOG_INFO(ActivityLog, "activity: {} does not cast {}: unengaged {} (level {}) stands {:.0f} yd from impact",
+                player->GetName(), info->SpellName[0], bystander->GetName(), uint32(bystander->GetLevel()),
+                std::hypot(bystander->GetPositionX() - cx, bystander->GetPositionY() - cy));
+        else if (GetSettings().debug)
+            LOG_INFO(ActivityLog, "activity: {} does not cast {}: no engaged enemy within {:.0f} yd",
+                player->GetName(), info->SpellName[0], aoeRadius);
+    }
     return false;
 }
 
@@ -433,6 +662,8 @@ void GroundGuard::Forget(ObjectGuid guid)
     _refusals.erase(guid);
     _passUntil.erase(guid);
     _freeUntil.erase(guid);
+    _leapLoggedAt.erase(guid);
+    _aoeLoggedAt.erase(guid);
 }
 
 void GroundGuard::FreeFor(ObjectGuid guid, uint32 durationMs)
@@ -482,21 +713,26 @@ public:
             return;
         Player* player = spell->GetCaster() ? spell->GetCaster()->ToPlayer() : nullptr;
         SpellInfo const* info = spell->GetSpellInfo();
-        if (!player || !info || !(info->HasEffect(SPELL_EFFECT_CHARGE) || info->HasEffect(SPELL_EFFECT_CHARGE_DEST) ||
-            info->HasEffect(SPELL_EFFECT_JUMP) || info->HasEffect(SPELL_EFFECT_JUMP_DEST)))
+        if (!player || !info)
             return;
-        if (Unit const* target = spell->m_targets.GetUnitTarget())
+        if (info->HasEffect(SPELL_EFFECT_CHARGE) || info->HasEffect(SPELL_EFFECT_CHARGE_DEST) ||
+            info->HasEffect(SPELL_EFFECT_JUMP) || info->HasEffect(SPELL_EFFECT_JUMP_DEST))
         {
-            if (!sGroundGuard.MayLeap(player, info, target->GetPositionX(), target->GetPositionY(), target->GetPositionZ(),
-                target->GetName().c_str()))
-                res = SPELL_FAILED_NOPATH;
+            if (Unit const* target = spell->m_targets.GetUnitTarget())
+            {
+                if (!sGroundGuard.MayLeap(player, info, target->GetPositionX(), target->GetPositionY(), target->GetPositionZ(),
+                    target->GetName().c_str(), target))
+                    res = SPELL_FAILED_NOPATH;
+            }
+            else if (spell->m_targets.HasDst())
+            {
+                WorldLocation const* dest = spell->m_targets.GetDstPos();
+                if (dest && !sGroundGuard.MayLeap(player, info, dest->GetPositionX(), dest->GetPositionY(), dest->GetPositionZ(), "a place"))
+                    res = SPELL_FAILED_NOPATH;
+            }
         }
-        else if (spell->m_targets.HasDst())
-        {
-            WorldLocation const* dest = spell->m_targets.GetDstPos();
-            if (dest && !sGroundGuard.MayLeap(player, info, dest->GetPositionX(), dest->GetPositionY(), dest->GetPositionZ(), "a place"))
-                res = SPELL_FAILED_NOPATH;
-        }
+        if (res == SPELL_CAST_OK && !sGroundGuard.MayCastOffensiveAoe(player, spell))
+            res = SPELL_FAILED_BAD_TARGETS;
     }
 };
 

@@ -777,7 +777,7 @@ void ControlSwapService::ProcessWatchOnLogin()
         SwapRequestResult const result = RequestWatch(session, true);
         if (result)
         {
-            LOG_INFO("module", "mod-guild-adventure: account {} logged into {}, its auto mode goes on (watch mode)", account,
+            LOG_INFO("module", "mod-guild-adventure: account {} plays {} now, its auto mode goes on (watch mode)", account,
                 player->GetName());
             Notify(session, Acore::StringFormat("{} keeps playing its order while you watch. Press Take over on the "
                 "control bar (or type /ga watch) to play it yourself.", player->GetName()));
@@ -1146,6 +1146,8 @@ bool ControlSwapService::Attach(WorldSession* owner, Swap& swap)
     event.from = swap.from;
     event.to = swap.to;
     event.path = SwapPath::Relog;
+    if (_watchOnLoginPolicy && _watchOnLoginPolicy(swap.ownerAccountId, swap.to, true))
+        QueueWatchOnLogin(swap.ownerAccountId, swap.to);
     Emit(std::move(event));
     return true;
 }
@@ -1426,6 +1428,8 @@ void ControlSwapService::FinishReload(WorldSession* owner, Swap& swap, Player* t
     event.from = swap.from;
     event.to = swap.to;
     event.path = taken;
+    if (_watchOnLoginPolicy && _watchOnLoginPolicy(swap.ownerAccountId, swap.to, true))
+        QueueWatchOnLogin(swap.ownerAccountId, swap.to);
     Emit(std::move(event));
 }
 

@@ -7,6 +7,7 @@
 #include "OrderService.h"
 #include "BotSettings.h"
 #include "Creature.h"
+#include "FightEscape.h"
 #include "GameObject.h"
 #include "GuildAdventureMgr.h"
 #include "Log.h"
@@ -306,6 +307,28 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
                 ClearTask(rt, 5 * IN_MILLISECONDS, "spot not reached");
                 return false;
             }
+            // 12-bearing camp flanking and outer-guard peeling for guarded quest interaction spots.
+            if (StepCampApproach(player, rt, task.spot.x, task.spot.y, task.spot.z))
+            {
+                rt.why = Acore::StringFormat("Flanking guards of \"{}\"", QuestTitle(task.questId));
+                return true;
+            }
+            if (task.campPlan.refuse)
+            {
+                AvoidSpot(rt, task.spot, AvoidSpawnMs);
+                ClearTask(rt, 5 * IN_MILLISECONDS, "guarded spot too dangerous");
+                return false;
+            }
+            if (!player->IsInCombat() && !rt.pull.active)
+                if (Creature* guard = FindCampGuardToPeel(player, rt, task.spot.x, task.spot.y, task.spot.z))
+                {
+                    LOG_INFO(ActivityLog, "activity: {} peels outer guard {} (level {}) on approach to quest {}", bot.name,
+                        guard->GetName(), uint32(guard->GetLevel()), task.questId);
+                    if (!Escape::BeginPull(player, rt, guard))
+                        BotDriver::Attack(player, guard);
+                    rt.why = Acore::StringFormat("Clearing guard {} for \"{}\"", guard->GetName(), QuestTitle(task.questId));
+                    return true;
+                }
             // Along the road map like an objective's walk, and not past a group the bot cannot take or creatures far above
             // it (what lives at the spot itself is the interaction's business): Hunterbm swam through five Greymist murlocs
             // off Auberdine on the way to the Cliffspring River Waterfall ("The Cliffspring River") and died.

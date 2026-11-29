@@ -196,6 +196,10 @@ namespace GuildAdventure
         // state changes).
         // (The caller's place is kept for a pause of 3 s or more, so AIState can name who holds the AI.)
         void PauseAI(Player* bot, uint32 ms, std::source_location where = std::source_location::current());
+        // Clamp mod-playerbots' GetReactDelay() idle sleep (2-20 s in cities/inns where PLAYER_FLAGS_RESTING is set,
+        // 1-3 s outdoors) while the planner is actively moving a character on a task, without interrupting casts,
+        // drinking/sitting, loot, or module-requested PauseAI holds.
+        void WakeFromIdleYield(Player* bot, bool watched);
         // Ground effects (the owner, 2026-11-14: [quote left out]):
         // mod-playerbots' strategy "avoid aoe" steps out of a hostile cloud, fire or trap, in and out of combat. Its
         // switch Playerbots.AutoAvoidAoe is read by nothing in our pin, so no bot had it: KeepAvoidAoe puts it on.
@@ -266,6 +270,9 @@ namespace GuildAdventure
         // module fill them in place of mod-playerbots' own, for its own item choices (loot, "equip upgrade") and the
         // module's alike. Startup (world thread): loads the table and puts the hook in (GuildAdventure.StatWeights.Enable).
         void LoadStatWeights();
+        // Configures mod-playerbots' NewRpg hooks for planner-driven walks (patch 0003: GoCamp skips in-passing
+        // quest-giver detours and 360-degree random fallback nudges on MoveFarTo failure).
+        void ConfigureNewRpg();
         // The bot's dungeon set is on for a role (1 tank, 2 healer) or off (0): a Blood death knight and a Feral druid
         // are rated by their tree's tank profile while it is on. World thread (RoleService); read by the hook on any thread.
         void SetRoleMode(ObjectGuid bot, uint8 role);
