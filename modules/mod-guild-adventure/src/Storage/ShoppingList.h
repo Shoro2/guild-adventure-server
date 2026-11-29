@@ -77,6 +77,12 @@ public:
     // A guild character at a vendor: buys what the list misses and this vendor sells. Returns a summary for the
     // activity log ("" = nothing bought); `skipped` gets why something was not bought (the bank, a budget).
     std::string BuyAt(Player* player, Creature* vendor, std::string* skipped = nullptr);
+    // A bot on a farm order (personal or guild-wide) at a vendor selling `itemEntry`: buys into the guild storage.
+    // When `isRemaining` is false (personal FARM order), `targetStock` is the desired total guild storage stock;
+    // when `isRemaining` is true (guild-wide farm order), `targetStock` is the remaining count to buy for THIS order.
+    // (0 = one stack per visit.) Paid from the guild bank (or purse when Shopping.FromPurse is on).
+    uint32 BuyItemForFarm(Player* player, Creature* vendor, uint32 itemEntry, uint32 targetStock, std::string& note,
+        bool isRemaining = false);
     // Test aid (.ga admin shopping buy): BuyAt at the vendor the character stands at.
     std::string BuyHere(Player* player);
     // While a purchase for the list runs on this thread: the vendor hooks that hold a bot's own food and drink

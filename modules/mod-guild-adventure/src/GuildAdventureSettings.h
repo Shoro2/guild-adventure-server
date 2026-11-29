@@ -51,6 +51,7 @@ namespace GuildAdventure
         uint32 perksGoldPerPoint = 100;         // gold a guild point of a perk costs when it is bought with gold (PerkService::Buy); 0 = no gold purchase
         uint32 unlocksPayFrom = 0;              // who pays a gold unlock (ProgressionService::BuyUnlock): 0 the guild bank, 1 the guild bank and then the leader, 2 the leader
         bool guildTaxHandovers = false;         // ... money handed over by trade or mail within the guild is taxed too
+        uint32 guildDepositAbove = 0;           // copper above which an AI-played bot deposits excess gold into the guild bank (0 = off)
         bool lootFilterEnable = true;           // looted items of guild characters go through the guild's rules
         bool lootAllowSell = true;
         bool lootAllowDisenchant = true;
@@ -149,7 +150,8 @@ namespace GuildAdventure
         bool professionsCraftGear = false;      // ... and a piece of gear a guild character would wear (package K5;
                                                 // off until the owner switches it on: it uses the storage's materials)
         bool professionsCraftOrders = true;         // bots make what the guild ordered on their town trips (CraftOrders.h)
-        bool professionsDisenchantForOrders = true;  // ... and an enchanter disenchants green and blue storage items for what is missing
+        bool professionsCraftOrderAutoSupply = true; // auto-create sub-craft orders, guild farm orders & shopping list entries for missing craft-order mats
+        bool professionsDisenchantForOrders = true;  // ... and an enchanter disenchants storage items for what is missing
         uint32 professionsCraftBatch = 5;       // at most this many casts of one recipe per visit
         uint32 vendorTrips = 0;                 // 0 hub: at a hub after a hand-in, or when urgent; 1 full: only when
                                                 // urgent (full bags, gear breaking, no ammunition); 2 any: whenever due

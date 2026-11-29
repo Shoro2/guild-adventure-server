@@ -62,6 +62,7 @@ namespace GuildAdventure
     struct DungeonBoss;
     struct DungeonPlan;
     struct GuildBot;
+    struct GuildFarmOrder;
     struct ZoneTemplate;
 
     enum class TaskKind : uint8
@@ -114,10 +115,15 @@ namespace GuildAdventure
         SpawnPoint spot;               // NPC, game object or position
         std::string targetName;        // NPC or zone name for the "why" line
         uint32 startedAt = 0;          // getMSTime()
+        uint32 holdMs = 0;             // Hold: custom replan interval in ms (0 = default HoldReplanMs)
         uint32 nearSince = 0;          // getMSTime() when the bot first got close to the target, 0 = not yet
         uint32 lastAssert = 0;         // getMSTime() of the last NewRpg status this task set
         uint32 deaths = 0;             // deaths during this task
         bool unreachable = false;      // the NPC task ended before the bot got to the NPC
+        bool providerSubQuest = false; // Pickup / TurnIn / Objective for a provider sub-quest of an active logged quest
+        bool directTurnIn = false;     // TurnIn: QuestMethod == 0 / IsAutoComplete direct turn-in sub-quest (never in quest log)
+        bool virtualQuest = false;     // Objective: farming items for a direct-turn-in sub-quest not in player's quest log
+        uint32 parentQuestId = 0;      // logged root quest that needs this provider sub-quest (0: none)
         bool restock = false;          // Vendor: the trip is for food and drink
         bool repair = false;           // Vendor: the trip is (also) for a repair
         bool sell = false;             // Vendor: the trip is (also) to sell loot for bag space
@@ -183,6 +189,7 @@ namespace GuildAdventure
         {
             float x = 0.0f, y = 0.0f, z = 0.0f;
             bool walk = false;         // a walk on the ground to the shore (the path finder), not a swim
+            bool jump = false;         // a clean edge-clearing jump off a pier/dock/low ledge into deep water
         };
         bool swimArmed = false;        // a step towards the target was refused for having no way on the ground
         // A target on another level that the path finder reaches from a road node only: that node first (SetAsideOtherLevel,
@@ -242,6 +249,17 @@ namespace GuildAdventure
         float navLandX = 0.0f, navLandY = 0.0f, navLandZ = 0.0f;
         bool navSwim = false;          // ... and the drop is a swim across water
         bool swimLooked = false;       // the look for a swim was made
+        float swimLookedX = 0.0f, swimLookedY = 0.0f;
+        uint8 swimTries = 0;
+        bool SwimTryDue(float x, float y) const
+        {
+            constexpr float AgainYards = 80.0f;
+            constexpr uint8 MaxTries = 3;
+            if (!swimLooked)
+                return true;
+            return swimTries < MaxTries &&
+                (x - swimLookedX) * (x - swimLookedX) + (y - swimLookedY) * (y - swimLookedY) >= AgainYards * AgainYards;
+        }
         std::vector<SwimPoint> swim;   // the way through the water, the landing last
         std::size_t swimNext = 0;
         uint32 swimMovedAt = 0;        // getMSTime() of the last movement it started
@@ -296,8 +314,10 @@ namespace GuildAdventure
         uint32 focus = 0;              // profession mode, Travel: the object to craft at (SpellFocusObject.dbc)
         uint8 grindMin = 0;            // Grind: the levels to fight, when the task sets them (a hunt for skins)
         uint8 grindMax = 0;
-        uint32 farmItem = 0;           // the order FARM (OrderFarm.cpp): the item this task is for (Travel: the way to a
-                                       // hunting ground; Grind: the hunt, only creatures that drop it are fought)
+        uint32 farmItem = 0;           // the order FARM / guild farm order (OrderFarm.cpp): the item this task is for
+        bool farmElite = false;        // Grind: allow elite targets (elite farm order / farm group)
+        bool farmVendor = false;       // Travel / Vendor: buying farmItem from a vendor into guild storage
+        uint32 farmGuildOrder = 0;     // guild-wide farm order id (0 = personal FARM order)
         float grindAround = 0.0f;      // Grind: how far around the spot targets are picked (0: the usual 70 yd)
         bool shortProbed = false;
         bool shortNoPath = false;
@@ -387,6 +407,7 @@ namespace GuildAdventure
         uint32 lastHave = 0;           // objective progress before the last act
         uint8 misses = 0;              // acts in a row without progress
         uint8 acts = 0;
+        bool anyActOk = false;         // Interact: at least one act succeeded (SPELL_CAST_OK / UseObject / progress)
         uint8 spellIndex = 0;          // CastSpells: the next of `spells` to try on the current target
         std::vector<uint32> spells;
         ObjectGuid actTarget;          // the creature or game object acted on last
@@ -650,7 +671,10 @@ namespace GuildAdventure
         std::unordered_set<uint32> gearFailed; // pieces whose cast failed twice: not chosen again (until the server restarts)
         std::unordered_set<uint32> gearFailedOnce; // ... and those whose cast failed once
         ObjectGuid gatherNode;         // the node (or the corpse to skin) a gather detour walks to
+        ObjectGuid questDetourNpc;     // nearby quest giver/ender (<= 50 yd) stopped at on the way
+        std::string whyBeforeQuestDetour; // the task's why line, shown again after a quest stopover
         ObjectGuid fishWeapon;         // the weapon the fishing pole replaced in the bot's hand (put back after fishing)
+        ObjectGuid fishOffHand;        // the off-hand weapon/shield unequipped when the 2H fishing pole went on
         uint32 nextShoreLook = 0;      // getMSTime(): when the water next to the bot is next looked for (profession mode)
         uint32 nextWaterLook = 0;      // getMSTime(): when far water for its Fishing is next looked for
         uint32 nextHuntLook = 0;       // getMSTime(): when a hunting ground for a material is next looked for
@@ -703,6 +727,10 @@ namespace GuildAdventure
         uint32 gatherUntil = 0;        // getMSTime() the detour ends at the latest
         uint32 gatherAssert = 0;       // getMSTime() of the last walk command of the detour
         uint32 nextGatherCheck = 0;    // getMSTime() of the next look for a node
+        uint32 questDetourUntil = 0;   // getMSTime() the nearby quest stopover ends at the latest
+        uint32 questDetourAssert = 0;  // getMSTime() of the last walk command of the quest stopover
+        uint32 nextQuestDetourCheck = 0; // getMSTime() of the next 50-yd quest NPC scan
+        std::unordered_map<ObjectGuid, uint32> questDetourSkip; // NPC/GO -> getMSTime() until skipped after failure/timeout
         uint32 nextAmmoTrip = 0;       // getMSTime() before which no vendor trip is made for ammunition again
         uint32 nextAmmoTopUp = 0;      // ... and no visit of a vendor in reach to top its ammunition up
         uint32 leftAt = 0;             // getMSTime()
@@ -750,13 +778,14 @@ namespace GuildAdventure
             uint8 level = 0;           // set aside while the bot is at most this level (255: any level)
             uint32 until = 0;          // getMSTime()
             bool deaths = false;       // the bot kept dying there (else it could not get there)
+            float radius = 0.0f;       // yards (0 = default AvoidAreaRadius)
         };
         std::vector<AvoidArea> avoidAreas;
         [[nodiscard]] bool IsInAvoidedArea(uint32 mapId, float x, float y, uint8 level) const;
         // True if the straight way between two points leads into a place that is set aside after deaths or a lost fight
         // (not one the bot merely could not get to), deeper than where the way starts.
         [[nodiscard]] bool CrossesAvoidedArea(uint32 mapId, float fromX, float fromY, float toX, float toY, uint8 level) const;
-        void AddAvoidArea(uint32 mapId, float x, float y, uint8 level, uint32 durationMs, bool deaths);
+        void AddAvoidArea(uint32 mapId, float x, float y, uint8 level, uint32 durationMs, bool deaths, float radius = 0.0f);
 
         // Travel that keeps getting stuck on the way to the same zone: the zone is set aside (AUTO picks another one,
         // LEVEL_ZONE waits).
@@ -765,10 +794,25 @@ namespace GuildAdventure
         std::unordered_map<uint32, uint32> unreachableZones; // zone -> getMSTime() until which it is set aside
         [[nodiscard]] bool IsZoneUnreachable(uint32 zoneId) const;
 
-        // NPCs and spots the bot could not deal with (unreachable, not there): skipped until the time (getMSTime()).
-        std::unordered_map<uint64, uint32> avoidSpawns;     // (spawnId << 1) | game object
+        // Active quest commitment: once a bot starts working on a quest's objectives, it finishes that quest before
+        // moving on to another quest, only leaving it after multiple flees/blocks/deaths or if no spawn is available
+        // for more than two minutes.
+        uint32 activeQuest = 0;
+        uint32 activeQuestNoSpawnSince = 0; // getMSTime() since no spawn of activeQuest was available (0 = available)
+
+        // NPCs and spots the bot could not deal with (unreachable, not there, respawning): skipped until the time (getMSTime()).
+        struct AvoidSpawn
+        {
+            uint32 until = 0;          // getMSTime()
+            uint32 at = 0;             // getMSTime() when the spawn was set aside
+            bool respawnOnly = false;  // set aside only because the target was killed / absent at the spawn
+            bool wasDown = false;      // the map already knew the spawn was dead / unspawned when set aside
+        };
+        std::unordered_map<uint64, AvoidSpawn> avoidSpawns; // (spawnId << 1) | game object
         [[nodiscard]] bool IsAvoided(SpawnPoint const& spawn) const;
-        void Avoid(SpawnPoint const& spawn, uint32 durationMs);
+        [[nodiscard]] AvoidSpawn const* GetAvoid(SpawnPoint const& spawn) const;
+        void Avoid(SpawnPoint const& spawn, uint32 durationMs, bool respawnOnly = false, bool wasDown = false);
+        void Unavoid(SpawnPoint const& spawn);
         // Targets on a level neither the bot nor the road map has a way to (OrderService::SetAsideOtherLevel): set aside
         // for hours and kept across a restart (ga_bot_wait kinds 5 to 7: a creature, an object, an area).
         struct LastingAvoid
@@ -842,7 +886,7 @@ namespace GuildAdventure
             uint32 lastMoveAt = 0;
             float dirX = 0.0f, dirY = 0.0f;
             uint32 reversalAt[2] = { 0, 0 };
-            float anchorX = 0.0f, anchorY = 0.0f;
+            float anchorX = 0.0f, anchorY = 0.0f, anchorZ = 0.0f;
             float goalX = 0.0f, goalY = 0.0f, goalZ = 0.0f;
             uint32 goalSince = 0;
             float prevGoalX = 0.0f, prevGoalY = 0.0f;
@@ -851,6 +895,7 @@ namespace GuildAdventure
             uint32 holdUntil = 0;          // getMSTime(): 1.5 s calm hold after an oscillation break
             uint32 lastBreakAt = 0;
             uint8 breaksInTask = 0;
+            bool resumeObjective = false;  // re-assert NewRpg DoQuest after calm hold ends
             int8 detourSide = 0;           // +1 left, -1 right: committed side for Escape pack detours
             uint32 detourSideUntil = 0;    // getMSTime()
             void ResetMotion()
@@ -1550,6 +1595,36 @@ namespace GuildAdventure
             // set when the group is first inside; a boss passed over is tried once more before the boss that ends it.
             std::vector<uint8> order;
             std::unordered_set<uint8> retried;
+            // Targeted item farm run (DungeonRunOptions::farmItem): kill only the bosses and/or trash mobs in this
+            // dungeon/wing that drop or skin `farmItem`, then exit and reset immediately.
+            struct FarmSpawn
+            {
+                ObjectGuid::LowType spawnId = 0;
+                uint32 entry = 0;
+                float x = 0.0f, y = 0.0f, z = 0.0f;
+                std::string name;
+            };
+            uint32 farmItem = 0;
+            bool farmPlanned = false;
+            bool farmNoBosses = false;
+            bool farmGroupSkins = false;
+            std::unordered_set<uint32> farmEntries;
+            std::vector<FarmSpawn> farmSpawns;
+            std::unordered_set<ObjectGuid::LowType> farmDoneSpawns;
+            std::unordered_set<ObjectGuid::LowType> farmSkipSpawns;
+            std::unordered_set<ObjectGuid> farmSkipGuids;
+            ObjectGuid::LowType farmTargetSpawn = 0;
+            ObjectGuid farmTargetGuid;
+            uint32 farmTargetSince = 0;
+            float farmTargetBest = 0.0f;
+            ObjectGuid::LowType farmHopSpawn = 0;
+            ObjectGuid farmHopGuid;
+            uint32 farmKills = 0;
+            uint32 farmTotal = 0;
+            uint32 farmLeft = 0;
+            std::string farmTargetName;
+            uint32 farmLootSince = 0;
+            uint16 farmPullCount = 0;
             ObjectGuid roomTarget;      // the creature of a boss's room the group works on (the next one when it is dead)
             // The conductor (OrderService::StepDungeonConductor, package P2): the tank's way inside (a point every 1.5 yd,
             // the newest first), where each member was last sent and when, the group as the leader's last step saw it, and
@@ -1669,7 +1744,8 @@ namespace GuildAdventure
         // The order FARM (OrderFarm.cpp, Farming.h).
         struct Farm
         {
-            uint32 item = 0;           // the item this state belongs to (another item: the state starts afresh)
+            uint32 item = 0;           // the item this state belongs to (another item or guild order: starts afresh)
+            uint32 guildOrderId = 0;   // active guild farm order id (0 for personal FARM orders)
             uint32 nextLook = 0;       // getMSTime(): when hunting grounds are next looked for
             uint8 problem = 0;         // FarmProblem of the last look (0: it has a ground)
             uint32 noticeAt = 0;       // getMSTime() of the last notice to the leader that there is nothing to farm
@@ -1725,6 +1801,7 @@ namespace GuildAdventure
             // Quest partners (QuestPartners.h): the quest of a partner squad the bot is in (member or leader), a member on
             // its way to a leader it has not met yet (it walks; it does not follow yet), a meeting walk that found no way.
             uint32 partnerQuest = 0;
+            uint32 farmOrder = 0;       // guild farm order id when in a temporary elite farm group (0 = none)
             bool meeting = false;
             bool meetFailed = false;
             // A member on another level than its leader with no way on foot to it (the leader rode a lift): it walks to
@@ -1797,6 +1874,8 @@ public:
         uint8 maxLevel = 0, uint32 minGroup = 1) const;
     // The planner's state of a character, for callers of FindHuntGround outside the planner (nullptr: not planned).
     [[nodiscard]] GuildAdventure::BotRuntime const* GetRuntime(ObjectGuid guid) const;
+    // True when a spawn is currently dead, unspawned, or pooled out until after the bot would walk there.
+    [[nodiscard]] static bool IsSpawnDown(Player const* player, GuildAdventure::SpawnPoint const& spawn);
 
     void Update(uint32 diff);
     // The planner's counters of the last minute (docs/performance.md PF-0): lines for ".ga perf".
@@ -1867,12 +1946,23 @@ public:
         std::vector<uint32> excluded;
         bool hasRules = false;
         DungeonFightRules rules;
+        // > 0: targeted item farm run (kill only bosses & trash mobs in this dungeon/wing that drop or skin this item,
+        // then exit & reset immediately for the next run).
+        uint32 farmItem = 0;
     };
     // The server's values (the defaults of the preparation step).
     [[nodiscard]] static DungeonFightRules DefaultFightRules();
     // The rules of the run a bot leads (its group's, else the server's), and the items its group may use.
     [[nodiscard]] DungeonFightRules GetFightRules(ObjectGuid leader);
     [[nodiscard]] std::vector<uint32> GetRunItems(ObjectGuid leader);
+    [[nodiscard]] uint32 GetRunFarmItem(ObjectGuid leader);
+    struct DungeonFarmPreview
+    {
+        std::vector<std::string> bosses;
+        uint32 trashSpawns = 0;
+        std::vector<std::string> trashKinds;
+    };
+    [[nodiscard]] DungeonFarmPreview PreviewDungeonFarm(uint32 dungeonId, uint32 item, TeamId team, bool includeSkin = true) const;
     // `checkUnlock`: the dungeon has to be open for the guild (IsDungeonUnlocked); the test aids pass false.
     // True for a member of a dungeon group (its squad leader has the order DUNGEON): a character of that kind that its
     // owner plays by hand carries a placeholder AI (GuildBotHolder::SetPlaceholderPolicy).
@@ -1899,6 +1989,10 @@ public:
         uint32 minutes = 0;        // of the run that is going
         std::vector<ObjectGuid> members; // without the leader
         std::string why;
+        uint32 farmItem = 0;             // > 0: targeted item farm run
+        std::string farmItemName;
+        uint32 farmDone = 0;
+        uint32 farmTotal = 0;
     };
     std::vector<DungeonRunStatus> GetDungeonRunStatus(GuildAdventure::AdventureGuild& guild);
     // The order of the dungeons (docs/orders.md "The dungeons in their order"): a guild's side's dungeons a run can
@@ -1928,8 +2022,8 @@ public:
     // Whether the order FARM can be given for an item (Farming.h: it exists and creatures bots grind drop it for the
     // guild's side); `error` says why not.
     bool CheckFarmOrder(GuildAdventure::AdventureGuild const& guild, uint32 item, std::string& error) const;
-    // The loot filter saw a character with the order FARM loot `count` of its item (the why line counts them).
-    void OnFarmLoot(ObjectGuid bot, uint32 count);
+    // The loot filter or vendor purchase saw a character acquire `count` of `item` for its farm order.
+    void OnFarmLoot(ObjectGuid bot, uint32 item, uint32 count);
     // The leader's order (docs/orders.md "The leader"): an order makes the planner play the leader whenever the AI
     // holds it; nullopt ("HOLD") gives it back to the hold policy (stand where it is, its owner's character as master).
     // Persists the change. The caller ends watch mode of a leader that goes back to hold.
@@ -1969,6 +2063,8 @@ public:
     [[nodiscard]] std::string DescribeSpot(Player* player, float x, float y, float z, uint32 creatureEntry) const;
 
     void Forget(ObjectGuid bot);
+    // True when `item` is the main-hand or off-hand weapon currently put aside while `bot` fishes.
+    [[nodiscard]] bool IsFishingWeapon(ObjectGuid bot, ObjectGuid item) const;
 
 private:
     OrderService() = default;
@@ -2267,7 +2363,7 @@ private:
     // its gathering professions on a round over the places where nodes its skill opens spawn.
     void RunProfessions(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player,
         GuildAdventure::BotRuntime& rt);
-    bool PlanGatherRound(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::BotRuntime& rt);
+    bool PlanGatherRound(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::BotRuntime& rt, uint32 onlySkill = 0);
     // No safe way from where it stands (a travel or the walk to a dock was refused for what stands on it, and no
     // flight was to be had): the character uses its hearthstone when it has one, it is ready and its inn is not next
     // door, and plans again from there. False when it cannot.
@@ -2351,9 +2447,11 @@ private:
     // item, at a hunting ground Farming::FindGrounds picks, on and on. PlanFarm starts the walk to a ground or the hunt
     // at it; with nothing to farm it tells the leader (once) and the bot waits at an inn. StepFarmLoot walks a hunting
     // bot to the corpse of its kill before it takes the next target (true while it walks).
-    void RunFarm(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt);
-    bool PlanFarm(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt);
-    bool StepFarmLoot(Player* player, GuildAdventure::BotRuntime& rt);
+    void RunFarm(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt,
+        GuildAdventure::GuildFarmOrder const* guildOrder = nullptr);
+    bool PlanFarm(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt,
+        GuildAdventure::GuildFarmOrder const* guildOrder = nullptr);
+    bool StepFarmLoot(Player* player, GuildAdventure::BotRuntime& rt, uint32 farmItem = 0, bool skinHunt = false);
     // Dungeon runs (OrderDungeons.cpp, docs/orders.md "Dungeon runs").
     void RunDungeon(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt);
     // How a dungeon group fights (docs/orders.md "How a dungeon group fights"), every tick of its leader inside the
@@ -2453,7 +2551,15 @@ private:
     // nearest next, a stop that must come before a boss with it, the boss that ends it last. Once per dungeon.
     std::vector<uint8> BossOrder(Player* leader, GuildAdventure::DungeonPlan const& plan);
     std::unordered_map<uint32, std::vector<uint8>> _bossOrders;
+    void InitDungeonFarmPlan(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::DungeonPlan const& plan,
+        std::vector<Player*> const& group, GuildAdventure::BotRuntime::DungeonRun& run, uint32 farmItem);
+    bool StepDungeonFarmMobs(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, Player* player,
+        GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan, std::vector<Player*> const& group, Player* guest);
 public:
+    // Whether `bot` currently belongs to a dungeon run (leading or following).
+    bool IsInDungeonRun(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot) { return IsOnDungeonRun(guild, bot); }
+    // Clears any active task belonging to guild farm order `orderId` so the bot immediately resumes its own order.
+    void ClearGuildFarmTask(ObjectGuid bot, uint32 orderId);
     // The run's `at`th boss, and how many it has (the order of the way once it is inside).
     [[nodiscard]] static GuildAdventure::DungeonBoss const& RunBoss(GuildAdventure::BotRuntime::DungeonRun const& run,
         GuildAdventure::DungeonPlan const& plan, std::size_t at);
@@ -2629,6 +2735,10 @@ private:
     // A mining or herb node close to the way of a walking bot is fetched (GuildAdventure.Professions.GatherDetour): the
     // bot walks to it and auto loot gathers it; a corpse it can skin likewise. True while the detour runs.
     bool GatherDetour(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::BotRuntime& rt);
+    // Opportunistic 50-yd quest stopover: whenever a valid, autonomously doable, XP-giving quest can be turned in or
+    // accepted at a friendly quest NPC or GameObject within 50 yd, step over immediately and handle it before resuming.
+    bool QuestDetour(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, Player* player,
+        GuildAdventure::BotRuntime& rt);
     // What a grinding bot fights next: the nearest creature around its spot that it may attack, of a level between
     // `minLevel` and `maxLevel`, no elite, nobody else's, and without a stronger one standing next to it.
     // Nor one whose company (the hostile creatures next to it) the risk rules do not let the bot take, nor one at a
@@ -2636,7 +2746,7 @@ private:
     // With `skins` only beasts its skinning skill is enough for.
     // With `dropsItem` only creatures that drop that item (Farming.h); `around` (above 0): how far from the spot.
     Unit* PickGrindTarget(Player* player, GuildAdventure::BotRuntime const& rt, GuildAdventure::SpawnPoint const& spot, uint8 minLevel,
-        uint8 maxLevel, bool skins = false, uint32 dropsItem = 0, float around = 0.0f) const;
+        uint8 maxLevel, bool skins = false, uint32 dropsItem = 0, float around = 0.0f, bool allowElite = false) const;
     // Sends a diving bot straight up to the surface (NewRpg rests meanwhile). False when it is in no water.
     bool SwimToSurface(Player* player) const;
     // True when the path finder walks from the bot to none of the three nearest road map nodes: it stands in a pocket of

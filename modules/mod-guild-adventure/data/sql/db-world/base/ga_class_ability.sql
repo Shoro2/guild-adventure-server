@@ -69,7 +69,8 @@ INSERT INTO `ga_class_ability` (`id`, `class`, `race`, `min_level`, `spell_id`, 
 (1100, 11, 0, 10, 5487, 0, 0, 'Bear Form'),
 (1101, 11, 0, 10, 6795, 0, 0, 'Growl'),
 (1102, 11, 0, 10, 6807, 0, 0, 'Maul'),
-(1103, 11, 0, 14, 8946, 0, 0, 'Cure Poison');
+(1103, 11, 0, 14, 8946, 0, 0, 'Cure Poison'),
+(1104, 11, 0, 16, 1066, 0, 0, 'Aquatic Form');
 
 UPDATE `ga_class_ability` SET `pet_kind` = 1 WHERE `id` = 320;
 UPDATE `ga_class_ability` SET `pet_kind` = 2 WHERE `id` = 321;

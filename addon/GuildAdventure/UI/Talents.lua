@@ -476,11 +476,41 @@ local function TitleCase(text)
     end))
 end
 
+local BASIC_ATTACK_NAMES = {
+    [6603] = "Auto Attack",
+    [5019] = "Shoot (Wand)",
+    [75]   = "Auto Shot",
+    [3018] = "Shoot (Bow / Gun / Crossbow)",
+    [2764] = "Throw",
+}
+
+local PULL_RANGE_OPTIONS = {
+    { text = "Default",      value = 0 },
+    { text = "5 yd (Melee)", value = 5 },
+    { text = "10 yd",        value = 10 },
+    { text = "15 yd",        value = 15 },
+    { text = "20 yd",        value = 20 },
+    { text = "25 yd",        value = 25 },
+    { text = "30 yd",        value = 30 },
+    { text = "35 yd",        value = 35 },
+    { text = "40 yd",        value = 40 },
+}
+
+local function PullRangeText(rng)
+    rng = tonumber(rng) or 0
+    if rng <= 0 then
+        return "Default"
+    elseif rng <= 5 then
+        return "5 yd (Melee)"
+    end
+    return tostring(rng) .. " yd"
+end
+
 -- What a rule does, for the list: its name and its icon (when the client knows it).
 function UI.FightRuleName(rule)
     if rule.k == 2 then
         local name, _, icon = GetSpellInfo(rule.ref or 0)
-        return name or ("spell " .. tostring(rule.ref)), icon
+        return BASIC_ATTACK_NAMES[rule.ref] or name or ("spell " .. tostring(rule.ref)), icon
     elseif rule.k == 3 then
         local name, _, _, _, _, _, _, _, _, icon
         if GetItemInfo then
@@ -804,11 +834,16 @@ local function SlotDropDown(f, label, slot, anchor)
     return dd
 end
 
--- The other bots of a bot's class, for "Copy to bots".
+-- The other characters of a bot's class (including the guild leader when of the same class), for "Copy to bots".
 local function OthersOfClass(bot, only)
-    return State.SortedBots("name", false, function(other)
+    local list = State.SortedBots("name", false, function(other)
         return other.class == bot.class and other.g ~= bot.g and (only == nil or only == "all" or other.g == only)
     end)
+    local ldr = State.leader
+    if ldr and ldr.ldr and ldr.class == bot.class and ldr.g ~= bot.g and (only == nil or only == "all" or ldr.g == only) then
+        table.insert(list, 1, ldr)
+    end
+    return list
 end
 
 function UI.CreateBotFight(parent)
@@ -1050,9 +1085,10 @@ function UI.RefreshBotFight(f, bot)
                 used = profile.used or 0
             end
         end
-        f.info:SetText(string.format("Profile \"%s\" of your guild for %s %s (revision %d, used by %d bot%s), read-only here.%s",
+        local rangeNote = (meta.rng and meta.rng > 0) and (", pull range " .. PullRangeText(meta.rng)) or ""
+        f.info:SetText(string.format("Profile \"%s\" of your guild for %s %s (revision %d, used by %d bot%s%s), read-only here.%s",
             meta.pn or "?", TreeName(bot.class, meta.tab) or "?", class and class.name or "", meta.rev or 0, used,
-            used == 1 and "" or "s", note))
+            used == 1 and "" or "s", rangeNote, note))
         f.empty:SetText(rules == 0 and (f.listKind == 1 and "No rules between fights: the bot keeps only what stays of mod-playerbots."
             or "No rules in the fight: the bot keeps only what stays of mod-playerbots.") or "")
     end
@@ -1099,8 +1135,10 @@ local COND_GROUP_TEXT = { me = "Me", target = "My target", around = "Around me",
 local PARAM_HINT = { [1] = "spell (name or id)", [2] = "item id", [3] = "yards", [4] = "number", [5] = "trigger name",
     [6] = "option key" }
 local GUILD_RULES_LINES = { "These run above every profile, so a profile does not list them:",
-    "the wand, potions, bandages, elixirs, scrolls, food and drink,", "healing itself in a pinch, careful pulls,",
-    "leaving a lost fight, stepping back from casters,", "Consecration against one foe, a shaman's totems while it levels,",
+    "auto-wand (unless the profile adds Shoot (Wand)), potions, bandages, elixirs, scrolls, food and drink,",
+    "healing itself in a pinch, careful pulls,",
+    "leaving a lost fight, stepping back from casters (unless pull range is set),",
+    "Consecration against one foe, a shaman's totems while it levels,",
     "a mage's armor, movement and the choice of targets." }
 
 -- Flags of a rule: 1 once per target, 2 not twice in a row (no bit library needed).
@@ -1140,6 +1178,9 @@ local function SpellNameOf(id)
     id = tonumber(id)
     if not id then
         return nil
+    end
+    if BASIC_ATTACK_NAMES[id] then
+        return BASIC_ATTACK_NAMES[id]
     end
     for _, spell in ipairs(State.fight.spells[Editor.g] or {}) do
         if spell.id == id or spell.hi == id then
@@ -1184,7 +1225,7 @@ local function CopyRule(rule)
     return copy
 end
 
--- The editor's copy of a profile: { n, note, rules = { [0] = {...}, [1] = {...} }, options = {...} }.
+-- The editor's copy of a profile: { n, note, rng, rules = { [0] = {...}, [1] = {...} }, options = {...} }.
 local function LoadDraft()
     local _, profiles, options = State.FightOf(Editor.g)
     local shown = profiles[Editor.id]
@@ -1193,7 +1234,8 @@ local function LoadDraft()
         Editor.draft, Editor.loadedRev = nil, nil
         return
     end
-    local draft = { n = shown.meta.pn or "", note = shown.meta.note or "", rules = { [0] = {}, [1] = {} }, options = {} }
+    local draft = { n = shown.meta.pn or "", note = shown.meta.note or "", rng = shown.meta.rng or 0,
+        rules = { [0] = {}, [1] = {} }, options = {} }
     for _, rule in ipairs(shown.rules) do
         local copy = CopyRule(rule)
         local list = draft.rules[copy.l or 0]
@@ -1314,7 +1356,7 @@ end
 -- What FIGHT_SAVE sends: list 0 first, then list 1, each in its array order.
 local function SaveDraft()
     local draft = Editor.draft
-    local out = { n = draft.n, note = draft.note, rules = {}, options = draft.options }
+    local out = { n = draft.n, note = draft.note, rng = draft.rng or 0, rules = {}, options = draft.options }
     for list = 0, 1 do
         for _, rule in ipairs(draft.rules[list]) do
             local copy = {}
@@ -1610,6 +1652,9 @@ function UI.FightSpellTabs(g)
         table.insert(byTab[tab], spell)
     end
     table.sort(names, function(a, b)
+        if (a == "Basic attacks") ~= (b == "Basic attacks") then
+            return a == "Basic attacks"
+        end
         if (a == "General") ~= (b == "General") then
             return a == "General"
         end
@@ -1646,7 +1691,8 @@ local function SpellMenu(dd, level, value)
     local items = {}
     for _, spell in ipairs(menus[value or 1] and menus[value or 1].spells or {}) do
         local name, _, icon = GetSpellInfo(spell.hi or spell.id)
-        items[#items + 1] = { text = (icon and ("|T" .. icon .. ":0|t ") or "") .. (name or spell.n), value = spell.id }
+        local label = BASIC_ATTACK_NAMES[spell.id] or name or spell.n
+        items[#items + 1] = { text = (icon and ("|T" .. icon .. ":0|t ") or "") .. label, value = spell.id }
     end
     return items
 end
@@ -1767,11 +1813,11 @@ local function CreateEditor()
         end
     end)
 
-    -- Top: name, note, options.
+    -- Top: name, note, pull range, options.
     ed.nameLabel = W.Label(ed, "Name", "GameFontNormalSmall")
     ed.nameLabel:SetPoint("TOPLEFT", ed, "TOPLEFT", 222, -32)
-    ed.name = W.EditBox(ed, 170, false, 48)
-    ed.name:SetPoint("LEFT", ed.nameLabel, "RIGHT", 10, 0)
+    ed.name = W.EditBox(ed, 145, false, 48)
+    ed.name:SetPoint("LEFT", ed.nameLabel, "RIGHT", 8, 0)
     ed.name:SetScript("OnTextChanged", function(self)
         if self.gaFocused and Editor.draft and not ReadOnly() and self:GetText() ~= Editor.draft.n then
             Editor.draft.n = self:GetText()
@@ -1780,19 +1826,41 @@ local function CreateEditor()
     end)
     ed.noteLabel = W.Label(ed, "Note", "GameFontNormalSmall")
     ed.noteLabel:SetPoint("LEFT", ed.name, "RIGHT", 10, 0)
-    ed.note = W.EditBox(ed, 350, false, 200)
-    ed.note:SetPoint("LEFT", ed.noteLabel, "RIGHT", 10, 0)
+    ed.note = W.EditBox(ed, 195, false, 200)
+    ed.note:SetPoint("LEFT", ed.noteLabel, "RIGHT", 8, 0)
     ed.note:SetScript("OnTextChanged", function(self)
         if self.gaFocused and Editor.draft and not ReadOnly() and self:GetText() ~= Editor.draft.note then
             Editor.draft.note = self:GetText()
             Dirty()
         end
     end)
+    ed.rangeLabel = W.Label(ed, "Pull range", "GameFontNormalSmall")
+    ed.rangeLabel:SetPoint("LEFT", ed.note, "RIGHT", 12, 0)
+    ed.rangeDD = W.DropDown(ed, 108, function()
+        return PULL_RANGE_OPTIONS
+    end)
+    ed.rangeDD:SetPoint("LEFT", ed.rangeLabel, "RIGHT", -8, -2)
+    ed.rangeDD.onSelect = function(value)
+        if Editor.draft and Editable() and (Editor.draft.rng or 0) ~= value then
+            Editor.draft.rng = value
+            Dirty()
+        end
+    end
+    W.SetTooltip(ed.rangeLabel, "Pull range", {
+        "Distance at which the bot engages a target on pull.",
+        "Default uses the class/spec default range.",
+        "When set (5-40 yd), applies only on pull: if the mob moves closer, the bot does not back away or kite.",
+    })
+    W.SetTooltip(ed.rangeDD, "Pull range", {
+        "Distance at which the bot engages a target on pull.",
+        "Default uses the class/spec default range.",
+        "When set (5-40 yd), applies only on pull: if the mob moves closer, the bot does not back away or kite.",
+    })
     ed.optionsBtn = W.Button(ed, "Options", 80, 20, function()
         Editor.view = Editor.view == "options" and "rule" or "options"
         UI.RefreshFightEditor()
     end)
-    ed.optionsBtn:SetPoint("LEFT", ed.note, "RIGHT", 10, 0)
+    ed.optionsBtn:SetPoint("LEFT", ed.rangeDD, "RIGHT", -4, 2)
     ed.banner = W.Label(ed, "", "GameFontNormalSmall")
     ed.banner:SetPoint("TOPLEFT", ed, "TOPLEFT", 222, -54)
     ed.banner:SetWidth(760)
@@ -2226,6 +2294,9 @@ function UI.RefreshFightEditor()
     W.SetEditText(ed.note, draft and draft.note or "")
     W.SetEditEnabled(ed.name, editable)
     W.SetEditEnabled(ed.note, editable)
+    local rng = draft and draft.rng or 0
+    ed.rangeDD:SetSelected(rng, PullRangeText(rng))
+    ed.rangeDD:SetEnabled(editable)
     if not draft then
         ed.banner:SetText(State.IsConnected() and "Asking the server ..." or "Not connected.")
     elseif Editor.id == 0 then

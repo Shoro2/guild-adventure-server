@@ -806,3 +806,16 @@ template ...: it knows none of the template's spells against a foe yet`, once pe
 So a Frost or Arcane mage plays mod-playerbots' rotation at levels 1 to 3, a Retribution paladin at 1 to 7, a feral
 druid at 10 to 17. A profile the guild assigns is played as it is.
 
+*Combat-initiation-only Rogue Stealth and `TargetKind::Self` target conditions (2026-11-29).* All three Rogue solo
+templates (`rogue_solo_{assassination,combat,subtlety}`) previously carried `Stealth (1784)` in `oocSpells` (`list = 1`,
+`!aura:1784;!combat`), causing Rogues to repeatedly stealth in cities, at quest/vendor NPCs, and while travelling.
+`Stealth` is now removed from `oocSpells` and moved into `spells` (`list = 0`, `BOT_STATE_COMBAT`, priority `105` /
+relevance `22.81`, above `reach melee` at `21`, `forcedCooldownMs = 10000`) with `!combat;!aura:1784;tdist<=25`, so
+Rogues only enter Stealth to initiate combat on a nearby foe. At the same time, `FightProfiles::Ready` now evaluates
+target conditions (`tdist`, `telite`, `tboss`, `thp`, `tdebuff`, `tenemies`) on `TargetKind::Self` rules against
+`CurrentTarget(context)` (ignoring self or dead targets) instead of `bot`, fixing both the `tdist<=25` opener gate and
+self-cast burst cooldowns (`Cold Blood`, `Adrenaline Rush`, `Blade Flurry`, `Rapid Fire`, `Berserk`, `Death Wish`, ...).
+`OrderService::Reconcile` also strips `SPELL_AURA_MOD_STEALTH` from out-of-combat Rogues in cities/sanctuaries or
+outside active combat initiation (`<= 30 yd` hostile `IntendedTarget`), covering existing guild-owned copies of older
+templates too.
+

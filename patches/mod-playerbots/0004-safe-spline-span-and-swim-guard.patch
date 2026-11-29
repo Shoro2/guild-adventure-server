@@ -1,0 +1,64 @@
+diff --git a/src/Ai/Base/Actions/MovementActions.cpp b/src/Ai/Base/Actions/MovementActions.cpp
+index fb58255f..db8bb754 100644
+--- a/src/Ai/Base/Actions/MovementActions.cpp
++++ b/src/Ai/Base/Actions/MovementActions.cpp
+@@ -183,7 +183,7 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle
+         return false;
+     }
+ 
+-    bool generatePath = !bot->IsFlying() && !bot->isSwimming();
++    bool generatePath = !bot->IsFlying();
+     bool disableMoveSplinePath =
+         sPlayerbotAIConfig.DisableMoveSplinePath >= 2 ||
+         (sPlayerbotAIConfig.DisableMoveSplinePath == 1 && bot->InBattleground());
+@@ -211,7 +211,7 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle
+             return true;
+         }
+     }
+-    else if (exact_waypoint || disableMoveSplinePath || !generatePath)
++    else if (exact_waypoint || disableMoveSplinePath || !generatePath || bot->isSwimming())
+     {
+         float distance = bot->GetExactDist(x, y, z);
+         if (distance > 0.01f)
+diff --git a/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp b/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp
+index 6c74ef90..a694b42f 100644
+--- a/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp
++++ b/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp
+@@ -167,7 +167,36 @@ bool NewRpgBaseAction::MoveFarTo(WorldPosition dest)
+             float endDistToDest = dest.GetExactDist(endPos.x, endPos.y, endPos.z);
+             if (endDistToDest + 5.0f < disToDest)
+             {
+-                return MoveTo(bot->GetMapId(), endPos.x, endPos.y, endPos.z, false, false, false, true);
++                // Cap any single MoveFarTo spline well below the WoW 3.3.5a SMSG_MONSTER_MOVE
++                // appendPackXYZ signed offset limits (+/-256 yd X/Y, +/-128 yd Z from midpoint).
++                // With MOD_PLAYERBOTS raising MAX_POINT_PATH_LENGTH to 148 (~592 yd), uncapped
++                // paths can exceed 512 yd in X/Y and wrap intermediate waypoints by +/-512 yd on clients.
++                G3D::Vector3 stepPos = endPos;
++                Movement::PointsArray const& pts = path.GetPath();
++                if (pts.size() >= 2)
++                {
++                    constexpr float MaxSplinePathYards = 220.0f;
++                    constexpr float MaxSplineAxisYards = 200.0f;
++                    constexpr float MaxSplineHeightYards = 90.0f;
++                    G3D::Vector3 const& startPos = pts.front();
++                    float along = 0.0f;
++                    std::size_t pick = pts.size() - 1;
++                    for (std::size_t i = 1; i < pts.size(); ++i)
++                    {
++                        along += (pts[i] - pts[i - 1]).length();
++                        bool const over = along > MaxSplinePathYards ||
++                            fabs(pts[i].x - startPos.x) > MaxSplineAxisYards ||
++                            fabs(pts[i].y - startPos.y) > MaxSplineAxisYards ||
++                            fabs(pts[i].z - startPos.z) > MaxSplineHeightYards;
++                        if (over)
++                        {
++                            pick = i > 1 ? i - 1 : 1;
++                            break;
++                        }
++                    }
++                    stepPos = pts[pick];
++                }
++                return MoveTo(bot->GetMapId(), stepPos.x, stepPos.y, stepPos.z, false, false, false, true);
+             }
+         }
+     }

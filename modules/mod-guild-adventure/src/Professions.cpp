@@ -45,8 +45,10 @@
 #include <cmath>
 #include <list>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <map>
+#include <shared_mutex>
 #include <unordered_set>
 
 using namespace GuildAdventure;
@@ -1010,10 +1012,9 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
             // Nothing to gain: the recipe is grey, or the skill is at the top of its rank.
             if (!value || value >= grey || value >= player->GetPureMaxSkillValue(skill))
                 continue;
-            // Smelting raises Mining while it is orange or yellow (the owner, 2026-11-14: [quote left out]); a green smelt gives a point one time in four and uses the guild's
-            // ore for it. (Green begins halfway between yellow and grey: Player::UpdateCraftSkill.)
-            if (skill == SKILL_MINING && value >= (grey + yellow) / 2)
-                continue;
+            // Smelting raises Mining for as long as it still grants skill-ups (orange, yellow, and green up to grey;
+            // the owner, 2026-11-29: [quote left out]). Orange/yellow smelts still sort
+            // before green smelts via `better`.
             // The target of a primary profession's plan is as far as the bot takes it.
             bool atTarget = false;
             for (std::size_t i = 0; i < 2; ++i)
@@ -1049,7 +1050,7 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
             ItemTemplate const* product = lackedTools.empty() ? nullptr : sObjectMgr->GetItemTemplate(MadeBy(info));
             bool const tool = product && product->TotemCategory && lackedTools.count(product->TotemCategory);
             bool const green = IsGreen(value, grey, yellow) && !tool;
-            if (green && chance < greenMin)
+            if (green && skill != SKILL_MINING && chance < greenMin)
                 continue;
             bool const other = skill != notSkill;
             Pick const pick{ spellId, count, skill, value, grey, yellow, player->GetPureMaxSkillValue(skill), green, other, tool, score };
@@ -1190,6 +1191,8 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
             // (The material's anvil or forge first, when nothing of it can be made here.)
             if (lacks.matFocus && !lacks.matSpell)
                 lacks.focus = lacks.matFocus;
+            if (lacks.focus && !lacks.buyItem && !lacks.makeItem && !lacks.farmItem)
+                lacks.focusCasts = std::min<uint32>(others, stockRoom);
             if (better(green, other, score, blockedPick))
             {
                 blocked = lacks;
@@ -2519,13 +2522,22 @@ bool Professions::StepEnchanting(Player* player)
     if (!why)
     {
         if (player->isMoving())
+        {
             player->StopMoving();
+            if (sGuildBotHolder.IsAIPlayed(player->GetGUID()))
+                GuildBotHolder::ClearStaleMovingFlags(player);
+        }
         // (Not from the saddle, nor in an animal form: "cannot cast Enchant Bracer ... (result 64)" is "not while
         // mounted".)
         if (player->IsMounted())
         {
             player->Dismount();
             player->RemoveAurasByType(SPELL_AURA_MOUNTED);
+            if (sGuildBotHolder.IsWatched(player->GetGUID()))
+            {
+                job.nextAt = now + 400;
+                return true;
+            }
         }
         if (player->GetShapeshiftForm() != FORM_NONE && (player->getClass() == CLASS_DRUID || player->GetShapeshiftForm() == FORM_GHOSTWOLF))
             player->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
@@ -2554,6 +2566,8 @@ bool Professions::StepEnchanting(Player* player)
         {
             ++job.movingTries;
             player->StopMoving();
+            if (sGuildBotHolder.IsAIPlayed(player->GetGUID()))
+                GuildBotHolder::ClearStaleMovingFlags(player);
             BotDriver::PauseAI(player, 3 * IN_MILLISECONDS);
             job.nextAt = now + 500;
             return true;
@@ -2722,10 +2736,42 @@ bool Professions::CraftGearFor(GuildBot const& bot, Player* player, std::vector<
     }
 }
 
-GameObject* Professions::FindNode(Player* player, float range)
+namespace
 {
-    bool const mining = player->HasSkill(SKILL_MINING);
-    bool const herbs = player->HasSkill(SKILL_HERBALISM);
+    std::shared_mutex sSkipGreyNodesMutex;
+    std::unordered_set<uint64> sSkipGreyNodes;
+}
+
+void Professions::SetSkipGreyNodes(ObjectGuid guid, bool on)
+{
+    if (!guid)
+        return;
+    uint64 const raw = guid.GetRawValue();
+    {
+        std::shared_lock lock(sSkipGreyNodesMutex);
+        bool const has = sSkipGreyNodes.count(raw) != 0;
+        if (has == on)
+            return;
+    }
+    std::unique_lock lock(sSkipGreyNodesMutex);
+    if (on)
+        sSkipGreyNodes.insert(raw);
+    else
+        sSkipGreyNodes.erase(raw);
+}
+
+bool Professions::ShouldSkipGreyNodes(ObjectGuid guid)
+{
+    if (!guid)
+        return false;
+    std::shared_lock lock(sSkipGreyNodesMutex);
+    return sSkipGreyNodes.count(guid.GetRawValue()) != 0;
+}
+
+GameObject* Professions::FindNode(Player* player, float range, bool skipGrey, uint32 onlySkill)
+{
+    bool const mining = (!onlySkill || onlySkill == SKILL_MINING) && player->HasSkill(SKILL_MINING);
+    bool const herbs = (!onlySkill || onlySkill == SKILL_HERBALISM) && player->HasSkill(SKILL_HERBALISM);
     if (!mining && !herbs)
         return nullptr;
 
@@ -2735,6 +2781,7 @@ GameObject* Professions::FindNode(Player* player, float range)
     Acore::GameObjectListSearcher<ChestInRange> searcher(player, objects, check);
     Cell::VisitObjects(player, searcher, range);
     GameObject* best = nullptr;
+    uint32 bestGap = std::numeric_limits<uint32>::max();
     float bestDistance = 0.0f;
     for (GameObject* go : objects)
     {
@@ -2745,21 +2792,35 @@ GameObject* Professions::FindNode(Player* player, float range)
         if (!lock)
             continue;
         bool opens = false;
+        uint32 gap = std::numeric_limits<uint32>::max();
         for (uint8 i = 0; i < MAX_LOCK_CASE && !opens; ++i)
         {
             if (lock->Type[i] != LOCK_KEY_SKILL)
                 continue;
-            if (lock->Index[i] == LOCKTYPE_MINING)
-                opens = mining && lock->Skill[i] <= player->GetSkillValue(SKILL_MINING);
-            else if (lock->Index[i] == LOCKTYPE_HERBALISM)
-                opens = herbs && lock->Skill[i] <= player->GetSkillValue(SKILL_HERBALISM);
+            uint32 skill = 0;
+            if (lock->Index[i] == LOCKTYPE_MINING && mining)
+                skill = SKILL_MINING;
+            else if (lock->Index[i] == LOCKTYPE_HERBALISM && herbs)
+                skill = SKILL_HERBALISM;
+            if (!skill)
+                continue;
+            uint32 const value = player->GetSkillValue(skill);
+            uint32 const required = lock->Skill[i];
+            if (required > value)
+                continue;
+            if (skipGrey && value >= required + 100)
+                continue;
+            opens = true;
+            gap = value - required;
         }
         if (!opens)
             continue;
         float const distance = player->GetDistance(go);
-        if (!best || distance < bestDistance)
+        bool const better = !best || (skipGrey ? (gap < bestGap || (gap == bestGap && distance < bestDistance)) : (distance < bestDistance));
+        if (better)
         {
             best = go;
+            bestGap = gap;
             bestDistance = distance;
         }
     }

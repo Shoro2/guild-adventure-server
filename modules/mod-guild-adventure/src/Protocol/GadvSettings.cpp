@@ -12,6 +12,7 @@
 #include "BotSettings.h"
 #include "GadvProtocol.h"
 #include "GuildAdventureMgr.h"
+#include "GuildBank.h"
 #include "StringFormat.h"
 #include <algorithm>
 #include <cstdlib>
@@ -186,12 +187,23 @@ void GadvProtocol::OnSettingSet(uint32 accountId, AdventureGuild& guild, Message
             return;
         }
 
+    bool depositChanged = all;
     if (all)
         sBotSettings.ClearAll(guild.ownerAccount, character);
     for (int64 id : clears)
+    {
         sBotSettings.Clear(guild.ownerAccount, character, Setting(uint16(id)));
+        if (Setting(uint16(id)) == Setting::GuildDepositAbove)
+            depositChanged = true;
+    }
     for (auto const& [id, value] : sets)
+    {
         sBotSettings.Set(guild.ownerAccount, character, Setting(uint16(id)), int32(value));
+        if (Setting(uint16(id)) == Setting::GuildDepositAbove)
+            depositChanged = true;
+    }
+    if (depositChanged)
+        GuildBank::SweepGuild(guild.ownerAccount, character);
 
     Send(accountId, BuildSettingValues(guild.ownerAccount, character));
     Ack(accountId, r);

@@ -140,6 +140,45 @@ namespace
         }
     };
 
+    // Group/party/tank buff actions handled by mod-playerbots' party-buff & Paladin blessing planners: fight profile
+    // templates only define self buffs (TargetKind has no "party member missing aura" target), so letting a profile
+    // claim ownership of these strips Power Word: Fortitude, Divine Spirit, Shadow Protection, Arcane Intellect,
+    // Focus Magic, Mark of the Wild, Thorns, Vigilance, and coordinated Paladin blessings from party members in
+    // dungeons and squads.
+    bool IsPartyBuffRow(AiObjectContext* context, std::string const& action)
+    {
+        if (action == "cast blessing" || action == "focus magic on party" || action == "vigilance" ||
+            action.ends_with(" on party") || action.ends_with(" on main tank"))
+            return true;
+        Action* act = context ? context->GetAction(action) : nullptr;
+        if (!act)
+            return false;
+        return dynamic_cast<BuffOnPartyAction*>(act) != nullptr ||
+            dynamic_cast<GroupBuffOnPartyAction*>(act) != nullptr ||
+            dynamic_cast<BuffOnMainTankAction*>(act) != nullptr ||
+            dynamic_cast<PartyMemberActionNameSupport*>(act) != nullptr ||
+            dynamic_cast<MainTankActionNameSupport*>(act) != nullptr;
+    }
+
+    bool IsPaladinBlessingSpell(uint32 spellId)
+    {
+        uint32 const first = sSpellMgr->GetFirstSpellInChain(spellId);
+        switch (first ? first : spellId)
+        {
+            case 19740: // Blessing of Might
+            case 19742: // Blessing of Wisdom
+            case 20217: // Blessing of Kings
+            case 20911: // Blessing of Sanctuary
+            case 25782: // Greater Blessing of Might
+            case 25894: // Greater Blessing of Wisdom
+            case 25898: // Greater Blessing of Kings
+            case 25899: // Greater Blessing of Sanctuary
+                return true;
+            default:
+                return false;
+        }
+    }
+
     // Whether a profile owns a row of the template (the rest is emitted as it is).
     bool OwnsRow(uint8 engine, AiObjectContext* context, std::string const& action)
     {
@@ -147,9 +186,10 @@ namespace
             return false;
         if (!engine)
             return true;
-        // Between fights only the buffs: "focus magic on party" is cast as a spell, a mana gem is no buff.
-        if (action == "focus magic on party")
-            return true;
+        // Between fights only self buffs: party/tank buffs and Paladin's blessing planner stay with mod-playerbots,
+        // and a mana gem is no buff.
+        if (IsPartyBuffRow(context, action))
+            return false;
         if (action == "conjure mana gem")
             return false;
         return dynamic_cast<CastBuffSpellAction*>(context->GetAction(action)) != nullptr;
@@ -177,6 +217,63 @@ namespace
         if (!known && player->HasSpell(spellId))
             known = spellId;
         return known;
+    }
+
+    bool HasWandEquipped(Player* bot)
+    {
+        Item* ranged = bot->GetWeaponForAttack(RANGED_ATTACK, true);
+        return ranged && ranged->GetTemplate()->SubClass == ITEM_SUBCLASS_WEAPON_WAND;
+    }
+
+    bool HasRangedFirearm(Player* bot)
+    {
+        Item* ranged = bot->GetWeaponForAttack(RANGED_ATTACK, true);
+        if (!ranged)
+            return false;
+        uint32 const sub = ranged->GetTemplate()->SubClass;
+        if (sub != ITEM_SUBCLASS_WEAPON_BOW && sub != ITEM_SUBCLASS_WEAPON_GUN && sub != ITEM_SUBCLASS_WEAPON_CROSSBOW)
+            return false;
+        return bot->GetUInt32Value(PLAYER_AMMO_ID) != 0;
+    }
+
+    bool HasThrownEquipped(Player* bot)
+    {
+        Item* ranged = bot->GetWeaponForAttack(RANGED_ATTACK, true);
+        return ranged && ranged->GetTemplate()->SubClass == ITEM_SUBCLASS_WEAPON_THROWN;
+    }
+
+    bool CanUseBasicAttackNow(Player* bot, uint32 ref)
+    {
+        switch (ref)
+        {
+            case FP::SpellAutoAttack:  return true;
+            case FP::SpellShootWand:   return HasWandEquipped(bot);
+            case FP::SpellAutoShot:    return HasRangedFirearm(bot);
+            case FP::SpellShootRanged: return HasRangedFirearm(bot);
+            case FP::SpellThrow:       return HasThrownEquipped(bot);
+            default:                   return false;
+        }
+    }
+
+    uint32 ResolveBasicAttackSpell(Player* bot, uint32 ref)
+    {
+        if (ref == FP::SpellShootRanged)
+        {
+            if (bot->HasSpell(FP::SpellShootRanged))
+                return FP::SpellShootRanged;
+            if (Item* ranged = bot->GetWeaponForAttack(RANGED_ATTACK, true))
+            {
+                uint32 const sub = ranged->GetTemplate()->SubClass;
+                if (sub == ITEM_SUBCLASS_WEAPON_BOW && bot->HasSpell(2480))
+                    return 2480;
+                if (sub == ITEM_SUBCLASS_WEAPON_GUN && bot->HasSpell(7918))
+                    return 7918;
+                if (sub == ITEM_SUBCLASS_WEAPON_CROSSBOW && bot->HasSpell(7919))
+                    return 7919;
+            }
+            return FP::SpellShootRanged;
+        }
+        return ref;
     }
 
     uint32 OnUseSpell(Item const* item)
@@ -596,9 +693,18 @@ namespace
         uint32 castSpell = 0;
         if (rule.kind == FP::ActionKind::Spell)
         {
-            if (!HighestKnown(bot, rule.ref))
-                return false; // a spell it has not learned yet: skipped
-            castSpell = sSpellMgr->GetFirstSpellInChain(rule.ref);
+            if (FP::IsBasicAttackSpell(rule.ref))
+            {
+                if (!FP::ClassCanUseBasicAttack(bot->getClass(), rule.ref) || !CanUseBasicAttackNow(bot, rule.ref))
+                    return false;
+                castSpell = rule.ref;
+            }
+            else
+            {
+                if (!HighestKnown(bot, rule.ref))
+                    return false; // a spell it has not learned yet: skipped
+                castSpell = sSpellMgr->GetFirstSpellInChain(rule.ref);
+            }
         }
         else if (rule.kind == FP::ActionKind::Item || rule.kind == FP::ActionKind::Trinket)
         {
@@ -615,7 +721,16 @@ namespace
             return false;
         if ((rule.flags & FP::RuleOncePerTarget) && target && core.lastTarget == target->GetGUID())
             return false;
-        if (!AllHold(ai, bot, context, rule.conditions, target))
+        // For self-cast rules (Stealth opener, Adrenaline Rush, Cold Blood, Rapid Fire, Berserk, ...), any target
+        // condition (tdist, telite, tboss, thp, tdebuff, tenemies) refers to the bot's combat target, not itself.
+        Unit* condTarget = target;
+        if (OwnCast(rule) && rule.target == FP::TargetKind::Self)
+        {
+            condTarget = CurrentTarget(context);
+            if (condTarget && (condTarget == bot || !condTarget->IsAlive()))
+                condTarget = nullptr;
+        }
+        if (!AllHold(ai, bot, context, rule.conditions, condTarget))
             return false;
         if (target)
             core.chosen = target->GetGUID();
@@ -694,6 +809,87 @@ namespace
 
         std::shared_ptr<RuleCore> _core;
         bool _nextSwing = false;
+    };
+
+    // Built-in basic attacks: Auto Attack (6603), Shoot Wand (5019), Auto Shot (75), Shoot Ranged (3018), Throw (2764).
+    class RuleBasicAttackAction : public Action
+    {
+    public:
+        RuleBasicAttackAction(PlayerbotAI* ai, std::shared_ptr<RuleCore> core)
+            : Action(ai, Acore::StringFormat("ga atk {}", core->index)), _core(std::move(core)) { }
+
+        Unit* GetTarget() override { return Chosen(bot, *_core); }
+        bool isUseful() override { return Ready(botAI, bot, context, *_core); }
+
+        bool isPossible() override
+        {
+            Unit* target = GetTarget();
+            if (!target || target == bot || !target->IsAlive() || !bot->IsValidAttackTarget(target))
+                return false;
+            uint32 const ref = _core->rule.ref;
+            if (!CanUseBasicAttackNow(bot, ref))
+                return false;
+            if (ref == FP::SpellAutoAttack)
+            {
+                if (!bot->IsWithinMeleeRange(target))
+                    return false;
+                return bot->GetVictim() != target || !bot->HasUnitState(UNIT_STATE_MELEE_ATTACKING);
+            }
+            if (bot->IsNonMeleeSpellCast(false) || bot->isMoving())
+                return false;
+            uint32 const spellId = ResolveBasicAttackSpell(bot, ref);
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+            if (!info)
+                return false;
+            if (ref == FP::SpellShootWand || ref == FP::SpellAutoShot)
+            {
+                if (Spell const* cur = bot->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+                    if (cur->GetSpellInfo()->Id == spellId && cur->m_targets.GetUnitTargetGUID() == target->GetGUID())
+                        return false;
+            }
+            else if (bot->HasSpellCooldown(spellId))
+            {
+                return false;
+            }
+            float const minRange = info->GetMinRange(false);
+            float const maxRange = info->GetMaxRange(false, bot);
+            if (maxRange > 0.0f && !bot->IsWithinCombatRange(target, maxRange))
+                return false;
+            if (minRange > 0.0f && bot->IsWithinCombatRange(target, minRange))
+                return false;
+            return bot->IsWithinLOSInMap(target);
+        }
+
+        bool Execute(Event /*event*/) override
+        {
+            Unit* target = GetTarget();
+            if (!target || target == bot || !target->IsAlive() || !bot->IsValidAttackTarget(target))
+                return false;
+            uint32 const ref = _core->rule.ref;
+            if (!CanUseBasicAttackNow(bot, ref))
+                return false;
+            if (!bot->HasInArc(float(M_PI) / 2.0f, target))
+                bot->SetFacingToObject(target);
+            if (ref == FP::SpellAutoAttack)
+            {
+                if (!bot->IsWithinMeleeRange(target))
+                    return false;
+                if (bot->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+                    bot->InterruptSpell(CURRENT_AUTOREPEAT_SPELL);
+                if (!bot->Attack(target, true))
+                    return false;
+                NoteFired(*_core);
+                return true;
+            }
+            uint32 const spellId = ResolveBasicAttackSpell(bot, ref);
+            if (bot->CastSpell(target, spellId, false) != SPELL_CAST_OK)
+                return false;
+            NoteFired(*_core);
+            return true;
+        }
+
+    private:
+        std::shared_ptr<RuleCore> _core;
     };
 
     // A usable item or a trinket of a rule: used as the client does (CMSG_USE_ITEM, as mod-playerbots' "use trinket").
@@ -866,6 +1062,7 @@ namespace
         uint32 generation = 0;
         std::vector<std::string> stands;  // the strategies taken out of the engine
         uint32 version = 0;               // the store's version of the bot when it went in
+        bool inGroup = false;             // whether the bot was in a group/dungeon when compiled
     };
 
     uint64 Key(ObjectGuid guid, uint8 engine)
@@ -1023,7 +1220,7 @@ namespace
 
     // A stored profile's list for one bot: its own rules (enabled, the options filled in with the bot's own value first)
     // and the template's rows the profile does not own.
-    void Compile(Player* player, uint8 engine, FP::StoredProfile const& profile, FP::Slot slot, FP::Played const& live, FP::Played& out)
+    void Compile(Player* player, uint8 engine, FP::StoredProfile const& profile, FP::Slot slot, bool inGroup, FP::Played const& live, FP::Played& out)
     {
         out = FP::Played();
         out.replaced = live.replaced;
@@ -1031,6 +1228,18 @@ namespace
         out.revision = profile.revision;
         out.name = profile.name;
         out.slot = slot;
+        out.pullRange = profile.pullRange;
+        bool hasOwnAutoAttack = false;
+        bool hasOwnShoot = false;
+        bool hasOwnAutoShot = false;
+        bool hasOwnWand = false;
+        bool hasOwnPaladinBlessing = false;
+        bool const paladinInGroup = engine && player->getClass() == CLASS_PALADIN && inGroup;
+        bool const hasCastBlessing = engine && player->getClass() == CLASS_PALADIN &&
+            std::any_of(live.rules.begin(), live.rules.end(), [](FP::PlayedRule const& r)
+            {
+                return r.hidden && r.rule.action == "cast blessing";
+            });
         auto optionValue = [&](std::string const& key) -> float
         {
             float value = 0.0f;
@@ -1043,6 +1252,29 @@ namespace
         {
             if (stored.list != FP::ListKind(engine) || !stored.enabled)
                 continue;
+            if (engine && player->getClass() == CLASS_PALADIN && stored.kind == FP::ActionKind::Spell &&
+                IsPaladinBlessingSpell(stored.ref))
+            {
+                hasOwnPaladinBlessing = true;
+                // In groups/dungeons, let mod-playerbots' coordinated PaladinBlessingPlanner ("cast blessing") own
+                // all blessings (single & Greater, multi-paladin assignment) instead of self-blessing overwrites.
+                if (paladinInGroup && hasCastBlessing && stored.target == FP::TargetKind::Self)
+                    continue;
+            }
+            if (!engine && stored.kind == FP::ActionKind::Spell)
+            {
+                if (stored.ref == FP::SpellAutoAttack)
+                    hasOwnAutoAttack = true;
+                else if (stored.ref == FP::SpellShootWand)
+                {
+                    hasOwnWand = true;
+                    hasOwnShoot = true;
+                }
+                else if (stored.ref == FP::SpellShootRanged || stored.ref == FP::SpellThrow)
+                    hasOwnShoot = true;
+                else if (stored.ref == FP::SpellAutoShot)
+                    hasOwnAutoShot = true;
+            }
             FP::PlayedRule played;
             played.rule = stored;
             for (FP::Condition& condition : played.rule.conditions)
@@ -1057,14 +1289,29 @@ namespace
             }
             out.rules.push_back(std::move(played));
         }
+        out.hasOwnWand = hasOwnWand;
         for (FP::PlayedRule const& row : live.rules)
-            if (row.hidden)
-                out.rules.push_back(row);
+        {
+            if (!row.hidden)
+                continue;
+            if (!engine)
+            {
+                if (hasOwnAutoAttack && row.rule.action == "melee")
+                    continue;
+                if (hasOwnShoot && row.rule.action == "shoot")
+                    continue;
+                if (hasOwnAutoShot && row.rule.action == "auto shot")
+                    continue;
+            }
+            else if (!inGroup && hasOwnPaladinBlessing && row.rule.action == "cast blessing")
+                continue;
+            out.rules.push_back(row);
+        }
     }
 
     // Puts what the bot plays into its engine in place of the strategies it stands for.
     bool Apply(Player* player, uint8 engine, FP::Played const& played, std::vector<std::string> const& stands, uint32 version,
-        std::string& why)
+        bool inGroup, std::string& why)
     {
         PlayerbotAI* ai = BotDriver::GetAI(player);
         AiObjectContext* context = ai ? ai->GetAiObjectContext() : nullptr;
@@ -1107,7 +1354,9 @@ namespace
                 core->spell = Lower(SpellName(sSpellMgr->GetFirstSpellInChain(rule.ref)));
             triggers[RuleTriggerName(engine, generation, i)] = new RuleTrigger(ai, RuleTriggerName(engine, generation, i), core);
             if (rule.kind == FP::ActionKind::Spell)
-                actions[RuleActionName(engine, generation, i)] = new RuleSpellAction(ai, core);
+                actions[RuleActionName(engine, generation, i)] = FP::IsBasicAttackSpell(rule.ref)
+                    ? static_cast<Action*>(new RuleBasicAttackAction(ai, core))
+                    : static_cast<Action*>(new RuleSpellAction(ai, core));
             else if (rule.kind == FP::ActionKind::Item || rule.kind == FP::ActionKind::Trinket)
                 actions[RuleActionName(engine, generation, i)] = new RuleItemAction(ai, core);
         }
@@ -1132,6 +1381,7 @@ namespace
         entry.generation = generation;
         entry.stands = stands;
         entry.version = version;
+        entry.inGroup = inGroup;
         if (!engine && played.profileId)
             SetWatched(player, played.name);
         return true;
@@ -1377,6 +1627,8 @@ std::vector<std::string> FP::DescribeStored(StoredProfile const& profile)
     lines.push_back(Acore::StringFormat("#{} \"{}\": {}, talent tree {}, revision {}, from the template of {}", profile.id,
         profile.name, profile.classId < 12 ? classes[profile.classId] : "?", uint32(profile.tab), profile.revision,
         profile.templateKey.empty() ? std::string("nothing") : profile.templateKey));
+    if (profile.pullRange > 0)
+        lines.push_back(Acore::StringFormat("pull range: {} yd (approach on pull only, no kiting)", uint32(profile.pullRange)));
     if (!profile.note.empty())
         lines.push_back("note: " + profile.note);
     for (Option const& option : profile.options)
@@ -1459,6 +1711,14 @@ FP::Played const* FP::Active(Player* player, uint8 engine)
 {
     auto it = Profiles().find(Key(player->GetGUID(), engine));
     return it == Profiles().end() ? nullptr : it->second.played.get();
+}
+
+uint8 FP::PullRange(Player* player)
+{
+    if (!player)
+        return 0;
+    FP::Played const* active = Active(player, 0);
+    return active ? active->pullRange : 0;
 }
 
 std::string FP::Refusal(ObjectGuid guid)
@@ -1607,9 +1867,11 @@ void FP::Keep(Player* player, bool groupSlot)
             }
             continue;
         }
+        bool const inGroup = groupSlot || player->GetGroup() != nullptr;
         bool const same = it != Profiles().end() && it->second.played && it->second.played->profileId == profile->id &&
             it->second.played->revision == profile->revision && it->second.played->slot == slot &&
-            it->second.played->byDefault == byDefault && it->second.version == version;
+            it->second.played->byDefault == byDefault && it->second.version == version &&
+            it->second.inGroup == inGroup;
         if (same)
         {
             // Still in the engine as it went in: nothing to do. A strategy reset (a login, a level-up, the module's own
@@ -1631,9 +1893,9 @@ void FP::Keep(Player* player, bool groupSlot)
             continue;
         }
         Played played;
-        Compile(player, engine, *profile, slot, live, played);
+        Compile(player, engine, *profile, slot, inGroup, live, played);
         played.byDefault = byDefault;
-        if (!Apply(player, engine, played, stands, version, why))
+        if (!Apply(player, engine, played, stands, version, inGroup, why))
         {
             LOG_INFO(ActivityLog, "activity: {} cannot play fight profile \"{}\" ({}): {}", player->GetName(), profile->name,
                 Info(engine).list, why);

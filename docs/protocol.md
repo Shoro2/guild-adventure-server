@@ -263,7 +263,7 @@ All intents accept an optional `r` (int). Defaults apply to keys that are missin
 | `FIGHT_ASSIGN` | `g` int guild bot · `slot` int `0` solo, `1` group · `id` int a fight profile of the guild of its class, `0` = the default; or instead `to` intlist guild bots of its class ("Copy to bots": they get its two slots and its own option values) | the bot's `BOT` delta (`fp`, `fpg`), block `FPROFILES`, `ACK`; or `ERROR NOT_OWNER` \| `BAD_REQUEST` \| `FIGHT_INVALID` (`msg`: no profile of its class with that id, nobody to copy to). Docs: docs/fight-profiles.md, §7.26 |
 | `FIGHT_OPTION` | `g` int guild bot · `id` int a fight profile · `k` str an option's key · `v` str a number, or `def` bool back to the profile's value | blocks `FPROFILE` and `FOPTS` of that profile, `ACK`; or `ERROR FIGHT_INVALID` (no such option, outside its range) \| `BAD_REQUEST` |
 | `FIGHT_COPY` | `g` int guild bot in the world · `n` str a name (optional) · `from` int a profile of the guild of its class (optional; the bot then need not be in the world, the name defaults to "<name> copy") | a new fight profile of the guild from the bot's template (its class and talent tree) or a copy of `from` (a wowbot335 template too), block `FPROFILES`, `ACK`; or `ERROR FIGHT_INVALID` (not in the world, 20 profiles of its class already, no such profile) |
-| `FIGHT_SAVE` | `g` int guild bot · `id` int a fight profile of the guild of its class · `n` str its name · `note` str · `rc` int the rules, `r1`..`rN` str each a rule (§7.26) · `oc` int the options, `o1`..`oN` str each an option (§7.26) | the whole profile replaced as the editor has it: the bots on it get their `BOT` delta, blocks `FPROFILES`, `FPROFILE` and `FOPTS` of that profile, `ACK`; or `ERROR FIGHT_INVALID` (`msg` "Not saved: ..." with up to four reasons, a rule named as `rule i` counted over list 0 and then list 1 from 0; more than 60 rules or 12 options; "Not saved: a template is read-only ..." for a wowbot335 template) |
+| `FIGHT_SAVE` | `g` int guild bot · `id` int a fight profile of the guild of its class · `n` str its name · `note` str · `rng` int pull range in yards (`0` = default by class/spec, `5`-`40` = approach on pull only, no kiting; optional) · `rc` int the rules, `r1`..`rN` str each a rule (§7.26) · `oc` int the options, `o1`..`oN` str each an option (§7.26) | the whole profile replaced as the editor has it: the bots on it get their `BOT` delta, blocks `FPROFILES`, `FPROFILE` and `FOPTS` of that profile, `ACK`; or `ERROR FIGHT_INVALID` (`msg` "Not saved: ..." with up to four reasons, a rule named as `rule i` counted over list 0 and then list 1 from 0; more than 60 rules or 12 options; "Not saved: a template is read-only ..." for a wowbot335 template) |
 | `FIGHT_DEL` | `g` int guild bot · `id` int a fight profile of the guild (not a template) | the profile is deleted, the bots on it play the default again (their `BOT` delta) and lose their own values of its options, block `FPROFILES`, `ACK`; or `ERROR FIGHT_INVALID` \| `BAD_REQUEST` |
 | `ROLE_SET` | `g` int guild bot · `role` str `none` \| `tank` \| `heal` · `t` int the talent template of the role, `0` = the default of its class for it | the bot's `BOT` delta (`dr`, `drt`, `drn`, `drp`), `ACK`; or `ERROR ROLE_INVALID` (`msg`: its class cannot fill the role, no such template, the bot wears its dungeon set right now). Docs: docs/dungeon-roles.md, §7.22 |
 | `SPEC_DEL` | `t` int a template of the guild | the `SPECS` block, `BOT` deltas of the bots that played by it (back to the class default), `ACK`; or `ERROR SPEC_INVALID` |
@@ -645,16 +645,42 @@ storage holds of the item now (both 0 under any other order). The picker asks wi
 
 ```
 FARM_ITEMS_BEGIN^q=<text>^g=<bot>^n=<count>
-FARM_ITEM^item^n^q^il^cls^k^lv^need^ok
+FARM_ITEM^item^n^q^il^cls^ms^k^lv^need^ok^src^mb^el^sk^vn^vp^vb^vu^vs^vm^vl^di^dn^dr^ds^sb^farm
 FARM_ITEMS_END
 ```
 
-One record per item some creature that bots can grind drops for the guild's side, names that begin with the text
-first, at most 30: `item` int item entry · `n` str name · `q` int quality · `il` int item level · `cls` int item class ·
-`k` int kinds of creature that drop it and that a bot of this side can grind · `lv` int the level of the lowest of
-them · `need` int the level a bot needs for that one (`lv` + the bot's `Farm.LevelsBelow`, or `lv` without a bot) ·
-`ok` bool the bot of the request is at least that level (true without a bot). `FARM_ITEMS_BEGIN` repeats the text and
-the bot of the request. The block replaces the picker's list; it is not part of the sync.
+One record per matching item across open-world creature drops, skinning drops, open-world elites, faction-friendly
+vendors, and dungeon/raid drops (prefix matches first, at most 30): `item` int · `n` str · `q` int quality · `il` int
+item level · `cls` int item class · `ms` int max stack size · `k` int open-world creature kinds · `lv` int lowest
+open-world creature level · `need` int level needed solo (`1` for vendor-only items) · `ok` bool ready for bot `g` ·
+`src` str comma-separated source tags (`mob`, `skin`, `elite`, `vendor`, `dungeon`, `raid`) · `mb` bool normal open-world
+mob drop · `el` bool elite source · `sk` bool skinning source · `vn` bool vendor source · `vp` int vendor price
+(copper) · `vb` int vendor bundle size · `vu` bool unlimited vendor stock (`maxcount == 0`) · `vs` int live available
+stock across friendly vendors when limited · `vm` int max stock capacity when limited · `vl` str vendor name/zone label ·
+`di` int best dungeon/raid plan id (0 = none) · `dn` str dungeon/raid name · `dr` bool raid · `ds` bool dungeon run
+supported · `sb` int suggested bot count (`3` for elite-only open-world items, else `1`) · `farm` bool open-world
+farmable/buyable (`false` for dungeon/raid-only drops).
+
+#### Guild-wide farm orders (2026-11-29)
+
+- `GET^what=farmorders` → `FARM_ORDERS` block:
+  ```
+  FARM_ORDERS_BEGIN^n=<count>
+  FORDER^id^item^n^q^have^tgt^cnt^asgn^asgnn^act^src^mode^grp^di^dn^dr^note
+  FARM_ORDERS_END
+  ```
+  `id` int · `item` int · `n` str · `q` int · `have` int stored + worker bag count · `tgt` int target stock (0 =
+  unlimited) · `cnt` int auto bot count (1–5) · `asgn` str comma-separated assigned bot guids (empty = auto) · `asgnn`
+  str assigned bot names · `act` str active worker names · `src` str source tags · `mode` str active acquisition mode
+  (`world` or `vendor`) · `grp` bool temporary elite farm group active · `di`/`dn`/`dr` dungeon/raid link · `note` str
+  live status. Pushed automatically when workers, status, or completion change.
+- `FARM_ORDER_ADD^item=<id>^tgt=<target>^cnt=<1..5>[^bots=<csv>][^src=auto|world|vendor]` — creates a new guild farm
+  order for `item` (multiple concurrent orders for the same item — e.g. vendor buy + open-world farm — are allowed up
+  to 20 total orders; pending limited-stock vendor claims are subtracted so two vendor orders never over-claim the same
+  limited stock) and sends `FARM_ORDERS` + `ACK` (refuses unsupported source, sold-out limited stock, or dungeon-only
+  items with `FARM_INVALID`).
+- `FARM_ORDER_DEL^id=<orderId>` — removes the order, disbands any temporary farm group, releases workers back to their
+  previous order, and sends `FARM_ORDERS` + `ACK`.
 
 When a bot with the order has nothing it can farm the item from, the leader gets an `EVENT` of the type `FARM` (§8.3)
 and the bot's `why` says so. The same event type tells him that a target stock is reached (the bot's order is `AUTO`
@@ -685,7 +711,7 @@ Intents:
 
 | Intent | Fields | Reply |
 |---|---|---|
-| `DUNGEON_START` | `d` int the dungeon (section 7.20) · `bots` intlist the bots of the group (1 to the dungeon's size; the guild leader's own character, `LEADER^g`, may be one of them beside at least one bot: it comes along and never leads, docs/orders.md "The guild leader in a dungeon run") · `runs` int how often (1 to `GuildAdventure.Dungeons.MaxRuns`; 0 = until it is stopped; default 1) · `lead` int the bot that leads (optional: else the first tank, else the first bot) · the preparation step, all optional: `ia` bool with `noitems` intlist: every kind of item of the guild storage that a run uses is used, but the kinds of `noitems` (what the leader took out in the preparation step; item ids of the block `DPREP`, others are dropped); without `ia`, `items` intlist lists the only kinds the group may use (an addon from before 2026-11-14); with neither every kind is used · `tl` int seconds the others wait for the tank (0 = off, at most 30) · `em` int the healer's emergency limit in percent · `cpon` bool careful pulls · `cp` int from how many creatures (2 to 10) · `ff` bool creatures that run away are focused · `md` int how much the group fights on its way: 0 the bosses (what would attack it on its way), 1 every room on the way, 2 every room on the way in big pulls (2026-11-19) · `gr` int a big pull's yards around its first creature (10 to 40) · `gc` int a big pull's most creatures (2 to 15) (rules that are not sent are the server's; when one is sent, the others count with their defaults) | the `BOT` deltas of the group, block `DRUNS`, `ACK`; `ERROR DUNGEON_INVALID` with the reason (the dungeon cannot be run, a bot is not in the world, played by the owner, on a run already or below 50 % readiness, a squad that cannot be formed) |
+| `DUNGEON_START` | `d` int the dungeon (section 7.20) · `bots` intlist the bots of the group (1 to the dungeon's size; the guild leader's own character, `LEADER^g`, may be one of them beside at least one bot: it comes along and never leads, docs/orders.md "The guild leader in a dungeon run") · `runs` int how often (1 to `GuildAdventure.Dungeons.MaxRuns`; 0 = until it is stopped; default 1) · `lead` int the bot that leads (optional: else the first tank, else the first bot) · `fi` int optional target item id for targeted dungeon item farming (kills only the bosses and/or trash mobs in that dungeon/wing that drop or skin `fi`, then exits and resets for the next run) · the preparation step, all optional: `ia` bool with `noitems` intlist: every kind of item of the guild storage that a run uses is used, but the kinds of `noitems` (what the leader took out in the preparation step; item ids of the block `DPREP`, others are dropped); without `ia`, `items` intlist lists the only kinds the group may use (an addon from before 2026-11-14); with neither every kind is used · `tl` int seconds the others wait for the tank (0 = off, at most 30) · `em` int the healer's emergency limit in percent · `cpon` bool careful pulls · `cp` int from how many creatures (2 to 10) · `ff` bool creatures that run away are focused · `md` int how much the group fights on its way: 0 the bosses (what would attack it on its way), 1 every room on the way, 2 every room on the way in big pulls (2026-11-19) · `gr` int a big pull's yards around its first creature (10 to 40) · `gc` int a big pull's most creatures (2 to 15) (rules that are not sent are the server's; when one is sent, the others count with their defaults) | the `BOT` deltas of the group, block `DRUNS`, `ACK`; `ERROR DUNGEON_INVALID` with the reason (the dungeon cannot be run, a bot is not in the world, played by the owner, on a run already or below 50 % readiness, a squad that cannot be formed, or `fi` does not drop/skin in this dungeon) |
 | `DUNGEON_STOP` | `g` int the bot that leads the run · `now` bool: the run ends at once and the group leaves; else the run that is going is the order's last | block `DRUNS`, `ACK`; `ERROR DUNGEON_INVALID` |
 | `GET` with `what` = `dungeonruns` | | block `DRUNS` |
 | `GET` with `what` = `dungeonprep` | | block `DPREP` |
@@ -711,6 +737,8 @@ DRUNS_END
 | `min` | int | minutes of the run that is going (not counted as a change of the block) |
 | `m` | intlist | the other bots of the group |
 | `why` | str | the leader's why line |
+| `fi`, `fin` | int, str | optional: target item id and name for a targeted dungeon item farm run |
+| `fd`, `ft` | int, int | optional: target bosses/mobs cleared so far and total targets in this wing (when `fi` > 0) |
 
 `ORDER_SET` with `o` = `DUNGEON` takes `runs` = 0 as "until it is stopped" too; the `BOT` record then carries `druns`
 255.
@@ -814,7 +842,7 @@ profiles of the bot's class with its slots (replaces).
 
 ```
 FPROFILES_BEGIN^g^cls^tab^solo^grp^max^dflt^dfltg^n
-FPROF^g^id^n^tab^rev^rc^rn^used^opts^tpl^tr
+FPROF^g^id^n^tab^rev^rng^rc^rn^used^opts^tpl^tr
 FPROFILES_END
 ```
 
@@ -825,6 +853,7 @@ FPROFILES_END
 | `max` | int | profiles a guild may have per class (20) |
 | `dflt`, `dfltg` | int, int | the template the bot plays by default in its solo and its group slot when the slot is empty (0 = mod-playerbots' rotation: no template of its tree and role, or `Fight.TemplatesByDefault` off) |
 | `id`, `n`, `tab`, `rev` | int, str, int, int | a profile, its name, the talent tree it is for, its revision (each save) |
+| `rng` | int | pull engagement range in yards (`0` = default by class/spec; `5`-`40` = approach to this range on pull only, no kiting if the mob moves closer) |
 | `rc`, `rn`, `used`, `opts` | int | its rules in the fight and between fights, the bots it is assigned to (either slot), its options |
 | `tr` | int | a template's role: `0` solo (damage), `1` tank, `2` heal (docs/fight-profiles.md §12) |
 | `tpl` | bool | a template of no guild (FP-4, docs/fight-profiles.md §11, §12: the wowbot335 fight classes and the tank and healer ones of the fight class research): of no guild, ids from 1000001, listed for every guild after its own profiles; it can be assigned (`FIGHT_ASSIGN`), its options set per bot (`FIGHT_OPTION`) and copied (`FIGHT_COPY^from`), not saved or deleted |
@@ -834,7 +863,7 @@ bot's values; `id` 0 is the bot's template, mod-playerbots' strategies read from
 world: `live`).
 
 ```
-FPROFILE_BEGIN^g^id^pn^tab^rev^note^rep^hid^live^n^tpl
+FPROFILE_BEGIN^g^id^pn^tab^rev^rng^note^rep^hid^live^n^tpl
 FRULE^g^l^k^ref^a^tg^tgt^rel^en^fl^iv^c^d^src^nd^kn^lv
 FPROFILE_END
 FOPTS_BEGIN^g^id^n
@@ -883,8 +912,8 @@ FTRIGS_END
 | `k`, `n`, `grp` (FCOND) | str | a condition's key, its label, its group (`me`, `target`, `around`, `pet`, `group`, `other`) |
 | `vk`, `pk` | int, int | what it compares (`0` nothing: it holds or not, `1` a number, `2` a percent) and its parameter (`0` none, `1` a spell, `2` an item, `3` yards, `4` a number, `5` a trigger of mod-playerbots, `6` an option's key) |
 | `min`, `max`, `tg` | str, str, bool | the range of its value; whether it is asked of the rule's target |
-| `id`, `hi`, `n` (FSP) | int, int, str | a spell of the bot's class it knows (not passive), by its first rank; the highest rank it knows; its name. Only while the bot is in the world (`live`), at most 250 |
-| `tab` (FSP) | str | the tab of the spellbook it stands on: the class skill line it is learned under ("Enhancement", "Elemental Combat"), else "General" |
+| `id`, `hi`, `n` (FSP) | int, int, str | a spell of the bot's class it knows (not passive), by its first rank; the highest rank it knows; its name, plus built-in class basic attacks (`6603` Auto Attack, `5019` Shoot Wand, `75` Auto Shot, `3018` Shoot Bow/Gun/Crossbow, `2764` Throw). Only while the bot is in the world (`live`), at most 250 |
+| `tab` (FSP) | str | the tab of the spellbook it stands on: `"Basic attacks"` for built-in basic attacks, the class skill line it is learned under ("Enhancement", "Elemental Combat"), else "General" |
 | `n`, `t` (FTRIG) | str | a trigger of mod-playerbots its class has (by name) and what it checks in plain language (`src/FightTriggerTexts.h`, generated from mod-playerbots' source; the values of playerbots.conf filled in); `t` is empty where there is no text |
 | `e`, `n` (FIT) | int, str | a usable item the bot carries that a rule may use (not a potion, food, drink, bandage, elixir or scroll: the guild's own rules use those), at most 60 |
 

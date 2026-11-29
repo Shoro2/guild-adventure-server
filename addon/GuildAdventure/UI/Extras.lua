@@ -38,7 +38,11 @@ local ENDLESS = 255
 -- itemsOff: the kinds of items of the guild storage the leader took out (by entry): every other kind a run can use
 -- is used, each bot what fits it (it stays for the next runs of the session); rules: the fight rules the leader
 -- changed (nil: the server's).
-local wizard = { step = 1, dungeon = nil, picked = {}, runs = 1, itemsOff = {}, rules = {} }
+local wizard = {
+    step = 1, dungeon = nil, picked = {}, runs = 1, itemsOff = {}, rules = {},
+    pendingDungeonId = nil, pendingFarmItem = nil, pendingFarmItemName = nil,
+    farmItem = nil, farmItemName = nil,
+}
 local KIND_TEXT = { [1] = "elixir", [2] = "scroll", [3] = "for a weapon", [4] = "scope" }
 local LEAD_CHOICES = { 0, 2, 4, 6, 8 }
 local EMERGENCY_CHOICES = { 30, 40, 50, 60, 70 }
@@ -80,6 +84,9 @@ local function RunOptions()
         options.cp, options.cpon, options.ff = Rule("cp", 3), Rule("cpon", true), Rule("ff", true)
         -- The mode, and a big pull's yards and creatures.
         options.md, options.gr, options.gc = Rule("md", 0), Rule("gr", 25), Rule("gc", 6)
+    end
+    if (wizard.farmItem or 0) > 0 then
+        options.fi = wizard.farmItem
     end
     return options
 end
@@ -240,10 +247,13 @@ local function StartRun()
     for i, bot in ipairs(picked) do
         guids[i] = bot.g
     end
-    GA.Protocol.StartDungeon(d.id, guids, wizard.runs, nil, UI.RequestCallback(
-        "The group goes into " .. (d.n or "the dungeon") .. ".", function(ok)
+    local msg = (wizard.farmItem or 0) > 0
+        and ("The group goes into " .. (d.n or "the dungeon") .. " to farm " .. (wizard.farmItemName or ("item #" .. wizard.farmItem)) .. ".")
+        or ("The group goes into " .. (d.n or "the dungeon") .. ".")
+    GA.Protocol.StartDungeon(d.id, guids, wizard.runs, nil, UI.RequestCallback(msg, function(ok)
             if ok then
                 wizard.step, wizard.picked = 1, {}
+                wizard.farmItem, wizard.farmItemName = nil, nil
                 UI.RequestRefresh()
             end
         end), RunOptions())
@@ -265,6 +275,11 @@ local function CreateDungeonRow(list)
     row.info:SetPoint("RIGHT", row, "RIGHT", -6, 0)
     row:SetScript("OnClick", function(self)
         local d = self.dungeon
+        wizard.pendingDungeonId = nil
+        wizard.pendingFarmItem = nil
+        wizard.pendingFarmItemName = nil
+        wizard.farmItem = nil
+        wizard.farmItemName = nil
         if d and d.run ~= false and not d.lock then
             wizard.dungeon, wizard.step = d, 2
             UI.RequestRefresh()
@@ -479,11 +494,23 @@ end
 local function UpdateRunRow(row, run)
     row.run = run
     local leader = State.GetBot(run.g)
-    row.title:SetText(string.format("|cffffd100%s|r  %s +%d", run.dn or "?", leader and leader.n or "?", #(run.m or {})))
+    local isFarm = (run.fi or 0) > 0
+    if isFarm then
+        local farmName = (run.fin and run.fin ~= "") and run.fin or ("Item #" .. run.fi)
+        row.title:SetText(string.format("|cffffd100%s|r |cff40ff40[Farm: %s]|r  %s +%d",
+            run.dn or "?", farmName, leader and leader.n or "?", #(run.m or {})))
+    else
+        row.title:SetText(string.format("|cffffd100%s|r  %s +%d", run.dn or "?", leader and leader.n or "?", #(run.m or {})))
+    end
     local where
     if run.ph == 2 then
-        where = string.format("inside, %d of %d bosses%s", run.b or 0, run.of or 0,
-            (run.nb and run.nb ~= "") and (", next " .. run.nb) or "")
+        if isFarm and (run.ft or 0) > 0 then
+            where = string.format("inside, %d of %d targets%s", run.fd or 0, run.ft or 0,
+                (run.nb and run.nb ~= "") and (", next " .. run.nb) or "")
+        else
+            where = string.format("inside, %d of %d bosses%s", run.b or 0, run.of or 0,
+                (run.nb and run.nb ~= "") and (", next " .. run.nb) or "")
+        end
     elseif run.ph == 1 then
         where = "getting ready"
     else
@@ -515,6 +542,18 @@ local function CreateDungeons(parent)
     f.title:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -8)
     f.steps = W.Label(f, "", "GameFontHighlight")
     f.steps:SetPoint("LEFT", f.title, "RIGHT", 16, 0)
+    f.clearFarm = W.Button(f, "Full run", 64, 18, function()
+        wizard.farmItem = nil
+        wizard.farmItemName = nil
+        wizard.runs = 1
+        UI.RequestRefresh()
+    end)
+    f.clearFarm:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -8)
+    W.SetTooltip(f.clearFarm, "Switch to full run", "Clears the item farm target so the group kills every boss in the dungeon.")
+    f.clearFarm:Hide()
+    f.farmBadge = W.Label(f, "", "GameFontHighlightSmall")
+    f.farmBadge:SetPoint("RIGHT", f.clearFarm, "LEFT", -6, 0)
+    f.farmBadge:Hide()
     f.hint = W.Label(f, "", "GameFontDisableSmall")
     f.hint:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -6)
     f.hint:SetPoint("RIGHT", f, "RIGHT", -8, 0)
@@ -541,6 +580,7 @@ local function CreateDungeons(parent)
     f.summary:SetPoint("BOTTOMLEFT", left, "BOTTOMLEFT", 8, 34)
     f.summary:SetPoint("RIGHT", left, "RIGHT", -8, 0)
     f.back = W.Button(left, "Back", 70, 22, function()
+        wizard.pendingDungeonId = nil
         wizard.step = math.max(1, wizard.step - 1)
         UI.RequestRefresh()
     end)
@@ -751,6 +791,14 @@ local function RefreshDungeons(f)
     f.back:Hide()
     f.next:Hide()
     f.wholeGuild:Hide()
+    if (wizard.farmItem or 0) > 0 and step > 1 then
+        f.farmBadge:SetText("|cff40ff40Farm target: " .. (wizard.farmItemName or ("Item #" .. wizard.farmItem)) .. "|r")
+        f.farmBadge:Show()
+        f.clearFarm:Show()
+    else
+        f.farmBadge:Hide()
+        f.clearFarm:Hide()
+    end
     if step == 1 then
         f.hint:SetText("Choose the dungeon or raid. The guild plays the dungeons in their order: a run that brings the end boss "
             .. "down opens the next one. The raids (last) are open: a raid group of up to 40 bots goes in once a week.")
@@ -850,7 +898,19 @@ local function RefreshDungeons(f)
             for _, bot in ipairs(PickedBots()) do
                 list[#list + 1] = Data.ClassColorCode(bot.class) .. (bot.n or "?") .. "|r"
             end
-            f.startText:SetText(string.format("|cffffd100%s|r with %s", d.n or "?", table.concat(list, ", ")))
+            if (wizard.farmItem or 0) > 0 then
+                local fname = wizard.farmItemName or ("Item #" .. wizard.farmItem)
+                f.startText:SetText(string.format("|cffffd100%s|r  |cff40ff40[Farm: %s]|r  with %s",
+                    d.n or "?", fname, table.concat(list, ", ")))
+                f.flow:SetText(string.format("Targeted item farm: the group walks straight to the bosses and mobs in %s that drop or skin %s. "
+                    .. "As soon as all of them are down (and looted), the group exits and resets the dungeon for the next run.",
+                    d.n or "the dungeon", fname))
+            else
+                f.startText:SetText(string.format("|cffffd100%s|r with %s", d.n or "?", table.concat(list, ", ")))
+                f.flow:SetText("The group is taken into the dungeon from wherever its bots are; tanks and healers change to "
+                    .. "their dungeon talents and sets. 30 seconds after the last boss everybody goes to their hearthstone place. With "
+                    .. "more runs the dungeon is reset and the group goes in again.")
+            end
             f.runsDD:SetSelected(wizard.runs, RunsText(wizard.runs))
             f.next:SetText("Start")
             W.SetEnabled(f.next, count > 0 and low == 0 and State.IsConnected())
@@ -865,14 +925,104 @@ local function RefreshDungeons(f)
     end
 end
 
--- For tests and other screens: the wizard's state, and a start with a dungeon chosen.
+-- For tests and other screens: the wizard's state, and opening the Dungeons tab with a dungeon pre-selected.
+-- Passing nil / 0 resets the wizard to step 1 without changing tabs.
 UI.DungeonWizard = wizard
-function UI.OpenDungeonRun(dungeonId)
-    wizard.dungeon = dungeonId and State.dungeons[dungeonId] or nil
-    wizard.step = wizard.dungeon and 2 or 1
+function UI.OpenDungeonRun(dungeonId, farmItem, farmItemName)
+    dungeonId = tonumber(dungeonId) or 0
+    farmItem = tonumber(farmItem) or 0
+    if dungeonId <= 0 then
+        wizard.pendingDungeonId = nil
+        wizard.pendingFarmItem = nil
+        wizard.pendingFarmItemName = nil
+        wizard.farmItem = nil
+        wizard.farmItemName = nil
+        wizard.dungeon = nil
+        wizard.step = 1
+        wizard.picked = {}
+        UI.RequestRefresh()
+        return false
+    end
+
+    if farmItem > 0 then
+        wizard.farmItem = farmItem
+        wizard.farmItemName = (farmItemName and farmItemName ~= "") and farmItemName or ("Item #" .. farmItem)
+        wizard.runs = 0 -- default to "Until I stop it" for repeated targeted item farming
+    else
+        wizard.farmItem = nil
+        wizard.farmItemName = nil
+    end
+
+    local d = State.dungeons and State.dungeons[dungeonId]
+    if d then
+        wizard.pendingDungeonId = nil
+        wizard.pendingFarmItem = nil
+        wizard.pendingFarmItemName = nil
+        wizard.picked = {}
+        if d.run == false then
+            wizard.dungeon = nil
+            wizard.step = 1
+            UI.ShowPage("groups")
+            UI.Notify((d.n or "That dungeon") .. " is not supported for automated runs yet.", true)
+            return true
+        elseif d.lock then
+            wizard.dungeon = nil
+            wizard.step = 1
+            UI.ShowPage("groups")
+            UI.Notify((d.n or "That dungeon") .. " is not open yet: finish "
+                .. ((d.need or "") ~= "" and d.need or "the one before it") .. " first.", true)
+            return true
+        else
+            wizard.dungeon = d
+            wizard.step = 2
+            UI.ShowPage("groups")
+            UI.RequestRefresh()
+            return true
+        end
+    end
+
+    -- Dungeon list not loaded yet (or stale): switch to Dungeons tab so RefreshDungeons fetches it,
+    -- then complete the jump when DUNGEONS arrives.
+    local wasOnGroups = UI.CurrentPage() == "groups"
+    wizard.dungeon = nil
     wizard.picked = {}
+    wizard.step = 1
+    if wasOnGroups and State.dungeonsLoaded then
+        wizard.pendingDungeonId = nil
+        wizard.pendingFarmItem = nil
+        wizard.pendingFarmItemName = nil
+        UI.RequestRefresh()
+        UI.Notify("That dungeon is not available for this guild.", true)
+        return false
+    end
+    wizard.pendingDungeonId = dungeonId
+    wizard.pendingFarmItem = farmItem > 0 and farmItem or nil
+    wizard.pendingFarmItemName = farmItem > 0 and farmItemName or nil
+    UI.ShowPage("groups")
+    if wasOnGroups and not State.dungeonsLoaded and State.IsConnected() then
+        GA.Protocol.Get("dungeons")
+    end
     UI.RequestRefresh()
+    return true
 end
+
+GA.On("DUNGEONS", function()
+    if not wizard.pendingDungeonId then
+        return
+    end
+    local id = wizard.pendingDungeonId
+    local fi = wizard.pendingFarmItem
+    local fin = wizard.pendingFarmItemName
+    wizard.pendingDungeonId = nil
+    wizard.pendingFarmItem = nil
+    wizard.pendingFarmItemName = nil
+    local d = State.dungeons and State.dungeons[id]
+    if d then
+        UI.OpenDungeonRun(id, fi, fin)
+    elseif UI.CurrentPage() == "groups" then
+        UI.Notify("That dungeon is not available for this guild.", true)
+    end
+end)
 
 UI.RegisterPage("groups", { tab = "groups", create = CreateDungeons, refresh = RefreshDungeons })
 

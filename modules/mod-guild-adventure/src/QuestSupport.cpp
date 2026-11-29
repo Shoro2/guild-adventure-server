@@ -10,6 +10,8 @@
 #include "Config.h"
 #include "Fishing.h"
 #include "DatabaseEnv.h"
+#include "DBCStores.h"
+#include "GameObject.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
 #include "ItemTemplate.h"
@@ -21,6 +23,7 @@
 #include "ScriptMgr.h"
 #include "StringFormat.h"
 #include "Timer.h"
+#include "WorldIndex.h"
 #include <algorithm>
 #include <mutex>
 
@@ -53,6 +56,98 @@ namespace
             if (HasUseSpell(item))
                 return true;
         return false;
+    }
+
+    // Re-entrancy guard: IsProviderSubQuestCandidate calls player->CanTakeQuest(), which invokes MayTake() via CP-9.
+    thread_local bool sInProviderSubQuestCheck = false;
+
+    struct ScopedProviderCheck
+    {
+        bool prev;
+        ScopedProviderCheck() : prev(sInProviderSubQuestCheck) { sInProviderSubQuestCheck = true; }
+        ~ScopedProviderCheck() { sInProviderSubQuestCheck = prev; }
+    };
+
+    bool IsHolidayOrEventQuest(Quest const* quest)
+    {
+        if (!quest)
+            return false;
+        if (quest->IsSeasonal())
+            return true;
+        switch (-quest->GetZoneOrSort())
+        {
+            case QUEST_SORT_SEASONAL:
+            case QUEST_SORT_SPECIAL:
+            case QUEST_SORT_DARKMOON_FAIRE:
+            case QUEST_SORT_LUNAR_FESTIVAL:
+            case QUEST_SORT_INVASION:
+            case QUEST_SORT_MIDSUMMER:
+            case QUEST_SORT_BREWFEST:
+            case QUEST_SORT_NOBLEGARDEN:
+            case QUEST_SORT_PILGRIMS_BOUNTY:
+            case QUEST_SORT_LOVE_IS_IN_THE_AIR:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void CollectTransitiveProviderSubQuestsImpl(Player* player, uint32 questId, int depth,
+        std::unordered_set<uint32>& visited, std::vector<uint32>& outSubQuests,
+        std::unordered_set<uint32>& outProtectedItems)
+    {
+        if (!player || !questId || depth > 4 || !visited.insert(questId).second)
+            return;
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest)
+            return;
+
+        if (uint32 const srcItem = quest->GetSrcItemId())
+            outProtectedItems.insert(srcItem);
+        for (uint8 i = 0; i < QUEST_SOURCE_ITEM_IDS_COUNT; ++i)
+            if (quest->ItemDrop[i])
+                outProtectedItems.insert(quest->ItemDrop[i]);
+
+        // Follow prerequisite chain (PrevQuestId > 0) when this sub-quest is still gated behind a prereq.
+        if (depth > 0)
+        {
+            int32 const prev = quest->GetPrevQuestId();
+            if (prev > 0 && !player->GetQuestRewardStatus(uint32(prev)))
+            {
+                uint32 const prevId = uint32(prev);
+                if (std::find(outSubQuests.begin(), outSubQuests.end(), prevId) == outSubQuests.end())
+                    outSubQuests.push_back(prevId);
+                CollectTransitiveProviderSubQuestsImpl(player, prevId, depth + 1, visited, outSubQuests, outProtectedItems);
+            }
+        }
+
+        for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+        {
+            uint32 const reqItem = quest->RequiredItemId[i];
+            uint32 const reqCount = quest->RequiredItemCount[i];
+            if (!reqItem || !reqCount)
+                continue;
+            outProtectedItems.insert(reqItem);
+            if (player->GetItemCount(reqItem, false) >= reqCount)
+                continue;
+
+            for (uint32 pqid : sWorldIndex.GetQuestsRewarding(reqItem))
+            {
+                Quest const* provQ = sObjectMgr->GetQuestTemplate(pqid);
+                uint32 lockedByPrev = 0;
+                if (!QuestSupport::IsProviderSubQuestCandidate(player, provQ, questId, lockedByPrev))
+                    continue;
+                if (lockedByPrev)
+                {
+                    if (std::find(outSubQuests.begin(), outSubQuests.end(), lockedByPrev) == outSubQuests.end())
+                        outSubQuests.push_back(lockedByPrev);
+                    CollectTransitiveProviderSubQuestsImpl(player, lockedByPrev, depth + 1, visited, outSubQuests, outProtectedItems);
+                }
+                if (std::find(outSubQuests.begin(), outSubQuests.end(), pqid) == outSubQuests.end())
+                    outSubQuests.push_back(pqid);
+                CollectTransitiveProviderSubQuestsImpl(player, pqid, depth + 1, visited, outSubQuests, outProtectedItems);
+            }
+        }
     }
 }
 
@@ -281,26 +376,203 @@ bool QuestSupport::MayTake(Player* player, Quest const* quest) const
     // Only characters the AI plays (a bot, a watched character, a planned leader): their owner takes what he likes.
     if (!BotDriver::GetAI(player))
         return true;
-    // Not what the planner has just dropped to keep the quest log open.
-    if (WasDropped(player->GetGUID(), quest->GetQuestId()))
+    // While evaluating candidate provider sub-quests, only apply the left-alone verdict (skip grey/dropped/free-slot
+    // vetoes so needed grey or direct-turn-in sub-quests are still recognized).
+    if (sInProviderSubQuestCheck)
+        return !IsLeftAlone(player, quest->GetQuestId());
+
+    bool const isProvider = IsNeededAsProviderSubQuest(player, quest->GetQuestId());
+    bool const isClassSpell = sWorldIndex.QuestTeachesUnlearnedSpell(player, quest->GetQuestId());
+    // Not what the planner has just dropped to keep the quest log open (unless now needed as a provider sub-quest).
+    if (!isProvider && WasDropped(player->GetGUID(), quest->GetQuestId()))
         return false;
     // The last two slots of the quest log stay free. mod-playerbots' NewRpg empties a log with fewer than two free
     // slots the next time it looks at a quest giver (NewRpgBaseAction::OrganizeQuestLog): quests far below the bot and
     // quests of other zones go, finished ones included, and NewRpg takes quests in passing. (A shaman's finished quest
     // was dropped on the ship to its hand-in, after it had taken four quests in two cities on the way; it sailed back.)
-    // The planner itself picks quests up only with three slots free.
-    uint32 freeSlots = 0;
-    for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
-        if (!player->GetQuestSlotQuestId(slot))
-            ++freeSlots;
-    if (freeSlots <= 2)
-        return false;
+    // The planner itself picks quests up only with three slots free. Direct turn-in provider sub-quests never consume a
+    // quest log slot; normal provider sub-quests and unlearned spell-teaching class quests only need one free slot.
+    if (!(isProvider && IsDirectTurnInQuest(quest)))
+    {
+        uint32 freeSlots = 0;
+        for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+            if (!player->GetQuestSlotQuestId(slot))
+                ++freeSlots;
+        if (freeSlots <= ((isProvider || isClassSpell) ? 0u : 2u))
+            return false;
+    }
     // A quest that is grey for the character is not taken where it would be abandoned at the next look
     // (Quests.AbandonGrey): an item in a shaman's bags started "Signs of the Legion" 59 times in an hour.
-    if (quest->GetQuestLevel() > 0 && uint32(quest->GetQuestLevel()) <= Acore::XP::GetGrayLevel(player->GetLevel()) &&
+    // Needed provider sub-quests and spell-teaching class quests whose spell is not yet learned are exempt.
+    if (!isProvider && !isClassSpell && quest->GetQuestLevel() > 0 && uint32(quest->GetQuestLevel()) <= Acore::XP::GetGrayLevel(player->GetLevel()) &&
         sBotSettings.IsOn(player, Setting::QuestsAbandonGrey))
         return false;
     return !IsLeftAlone(player, quest->GetQuestId());
+}
+
+bool QuestSupport::CanOpenGameObjectLock(Player* player, uint32 goEntry)
+{
+    if (!player || !goEntry)
+        return false;
+    GameObjectTemplate const* tpl = sObjectMgr->GetGameObjectTemplate(goEntry);
+    if (!tpl)
+        return false;
+    uint32 const lockId = tpl->GetLockId();
+    if (!lockId)
+        return true;
+    LockEntry const* lock = sLockStore.LookupEntry(lockId);
+    if (!lock)
+        return true;
+
+    for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
+    {
+        if (lock->Type[i] == LOCK_KEY_ITEM && lock->Index[i] != 0)
+        {
+            if (player->GetItemCount(lock->Index[i]) > 0)
+                return true;
+        }
+        else if (lock->Type[i] == LOCK_KEY_SPELL && lock->Index[i] != 0)
+        {
+            if (player->HasSpell(lock->Index[i]))
+                return true;
+        }
+        else if (lock->Type[i] == LOCK_KEY_SKILL)
+        {
+            uint32 const lockType = lock->Index[i];
+            uint32 const reqSkill = lock->Skill[i];
+            if ((lockType == LOCKTYPE_OPEN || lockType == LOCKTYPE_TREASURE ||
+                 lockType == LOCKTYPE_QUICK_OPEN || lockType == LOCKTYPE_SLOW_OPEN ||
+                 lockType == LOCKTYPE_OPEN_KNEELING) && reqSkill == 0)
+                return true;
+            if (lockType == LOCKTYPE_PICKLOCK && player->GetSkillValue(SKILL_LOCKPICKING) >= reqSkill)
+                return true;
+            if (lockType == LOCKTYPE_MINING && player->GetSkillValue(SKILL_MINING) >= reqSkill)
+                return true;
+            if (lockType == LOCKTYPE_HERBALISM && player->GetSkillValue(SKILL_HERBALISM) >= reqSkill)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool QuestSupport::IsDirectTurnInQuest(Quest const* quest)
+{
+    return quest && (!quest->GetQuestMethod() || quest->IsAutoComplete());
+}
+
+bool QuestSupport::HasAllDirectTurnInItems(Player* player, Quest const* quest)
+{
+    if (!player || !quest)
+        return false;
+    for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+    {
+        if (quest->RequiredItemId[i] && quest->RequiredItemCount[i])
+            if (player->GetItemCount(quest->RequiredItemId[i], false) < quest->RequiredItemCount[i])
+                return false;
+    }
+    if (quest->GetRewOrReqMoney() < 0 && !player->HasEnoughMoney(uint32(-quest->GetRewOrReqMoney())))
+        return false;
+    return true;
+}
+
+bool QuestSupport::IsProviderSubQuestCandidate(Player* player, Quest const* provQ, uint32 parentQuestId, uint32& outLockedByPrev)
+{
+    outLockedByPrev = 0;
+    if (!player || !provQ)
+        return false;
+    uint32 const pqid = provQ->GetQuestId();
+    if (!pqid || pqid == parentQuestId)
+        return false;
+    if (IsHolidayOrEventQuest(provQ) || provQ->IsPVPQuest())
+        return false;
+    if (provQ->GetZoneOrSort() == -QUEST_SORT_BATTLEGROUNDS)
+        return false;
+    if (provQ->GetType() == QUEST_TYPE_RAID || provQ->GetType() == QUEST_TYPE_RAID_10 || provQ->GetType() == QUEST_TYPE_RAID_25)
+        return false;
+    if (sQuestSupport.IsLeftAlone(player, pqid))
+        return false;
+
+    QuestStatus const pst = player->GetQuestStatus(pqid);
+    if (pst == QUEST_STATUS_INCOMPLETE || pst == QUEST_STATUS_COMPLETE)
+        return true;
+
+    if (!provQ->IsRepeatable() && player->GetQuestRewardStatus(pqid))
+        return false;
+
+    if (!player->SatisfyQuestClass(provQ, false) ||
+        !player->SatisfyQuestRace(provQ, false) ||
+        !player->SatisfyQuestLevel(provQ, false) ||
+        !player->SatisfyQuestReputation(provQ, false) ||
+        !player->SatisfyQuestSkill(provQ, false))
+        return false;
+
+    int32 const prev = provQ->GetPrevQuestId();
+    if (prev < 0)
+    {
+        uint32 const needActive = uint32(-prev);
+        QuestStatus const st = player->GetQuestStatus(needActive);
+        if (st != QUEST_STATUS_INCOMPLETE && st != QUEST_STATUS_COMPLETE)
+            return false;
+    }
+    else if (prev > 0)
+    {
+        uint32 const needDone = uint32(prev);
+        if (!player->GetQuestRewardStatus(needDone))
+        {
+            outLockedByPrev = needDone;
+            return true;
+        }
+    }
+
+    ScopedProviderCheck const guard;
+    return player->CanTakeQuest(provQ, false);
+}
+
+void QuestSupport::CollectTransitiveProviderSubQuests(Player* player, uint32 rootQuestId, std::vector<uint32>& outSubQuests,
+    std::unordered_set<uint32>& outProtectedItems)
+{
+    if (!player)
+        return;
+    ScopedProviderCheck const guard;
+    std::unordered_set<uint32> visited;
+    if (rootQuestId)
+    {
+        CollectTransitiveProviderSubQuestsImpl(player, rootQuestId, 0, visited, outSubQuests, outProtectedItems);
+        return;
+    }
+    for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+    {
+        uint32 const qid = player->GetQuestSlotQuestId(slot);
+        if (!qid)
+            continue;
+        QuestStatus const status = player->GetQuestStatus(qid);
+        if (status == QUEST_STATUS_INCOMPLETE)
+            CollectTransitiveProviderSubQuestsImpl(player, qid, 0, visited, outSubQuests, outProtectedItems);
+        else if (status == QUEST_STATUS_COMPLETE)
+        {
+            if (Quest const* q = sObjectMgr->GetQuestTemplate(qid))
+            {
+                if (uint32 const src = q->GetSrcItemId())
+                    outProtectedItems.insert(src);
+                for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+                    if (q->RequiredItemId[i] && q->RequiredItemCount[i])
+                        outProtectedItems.insert(q->RequiredItemId[i]);
+                for (uint8 i = 0; i < QUEST_SOURCE_ITEM_IDS_COUNT; ++i)
+                    if (q->ItemDrop[i])
+                        outProtectedItems.insert(q->ItemDrop[i]);
+            }
+        }
+    }
+}
+
+bool QuestSupport::IsNeededAsProviderSubQuest(Player* player, uint32 questId)
+{
+    if (!player || !questId || sInProviderSubQuestCheck)
+        return false;
+    std::vector<uint32> subQuests;
+    std::unordered_set<uint32> protectedItems;
+    CollectTransitiveProviderSubQuests(player, 0, subQuests, protectedItems);
+    return std::find(subQuests.begin(), subQuests.end(), questId) != subQuests.end();
 }
 
 bool QuestSupport::IsLeftAlone(Player const* player, uint32 questId) const

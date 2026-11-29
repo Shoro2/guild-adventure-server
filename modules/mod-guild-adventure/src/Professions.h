@@ -68,6 +68,7 @@ namespace GuildAdventure
     {
         uint32 spell = 0;      // the recipe; 0: no recipe is only a walk or a purchase away
         uint32 focus = 0;      // the object it has to be made at, when none is near
+        uint32 focusCasts = 0; // casts craftable right now once at `focus` (for batching distant forge trips)
         uint32 buyItem = 0;    // a material vendors sell and neither the bags nor the guild storage hold ...
         uint32 buyCount = 0;   // ... and how many of it
         uint32 makeItem = 0;   // a material no vendor sells that the bot can make out of the guild storage: an
@@ -267,8 +268,15 @@ public:
     // The nearest such corpse within `range`.
     static Creature* FindSkinnable(Player* player, float range);
 
-    // The nearest mining or herb node within `range` that is ready and that the character's skill opens.
-    static GameObject* FindNode(Player* player, float range);
+    // A mining or herb node within `range` that is ready and that the character's skill opens.
+    // With `skipGrey`: ignores grey nodes (skill >= required + 100) and prefers the highest-skill available tier
+    // (smallest skill - required), then closest. With `onlySkill`: restricts to SKILL_MINING or SKILL_HERBALISM.
+    static GameObject* FindNode(Player* player, float range, bool skipGrey = false, uint32 onlySkill = 0);
+
+    // Tracks characters currently on a profession-leveling mission (OrderType::Craft or gathering catch-up) so both
+    // the world-thread planner and map-thread AutoLoot ignore grey mining/herbalism nodes for them. Thread-safe.
+    static void SetSkipGreyNodes(ObjectGuid guid, bool on);
+    [[nodiscard]] static bool ShouldSkipGreyNodes(ObjectGuid guid);
 
     // Whether a game object is a mining or herb node (not a quest object that opens with the same lock: a Plant
     // Bundle, a Tear of Tilloa).

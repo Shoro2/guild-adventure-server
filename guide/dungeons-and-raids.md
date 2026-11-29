@@ -60,8 +60,11 @@ The list of running runs has **Last run** (finish this run, then stop) and **Sto
 - At a pull the others hold back until the tank has the creatures; the healer waits too, unless somebody is in danger.
   Once the fight is on, it heals as needed and spends no mana on damage.
 - The tank pulls carefully after a wipe and for big groups at its level; a member under attack gets help first.
-- The group rests together, and waits until everybody is ready before a boss or a big pull. A boss's room is cleared
-  before the boss.
+- The group rests together, buffs all party members (Fortitude, Arcane Intellect, Mark of the Wild, Thorns, Paladin
+  blessings, Focus Magic, Vigilance and totems), and waits until everybody is ready before a boss or a big pull. A
+  boss's room is cleared before the boss.
+- Bots automatically restore their combat weapons before entering a dungeon (never fighting with a fishing pole) and
+  field-repair out of combat if durability drops low during long clears or after a wipe.
 - Bosses that an event or an object brings are played: talks, escorts, gongs, levers, altars.
 - The dead are brought back after a fight. Two wipes end a run (five in a raid).
 - **Loot:** bots roll on what is an upgrade for them; everything else goes into the guild storage through the loot

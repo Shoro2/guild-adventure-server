@@ -1,0 +1,15 @@
+diff --git a/src/Ai/Base/Value/ItemUsageValue.cpp b/src/Ai/Base/Value/ItemUsageValue.cpp
+index 3188a3dc..fc5679ae 100644
+--- a/src/Ai/Base/Value/ItemUsageValue.cpp
++++ b/src/Ai/Base/Value/ItemUsageValue.cpp
+@@ -288,7 +288,9 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto,
+         return ITEM_USAGE_EQUIP;
+     }
+ 
+-    if (itemProto->Class == ITEM_CLASS_WEAPON && itemProto->SubClass == ITEM_SUBCLASS_WEAPON_MISC)
++    if (itemProto->Class == ITEM_CLASS_WEAPON &&
++        (itemProto->SubClass == ITEM_SUBCLASS_WEAPON_MISC ||
++         itemProto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE))
+         return ITEM_USAGE_NONE;
+ 
+     bool shouldEquip = false;

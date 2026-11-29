@@ -1,33 +1,50 @@
 /*
- * Farming: where an item can be farmed (Farming.h, docs/orders.md "Farm orders").
+ * Farming: where an item can be farmed or bought, plus guild-wide farm orders (Farming.h, docs/orders.md "Farm orders").
  */
 
 #include "Farming.h"
 #include "BotSettings.h"
+#include "CraftOrders.h"
+#include "Creature.h"
+#include "CreatureData.h"
 #include "DatabaseEnv.h"
 #include "DBCStores.h"
+#include "DungeonRoles.h"
+#include "Dungeons.h"
+#include "GadvProtocol.h"
+#include "GameTime.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureUtil.h"
 #include "GuildBotHolder.h"
+#include "GuildEvents.h"
 #include "ItemTemplate.h"
 #include "Log.h"
+#include "Map.h"
+#include "MapMgr.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "OrderService.h"
 #include "Player.h"
+#include "Professions.h"
 #include "RiskModel.h"
+#include "Squads.h"
+#include "StorageService.h"
 #include "StringFormat.h"
 #include "Timer.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <map>
+#include <sstream>
 
 using namespace GuildAdventure;
 
 namespace
 {
-    // The open-world maps bots grind on.
+    constexpr char const* ActivityLog = "module.ga.activity";
+    // The open-world maps bots hunt on.
     constexpr uint32 OpenWorldMaps[] = { 0, 1, 530, 571 };
     // Reference tables roll on reference tables; deeper than this nothing in the world database goes.
     constexpr uint8 MaxReferenceDepth = 4;
@@ -42,6 +59,10 @@ namespace
     // Faction templates of a player of each side (human, orc), for questions without a character at hand.
     constexpr uint32 AllianceFactionTemplate = 1;
     constexpr uint32 HordeFactionTemplate = 2;
+    // Guild farm order scheduling cadence per guild.
+    constexpr uint32 GuildFarmTickMs = 3 * IN_MILLISECONDS;
+    // Solo bot farming an elite requires at least this many levels above the elite.
+    constexpr int32 SoloEliteMarginMin = 10;
 
     bool IsAttackableBy(uint32 factionTemplateId, TeamId team)
     {
@@ -50,46 +71,75 @@ namespace
         return faction && own && !faction->IsFriendlyTo(*own);
     }
 
+    bool IsFriendlyVendorFor(uint32 factionTemplateId, TeamId team)
+    {
+        FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(factionTemplateId);
+        FactionTemplateEntry const* own = sFactionTemplateStore.LookupEntry(team == TEAM_HORDE ? HordeFactionTemplate : AllianceFactionTemplate);
+        return faction && own && !faction->IsHostileTo(*own);
+    }
+
+    bool CanSkinWithSkill(uint32 skill, uint8 level)
+    {
+        int32 const s = int32(skill);
+        return s > 0 && (s < 100 ? (int32(level) - 10) * 10 : int32(level) * 5) <= s;
+    }
+
     std::string Lower(std::string text)
     {
         std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return char(std::tolower(c)); });
         return text;
     }
 
-    char const* MapName(uint32 mapId)
-    {
-        switch (mapId)
-        {
-            case 0:   return "the Eastern Kingdoms";
-            case 1:   return "Kalimdor";
-            case 530: return "Outland";
-            case 571: return "Northrend";
-        }
-        return "another map";
-    }
-
     int64 CellKey(float x, float y, float cell)
     {
         return (int64(std::floor(x / cell)) << 32) ^ (int64(std::floor(y / cell)) & 0xFFFFFFFFll);
     }
-}
 
-namespace
-{
+    std::string EncodeGuids(std::vector<ObjectGuid> const& guids)
+    {
+        std::string out;
+        for (ObjectGuid const& g : guids)
+        {
+            if (!out.empty())
+                out += ',';
+            out += std::to_string(g.GetCounter());
+        }
+        return out;
+    }
+
+    std::vector<ObjectGuid> DecodeGuids(std::string const& text)
+    {
+        std::vector<ObjectGuid> out;
+        std::stringstream ss(text);
+        std::string part;
+        while (std::getline(ss, part, ','))
+        {
+            if (part.empty())
+                continue;
+            uint32 const low = uint32(std::strtoul(part.c_str(), nullptr, 10));
+            if (low)
+            {
+                ObjectGuid const guid = ObjectGuid::Create<HighGuid::Player>(low);
+                if (std::find(out.begin(), out.end(), guid) == out.end())
+                    out.push_back(guid);
+            }
+        }
+        return out;
+    }
+
     // A spawn a bot may farm an item from, and the ground around it.
     struct Target
     {
-        MobSpawn const* mob;
-        float yield;
-        float distance;        // from the bot (0 on another map)
+        MobSpawn const* mob = nullptr;
+        float yield = 0.0f;
+        float distance = 0.0f; // from the bot (0 on another map)
+        bool elite = false;
+        bool skin = false;
         uint32 spawns = 0;     // targets within the radius, itself included
         float groundYield = 0.0f;
         float rank = 0.0f;
     };
 
-    // The ground around each target: every target within the radius (a grid of that cell size, nine cells each), and
-    // its rank: what a round brings (more spawns than the bot kills before the first are back add nothing), less for
-    // the way. Returns the size of the biggest ground.
     uint32 RankGrounds(std::vector<Target>& targets, float radius)
     {
         std::unordered_map<int64, std::vector<uint32>> grid;
@@ -133,18 +183,29 @@ void Farming::Load()
 {
     uint32 const started = getMSTime();
     _creatureLoot.clear();
+    _skinLoot.clear();
     _referenceLoot.clear();
     _lootsOfItem.clear();
+    _skinLootsOfItem.clear();
     _refsOfItem.clear();
     _lootsOfRef.clear();
+    _skinLootsOfRef.clear();
     _refsOfRef.clear();
     _creaturesOfLoot.clear();
+    _creaturesOfSkinLoot.clear();
     _grindKinds.clear();
+    _eliteKinds.clear();
+    _vendorSources.clear();
     _yields.clear();
-    _droppedItems.clear();
+    _skinYields.clear();
+    _searchableItems.clear();
+    _dungeonIndexBuilt = false;
+    _creatureDungeon.clear();
+    _itemDungeonCache.clear();
 
     // The loot tables as the core rolls them in the open world (loot mode 1). A stray negative reference is skipped.
-    auto load = [&](char const* table, std::unordered_map<uint32, LootTable>& store, bool creature)
+    auto load = [&](char const* table, std::unordered_map<uint32, LootTable>& store,
+        std::unordered_map<uint32, std::vector<uint32>>& ofItem, std::unordered_map<uint32, std::vector<uint32>>& ofRef)
     {
         uint32 rows = 0;
         QueryResult result = WorldDatabase.Query("SELECT Entry, Item, Reference, Chance, QuestRequired, GroupId, MinCount, MaxCount "
@@ -169,23 +230,28 @@ void Farming::Load()
             store[id].push_back(row);
             ++rows;
             if (row.reference)
-                (creature ? _lootsOfRef : _refsOfRef)[row.reference].push_back(id);
-            else if (!row.quest)
+                ofRef[row.reference].push_back(id);
+            else if (!row.quest && row.item)
             {
-                (creature ? _lootsOfItem : _refsOfItem)[row.item].push_back(id);
-                _droppedItems.insert(row.item);
+                ofItem[row.item].push_back(id);
+                _searchableItems.insert(row.item);
             }
         } while (result->NextRow());
         return rows;
     };
-    uint32 const creatureRows = load("creature_loot_template", _creatureLoot, true);
-    uint32 const referenceRows = load("reference_loot_template", _referenceLoot, false);
+    uint32 const creatureRows = load("creature_loot_template", _creatureLoot, _lootsOfItem, _lootsOfRef);
+    uint32 const skinRows = load("skinning_loot_template", _skinLoot, _skinLootsOfItem, _skinLootsOfRef);
+    uint32 const referenceRows = load("reference_loot_template", _referenceLoot, _refsOfItem, _refsOfRef);
 
     for (auto const& [entry, cinfo] : *sObjectMgr->GetCreatureTemplates())
+    {
         if (cinfo.lootid)
             _creaturesOfLoot[cinfo.lootid].push_back(entry);
+        if (cinfo.SkinLootId && cinfo.GetRequiredLootSkill() == SKILL_SKINNING)
+            _creaturesOfSkinLoot[cinfo.SkinLootId].push_back(entry);
+    }
 
-    // What the planner grinds: the mob spawns of the world index (no elites, no NPCs, with loot), by kind.
+    // Normal open-world creatures bots grind.
     for (uint32 mapId : OpenWorldMaps)
         for (MobSpawn const& mob : sWorldIndex.GetMobSpawns(mapId))
         {
@@ -199,13 +265,219 @@ void Farming::Load()
                 itr->second.name = cinfo->Name;
         }
 
-    LOG_INFO("module", "mod-guild-adventure: farming: {} creature loot rows, {} reference loot rows, {} items in them, {} kinds of "
-        "creature bots grind ({} ms)", creatureRows, referenceRows, _droppedItems.size(), _grindKinds.size(), GetMSTimeDiffToNow(started));
+    // Open-world elite creatures (no world bosses, no NPCs/guards, must have loot or skinning loot).
+    for (uint32 mapId : OpenWorldMaps)
+        for (MobSpawn const& mob : sWorldIndex.GetStrongSpawns(mapId))
+        {
+            if (mob.patrol || !mob.elite)
+                continue;
+            CreatureTemplate const* cinfo = sObjectMgr->GetCreatureTemplate(mob.spawn.entry);
+            if (!cinfo || cinfo->npcflag != 0)
+                continue;
+            if (cinfo->rank != CREATURE_ELITE_ELITE && cinfo->rank != CREATURE_ELITE_RAREELITE)
+                continue;
+            if (!cinfo->lootid && !(cinfo->SkinLootId && cinfo->GetRequiredLootSkill() == SKILL_SKINNING))
+                continue;
+            auto [itr, added] = _eliteKinds.try_emplace(mob.spawn.entry);
+            if (!added)
+                continue;
+            itr->second.minLevel = mob.minLevel;
+            itr->second.maxLevel = mob.maxLevel;
+            itr->second.factionTemplate = mob.factionTemplate;
+            itr->second.name = cinfo->Name;
+        }
+
+    // Open-world vendor items sold for gold (matching ShoppingList / guild storage rules).
+    FactionTemplateEntry const* alliance = sFactionTemplateStore.LookupEntry(AllianceFactionTemplate);
+    FactionTemplateEntry const* horde = sFactionTemplateStore.LookupEntry(HordeFactionTemplate);
+    for (ServicePoint const& service : sWorldIndex.GetServices(ServiceType::Vendor))
+    {
+        VendorItemData const* items = sObjectMgr->GetNpcVendorItemList(service.spawn.entry);
+        if (!items || items->Empty())
+            continue;
+        FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(service.factionTemplate);
+        bool const forAlliance = faction && alliance && !faction->IsHostileTo(*alliance);
+        bool const forHorde = faction && horde && !faction->IsHostileTo(*horde);
+        if (!forAlliance && !forHorde)
+            continue;
+        for (uint32 i = 0; i < items->GetItemCount(); ++i)
+        {
+            VendorItem const* vendorItem = items->GetItem(i);
+            if (!vendorItem || vendorItem->ExtendedCost)
+                continue;
+            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(vendorItem->item);
+            if (!proto || proto->BuyPrice <= 0)
+                continue;
+            if (proto->Class == ITEM_CLASS_PROJECTILE || proto->Bonding == BIND_WHEN_PICKED_UP ||
+                proto->Bonding == BIND_QUEST_ITEM || proto->Bonding == BIND_QUEST_ITEM1 ||
+                StorageService::RefuseReason(proto))
+                continue;
+            VendorInfo& info = _vendorSources[proto->ItemId];
+            if (!info.price)
+            {
+                info.price = uint32(std::max<int32>(proto->BuyPrice, 0));
+                info.bundle = std::max<uint32>(1, proto->BuyCount);
+            }
+            info.alliance = info.alliance || forAlliance;
+            info.horde = info.horde || forHorde;
+            info.spawns.push_back({ service.spawn, service.factionTemplate, service.name, vendorItem->maxcount });
+            _searchableItems.insert(proto->ItemId);
+        }
+    }
+
+    LOG_INFO("module", "mod-guild-adventure: farming: {} creature loot rows, {} skinning rows, {} reference rows, {} searchable items, "
+        "{} normal kinds, {} elite kinds, {} vendor items ({} ms)", creatureRows, skinRows, referenceRows, _searchableItems.size(),
+        _grindKinds.size(), _eliteKinds.size(), _vendorSources.size(), GetMSTimeDiffToNow(started));
+}
+
+void Farming::LoadOrders()
+{
+    for (auto& [owner, orders] : _guildOrders)
+        for (GuildFarmOrder const& order : orders)
+            sSquadService.ClearFarmOrder(order.id);
+    _guildOrders.clear();
+    _nextOrderTick.clear();
+    _nextOrderId = 1;
+
+    // Seamless upgrade for installations whose ga_guild_farm_order table predates source_mode / progress.
+    if (QueryResult tableCheck = CharacterDatabase.Query("SHOW TABLES LIKE 'ga_guild_farm_order'"))
+    {
+        if (!CharacterDatabase.Query("SHOW COLUMNS FROM ga_guild_farm_order LIKE 'source_mode'"))
+            CharacterDatabase.DirectExecute("ALTER TABLE ga_guild_farm_order ADD COLUMN source_mode TINYINT UNSIGNED NOT NULL DEFAULT 0 AFTER assigned_bots");
+        if (!CharacterDatabase.Query("SHOW COLUMNS FROM ga_guild_farm_order LIKE 'progress'"))
+            CharacterDatabase.DirectExecute("ALTER TABLE ga_guild_farm_order ADD COLUMN progress INT UNSIGNED NOT NULL DEFAULT 0 AFTER target_stock");
+    }
+
+    uint32 count = 0;
+    if (QueryResult result = CharacterDatabase.Query("SELECT id, owner_account, item_entry, target_stock, progress, bot_count, assigned_bots, source_mode, created_at "
+        "FROM ga_guild_farm_order ORDER BY id"))
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            GuildFarmOrder order;
+            order.id = fields[0].Get<uint32>();
+            order.ownerAccount = fields[1].Get<uint32>();
+            order.item = fields[2].Get<uint32>();
+            order.targetStock = fields[3].Get<uint32>();
+            order.progress = fields[4].Get<uint32>();
+            order.botCount = std::clamp<uint8>(fields[5].Get<uint8>(), 1, MaxBotsPerOrder);
+            order.assigned = DecodeGuids(fields[6].Get<std::string>());
+            uint8 const rawSrc = fields[7].Get<uint8>();
+            order.source = rawSrc <= uint8(FarmSource::Vendor) ? FarmSource(rawSrc) : FarmSource::Auto;
+            order.createdAt = fields[8].Get<uint32>();
+            _nextOrderId = std::max(_nextOrderId, order.id + 1);
+            _guildOrders[order.ownerAccount].push_back(std::move(order));
+            ++count;
+        } while (result->NextRow());
+    }
+    LOG_INFO("module", "mod-guild-adventure: loaded {} guild farm orders", count);
+}
+
+void Farming::SaveOrder(GuildFarmOrder const& order) const
+{
+    CharacterDatabase.Execute("REPLACE INTO ga_guild_farm_order (id, owner_account, item_entry, target_stock, progress, bot_count, assigned_bots, source_mode, created_at) "
+        "VALUES ({}, {}, {}, {}, {}, {}, '{}', {}, {})", order.id, order.ownerAccount, order.item, order.targetStock, order.progress,
+        uint32(order.botCount), EncodeGuids(order.assigned), uint32(order.source), order.createdAt);
+}
+
+void Farming::DeleteOrderRow(uint32 orderId) const
+{
+    CharacterDatabase.Execute("DELETE FROM ga_guild_farm_order WHERE id = {}", orderId);
+}
+
+void Farming::EnsureDungeonIndex()
+{
+    if (_dungeonIndexBuilt)
+        return;
+    std::vector<DungeonPlan> const& plans = sDungeons.GetPlans();
+    if (plans.empty())
+        return;
+    _dungeonIndexBuilt = true;
+    _creatureDungeon.clear();
+    _itemDungeonCache.clear();
+
+    std::unordered_map<uint32, std::vector<DungeonPlan const*>> byMap;
+    for (DungeonPlan const& plan : plans)
+    {
+        byMap[plan.mapId].push_back(&plan);
+        for (DungeonBoss const& boss : plan.bosses)
+        {
+            if (!boss.entry)
+                continue;
+            auto itr = _creatureDungeon.find(boss.entry);
+            if (itr == _creatureDungeon.end() || (!itr->second.boss) || (!itr->second.supported && plan.supported))
+                _creatureDungeon[boss.entry] = { plan.id, plan.name, plan.raid, plan.supported, true };
+        }
+    }
+
+    // Index all dungeon/raid trash & spawned creatures on plans' maps (picking closest wing on multi-wing maps).
+    for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+    {
+        auto mapItr = byMap.find(data.mapid);
+        if (mapItr == byMap.end())
+            continue;
+        auto existing = _creatureDungeon.find(data.id);
+        if (existing != _creatureDungeon.end() && existing->second.boss)
+            continue;
+        DungeonPlan const* bestPlan = mapItr->second.front();
+        if (mapItr->second.size() > 1)
+        {
+            float bestDist = std::numeric_limits<float>::max();
+            for (DungeonPlan const* plan : mapItr->second)
+            {
+                float d = std::hypot(data.posX - plan->inX, data.posY - plan->inY);
+                for (DungeonBoss const& boss : plan->bosses)
+                    d = std::min(d, std::hypot(data.posX - boss.x, data.posY - boss.y));
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    bestPlan = plan;
+                }
+            }
+        }
+        if (existing == _creatureDungeon.end() || (!existing->second.supported && bestPlan->supported))
+            _creatureDungeon[data.id] = { bestPlan->id, bestPlan->name, bestPlan->raid, bestPlan->supported, false };
+    }
+}
+
+Farming::DungeonSource Farming::FindDungeonSource(uint32 item)
+{
+    EnsureDungeonIndex();
+    if (!_dungeonIndexBuilt)
+        return {};
+    auto cached = _itemDungeonCache.find(item);
+    if (cached != _itemDungeonCache.end())
+        return cached->second;
+
+    DungeonSource best;
+    float bestYield = 0.0f;
+    auto checkMap = [&](std::unordered_map<uint32, float> const& yields)
+    {
+        for (auto const& [entry, yield] : yields)
+        {
+            auto itr = _creatureDungeon.find(entry);
+            if (itr == _creatureDungeon.end())
+                continue;
+            DungeonSource const& src = itr->second;
+            bool const better = !best.dungeonId ||
+                (src.boss != best.boss ? src.boss :
+                 (src.supported != best.supported ? src.supported : yield > bestYield));
+            if (better)
+            {
+                best = src;
+                bestYield = yield;
+            }
+        }
+    };
+    checkMap(Yields(item));
+    checkMap(SkinYields(item));
+    _itemDungeonCache[item] = best;
+    return best;
 }
 
 float Farming::GroupShare(LootTable const& table, LootRow const& row)
 {
-    // A group gives one of its rows: the ones with a chance of their own first, the rest share what is left equally.
     float explicitSum = 0.0f;
     uint32 equal = 0;
     for (LootRow const& other : table)
@@ -247,14 +519,8 @@ float Farming::TableYield(std::unordered_map<uint32, LootTable> const& store, ui
     return total;
 }
 
-std::unordered_map<uint32, float> const& Farming::Yields(uint32 item)
+std::unordered_set<uint32> Farming::ReferenceAncestors(uint32 item) const
 {
-    auto cached = _yields.find(item);
-    if (cached != _yields.end())
-        return cached->second;
-    std::unordered_map<uint32, float>& yields = _yields[item];
-
-    // The reference tables that hold the item, directly or through other reference tables.
     std::unordered_set<uint32> references;
     std::vector<uint32> open;
     if (auto direct = _refsOfItem.find(item); direct != _refsOfItem.end())
@@ -271,8 +537,17 @@ std::unordered_map<uint32, float> const& Farming::Yields(uint32 item)
                         next.push_back(parent);
         open.swap(next);
     }
+    return references;
+}
 
-    // The creature loot tables that give it: with a row of their own, or by a roll on one of those reference tables.
+std::unordered_map<uint32, float> const& Farming::Yields(uint32 item)
+{
+    auto cached = _yields.find(item);
+    if (cached != _yields.end())
+        return cached->second;
+    std::unordered_map<uint32, float>& yields = _yields[item];
+
+    std::unordered_set<uint32> const references = ReferenceAncestors(item);
     std::unordered_set<uint32> loots;
     if (auto direct = _lootsOfItem.find(item); direct != _lootsOfItem.end())
         loots.insert(direct->second.begin(), direct->second.end());
@@ -301,7 +576,368 @@ float Farming::YieldOf(uint32 creatureEntry, uint32 item)
     return itr != yields.end() ? itr->second : 0.0f;
 }
 
-bool Farming::CheckItem(uint32 item, TeamId team, std::string& error)
+std::unordered_map<uint32, float> const& Farming::SkinYields(uint32 item)
+{
+    auto cached = _skinYields.find(item);
+    if (cached != _skinYields.end())
+        return cached->second;
+    std::unordered_map<uint32, float>& yields = _skinYields[item];
+
+    std::unordered_set<uint32> const references = ReferenceAncestors(item);
+    std::unordered_set<uint32> loots;
+    if (auto direct = _skinLootsOfItem.find(item); direct != _skinLootsOfItem.end())
+        loots.insert(direct->second.begin(), direct->second.end());
+    for (uint32 reference : references)
+        if (auto rolling = _skinLootsOfRef.find(reference); rolling != _skinLootsOfRef.end())
+            loots.insert(rolling->second.begin(), rolling->second.end());
+
+    for (uint32 loot : loots)
+    {
+        auto creatures = _creaturesOfSkinLoot.find(loot);
+        if (creatures == _creaturesOfSkinLoot.end())
+            continue;
+        float const yield = TableYield(_skinLoot, loot, item, 0);
+        if (yield <= 0.0f)
+            continue;
+        for (uint32 entry : creatures->second)
+            yields[entry] = yield;
+    }
+    return yields;
+}
+
+float Farming::SkinYieldOf(uint32 creatureEntry, uint32 item)
+{
+    std::unordered_map<uint32, float> const& yields = SkinYields(item);
+    auto itr = yields.find(creatureEntry);
+    return itr != yields.end() ? itr->second : 0.0f;
+}
+
+bool Farming::HasVendorSource(uint32 item, TeamId team) const
+{
+    auto itr = _vendorSources.find(item);
+    if (itr == _vendorSources.end() || !itr->second.price)
+        return false;
+    return team == TEAM_HORDE ? itr->second.horde : itr->second.alliance;
+}
+
+void Farming::QueryVendorStock(uint32 item, TeamId team, bool& unlimited, uint32& available, uint32& maxStock, std::string& label) const
+{
+    unlimited = false;
+    available = 0;
+    maxStock = 0;
+    label.clear();
+
+    auto itr = _vendorSources.find(item);
+    if (itr == _vendorSources.end() || !itr->second.price)
+        return;
+    if (team == TEAM_HORDE ? !itr->second.horde : !itr->second.alliance)
+        return;
+
+    uint32 friendlyCount = 0;
+    std::string firstVendor;
+    for (VendorSpawn const& vs : itr->second.spawns)
+    {
+        if (!IsFriendlyVendorFor(vs.factionTemplate, team))
+            continue;
+        ++friendlyCount;
+        if (firstVendor.empty())
+        {
+            std::string const zone = GetAreaName(sWorldIndex.GetSpawnZone(vs.spot));
+            firstVendor = zone.empty() ? vs.name : Acore::StringFormat("{} ({})", vs.name, zone);
+        }
+        if (vs.maxCount == 0)
+        {
+            unlimited = true;
+            continue;
+        }
+        maxStock += vs.maxCount;
+        uint32 cur = vs.maxCount;
+        if (Map* map = sMapMgr->FindBaseNonInstanceMap(vs.spot.mapId))
+        {
+            auto range = map->GetCreatureBySpawnIdStore().equal_range(vs.spot.spawnId);
+            for (auto cItr = range.first; cItr != range.second; ++cItr)
+            {
+                if (Creature* c = cItr->second; c && c->IsInWorld())
+                {
+                    if (VendorItemData const* vlist = c->GetVendorItems())
+                    {
+                        for (uint32 idx = 0; idx < vlist->GetItemCount(); ++idx)
+                        {
+                            if (VendorItem const* vi = vlist->GetItem(idx); vi && vi->item == item && !vi->ExtendedCost)
+                            {
+                                cur = c->GetVendorItemCurrentCount(vi);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        available += cur;
+    }
+
+    if (unlimited)
+    {
+        available = 0;
+        maxStock = 0;
+        label = friendlyCount > 2 ? Acore::StringFormat("{} vendors", friendlyCount) : firstVendor;
+    }
+    else if (friendlyCount > 1 && !firstVendor.empty())
+        label = Acore::StringFormat("{} +{} more", firstVendor, friendlyCount - 1);
+    else
+        label = firstVendor;
+}
+
+FarmVendor Farming::FindVendor(Player const* player, BotRuntime const& rt, uint32 item) const
+{
+    FarmVendor out;
+    auto itr = _vendorSources.find(item);
+    if (itr == _vendorSources.end())
+    {
+        out.reason = "no open-world vendor sells this item for gold";
+        return out;
+    }
+    TeamId const team = player->GetTeamId();
+    if (team == TEAM_HORDE ? !itr->second.horde : !itr->second.alliance)
+    {
+        out.reason = "no vendor of your side sells this item";
+        return out;
+    }
+    out.price = itr->second.price;
+    out.bundle = itr->second.bundle;
+
+    uint32 const mapId = player->GetMapId();
+    Region const here = GetRegion(player);
+    float bestDist = std::numeric_limits<float>::max();
+    VendorSpawn const* bestLocal = nullptr;
+    for (VendorSpawn const& vs : itr->second.spawns)
+    {
+        if (!IsFriendlyVendorFor(vs.factionTemplate, team))
+            continue;
+        if (vs.spot.mapId != mapId)
+            continue;
+        float const dist = player->GetExactDist2d(vs.spot.x, vs.spot.y);
+        if (dist > SameLandMassDistance && GetRegionAt(vs.spot.mapId, vs.spot.x, vs.spot.y, vs.spot.z) != here)
+            continue;
+        if (rt.IsAvoided(vs.spot) || rt.IsInAvoidedArea(vs.spot.mapId, vs.spot.x, vs.spot.y, player->GetLevel()))
+            continue;
+        if (dist < bestDist)
+        {
+            bestDist = dist;
+            bestLocal = &vs;
+        }
+    }
+    if (bestLocal)
+    {
+        out.found = true;
+        out.spot = bestLocal->spot;
+        out.name = bestLocal->name;
+        out.distance = bestDist;
+        return out;
+    }
+
+    // Check vendors on another reachable continent / landmass.
+    uint32 bestLegs = std::numeric_limits<uint32>::max();
+    for (VendorSpawn const& vs : itr->second.spawns)
+    {
+        if (!IsFriendlyVendorFor(vs.factionTemplate, team))
+            continue;
+        Region const reg = GetRegionAt(vs.spot.mapId, vs.spot.x, vs.spot.y, vs.spot.z);
+        if (reg == Region::None || reg == here)
+            continue;
+        if (out.elsewhere.empty())
+            out.elsewhere = ToString(reg);
+        int32 const legs = sWorldIndex.CountTravelLegs(here, reg, team);
+        if (legs <= 0 || uint32(legs) >= bestLegs)
+            continue;
+        bestLegs = uint32(legs);
+        out.voyage = true;
+        out.voyageSpot = vs.spot;
+        out.voyageRegion = reg;
+        out.voyageLegs = bestLegs;
+        out.elsewhere = ToString(reg);
+        out.name = vs.name;
+    }
+    if (out.voyage)
+        out.reason = Acore::StringFormat("a vendor selling it lives in {}: travelling there", out.elsewhere);
+    else if (!out.elsewhere.empty())
+        out.reason = Acore::StringFormat("vendors selling it live in {} (no route for your side)", out.elsewhere);
+    else
+        out.reason = "no reachable vendor sells this item right now";
+    return out;
+}
+
+FarmItem Farming::InspectItem(uint32 item, TeamId team)
+{
+    FarmItem info;
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
+    if (!proto)
+        return info;
+    info.item = proto->ItemId;
+    info.name = proto->Name1;
+    info.quality = uint8(proto->Quality);
+    info.itemLevel = uint16(proto->ItemLevel);
+    info.itemClass = uint8(proto->Class);
+    info.maxStack = std::max<uint32>(1, proto->GetMaxStackSize());
+
+    uint8 lowestNormal = 255;
+    uint8 lowestSkin = 255;
+    uint8 lowestElite = 255;
+    std::unordered_set<uint32> uniqueKinds;
+
+    for (auto const& [creature, yield] : Yields(item))
+    {
+        if (auto kind = _grindKinds.find(creature); kind != _grindKinds.end() && IsAttackableBy(kind->second.factionTemplate, team))
+        {
+            info.hasNormal = true;
+            uniqueKinds.insert(creature);
+            lowestNormal = std::min(lowestNormal, kind->second.maxLevel);
+        }
+        else if (auto elite = _eliteKinds.find(creature); elite != _eliteKinds.end() && IsAttackableBy(elite->second.factionTemplate, team))
+        {
+            info.hasElite = true;
+            uniqueKinds.insert(creature);
+            lowestElite = std::min(lowestElite, elite->second.maxLevel);
+        }
+    }
+    for (auto const& [creature, yield] : SkinYields(item))
+    {
+        if (auto kind = _grindKinds.find(creature); kind != _grindKinds.end() && IsAttackableBy(kind->second.factionTemplate, team))
+        {
+            info.hasSkin = true;
+            uniqueKinds.insert(creature);
+            lowestSkin = std::min(lowestSkin, kind->second.maxLevel);
+        }
+        else if (auto elite = _eliteKinds.find(creature); elite != _eliteKinds.end() && IsAttackableBy(elite->second.factionTemplate, team))
+        {
+            info.hasSkin = true;
+            info.hasElite = true;
+            uniqueKinds.insert(creature);
+            lowestElite = std::min(lowestElite, elite->second.maxLevel);
+        }
+    }
+    info.kinds = uint32(uniqueKinds.size());
+    uint8 const lowestAny = std::min({ lowestNormal, lowestSkin, lowestElite });
+    info.lowestLevel = lowestAny == 255 ? 0 : lowestAny;
+
+    if (auto vItr = _vendorSources.find(item); vItr != _vendorSources.end() &&
+        (team == TEAM_HORDE ? vItr->second.horde : vItr->second.alliance))
+    {
+        info.hasVendor = true;
+        info.vendorPrice = vItr->second.price;
+        info.vendorBundle = vItr->second.bundle;
+        QueryVendorStock(item, team, info.vendorUnlimited, info.vendorStock, info.vendorMaxStock, info.vendorLabel);
+    }
+
+    if (DungeonSource const ds = FindDungeonSource(item); ds.dungeonId)
+    {
+        info.dungeonId = ds.dungeonId;
+        info.dungeonName = ds.dungeonName;
+        info.dungeonRaid = ds.raid;
+        info.dungeonSupported = ds.supported;
+    }
+
+    info.farmable = info.hasNormal || info.hasSkin || info.hasElite || info.hasVendor;
+    // Suggest a 3-bot group when the open-world source is elite-only (e.g. Devilsaur Leather, Eye of Shadow).
+    bool const eliteOnlyOpenWorld = info.hasElite && !info.hasNormal && lowestSkin == 255;
+    info.suggestedBots = eliteOnlyOpenWorld ? 3 : 1;
+    return info;
+}
+
+std::string Farming::SourceTag(FarmItem const& info)
+{
+    std::vector<char const*> parts;
+    if (info.hasVendor)
+        parts.push_back("vendor");
+    if (info.hasNormal)
+        parts.push_back("mob");
+    if (info.hasElite)
+        parts.push_back("elite");
+    if (info.hasSkin)
+        parts.push_back("skin");
+    if (info.dungeonId)
+        parts.push_back(info.dungeonRaid ? "raid" : "dungeon");
+    std::string out;
+    for (char const* p : parts)
+    {
+        if (!out.empty())
+            out += ',';
+        out += p;
+    }
+    return out;
+}
+
+char const* Farming::SourceModeToken(FarmSource source)
+{
+    switch (source)
+    {
+        case FarmSource::World:  return "world";
+        case FarmSource::Vendor: return "vendor";
+        default:                 return "auto";
+    }
+}
+
+FarmSource Farming::ParseSourceMode(std::string const& text)
+{
+    std::string const low = Lower(text);
+    if (low == "vendor" || low == "buy" || low == "2")
+        return FarmSource::Vendor;
+    if (low == "world" || low == "mob" || low == "mobs" || low == "1")
+        return FarmSource::World;
+    return FarmSource::Auto;
+}
+
+FarmSource Farming::EffectiveSource(GuildFarmOrder const& order, FarmItem const& info)
+{
+    bool const hasWorld = info.hasNormal || info.hasSkin || info.hasElite;
+    if (order.source == FarmSource::Vendor)
+        return info.hasVendor ? FarmSource::Vendor : (hasWorld ? FarmSource::World : FarmSource::Vendor);
+    if (order.source == FarmSource::World)
+        return hasWorld ? FarmSource::World : (info.hasVendor ? FarmSource::Vendor : FarmSource::World);
+    return hasWorld ? FarmSource::World : (info.hasVendor ? FarmSource::Vendor : FarmSource::World);
+}
+
+bool Farming::NeedsSkinnerOnly(uint32 item, TeamId team)
+{
+    for (auto const& [creature, yield] : Yields(item))
+    {
+        if (auto k = _grindKinds.find(creature); k != _grindKinds.end() && IsAttackableBy(k->second.factionTemplate, team))
+            return false;
+        if (auto e = _eliteKinds.find(creature); e != _eliteKinds.end() && IsAttackableBy(e->second.factionTemplate, team))
+            return false;
+    }
+    for (auto const& [creature, yield] : SkinYields(item))
+    {
+        if (auto k = _grindKinds.find(creature); k != _grindKinds.end() && IsAttackableBy(k->second.factionTemplate, team))
+            return true;
+        if (auto e = _eliteKinds.find(creature); e != _eliteKinds.end() && IsAttackableBy(e->second.factionTemplate, team))
+            return true;
+    }
+    return false;
+}
+
+bool Farming::IsEliteOnlyOpenWorld(uint32 item, TeamId team)
+{
+    bool hasElite = false;
+    for (auto const& [creature, yield] : Yields(item))
+    {
+        if (auto k = _grindKinds.find(creature); k != _grindKinds.end() && IsAttackableBy(k->second.factionTemplate, team))
+            return false;
+        if (auto e = _eliteKinds.find(creature); e != _eliteKinds.end() && IsAttackableBy(e->second.factionTemplate, team))
+            hasElite = true;
+    }
+    for (auto const& [creature, yield] : SkinYields(item))
+    {
+        if (auto k = _grindKinds.find(creature); k != _grindKinds.end() && IsAttackableBy(k->second.factionTemplate, team))
+            return false;
+        if (auto e = _eliteKinds.find(creature); e != _eliteKinds.end() && IsAttackableBy(e->second.factionTemplate, team))
+            hasElite = true;
+    }
+    return hasElite;
+}
+
+bool Farming::CheckItem(uint32 item, TeamId team, std::string& error, FarmSource source)
 {
     ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
     if (!proto)
@@ -309,21 +945,42 @@ bool Farming::CheckItem(uint32 item, TeamId team, std::string& error)
         error = "That item is unknown";
         return false;
     }
-    std::unordered_map<uint32, float> const& yields = Yields(item);
-    if (yields.empty())
+    FarmItem const info = InspectItem(item, team);
+    bool const hasWorld = info.hasNormal || info.hasSkin || info.hasElite;
+    if (source == FarmSource::Vendor)
     {
-        error = Acore::StringFormat("No creature drops {} (a farm order hunts creatures; it does not gather, fish, skin, buy or craft)",
-            proto->Name1);
+        if (info.hasVendor)
+            return true;
+        error = Acore::StringFormat("No open-world vendor of your side sells {} for gold", proto->Name1);
         return false;
     }
-    for (auto const& [entry, yield] : yields)
-        if (auto kind = _grindKinds.find(entry); kind != _grindKinds.end() && IsAttackableBy(kind->second.factionTemplate, team))
+    if (source == FarmSource::World)
+    {
+        if (hasWorld)
             return true;
-    error = Acore::StringFormat("Only elites, dungeon creatures or creatures your side cannot attack drop {}", proto->Name1);
+        if (info.dungeonId)
+        {
+            error = Acore::StringFormat("{} only drops in {} ({}): open the Dungeons tab to start a run for it",
+                proto->Name1, info.dungeonName, info.dungeonRaid ? "raid" : "dungeon");
+            return false;
+        }
+        error = Acore::StringFormat("No open-world creature of your side drops or skins {}", proto->Name1);
+        return false;
+    }
+    if (info.farmable)
+        return true;
+    if (info.dungeonId)
+    {
+        error = Acore::StringFormat("{} only drops in {} ({}): open the Dungeons tab to start a run for it",
+            proto->Name1, info.dungeonName, info.dungeonRaid ? "raid" : "dungeon");
+        return false;
+    }
+    error = Acore::StringFormat("No open-world creature, skinner target or vendor of your side provides {}", proto->Name1);
     return false;
 }
 
-FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint32 item, std::size_t limit)
+FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint32 item, std::size_t limit,
+    bool allowElite, bool allowSkin, uint32 groupSize, uint32 groupSkinSkill)
 {
     FarmSearch result;
     ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
@@ -333,13 +990,14 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
         result.reason = Acore::StringFormat("item {} is unknown", item);
         return result;
     }
-    std::unordered_map<uint32, float> const& yields = Yields(item);
-    result.kinds = uint32(yields.size());
-    if (yields.empty())
+
+    std::unordered_map<uint32, float> const& dropYields = Yields(item);
+    std::unordered_map<uint32, float> const& skinYields = SkinYields(item);
+    result.kinds = uint32(dropYields.size() + skinYields.size());
+    if (dropYields.empty() && skinYields.empty())
     {
         result.problem = FarmProblem::NoCreatures;
-        result.reason = Acore::StringFormat("no creature drops {} (a farm order hunts creatures; it does not gather, fish, skin, buy or craft)",
-            proto->Name1);
+        result.reason = Acore::StringFormat("no creature drops or skins {}", proto->Name1);
         return result;
     }
 
@@ -348,110 +1006,233 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
     float const radius = std::max(10.0f, sBotSettings.GetFloat(player, Setting::FarmGroundRadius));
     uint32 const minSpawns = uint32(std::max(1, sBotSettings.Get(player, Setting::FarmMinSpawns)));
     float const maxDistance = sBotSettings.GetFloat(player, Setting::FarmMaxDistance);
-    int32 const levelLimit = int32(level) - margin;
-    result.levelLimit = uint8(std::clamp(levelLimit, 0, 255));
+    int32 const normalLimit = int32(level) - margin;
+    uint32 const effectiveGroup = std::max<uint32>(1, groupSize);
+    int32 const eliteLimit = effectiveGroup >= 2 ? (int32(level) + 2) : (int32(level) - std::max<int32>(margin + 6, SoloEliteMarginMin));
+    uint32 const skinSkill = groupSkinSkill ? groupSkinSkill : uint32(player->GetSkillValue(SKILL_SKINNING));
+    result.levelLimit = uint8(std::clamp(normalLimit, 0, 255));
 
-    // The kinds of creature this bot may farm it from: what the planner grinds, what its side may attack, far enough
-    // below it.
-    std::unordered_map<uint32, float> valid;
-    uint8 lowest = 255;
-    for (auto const& [entry, yield] : yields)
+    struct ValidInfo
     {
-        auto kind = _grindKinds.find(entry);
-        if (kind == _grindKinds.end() || !WorldIndex::IsAttackableFaction(kind->second.factionTemplate, player))
-            continue;
-        ++result.grindKinds;
-        if (kind->second.maxLevel < lowest)
+        float yield = 0.0f;
+        bool elite = false;
+        bool skin = false;
+    };
+    std::unordered_map<uint32, ValidInfo> validNormal;
+    std::unordered_map<uint32, ValidInfo> validElite;
+    uint8 lowestNormal = 255;
+    std::string lowestNormalName;
+    uint8 lowestElite = 255;
+    std::string lowestEliteName;
+    bool hasSkinSource = false;
+    bool skinSkillTooLow = false;
+
+    auto registerKind = [&](uint32 entry, float yield, bool isSkin)
+    {
+        if (auto kind = _grindKinds.find(entry); kind != _grindKinds.end() &&
+            WorldIndex::IsAttackableFaction(kind->second.factionTemplate, player))
         {
-            lowest = kind->second.maxLevel;
-            result.lowestName = kind->second.name;
+            if (isSkin)
+            {
+                hasSkinSource = true;
+                if (!allowSkin || !CanSkinWithSkill(skinSkill, kind->second.maxLevel))
+                {
+                    skinSkillTooLow = true;
+                    return;
+                }
+            }
+            ++result.grindKinds;
+            if (kind->second.maxLevel < lowestNormal)
+            {
+                lowestNormal = kind->second.maxLevel;
+                lowestNormalName = kind->second.name;
+            }
+            if (int32(kind->second.maxLevel) <= normalLimit)
+            {
+                auto& v = validNormal[entry];
+                v.yield += yield;
+                v.skin = v.skin || isSkin;
+            }
+            return;
         }
-        if (int32(kind->second.maxLevel) > levelLimit)
-            continue;
-        ++result.validKinds;
-        valid.emplace(entry, yield);
+        if (allowElite)
+        {
+            if (auto kind = _eliteKinds.find(entry); kind != _eliteKinds.end() &&
+                WorldIndex::IsAttackableFaction(kind->second.factionTemplate, player))
+            {
+                if (isSkin)
+                {
+                    hasSkinSource = true;
+                    if (!allowSkin || !CanSkinWithSkill(skinSkill, kind->second.maxLevel))
+                    {
+                        skinSkillTooLow = true;
+                        return;
+                    }
+                }
+                ++result.grindKinds;
+                if (kind->second.maxLevel < lowestElite)
+                {
+                    lowestElite = kind->second.maxLevel;
+                    lowestEliteName = kind->second.name;
+                }
+                if (int32(kind->second.maxLevel) <= eliteLimit)
+                {
+                    auto& v = validElite[entry];
+                    v.yield += yield;
+                    v.elite = true;
+                    v.skin = v.skin || isSkin;
+                }
+            }
+        }
+    };
+
+    for (auto const& [entry, yield] : dropYields)
+        registerKind(entry, yield, false);
+    for (auto const& [entry, yield] : skinYields)
+        registerKind(entry, yield, true);
+
+    // Prefer normal non-elite targets if available; fall back to elite targets when only elites are valid (or elite group).
+    bool const useElites = validNormal.empty() && !validElite.empty();
+    std::unordered_map<uint32, ValidInfo> const& valid = useElites ? validElite : validNormal;
+    result.validKinds = uint32(valid.size());
+    if (useElites)
+        result.levelLimit = uint8(std::clamp(eliteLimit, 0, 255));
+
+    if (lowestNormal < 255)
+    {
+        result.lowestLevel = lowestNormal;
+        result.lowestName = lowestNormalName;
     }
-    result.lowestLevel = lowest == 255 ? 0 : lowest;
+    else if (lowestElite < 255)
+    {
+        result.lowestLevel = lowestElite;
+        result.lowestName = lowestEliteName;
+    }
+
     if (!result.grindKinds)
     {
         result.problem = FarmProblem::NotGrindable;
-        result.reason = Acore::StringFormat("only elites, dungeon creatures or creatures its side cannot attack drop {}", proto->Name1);
+        if (hasSkinSource && skinSkillTooLow)
+            result.reason = Acore::StringFormat("{} requires Skinning (skill too low or no skinner in the group)", proto->Name1);
+        else if (DungeonSource const ds = FindDungeonSource(item); ds.dungeonId)
+            result.reason = Acore::StringFormat("{} drops in {} ({}): start a dungeon/raid run for it", proto->Name1, ds.dungeonName,
+                ds.raid ? "raid" : "dungeon");
+        else
+            result.reason = Acore::StringFormat("only elites (needing a group), dungeon creatures or unattackable creatures give {}",
+                proto->Name1);
         return result;
     }
     if (valid.empty())
     {
         result.problem = FarmProblem::TooHigh;
-        result.reason = Acore::StringFormat("every creature that drops {} is above level {} ({} below its own level {}); the lowest is {} "
-            "(level {}), so from level {} on", proto->Name1, std::max(levelLimit, 0), margin, uint32(level), result.lowestName,
-            uint32(result.lowestLevel), uint32(result.lowestLevel) + uint32(margin));
+        if (lowestNormal == 255 && lowestElite < 255 && effectiveGroup == 1)
+        {
+            int32 const soloNeed = int32(lowestElite) + std::max<int32>(margin + 6, SoloEliteMarginMin);
+            result.reason = Acore::StringFormat("only elite creatures drop/skin {} (lowest: {} level {}); needs level {} solo, or assign "
+                "2-3 bots in a guild farm order to hunt elites as a group", proto->Name1, lowestEliteName, uint32(lowestElite), soloNeed);
+        }
+        else if (lowestNormal == 255 && lowestElite < 255)
+        {
+            result.reason = Acore::StringFormat("elite creatures for {} are too high (lowest: {} level {}, group limit level {})",
+                proto->Name1, lowestEliteName, uint32(lowestElite), std::max(eliteLimit, 0));
+        }
+        else
+        {
+            result.reason = Acore::StringFormat("every creature that gives {} is above level {} ({} below its own level {}); the lowest is {} "
+                "(level {}), so from level {} on", proto->Name1, std::max(normalLimit, 0), margin, uint32(level), result.lowestName,
+                uint32(result.lowestLevel), uint32(result.lowestLevel) + uint32(margin));
+        }
         return result;
     }
 
-    // Their spawns on the bot's map, without the places it keeps away from and the grounds it has emptied.
     uint32 const now = getMSTime();
     uint32 const mapId = player->GetMapId();
     Region const here = GetRegion(player);
     std::vector<Target> targets;
     uint32 setAside = 0, emptied = 0, tooFar = 0;
     uint32 firstBack = 0;
-    for (MobSpawn const& mob : sWorldIndex.GetMobSpawns(mapId))
-    {
-        auto yield = valid.find(mob.spawn.entry);
-        if (yield == valid.end())
-            continue;
-        ++result.validSpawns;
-        float const distance = player->GetExactDist2d(mob.spawn.x, mob.spawn.y);
-        // On this land mass (an island off the coast is another one: the bot would have to take a ship).
-        if (distance > SameLandMassDistance && GetRegionAt(mob.spawn.mapId, mob.spawn.x, mob.spawn.y, mob.spawn.z) != here)
-            continue;
-        ++result.localSpawns;
-        if (maxDistance > 0.0f && distance > maxDistance)
-        {
-            ++tooFar;
-            continue;
-        }
-        if (rt.IsAvoided(mob.spawn) || rt.IsInAvoidedArea(mob.spawn.mapId, mob.spawn.x, mob.spawn.y, level))
-        {
-            ++setAside;
-            continue;
-        }
-        bool wait = false;
-        for (BotRuntime::Farm::Emptied const& ground : rt.farm.emptied)
-            if (ground.mapId == mapId && now < ground.until &&
-                std::hypot(ground.x - mob.spawn.x, ground.y - mob.spawn.y) <= radius)
-            {
-                wait = true;
-                uint32 const left = ground.until - now;
-                firstBack = firstBack ? std::min(firstBack, left) : left;
-                break;
-            }
-        if (wait)
-        {
-            ++emptied;
-            continue;
-        }
-        targets.push_back({ &mob, yield->second, distance });
-    }
 
-    // Nothing on this land mass: on another one? The bot goes there when it must (the owner, 2026-11-13: [quote left out]), by ship, zeppelin or portal as any travel goes; the ground is picked anew when
-    // it has arrived.
-    if (!result.localSpawns)
+    auto collectSpawns = [&](std::vector<MobSpawn> const& list, bool expectElite)
     {
+        for (MobSpawn const& mob : list)
+        {
+            if (expectElite && (mob.patrol || !mob.elite))
+                continue;
+            auto vItr = valid.find(mob.spawn.entry);
+            if (vItr == valid.end())
+                continue;
+            ++result.validSpawns;
+            float const distance = player->GetExactDist2d(mob.spawn.x, mob.spawn.y);
+            if (distance > SameLandMassDistance && GetRegionAt(mob.spawn.mapId, mob.spawn.x, mob.spawn.y, mob.spawn.z) != here)
+                continue;
+            ++result.localSpawns;
+            if (maxDistance > 0.0f && distance > maxDistance)
+            {
+                ++tooFar;
+                continue;
+            }
+            if (rt.IsAvoided(mob.spawn) || rt.IsInAvoidedArea(mob.spawn.mapId, mob.spawn.x, mob.spawn.y, level))
+            {
+                ++setAside;
+                continue;
+            }
+            bool wait = false;
+            for (BotRuntime::Farm::Emptied const& ground : rt.farm.emptied)
+                if (ground.mapId == mapId && now < ground.until &&
+                    std::hypot(ground.x - mob.spawn.x, ground.y - mob.spawn.y) <= radius)
+                {
+                    wait = true;
+                    uint32 const left = ground.until - now;
+                    firstBack = firstBack ? std::min(firstBack, left) : left;
+                    break;
+                }
+            if (wait)
+            {
+                ++emptied;
+                continue;
+            }
+            targets.push_back({ &mob, vItr->second.yield, distance, vItr->second.elite, vItr->second.skin });
+        }
+    };
+
+    if (useElites)
+        collectSpawns(sWorldIndex.GetStrongSpawns(mapId), true);
+    else
+        collectSpawns(sWorldIndex.GetMobSpawns(mapId), false);
+
+    struct CrossContinentChoice
+    {
+        bool voyage = false;
+        SpawnPoint spot;
+        Region region = Region::None;
+        uint32 spawns = 0;
+        uint32 legs = 0;
+        float groundYield = 0.0f;
+        std::string name;
+        std::string elsewhere;
+    };
+    auto searchOtherContinents = [&]() -> CrossContinentChoice
+    {
+        CrossContinentChoice choice;
         float bestValue = 0.0f;
         for (uint32 otherMap : OpenWorldMaps)
         {
             std::vector<Target> away;
-            for (MobSpawn const& mob : sWorldIndex.GetMobSpawns(otherMap))
-                if (auto yield = valid.find(mob.spawn.entry); yield != valid.end())
-                    away.push_back({ &mob, yield->second, 0.0f });
+            auto const& srcList = useElites ? sWorldIndex.GetStrongSpawns(otherMap) : sWorldIndex.GetMobSpawns(otherMap);
+            for (MobSpawn const& mob : srcList)
+            {
+                if (useElites && (mob.patrol || !mob.elite))
+                    continue;
+                if (auto vItr = valid.find(mob.spawn.entry); vItr != valid.end())
+                    away.push_back({ &mob, vItr->second.yield, 0.0f, vItr->second.elite, vItr->second.skin });
+            }
             if (away.empty())
                 continue;
-            uint32 const needed = std::min(minSpawns, std::max<uint32>(RankGrounds(away, radius), 1));
-            // The best ground of each land mass of that map.
+            uint32 const neededAway = std::min(useElites ? 1u : minSpawns, std::max<uint32>(RankGrounds(away, radius), 1));
             std::unordered_map<uint8, Target const*> bestOf;
             for (Target const& target : away)
             {
-                if (target.spawns < needed)
+                if (target.spawns < neededAway)
                     continue;
                 SpawnPoint const& spot = target.mob->spawn;
                 Region const region = GetRegionAt(spot.mapId, spot.x, spot.y, spot.z);
@@ -463,8 +1244,8 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
             }
             for (auto const& [region, target] : bestOf)
             {
-                if (result.elsewhere.empty())
-                    result.elsewhere = ToString(Region(region));
+                if (choice.elsewhere.empty())
+                    choice.elsewhere = ToString(Region(region));
                 int32 const legs = sWorldIndex.CountTravelLegs(here, Region(region), player->GetTeamId());
                 if (legs <= 0)
                     continue;
@@ -472,57 +1253,73 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
                 if (value <= bestValue)
                     continue;
                 bestValue = value;
-                result.voyage = true;
-                result.voyageSpot = target->mob->spawn;
-                result.voyageRegion = Region(region);
-                result.voyageSpawns = target->spawns;
-                result.voyageLegs = uint32(legs);
-                result.elsewhere = ToString(Region(region));
-                if (auto kind = _grindKinds.find(target->mob->spawn.entry); kind != _grindKinds.end())
-                    result.voyageName = kind->second.name;
+                choice.voyage = true;
+                choice.spot = target->mob->spawn;
+                choice.region = Region(region);
+                choice.spawns = target->spawns;
+                choice.legs = uint32(legs);
+                choice.groundYield = target->groundYield;
+                choice.elsewhere = ToString(Region(region));
+                auto const& kindMap = useElites ? _eliteKinds : _grindKinds;
+                if (auto kind = kindMap.find(target->mob->spawn.entry); kind != kindMap.end())
+                    choice.name = kind->second.name;
             }
         }
-        if (result.elsewhere.empty())
+        return choice;
+    };
+
+    auto applyVoyage = [&](CrossContinentChoice const& choice, std::string const& why)
+    {
+        result.problem = FarmProblem::Elsewhere;
+        result.elsewhere = choice.elsewhere;
+        result.voyage = choice.voyage && maxDistance <= 0.0f;
+        result.voyageSpot = choice.spot;
+        result.voyageRegion = choice.region;
+        result.voyageSpawns = choice.spawns;
+        result.voyageLegs = choice.legs;
+        result.voyageName = choice.name;
+        result.reason = why;
+    };
+
+    if (!result.localSpawns)
+    {
+        CrossContinentChoice const choice = searchOtherContinents();
+        if (choice.elsewhere.empty())
         {
             result.problem = FarmProblem::NotGrindable;
-            result.reason = Acore::StringFormat("the creatures that drop {} have no place in the open world", proto->Name1);
+            result.reason = Acore::StringFormat("the creatures that give {} have no place in the open world", proto->Name1);
             return result;
         }
-        result.problem = FarmProblem::Elsewhere;
-        // (A reach set by the leader keeps the bot on its side of the sea.)
-        if (maxDistance > 0.0f)
-            result.voyage = false;
-        result.reason = result.voyage ?
-            Acore::StringFormat("the creatures it can farm {} from live in {}: it travels there", proto->Name1, result.elsewhere) :
+        applyVoyage(choice,
+            (choice.voyage && maxDistance <= 0.0f) ?
+            Acore::StringFormat("the creatures it can farm {} from live in {}: it travels there", proto->Name1, choice.elsewhere) :
             maxDistance > 0.0f ?
             Acore::StringFormat("the creatures it could farm {} from live in {}, farther than its farm orders reach ({:.0f} yd)",
-                proto->Name1, result.elsewhere, maxDistance) :
+                proto->Name1, choice.elsewhere, maxDistance) :
             Acore::StringFormat("the creatures it could farm {} from live in {}, and no ship, zeppelin or portal for its side leads "
-                "there", proto->Name1, result.elsewhere);
+                "there", proto->Name1, choice.elsewhere));
         return result;
     }
 
-    // The ground around each target: every target within the radius.
     uint32 const biggest = RankGrounds(targets, radius);
-    // Groups first; single creatures only when no place has a group (an item few creatures drop).
-    uint32 const needed = std::min(minSpawns, std::max<uint32>(biggest, 1));
+    uint32 const needed = std::min(useElites ? 1u : minSpawns, std::max<uint32>(biggest, 1));
     std::vector<uint32> order;
     for (uint32 i = 0; i < targets.size(); ++i)
         if (targets[i].spawns >= needed)
             order.push_back(i);
     std::sort(order.begin(), order.end(), [&](uint32 a, uint32 b) { return targets[a].rank > targets[b].rank; });
 
+    uint32 const togetherNow = sSquadService.CountTogether(player, 45.0f);
+    uint32 const extraTogether = effectiveGroup > togetherNow ? (effectiveGroup - togetherNow) : 0u;
     std::vector<SpawnPoint const*> looked;
     uint32 refused = 0;
     bool found = false;
     for (uint32 index : order)
     {
-        // Up to MaxJudged places are judged; with a usable one in hand the search ends once `limit` are listed.
         if (looked.size() >= MaxJudged || (found && result.grounds.size() >= limit))
             break;
         Target const& target = targets[index];
         SpawnPoint const& spot = target.mob->spawn;
-        // One ground per place.
         bool again = false;
         for (SpawnPoint const* other : looked)
             if (std::hypot(other->x - spot.x, other->y - spot.y) <= radius)
@@ -533,10 +1330,15 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
         if (again)
             continue;
         looked.push_back(&spot);
-        // Not in a zone that begins above the bot, and where the risk model lets it work.
+
         ZoneTemplate const* zone = sGuildAdventureMgr.GetZone(sWorldIndex.GetSpawnZone(spot));
-        Risk::SpotVerdict const verdict = Risk::JudgeSpot(player, rt, spot);
-        bool const usable = verdict.usable && !(zone && zone->minLevel > level);
+        Risk::SpotVerdict const verdict = Risk::JudgeSpot(player, rt, spot, extraTogether);
+        bool usable = verdict.usable && !(zone && zone->minLevel > level);
+        // An elite farm group of 2+ bots intentionally hunts elites up to level+2; JudgeSpot adds +3 threat to elites
+        // and flags patrolling elites as roamers, so allow elite group spots when not avoided and level-appropriate.
+        if (!usable && target.elite && effectiveGroup >= 2 && !rt.IsInAvoidedArea(spot.mapId, spot.x, spot.y, level) &&
+            int32(target.mob->maxLevel) <= eliteLimit && !(zone && zone->minLevel > level + 2))
+            usable = true;
 
         FarmGround ground;
         ground.spot = spot;
@@ -544,8 +1346,9 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
         ground.yield = target.groundYield;
         ground.distance = target.distance;
         ground.usable = usable;
+        ground.elite = target.elite;
+        ground.skin = target.skin;
         ground.verdict = usable ? "" : !verdict.usable ? verdict.reason : "its zone begins above the bot's level";
-        // What stands there: kinds, levels, the kind most of them are.
         std::map<uint32, uint32> kinds;
         ground.minLevel = 255;
         for (Target const& other : targets)
@@ -558,16 +1361,16 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
             }
         ground.kinds = uint32(kinds.size());
         uint32 most = 0;
+        auto const& kindMap = target.elite ? _eliteKinds : _grindKinds;
         for (auto const& [entry, count] : kinds)
             if (count > most)
             {
                 most = count;
-                if (auto kind = _grindKinds.find(entry); kind != _grindKinds.end())
+                if (auto kind = kindMap.find(entry); kind != kindMap.end())
                     ground.name = kind->second.name;
             }
         if (!usable)
             ++refused;
-        // The first usable ground goes to the front: it is the one the planner takes.
         if (usable && !found)
             result.grounds.insert(result.grounds.begin(), ground);
         else
@@ -579,8 +1382,35 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
 
     if (!result.grounds.empty() && result.grounds.front().usable)
     {
+        // If this continent only has sparse / low-yield spawns (e.g. 6 Felguard Sentries in Blasted Lands vs 140+
+        // Satyrs in Felwood/Azshara), travel to a much richer reachable continent instead of idling over 1-2 mobs.
+        FarmGround const& bestLocal = result.grounds.front();
+        uint32 const sparseCluster = std::max<uint32>(minSpawns, 4);
+        uint32 const sparseMap = std::max<uint32>(minSpawns * 2, 10);
+        if (maxDistance <= 0.0f && (bestLocal.spawns < sparseCluster || result.localSpawns < sparseMap))
+        {
+            CrossContinentChoice const choice = searchOtherContinents();
+            if (choice.voyage && choice.spawns >= sparseCluster && choice.groundYield >= bestLocal.yield * 2.0f)
+            {
+                applyVoyage(choice, Acore::StringFormat("much richer hunting grounds for {} live in {} ({} creatures at {} vs {} here): "
+                    "it travels there", proto->Name1, choice.elsewhere, choice.spawns, choice.name, bestLocal.spawns));
+                return result;
+            }
+        }
         result.problem = FarmProblem::None;
         return result;
+    }
+    // No usable ground on this continent right now: if all local spots are refused/avoided (or this continent only
+    // had a handful of spawns that are now emptied), check whether another reachable continent has real grounds.
+    if (maxDistance <= 0.0f && (!emptied || refused || setAside || result.localSpawns < std::max<uint32>(minSpawns * 2, 10)))
+    {
+        CrossContinentChoice const choice = searchOtherContinents();
+        if (choice.voyage && (choice.spawns >= minSpawns || !emptied))
+        {
+            applyVoyage(choice, Acore::StringFormat("no usable hunting ground for {} is free here; better grounds live in {} ({} creatures at {}): "
+                "it travels there", proto->Name1, choice.elsewhere, choice.spawns, choice.name));
+            return result;
+        }
     }
     if (emptied && !refused && !setAside)
     {
@@ -602,6 +1432,7 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
 
 std::vector<FarmItem> Farming::Search(std::string const& text, TeamId team, std::size_t limit)
 {
+    EnsureDungeonIndex();
     std::vector<FarmItem> found;
     std::string const needle = Lower(text);
     if (needle.empty())
@@ -611,25 +1442,10 @@ std::vector<FarmItem> Farming::Search(std::string const& text, TeamId team, std:
 
     auto consider = [&](ItemTemplate const& proto) -> bool
     {
-        std::unordered_map<uint32, float> const& yields = Yields(proto.ItemId);
-        FarmItem entry;
-        entry.lowestLevel = 255;
-        for (auto const& [creature, yield] : yields)
-        {
-            auto kind = _grindKinds.find(creature);
-            if (kind == _grindKinds.end() || !IsAttackableBy(kind->second.factionTemplate, team))
-                continue;
-            ++entry.kinds;
-            entry.lowestLevel = std::min(entry.lowestLevel, kind->second.maxLevel);
-        }
-        if (!entry.kinds)
+        FarmItem entry = InspectItem(proto.ItemId, team);
+        if (!entry.farmable && !entry.dungeonId)
             return false;
-        entry.item = proto.ItemId;
-        entry.name = proto.Name1;
-        entry.quality = uint8(proto.Quality);
-        entry.itemLevel = uint16(proto.ItemLevel);
-        entry.itemClass = uint8(proto.Class);
-        found.push_back(entry);
+        found.push_back(std::move(entry));
         return true;
     };
 
@@ -640,8 +1456,6 @@ std::vector<FarmItem> Farming::Search(std::string const& text, TeamId team, std:
         return found;
     }
 
-    // Names that begin with the text first, then the ones that hold it, each by name. (Only items some loot table
-    // holds are looked at: a few thousand of the item templates.)
     struct Match
     {
         ItemTemplate const* proto;
@@ -649,7 +1463,7 @@ std::vector<FarmItem> Farming::Search(std::string const& text, TeamId team, std:
         std::string name;
     };
     std::vector<Match> matches;
-    for (uint32 item : _droppedItems)
+    for (uint32 item : _searchableItems)
     {
         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
         if (!proto)
@@ -686,37 +1500,608 @@ std::vector<std::string> Farming::Describe(Player const* player, BotRuntime cons
         lines.push_back(Acore::StringFormat("item {} is unknown", item));
         return lines;
     }
-    FarmSearch const search = FindGrounds(player, rt, item, 5);
-    lines.push_back(Acore::StringFormat("{} ({}) for {} (level {}): {} kinds of creature drop it, {} of them a bot of its side can grind, "
-        "{} at or below level {} with {} spawns on its map", proto->Name1, item, player->GetName(), uint32(player->GetLevel()),
-        search.kinds, search.grindKinds, search.validKinds, uint32(search.levelLimit), search.validSpawns));
-
-    // The best kinds by what a kill brings.
-    std::vector<std::pair<float, uint32>> best;
-    for (auto const& [entry, yield] : Yields(item))
-        if (auto kind = _grindKinds.find(entry); kind != _grindKinds.end() &&
-            WorldIndex::IsAttackableFaction(kind->second.factionTemplate, player) && kind->second.maxLevel <= search.levelLimit)
-            best.emplace_back(yield, entry);
-    std::sort(best.begin(), best.end(), [](auto const& a, auto const& b) { return a.first > b.first; });
-    for (std::size_t i = 0; i < best.size() && i < 5; ++i)
+    FarmItem const info = InspectItem(item, player->GetTeamId());
+    lines.push_back(Acore::StringFormat("{} ({}) [{}]: lowest lvl {}, open-world kinds {}, suggested bots {}{}{}",
+        proto->Name1, item, SourceTag(info), uint32(info.lowestLevel), info.kinds, uint32(info.suggestedBots),
+        info.hasVendor ? Acore::StringFormat(", vendor {}c/{}", info.vendorPrice, info.vendorBundle) : std::string(),
+        info.dungeonId ? Acore::StringFormat(", {}: {} (id {})", info.dungeonRaid ? "raid" : "dungeon", info.dungeonName, info.dungeonId) : std::string()));
+    if (info.hasVendor)
     {
-        GrindKind const& kind = _grindKinds[best[i].second];
-        lines.push_back(Acore::StringFormat("  kind: {} ({}, level {}-{}): {:.3f} per kill, {} spawns", kind.name, best[i].second,
-            uint32(kind.minLevel), uint32(kind.maxLevel), best[i].first, sWorldIndex.GetCreatureSpawns(best[i].second).size()));
+        FarmVendor const v = FindVendor(player, rt, item);
+        lines.push_back(v.found ? Acore::StringFormat("  vendor: {} ({:.0f} yd away)", v.name, v.distance) : ("  vendor: " + v.reason));
     }
+    uint32 const groupSize = sSquadService.CountTogether(player, 60.0f);
+    FarmSearch const search = FindGrounds(player, rt, item, 5, true, true, groupSize);
+    lines.push_back(Acore::StringFormat("  grounds for {} (lvl {}, group {}): {} total kinds, {} huntable, {} valid (<= lvl {}), {} map spawns",
+        player->GetName(), uint32(player->GetLevel()), groupSize, search.kinds, search.grindKinds, search.validKinds,
+        uint32(search.levelLimit), search.validSpawns));
     if (search.problem != FarmProblem::None)
-        lines.push_back("no hunting ground: " + search.reason);
+        lines.push_back("  no hunting ground: " + search.reason);
     for (FarmGround const& ground : search.grounds)
-        lines.push_back(Acore::StringFormat("  ground: {} at ({:.0f}, {:.0f}, {:.0f}) in {}, {:.0f} yd away: {} spawns of {} kind{} (level "
-            "{}-{}), {:.2f} per round: {}", ground.name, ground.spot.x, ground.spot.y, ground.spot.z,
-            GetAreaName(sWorldIndex.GetSpawnZone(ground.spot)), ground.distance, ground.spawns, ground.kinds, ground.kinds == 1 ? "" : "s",
-            uint32(ground.minLevel), uint32(ground.maxLevel), ground.yield, ground.usable ? "usable" : "not usable (" + ground.verdict + ")"));
+        lines.push_back(Acore::StringFormat("  ground{}{} : {} at ({:.0f}, {:.0f}, {:.0f}) in {}, {:.0f} yd away: {} spawns (lvl {}-{}), "
+            "{:.2f}/round: {}", ground.elite ? " [ELITE]" : "", ground.skin ? " [SKIN]" : "", ground.name, ground.spot.x, ground.spot.y,
+            ground.spot.z, GetAreaName(sWorldIndex.GetSpawnZone(ground.spot)), ground.distance, ground.spawns, uint32(ground.minLevel),
+            uint32(ground.maxLevel), ground.yield, ground.usable ? "usable" : "not usable (" + ground.verdict + ")"));
     return lines;
 }
 
 bool Farming::IsOrderItem(ObjectGuid character, uint32 item)
 {
+    if (GuildFarmOrder const* gfo = sFarming.ActiveOrderFor(character); gfo && gfo->item == item)
+        return true;
     AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(character);
     GuildBot const* bot = guild ? guild->FindPlanned(character) : nullptr;
-    return bot && bot->order.type == OrderType::Farm && bot->order.zoneId == item;
+    if (bot && bot->order.type == OrderType::Farm && bot->order.zoneId == item)
+        return true;
+    if (guild)
+    {
+        ObjectGuid const leader = (bot && bot->order.type == OrderType::Dungeon) ? character : sSquadService.GetLeader(character);
+        if (!leader.IsEmpty() && sOrderService.GetRunFarmItem(leader) == item)
+            return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Guild-wide farm orders
+// ---------------------------------------------------------------------------------------------------------------
+
+void Farming::ReleaseOrderWorkers(AdventureGuild& guild, GuildFarmOrder& order)
+{
+    if (order.eliteGroup || !order.squadLeader.IsEmpty())
+        sSquadService.ClearFarmOrder(order.id);
+    for (ObjectGuid const& worker : order.workers)
+        sOrderService.ClearGuildFarmTask(worker, order.id);
+    order.workers.clear();
+    order.squadLeader.Clear();
+    order.eliteGroup = false;
+    (void)guild;
+}
+
+bool Farming::AddOrder(AdventureGuild& guild, uint32 item, uint32 targetStock, uint8 botCount,
+    std::vector<ObjectGuid> const& assigned, FarmSource source, std::string& code, std::string& text)
+{
+    std::string error;
+    if (!CheckItem(item, guild.team, error, source))
+    {
+        code = "FARM_INVALID";
+        text = error;
+        return false;
+    }
+    if (assigned.size() > MaxBotsPerOrder)
+    {
+        code = "FARM_INVALID";
+        text = Acore::StringFormat("At most {} bots can be assigned to one guild farm order.", uint32(MaxBotsPerOrder));
+        return false;
+    }
+    std::vector<ObjectGuid> cleanAssigned;
+    for (ObjectGuid const& g : assigned)
+    {
+        if (!guild.FindBot(g))
+        {
+            code = "UNKNOWN_BOT";
+            text = "One of the selected bots does not belong to your guild.";
+            return false;
+        }
+        if (std::find(cleanAssigned.begin(), cleanAssigned.end(), g) == cleanAssigned.end())
+            cleanAssigned.push_back(g);
+    }
+
+    FarmItem const info = InspectItem(item, guild.team);
+    GuildFarmOrder probe;
+    probe.source = source;
+    bool const vendorMode = EffectiveSource(probe, info) == FarmSource::Vendor;
+    std::vector<GuildFarmOrder>& list = _guildOrders[guild.ownerAccount];
+    if (list.size() >= MaxGuildOrders)
+    {
+        code = "FARM_LIMIT";
+        text = Acore::StringFormat("You can have at most {} guild farm orders at a time.", MaxGuildOrders);
+        return false;
+    }
+    if (vendorMode && !info.vendorUnlimited)
+    {
+        // Reserve stock already claimed by other pending vendor-buy orders for the same item.
+        uint32 pendingVendor = 0;
+        for (GuildFarmOrder const& existing : list)
+            if (existing.item == item && EffectiveSource(existing, info) == FarmSource::Vendor && existing.targetStock > existing.progress)
+                pendingVendor += existing.targetStock - existing.progress;
+        uint32 const remaining = info.vendorStock > pendingVendor ? (info.vendorStock - pendingVendor) : 0u;
+        if (!remaining)
+        {
+            code = "FARM_INVALID";
+            text = pendingVendor
+                ? Acore::StringFormat("{} already has a pending vendor buy order for all available stock ({}).", info.name, info.vendorStock)
+                : Acore::StringFormat("{} is currently sold out at vendors (0 of {} in stock; waiting for restock).",
+                    info.name, info.vendorMaxStock);
+            return false;
+        }
+        if (!targetStock || targetStock > remaining)
+            targetStock = remaining;
+    }
+    uint8 const clampedCount = vendorMode ? 1u : std::clamp<uint8>(botCount ? botCount : 1, 1, MaxBotsPerOrder);
+    if (vendorMode && cleanAssigned.size() > 1)
+        cleanAssigned.resize(1);
+
+    GuildFarmOrder order;
+    order.id = _nextOrderId++;
+    order.ownerAccount = guild.ownerAccount;
+    order.item = item;
+    order.targetStock = targetStock;
+    order.botCount = clampedCount;
+    order.assigned = std::move(cleanAssigned);
+    order.source = source;
+    order.createdAt = uint32(GameTime::GetGameTime().count());
+    SaveOrder(order);
+    list.push_back(std::move(order));
+    _nextOrderTick[guild.ownerAccount] = 0;
+    UpdateGuildOrders(guild);
+    return true;
+}
+
+bool Farming::RemoveOrder(AdventureGuild& guild, uint32 orderId, std::string& text)
+{
+    auto mapItr = _guildOrders.find(guild.ownerAccount);
+    if (mapItr == _guildOrders.end())
+    {
+        text = "No such guild farm order.";
+        return false;
+    }
+    auto& list = mapItr->second;
+    for (auto itr = list.begin(); itr != list.end(); ++itr)
+    {
+        if (itr->id == orderId)
+        {
+            uint32 const removedItem = itr->item;
+            ReleaseOrderWorkers(guild, *itr);
+            DeleteOrderRow(orderId);
+            list.erase(itr);
+            sCraftOrders.NoteDismissedFarm(guild.ownerAccount, removedItem);
+            return true;
+        }
+    }
+    text = "No such guild farm order.";
+    return false;
+}
+
+bool Farming::HasOpenOrder(uint32 owner, uint32 item) const
+{
+    auto mapItr = _guildOrders.find(owner);
+    if (mapItr == _guildOrders.end())
+        return false;
+    for (GuildFarmOrder const& order : mapItr->second)
+        if (order.item == item)
+            return true;
+    return false;
+}
+
+GuildFarmOrder const* Farming::ActiveOrderFor(ObjectGuid bot) const
+{
+    for (auto const& [owner, list] : _guildOrders)
+        for (GuildFarmOrder const& order : list)
+            if (std::find(order.workers.begin(), order.workers.end(), bot) != order.workers.end())
+                return &order;
+    return nullptr;
+}
+
+GuildFarmOrder const* Farming::FindOrder(uint32 orderId) const
+{
+    if (!orderId)
+        return nullptr;
+    for (auto const& [owner, list] : _guildOrders)
+        for (GuildFarmOrder const& order : list)
+            if (order.id == orderId)
+                return &order;
+    return nullptr;
+}
+
+void Farming::OnWorkerAcquired(ObjectGuid worker, uint32 item, uint32 count)
+{
+    if (!count || !item)
+        return;
+    for (auto& [owner, list] : _guildOrders)
+        for (GuildFarmOrder& order : list)
+            if (order.item == item && std::find(order.workers.begin(), order.workers.end(), worker) != order.workers.end())
+            {
+                order.progress += count;
+                CharacterDatabase.Execute("UPDATE ga_guild_farm_order SET progress = {} WHERE id = {}", order.progress, order.id);
+                _nextOrderTick[owner] = 0;
+                if (AdventureGuild* guild = sGuildAdventureMgr.FindGuild(owner))
+                    sGadvProtocol.PushFarmOrders(*guild);
+                return;
+            }
+}
+
+void Farming::ForgetBot(ObjectGuid bot)
+{
+    for (auto& [owner, list] : _guildOrders)
+        for (GuildFarmOrder& order : list)
+        {
+            std::erase(order.workers, bot);
+            if (std::erase(order.assigned, bot) > 0)
+                SaveOrder(order);
+            if (order.squadLeader == bot)
+            {
+                sSquadService.ClearFarmOrder(order.id);
+                order.squadLeader.Clear();
+                order.eliteGroup = false;
+            }
+        }
+}
+
+std::vector<GuildFarmOrderView> Farming::DescribeOrders(AdventureGuild const& guild)
+{
+    std::vector<GuildFarmOrderView> views;
+    auto mapItr = _guildOrders.find(guild.ownerAccount);
+    if (mapItr == _guildOrders.end())
+        return views;
+    for (GuildFarmOrder const& order : mapItr->second)
+    {
+        GuildFarmOrderView view;
+        view.order = order;
+        FarmItem const info = InspectItem(order.item, guild.team);
+        view.itemName = !info.name.empty() ? info.name : Acore::StringFormat("item {}", order.item);
+        view.quality = info.quality;
+        view.sourceTag = SourceTag(info);
+        view.sourceMode = SourceModeToken(EffectiveSource(order, info));
+        view.dungeonId = info.dungeonId;
+        view.dungeonName = info.dungeonName;
+        view.dungeonRaid = info.dungeonRaid;
+        view.have = order.progress;
+        for (ObjectGuid const& g : order.workers)
+        {
+            if (GuildBot const* bot = guild.FindBot(g))
+            {
+                if (!view.activeNames.empty())
+                    view.activeNames += ", ";
+                view.activeNames += bot->name;
+            }
+        }
+        for (ObjectGuid const& g : order.assigned)
+        {
+            if (GuildBot const* bot = guild.FindBot(g))
+            {
+                if (!view.assignedNames.empty())
+                    view.assignedNames += ", ";
+                view.assignedNames += bot->name;
+            }
+        }
+        view.note = order.statusNote;
+        views.push_back(std::move(view));
+    }
+    return views;
+}
+
+void Farming::UpdateGuildOrders(AdventureGuild& guild)
+{
+    auto mapItr = _guildOrders.find(guild.ownerAccount);
+    if (mapItr == _guildOrders.end() || mapItr->second.empty())
+        return;
+
+    uint32 const now = getMSTime();
+    uint32& nextTick = _nextOrderTick[guild.ownerAccount];
+    if (nextTick && now < nextTick)
+        return;
+    nextTick = now + GuildFarmTickMs;
+
+    auto& orders = mapItr->second;
+    bool changed = false;
+
+    // Collect bots already committed to another guild farm order in this pass.
+    auto claimedByOther = [&](ObjectGuid botGuid, uint32 selfOrderId) -> bool
+    {
+        for (GuildFarmOrder const& o : orders)
+            if (o.id != selfOrderId && std::find(o.workers.begin(), o.workers.end(), botGuid) != o.workers.end())
+                return true;
+        return false;
+    };
+
+    auto botAvailable = [&](GuildBot const& bot, GuildFarmOrder const& order, bool explicitPick) -> Player*
+    {
+        if (bot.state != BotState::Active)
+            return nullptr;
+        Player* player = sGuildBotHolder.GetPlannedPlayer(bot.guid);
+        if (!player || !player->IsInWorld() || player->IsDuringRemoveFromWorld())
+            return nullptr;
+        if (sOrderService.IsInDungeonRun(guild, bot))
+            return nullptr;
+        if (claimedByOther(bot.guid, order.id))
+            return nullptr;
+        // Must not belong to a permanent or quest-partner squad.
+        ObjectGuid const sqLeader = sSquadService.GetLeader(bot.guid);
+        if (!sqLeader.IsEmpty() && sSquadService.GetFarmOrder(bot.guid) != order.id)
+            return nullptr;
+        if (!sSquadService.GetMembers(bot.guid).empty() && sSquadService.GetLedFarmOrder(bot.guid) != order.id)
+            return nullptr;
+
+        if (!explicitPick)
+        {
+            // "Next free bot": AUTO or IDLE bots only.
+            if (bot.order.type != OrderType::Auto && bot.order.type != OrderType::Idle)
+                return nullptr;
+        }
+        else
+        {
+            // Explicitly selected bots pause AUTO/IDLE/LEVEL_ZONE/CRAFT/FARM, never DUNGEON or FOLLOW.
+            if (bot.order.type == OrderType::Dungeon || bot.order.type == OrderType::Follow)
+                return nullptr;
+        }
+        return player;
+    };
+
+    for (auto itr = orders.begin(); itr != orders.end();)
+    {
+        GuildFarmOrder& order = *itr;
+        std::vector<ObjectGuid> const prevWorkers = order.workers;
+        std::string const prevNote = order.statusNote;
+        bool const prevGroup = order.eliteGroup;
+
+        // 1. Check per-order completion (independent progress per order, not global guild storage stock).
+        if (order.targetStock > 0 && order.progress >= order.targetStock)
+        {
+            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(order.item);
+            std::string const itemName = proto ? proto->Name1 : Acore::StringFormat("item {}", order.item);
+            LOG_INFO(ActivityLog, "activity: guild farm order #{} for {} completed ({} of {})",
+                order.id, itemName, order.progress, order.targetStock);
+            RecordEvent(guild, "FARM", ObjectGuid::Empty, Acore::StringFormat("Guild farm order completed: {} ({} of {}).",
+                itemName, order.progress, order.targetStock), 0, 0);
+            ReleaseOrderWorkers(guild, order);
+            DeleteOrderRow(order.id);
+            itr = orders.erase(itr);
+            changed = true;
+            continue;
+        }
+
+        FarmItem const info = InspectItem(order.item, guild.team);
+        bool const vendorMode = EffectiveSource(order, info) == FarmSource::Vendor;
+        bool const eliteOnly = !vendorMode && IsEliteOnlyOpenWorld(order.item, guild.team);
+        bool const skinOnly = !vendorMode && NeedsSkinnerOnly(order.item, guild.team);
+        bool const explicitMode = !order.assigned.empty();
+        uint32 const want = explicitMode ? (vendorMode ? 1u : uint32(order.assigned.size())) :
+            (vendorMode ? 1u : uint32(std::clamp<uint8>(order.botCount, 1, MaxBotsPerOrder)));
+
+        // 2. Prune unavailable workers (or workers no longer in explicit assignment).
+        for (auto wItr = order.workers.begin(); wItr != order.workers.end();)
+        {
+            GuildBot const* bot = guild.FindBot(*wItr);
+            bool const stillAssigned = !explicitMode || std::find(order.assigned.begin(), order.assigned.end(), *wItr) != order.assigned.end();
+            if (!bot || !stillAssigned || !botAvailable(*bot, order, explicitMode))
+            {
+                sOrderService.ClearGuildFarmTask(*wItr, order.id);
+                if (sSquadService.GetFarmOrder(*wItr) == order.id)
+                {
+                    std::string err;
+                    sSquadService.Set(guild, *wItr, ObjectGuid::Empty, err);
+                }
+                wItr = order.workers.erase(wItr);
+            }
+            else
+                ++wItr;
+        }
+
+        // 3. Fill open worker slots.
+        if (order.workers.size() < want)
+        {
+            if (explicitMode)
+            {
+                for (ObjectGuid const& g : order.assigned)
+                {
+                    if (order.workers.size() >= want)
+                        break;
+                    if (std::find(order.workers.begin(), order.workers.end(), g) != order.workers.end())
+                        continue;
+                    if (GuildBot const* bot = guild.FindBot(g); bot && botAvailable(*bot, order, true))
+                        order.workers.push_back(g);
+                }
+            }
+            else
+            {
+                bool hasTank = false;
+                bool hasHealer = false;
+                bool hasSkinner = false;
+                for (ObjectGuid const& g : order.workers)
+                {
+                    if (GuildBot const* b = guild.FindBot(g))
+                    {
+                        DungeonRole const role = sRoleService.EffectiveRole(*b);
+                        hasTank = hasTank || role == DungeonRole::Tank;
+                        hasHealer = hasHealer || role == DungeonRole::Healer;
+                    }
+                    if (Player* p = ObjectAccessor::FindConnectedPlayer(g); p && CanSkinWithSkill(p->GetSkillValue(SKILL_SKINNING), info.lowestLevel))
+                        hasSkinner = true;
+                }
+
+                while (order.workers.size() < want)
+                {
+                    ObjectGuid bestGuid;
+                    int32 bestScore = std::numeric_limits<int32>::min();
+                    for (auto const& [guid, bot] : guild.bots)
+                    {
+                        if (std::find(order.workers.begin(), order.workers.end(), guid) != order.workers.end())
+                            continue;
+                        Player* p = botAvailable(bot, order, false);
+                        if (!p)
+                            continue;
+                        uint8 const lvl = p->GetLevel();
+                        int32 const margin = sBotSettings.Get(p, Setting::FarmLevelsBelow);
+                        bool const canSkin = info.hasSkin && CanSkinWithSkill(p->GetSkillValue(SKILL_SKINNING), info.lowestLevel);
+                        if (!vendorMode)
+                        {
+                            if (skinOnly && want == 1 && !canSkin)
+                                continue;
+                            if (eliteOnly)
+                            {
+                                if (want >= 2)
+                                {
+                                    if (int32(lvl) + 2 < int32(info.lowestLevel))
+                                        continue;
+                                }
+                                else
+                                {
+                                    int32 const soloNeed = int32(info.lowestLevel) + std::max<int32>(margin + 6, SoloEliteMarginMin);
+                                    if (int32(lvl) < soloNeed)
+                                        continue;
+                                }
+                            }
+                            else if (int32(lvl) < int32(info.lowestLevel) + margin)
+                                continue;
+                        }
+
+                        int32 score = 0;
+                        if (vendorMode)
+                        {
+                            // Vendor buy: always pick the free bot closest to a reachable faction-friendly vendor.
+                            // Same-landmass exact distance dominates; small 150 yd tie-breaker prefers IDLE over AUTO.
+                            static BotRuntime const emptyRuntime;
+                            BotRuntime const* brt = sOrderService.GetRuntime(guid);
+                            FarmVendor const v = FindVendor(p, brt ? *brt : emptyRuntime, order.item);
+                            if (v.found)
+                                score = 1000000 - int32(std::min(v.distance, 500000.0f)) + (bot.order.type == OrderType::Idle ? 150 : 0);
+                            else if (v.voyage)
+                                score = 100000 - int32(std::min<uint32>(v.voyageLegs, 10)) * 10000 + (bot.order.type == OrderType::Idle ? 150 : 0);
+                            else
+                                continue;
+                        }
+                        else
+                        {
+                            if (bot.order.type == OrderType::Idle)
+                                score += 400; // strongly prefer idle bots over busy AUTO bots
+                            if (skinOnly && !hasSkinner && canSkin)
+                                score += 5000;
+                            else if (info.hasSkin && canSkin)
+                                score += 350;
+                            if (eliteOnly && want >= 2)
+                            {
+                                DungeonRole const role = sRoleService.EffectiveRole(bot);
+                                if (role == DungeonRole::Tank && !hasTank)
+                                    score += 600;
+                                else if (role == DungeonRole::Healer && !hasHealer)
+                                    score += 500;
+                            }
+                            score += int32(lvl) * 4;
+                        }
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestGuid = guid;
+                        }
+                    }
+                    if (bestGuid.IsEmpty())
+                        break;
+                    order.workers.push_back(bestGuid);
+                    if (GuildBot const* b = guild.FindBot(bestGuid))
+                    {
+                        DungeonRole const role = sRoleService.EffectiveRole(*b);
+                        hasTank = hasTank || role == DungeonRole::Tank;
+                        hasHealer = hasHealer || role == DungeonRole::Healer;
+                    }
+                    if (Player* p = ObjectAccessor::FindConnectedPlayer(bestGuid); p && CanSkinWithSkill(p->GetSkillValue(SKILL_SKINNING), info.lowestLevel))
+                        hasSkinner = true;
+                }
+            }
+        }
+
+        // 4. Synchronize temporary elite farm squad when hunting elites with 2+ bots.
+        bool const wantsGroup = !vendorMode && info.hasElite && (eliteOnly || order.workers.size() >= 2) && order.workers.size() >= 2;
+        if (wantsGroup)
+        {
+            // Keep existing squad leader if still in workers, else pick Tank first, then highest level.
+            ObjectGuid leader = order.squadLeader;
+            if (leader.IsEmpty() || std::find(order.workers.begin(), order.workers.end(), leader) == order.workers.end())
+            {
+                int32 bestLead = -1;
+                for (ObjectGuid const& g : order.workers)
+                {
+                    GuildBot const* b = guild.FindBot(g);
+                    Player* p = ObjectAccessor::FindConnectedPlayer(g);
+                    int32 score = p ? int32(p->GetLevel()) : (b ? int32(b->snapshot.level) : 0);
+                    if (b && sRoleService.EffectiveRole(*b) == DungeonRole::Tank)
+                        score += 500;
+                    if (score > bestLead)
+                    {
+                        bestLead = score;
+                        leader = g;
+                    }
+                }
+            }
+            if (leader != order.squadLeader)
+                sSquadService.ClearFarmOrder(order.id);
+            order.squadLeader = leader;
+            order.eliteGroup = true;
+            for (ObjectGuid const& g : order.workers)
+            {
+                if (g == leader)
+                    continue;
+                if (sSquadService.GetLeader(g) != leader || sSquadService.GetFarmOrder(g) != order.id)
+                {
+                    std::string err;
+                    sSquadService.Set(guild, g, leader, err, false, 0, order.id);
+                }
+            }
+        }
+        else if (order.eliteGroup || !order.squadLeader.IsEmpty())
+        {
+            sSquadService.ClearFarmOrder(order.id);
+            order.squadLeader.Clear();
+            order.eliteGroup = false;
+        }
+
+        // 5. Build clear status note for the UI.
+        if (order.workers.empty())
+        {
+            if (explicitMode)
+                order.statusNote = "Assigned bot(s) busy or offline";
+            else if (vendorMode)
+                order.statusNote = "Waiting for a free AUTO/IDLE bot to visit a vendor";
+            else if (skinOnly)
+                order.statusNote = Acore::StringFormat("Waiting for a free bot with Skinning (lvl {}+)", uint32(info.lowestLevel));
+            else if (eliteOnly && want == 1)
+                order.statusNote = Acore::StringFormat("Elite source: needs lvl {}+ solo, or set 2-3 bots for a group",
+                    uint32(info.lowestLevel) + uint32(SoloEliteMarginMin));
+            else if (eliteOnly)
+                order.statusNote = Acore::StringFormat("Waiting for free bots (lvl {}+) for elite group",
+                    info.lowestLevel > 2 ? uint32(info.lowestLevel - 2) : 1u);
+            else
+                order.statusNote = Acore::StringFormat("Waiting for a free AUTO/IDLE bot (lvl {}+)", uint32(info.lowestLevel) + 4u);
+        }
+        else if (vendorMode)
+        {
+            std::string vendorDetail = "Buying from vendor into guild storage";
+            if (!order.workers.empty())
+            {
+                if (Player* wp = ObjectAccessor::FindConnectedPlayer(order.workers.front()); wp && wp->IsInWorld())
+                {
+                    static BotRuntime const emptyRuntime;
+                    BotRuntime const* brt = sOrderService.GetRuntime(wp->GetGUID());
+                    FarmVendor const v = FindVendor(wp, brt ? *brt : emptyRuntime, order.item);
+                    if (v.found)
+                    {
+                        std::string const zone = GetAreaName(sWorldIndex.GetSpawnZone(v.spot));
+                        vendorDetail = Acore::StringFormat("Buying from {} ({}, {:.0f} yd)",
+                            v.name.empty() ? "vendor" : v.name, zone.empty() ? "open world" : zone, v.distance);
+                    }
+                    else if (v.voyage)
+                        vendorDetail = Acore::StringFormat("Travelling to {} for vendor {}",
+                            v.elsewhere, v.name.empty() ? "vendor" : v.name);
+                    else if (!v.reason.empty())
+                        vendorDetail = v.reason;
+                }
+            }
+            order.statusNote = std::move(vendorDetail);
+        }
+        else if (order.eliteGroup)
+        {
+            GuildBot const* leadBot = guild.FindBot(order.squadLeader);
+            order.statusNote = Acore::StringFormat("Elite farm group ({} bots, leader: {})", order.workers.size(),
+                leadBot ? leadBot->name : "?");
+        }
+        else
+            order.statusNote = Acore::StringFormat("Farming ({} of {} bot{})", order.workers.size(), want, want == 1 ? "" : "s");
+
+        if (order.workers != prevWorkers || order.statusNote != prevNote || order.eliteGroup != prevGroup)
+            changed = true;
+        ++itr;
+    }
+
+    if (changed)
+        sGadvProtocol.PushFarmOrders(guild);
 }

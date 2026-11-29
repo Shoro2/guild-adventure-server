@@ -152,6 +152,8 @@ public:
 
     // Auto loot (the character's own update, map thread).
     void OnCharacterUpdate(Player* player, uint32 diff);
+    // Skins a looted skinnable corpse immediately when `player` has Skinning and stands in reach (OrderFarm / farm group).
+    static bool TrySkinCorpse(Player* player, Creature* creature);
     // A creature `player` (or its group) has the loot of died: the corpse scan of auto loot runs for it and for the
     // members of its group on the map for a while (GuildAdventure.AutoLoot.ArmByKill, docs/performance.md PF-3).
     void OnKillCredit(Player* player, Creature* killed);

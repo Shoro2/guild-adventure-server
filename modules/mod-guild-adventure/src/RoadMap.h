@@ -208,7 +208,8 @@ private:
     {
         uint32 from = 0, to = 0;           // indices into _nodes
         float distance = 0.0f;
-        float swim = 0.0f;
+        mutable float swim = 0.0f;         // yards of deep-water swimming (startup sea check + lazy Map liquid check)
+        mutable bool swimVerified = false; // lazy Map::GetLiquidData check completed for this link
         uint8 danger[2] = { 0, 0 };        // by TeamId
         uint8 crowd[2] = { 0, 0 };         // most hostile creatures within CrowdRange of one point of the path
         uint8 crowdLevel[2] = { 0, 0 };    // the highest level among those

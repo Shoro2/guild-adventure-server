@@ -47,7 +47,8 @@ vendor materials from the guild's budget, makes a tool it lacks first, and puts 
 also lists your casters without a wand and who could make one.
 
 An enchanter may disenchant green and blue items of the storage that nobody would wear, to get the dust and essences an
-order needs.
+order needs. With **Professions.CraftOrderAutoSupply** enabled, missing reagents for a craft order can also be supplied
+automatically through sub-crafts, guild farm orders and guild disenchanting.
 
 ## What crafters make for the guild by themselves
 

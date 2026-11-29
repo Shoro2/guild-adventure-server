@@ -19,6 +19,7 @@
 #include "Engine.h"
 #include "FightEscape.h"
 #include "FightProfiles.h"
+#include "Fishing.h"
 #include "Group.h"
 #include "GuildAdventureSettings.h"
 #include "GuildBotHolder.h"
@@ -26,6 +27,7 @@
 #include "Item.h"
 #include "ItemEnchantmentMgr.h"
 #include "ItemUsageValue.h"
+#include "LastMovementValue.h"
 #include "Log.h"
 #include "LootObjectStack.h"
 #include "MotionMaster.h"
@@ -39,12 +41,15 @@
 #include "MageActions.h"
 #include "ShamanActions.h"
 #include "MovementActions.h"
+#include "RangeTriggers.h"
+#include "ReachTargetActions.h"
 #include "ChooseTargetActions.h"
 #include "CellImpl.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "OrderService.h"
 #include "Player.h"
 #include "PlayerbotAI.h"
 #include "PlayerbotFactory.h"
@@ -72,12 +77,13 @@ using namespace GuildAdventure;
 namespace
 {
     // Non-combat strategies the profiles switch. Everything else of playerbots' defaults (food, loot, gather, buff,
-    // mount, quest packets, chat) stays as it is.
-    constexpr char const* AdventureStrategies = "+new rpg,+grind,-follow,-stay,-rpg,-travel,-move random";
+    // mount, quest packets, chat) stays as it is. Always strip mod-playerbots' master-fishing strategies so bots
+    // never autonomously equip a fishing pole near dungeon/overworld water (our own Fishing task drives fishing).
+    constexpr char const* AdventureStrategies = "+new rpg,+grind,-follow,-stay,-rpg,-travel,-move random,-master fishing,-use bobber";
     // Without "grind" a walking bot does not run after every quest mob in sight (it still fights back).
-    constexpr char const* TravelStrategies = "+new rpg,-grind,-follow,-stay,-rpg,-travel,-move random";
-    constexpr char const* FollowStrategies = "+follow,-new rpg,-grind,-stay,-rpg,-travel,-move random";
-    constexpr char const* HoldStrategies = "-new rpg,-grind,-follow,-stay,-rpg,-travel,-move random";
+    constexpr char const* TravelStrategies = "+new rpg,-grind,-follow,-stay,-rpg,-travel,-move random,-master fishing,-use bobber";
+    constexpr char const* FollowStrategies = "+follow,-new rpg,-grind,-stay,-rpg,-travel,-move random,-master fishing,-use bobber";
+    constexpr char const* HoldStrategies = "-new rpg,-grind,-follow,-stay,-rpg,-travel,-move random,-master fishing,-use bobber";
 }
 
 char const* GuildAdventure::ToString(StrategyProfile profile)
@@ -124,6 +130,8 @@ bool BotDriver::HasProfile(Player* bot, StrategyProfile profile)
     if (!ai)
         return false;
 
+    if (ai->HasStrategy("master fishing", BOT_STATE_NON_COMBAT) || ai->HasStrategy("use bobber", BOT_STATE_NON_COMBAT))
+        return false;
     bool const rpg = ai->HasStrategy("new rpg", BOT_STATE_NON_COMBAT);
     bool const grind = ai->HasStrategy("grind", BOT_STATE_NON_COMBAT);
     bool const follow = ai->HasStrategy("follow", BOT_STATE_NON_COMBAT);
@@ -264,6 +272,24 @@ namespace
         static uint32 Of(PlayerbotAIBase const* ai) { return ai->*(&NextCheckPeek::nextAICheckDelay); }
     };
 
+    void ClearNormalMoveWait(PlayerbotAI* ai)
+    {
+        if (AiObjectContext* ctx = ai->GetAiObjectContext())
+            if (auto* val = ctx->GetValue<LastMovement&>("last movement"))
+            {
+                LastMovement& lm = val->Get();
+                if (lm.priority <= MovementPriority::MOVEMENT_NORMAL)
+                    lm.lastdelayTime = 0.0f;
+            }
+    }
+
+    bool HasModuleHold(ObjectGuid guid)
+    {
+        std::lock_guard<std::mutex> guard(moduleHoldLock);
+        auto const found = moduleHolds.find(guid);
+        return found != moduleHolds.end() && int32(found->second - getMSTime()) > 0;
+    }
+
     // A new way for NewRpg: what holds the AI now is the wait of its last short move, up to Playerbots.MaxWaitForMove
     // (at a quest's place NewRpg walks 8 yd at random and the AI sleeps until that walk should be over), not something
     // the new way must wait for. The new task's walk set off 6 to 10 s after the planner gave it (Nayeli, a druid of the
@@ -272,19 +298,18 @@ namespace
     {
         // mod-playerbots' GetReactDelay() returns 100 * urand(20, 200) = 2-20 s whenever PLAYER_FLAGS_RESTING is set
         // (every capital city & inn, including watch mode where HasGameClientMaster() is false because master == none).
-        // Wake any non-module delay up to 20.5 s when giving the bot a new destination.
+        // Wake any non-module delay up to 20.5 s when giving the bot a new destination, and clear MovementAction's
+        // normal-priority lastdelayTime so MoveTo() splices the next waypoint mid-stride instead of rejecting it via
+        // IsWaitingForLastMove() and stopping at the old waypoint.
         constexpr uint32 MoveWaitMs = 20500;
         if (bot->IsInCombat() || bot->IsNonMeleeSpellCast(false) || !bot->IsAlive() || bot->IsSitState())
             return;
+        if (HasModuleHold(bot->GetGUID()))
+            return;
+        ClearNormalMoveWait(ai);
         uint32 const delay = NextCheckPeek::Of(ai);
         if (!delay || delay > MoveWaitMs)
             return;
-        {
-            std::lock_guard<std::mutex> guard(moduleHoldLock);
-            if (auto const found = moduleHolds.find(bot->GetGUID()); found != moduleHolds.end() &&
-                int32(found->second - getMSTime()) > 0)
-                return;
-        }
         ai->SetNextCheckDelay(0);
     }
 }
@@ -304,29 +329,40 @@ void BotDriver::WakeFromIdleYield(Player* bot, bool watched)
     if (!pureMove && !questOrNpc)
         return;
 
-    uint32 const delay = NextCheckPeek::Of(ai);
-    if (!delay)
+    if (HasModuleHold(bot->GetGUID()))
         return;
-    {
-        std::lock_guard<std::mutex> guard(moduleHoldLock);
-        if (auto const found = moduleHolds.find(bot->GetGUID()); found != moduleHolds.end() &&
-            int32(found->second - getMSTime()) > 0)
-            return;
-    }
 
+    uint32 const delay = NextCheckPeek::Of(ai);
     bool const splineDone = !bot->isMoving() || !bot->movespline || bot->movespline->Finalized();
     if (pureMove)
     {
         if (splineDone)
         {
-            uint32 const cap = watched ? 200u : 400u;
+            ClearNormalMoveWait(ai);
+            uint32 const cap = watched ? 0u : 150u;
             if (delay > cap)
                 ai->SetNextCheckDelay(cap);
         }
-        else if (delay > 5500u)
+        else
         {
-            // Strictly above MaxWaitForMove (5000 ms): came from PLAYER_FLAGS_RESTING GetReactDelay() (up to 20 s).
-            ai->SetNextCheckDelay(watched ? 500u : 1000u);
+            // When approaching the end of a long spline (e.g. MoveFarTo's partial mmap path), clear any leftover
+            // normal-priority MoveDelay and clamp the outdoor 1-3 s GetReactDelay() sleep so NewRpg splices the
+            // next segment right as remaining drops below 10 yd instead of stopping dead at the endpoint.
+            G3D::Vector3 const end = bot->movespline->FinalDestination();
+            float const remaining = bot->GetExactDist(end.x, end.y, end.z);
+            float const spliceDist = bot->IsMounted() ? 24.0f : 12.0f;
+            if (remaining <= spliceDist)
+            {
+                ClearNormalMoveWait(ai);
+                uint32 const cap = watched ? 100u : 250u;
+                if (delay > cap)
+                    ai->SetNextCheckDelay(cap);
+            }
+            else if (delay > 5500u)
+            {
+                // Strictly above MaxWaitForMove (5000 ms): came from PLAYER_FLAGS_RESTING GetReactDelay() (up to 20 s).
+                ai->SetNextCheckDelay(watched ? 500u : 1000u);
+            }
         }
     }
     else if (questOrNpc && delay > 2500u)
@@ -504,7 +540,10 @@ bool BotDriver::Attack(Player* bot, Unit* target, bool requireSight)
     context->GetValue<Unit*>("old target")->Set(old);
     context->GetValue<Unit*>("current target")->Set(target);
     ai->ChangeEngine(BOT_STATE_COMBAT);
-    bot->Attack(target, bot->IsWithinMeleeRange(target) || PlayerbotAI::IsMelee(bot));
+    uint8 const customRange = FightProfiles::PullRange(bot);
+    bool const startMelee = bot->IsWithinMeleeRange(target) ||
+        (customRange > 0 ? (customRange <= FightProfiles::MinPullRange) : PlayerbotAI::IsMelee(bot));
+    bot->Attack(target, startMelee);
     return true;
 }
 
@@ -515,6 +554,8 @@ bool BotDriver::FightsInMelee(Player* bot)
 
 float BotDriver::StandRange(Player* bot)
 {
+    if (uint8 const customRange = FightProfiles::PullRange(bot); customRange > 0)
+        return float(customRange);
     PlayerbotAI* ai = GetAI(bot);
     return ai ? ai->GetRange(bot->getClass() == CLASS_HUNTER ? "shoot" : "spell") : 0.0f;
 }
@@ -1138,6 +1179,10 @@ bool BotDriver::WantsItem(Player* bot, Item* item)
     if (!proto)
         return false;
 
+    // Keep the main-hand / off-hand weapon temporarily set aside while this bot fishes.
+    if (sOrderService.IsFishingWeapon(bot->GetGUID(), item->GetGUID()))
+        return true;
+
     // Ammunition: what the ranged weapon it holds shoots and it can use stays with it (playerbots' own answer is
     // "no use" at exactly the stock it buys, which a sweep of the bags read as "not wanted"). How much it may carry
     // is Ammo::Trim's matter, which sells what is over its stock, the worst kind first (Ammunition.h).
@@ -1221,6 +1266,9 @@ bool BotDriver::FillsEmptyPlace(Player* bot, ItemTemplate const* proto)
     // rings and nine off-hand pieces in their guild's storage.
     if (!bot || !IsJewellery(proto) || proto->RequiredLevel > bot->GetLevel() || bot->CanUseItem(proto) != EQUIP_ERR_OK)
         return false;
+    // While holding a two-handed fishing pole, do not treat the temporarily empty off hand as bare for holdables.
+    if (Fishing::HasPoleEquipped(bot) && Fishing::IsHandGear(proto))
+        return false;
     // Something to hold in the off hand is for those who cast with it; another class's free hand waits for a shield
     // or a second weapon.
     if (proto->InventoryType == INVTYPE_HOLDABLE)
@@ -1246,6 +1294,8 @@ bool BotDriver::OffHandUnderTwoHand(Player const* bot, ItemTemplate const* proto
     if (!bot || !proto)
         return false;
     if (proto->InventoryType != INVTYPE_HOLDABLE && proto->InventoryType != INVTYPE_SHIELD && proto->InventoryType != INVTYPE_WEAPONOFFHAND)
+        return false;
+    if (Fishing::HasPoleEquipped(bot))
         return false;
     return bot->IsTwoHandUsed();
 }
@@ -1332,15 +1382,23 @@ bool BotDriver::IsUpgrade(Player* bot, uint32 itemEntry, int32 randomProperty)
     PlayerbotAI* ai = GetAI(bot);
     if (!ai || !itemEntry)
         return false;
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemEntry);
+    if (!proto || Fishing::IsPole(proto))
+        return false;
+    // While fishing, the bot's real combat weapon sits in its bags and a fishing pole occupies main hand: never rate
+    // hand weapons, shields or off-hands as upgrades against the fishing pole (otherwise guild storage, crafters and
+    // vendors send downgrade weapons that only beat the pole).
+    if (Fishing::HasPoleEquipped(bot) && Fishing::IsHandGear(proto))
+        return false;
     // Not a second ring, trinket or weapon of a kind it may wear only once (mod-playerbots says "replace" for the
     // other finger: WearsUniqueAlready).
-    if (WearsUniqueAlready(bot, sObjectMgr->GetItemTemplate(itemEntry)))
+    if (WearsUniqueAlready(bot, proto))
         return false;
     // Nor a piece for the off hand under its two-hand weapon: the staff would have to go (OffHandUnderTwoHand).
-    if (OffHandUnderTwoHand(bot, sObjectMgr->GetItemTemplate(itemEntry)))
+    if (OffHandUnderTwoHand(bot, proto))
         return false;
     // Nor a caster's weapon worth less than the hands it would take (CasterHandsNoBetter).
-    if (CasterHandsNoBetter(bot, sObjectMgr->GetItemTemplate(itemEntry), randomProperty))
+    if (CasterHandsNoBetter(bot, proto, randomProperty))
         return false;
     std::string qualifier = std::to_string(itemEntry);
     if (randomProperty)
@@ -2077,8 +2135,17 @@ namespace
     public:
         explicit GuildFleeAction(PlayerbotAI* botAI) : FleeAction(botAI) { }
 
+        bool isUseful() override
+        {
+            if (FightProfiles::PullRange(bot) > 0)
+                return false;
+            return FleeAction::isUseful();
+        }
+
         bool Execute(Event /*event*/) override
         {
+            if (FightProfiles::PullRange(bot) > 0)
+                return false;
             Unit* target = AI_VALUE(Unit*, "current target");
             if (!target)
                 return false;
@@ -2136,6 +2203,8 @@ namespace
 
         bool isUseful() override
         {
+            if (FightProfiles::PullRange(bot) > 0)
+                return false;
             if (Unit* target = AI_VALUE(Unit*, "current target"))
             {
                 float const angle = target->GetAngle(bot);
@@ -2432,21 +2501,114 @@ namespace
         }
     };
 
-    // The actions a bot's context has made (AiObjectContext keeps the list protected; a pointer to the member named
-    // through a derived class is the language's own way to it).
+    // Pull-range overrides for fight profiles: when a profile specifies a custom pull range (5..40 yd), approach only
+    // to that range and suppress kiting/backpedaling triggers if the enemy closes in.
+    float EffectivePullDistance(Player* bot, PlayerbotAI* botAI, bool isMelee)
+    {
+        if (uint8 const custom = FightProfiles::PullRange(bot); custom > 0)
+            return custom <= FightProfiles::MinPullRange ? sPlayerbotAIConfig.MeleeDistance : float(custom);
+        return isMelee ? sPlayerbotAIConfig.MeleeDistance : botAI->GetRange("spell");
+    }
+
+    class GuildReachSpellAction : public ReachSpellAction
+    {
+    public:
+        explicit GuildReachSpellAction(PlayerbotAI* botAI) : ReachSpellAction(botAI) { }
+
+        bool isUseful() override
+        {
+            distance = EffectivePullDistance(bot, botAI, false);
+            return ReachSpellAction::isUseful();
+        }
+
+        bool Execute(Event event) override
+        {
+            distance = EffectivePullDistance(bot, botAI, false);
+            return ReachSpellAction::Execute(event);
+        }
+    };
+
+    class GuildReachMeleeAction : public ReachMeleeAction
+    {
+    public:
+        explicit GuildReachMeleeAction(PlayerbotAI* botAI) : ReachMeleeAction(botAI) { }
+
+        bool isUseful() override
+        {
+            distance = EffectivePullDistance(bot, botAI, true);
+            return ReachMeleeAction::isUseful();
+        }
+
+        bool Execute(Event event) override
+        {
+            distance = EffectivePullDistance(bot, botAI, true);
+            return ReachMeleeAction::Execute(event);
+        }
+    };
+
+    class GuildEnemyOutOfSpellTrigger : public EnemyOutOfSpellRangeTrigger
+    {
+    public:
+        explicit GuildEnemyOutOfSpellTrigger(PlayerbotAI* botAI) : EnemyOutOfSpellRangeTrigger(botAI) { }
+
+        bool IsActive() override
+        {
+            distance = EffectivePullDistance(bot, botAI, false);
+            return EnemyOutOfSpellRangeTrigger::IsActive();
+        }
+    };
+
+    class GuildEnemyOutOfMeleeTrigger : public EnemyOutOfMeleeTrigger
+    {
+    public:
+        explicit GuildEnemyOutOfMeleeTrigger(PlayerbotAI* botAI) : EnemyOutOfMeleeTrigger(botAI) { }
+
+        bool IsActive() override
+        {
+            distance = EffectivePullDistance(bot, botAI, true);
+            return EnemyOutOfMeleeTrigger::IsActive();
+        }
+    };
+
+    template<class Base>
+    class GuildNoKiteTrigger : public Base
+    {
+    public:
+        explicit GuildNoKiteTrigger(PlayerbotAI* botAI) : Base(botAI) { }
+
+        bool IsActive() override
+        {
+            if (FightProfiles::PullRange(this->bot) > 0)
+                return false;
+            return Base::IsActive();
+        }
+    };
+
+    // The actions and triggers a bot's context has made (AiObjectContext keeps the lists protected; a pointer to the
+    // member named through a derived class is the language's own way to it).
     struct ContextAccess : AiObjectContext
     {
         static NamedObjectContextList<Action>& Actions(AiObjectContext* context)
         {
             return context->*(&ContextAccess::actionContexts);
         }
+        static NamedObjectContextList<Trigger>& Triggers(AiObjectContext* context)
+        {
+            return context->*(&ContextAccess::triggerContexts);
+        }
     };
 
-    // The actions the module took out of a context: an engine may still hold one in its queue for this tick, so they
-    // are kept (two small objects per bot and context).
+    // The actions and triggers the module took out of a context: an engine may still hold one in its queue for this
+    // tick, so they are kept (small objects per bot and context).
     std::vector<std::unique_ptr<Action>>& RetiredActions()
     {
         static std::vector<std::unique_ptr<Action>> retired;
+        return retired;
+    }
+
+    std::vector<std::unique_ptr<Trigger>>& RetiredTriggers()
+    {
+        static std::vector<std::unique_ptr<Trigger>> retired;
         return retired;
     }
 }
@@ -2461,6 +2623,7 @@ void BotDriver::GuardConsumables(Player* bot)
     Action* drink = context->GetAction("drink");
     Action* food = context->GetAction("food");
     std::unordered_map<std::string, Action*>& created = ContextAccess::Actions(context).created;
+    std::unordered_map<std::string, Trigger*>& createdTriggers = ContextAccess::Triggers(context).created;
     if (drink && !dynamic_cast<GuildDrinkAction*>(drink))
     {
         RetiredActions().emplace_back(drink);
@@ -2481,6 +2644,29 @@ void BotDriver::GuardConsumables(Player* bot)
         RetiredActions().emplace_back(flee);
         created["flee"] = new GuildFleeAction(ai);
     }
+    if (Action* reachSpell = context->GetAction("reach spell"); reachSpell && !dynamic_cast<GuildReachSpellAction*>(reachSpell))
+    {
+        RetiredActions().emplace_back(reachSpell);
+        created["reach spell"] = new GuildReachSpellAction(ai);
+    }
+    if (Action* reachMelee = context->GetAction("reach melee"); reachMelee && !dynamic_cast<GuildReachMeleeAction*>(reachMelee))
+    {
+        RetiredActions().emplace_back(reachMelee);
+        created["reach melee"] = new GuildReachMeleeAction(ai);
+    }
+    auto wrapTrigger = [&]<class Wrapped>(char const* name)
+    {
+        if (Trigger* trig = context->GetTrigger(name); trig && !dynamic_cast<Wrapped*>(trig))
+        {
+            RetiredTriggers().emplace_back(trig);
+            createdTriggers[name] = new Wrapped(ai);
+        }
+    };
+    wrapTrigger.template operator()<GuildEnemyOutOfSpellTrigger>("enemy out of spell");
+    wrapTrigger.template operator()<GuildEnemyOutOfMeleeTrigger>("enemy out of melee");
+    wrapTrigger.template operator()<GuildNoKiteTrigger<EnemyTooCloseForSpellTrigger>>("enemy too close for spell");
+    wrapTrigger.template operator()<GuildNoKiteTrigger<EnemyTooCloseForShootTrigger>>("enemy too close for shoot");
+    wrapTrigger.template operator()<GuildNoKiteTrigger<EnemyTooCloseForAutoShotTrigger>>("enemy too close for auto shot");
     auto wrapStableTarget = [&]<class Wrapped>(char const* name)
     {
         if (Action* act = context->GetAction(name); act && !dynamic_cast<Wrapped*>(act))

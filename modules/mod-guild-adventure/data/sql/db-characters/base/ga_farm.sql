@@ -10,3 +10,20 @@ CREATE TABLE IF NOT EXISTS `ga_bot_farm` (
     `set_at`       INT UNSIGNED NOT NULL DEFAULT 0,
     PRIMARY KEY (`bot_guid`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Guild Adventure: target stock of farm orders';
+
+-- Guild-wide farm orders: any free AUTO/IDLE bot (up to bot_count), or specific assigned bots, temporarily pause their
+-- normal order to farm or buy the item until this order has acquired target_stock items (0 = continuous).
+-- source_mode: 0 = auto, 1 = open-world mobs, 2 = vendor purchase (nearest free bot).
+CREATE TABLE IF NOT EXISTS `ga_guild_farm_order` (
+    `id`            INT UNSIGNED NOT NULL,
+    `owner_account` INT UNSIGNED NOT NULL,
+    `item_entry`    INT UNSIGNED NOT NULL,
+    `target_stock`  INT UNSIGNED NOT NULL DEFAULT 0,
+    `progress`      INT UNSIGNED NOT NULL DEFAULT 0,
+    `bot_count`     TINYINT UNSIGNED NOT NULL DEFAULT 1,
+    `assigned_bots` VARCHAR(128) NOT NULL DEFAULT '',
+    `source_mode`   TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    `created_at`    INT UNSIGNED NOT NULL DEFAULT 0,
+    PRIMARY KEY (`id`),
+    KEY `idx_owner` (`owner_account`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Guild Adventure: guild-wide farm orders';

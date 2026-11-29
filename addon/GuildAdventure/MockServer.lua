@@ -13,7 +13,7 @@ local Codec, Transport, Data = GA.Codec, GA.Transport, GA.Data
 Mock.TICK = 4            -- seconds between simulation steps
 Mock.LATENCY = 0.1       -- simulated round trip
 Mock.ZONE_VERSION = 1
-Mock.SERVER_VERSION = "mock-0.1.3"
+Mock.SERVER_VERSION = "mock-0.2.0"
 Mock.LEADER_GUID = 1
 Mock.MAX_SLOTS = 39
 Mock.MAX_LEVEL = 80
@@ -919,15 +919,22 @@ Mock.Readiness = MockReadiness
 Mock.FARM_LEVELS_BELOW = 4
 Mock.FARM_STOCK = { [2589] = 143 }  -- what the guild storage holds of an item
 Mock.FARM_ITEMS = {
-    { item = 2589, n = "Linen Cloth", q = 1, il = 5, cls = 7, k = 143, lv = 3 },
-    { item = 2592, n = "Wool Cloth", q = 1, il = 15, cls = 7, k = 118, lv = 14 },
-    { item = 4306, n = "Silk Cloth", q = 1, il = 25, cls = 7, k = 131, lv = 24 },
-    { item = 4338, n = "Mageweave Cloth", q = 1, il = 35, cls = 7, k = 96, lv = 38 },
-    { item = 14047, n = "Runecloth", q = 1, il = 50, cls = 7, k = 120, lv = 50 },
-    { item = 2319, n = "Medium Leather Scraps", q = 1, il = 20, cls = 7, k = 4, lv = 18 },
-    { item = 1206, n = "Moss Agate", q = 2, il = 25, cls = 7, k = 61, lv = 20 },
-    { item = 13022, n = "Gryphonwing Long Bow", q = 3, il = 43, cls = 2, k = 212, lv = 38 },
+    { item = 2589, n = "Linen Cloth", q = 1, il = 5, cls = 7, ms = 20, k = 143, lv = 3, src = "mob", mb = true, sb = 1, farm = true },
+    { item = 2592, n = "Wool Cloth", q = 1, il = 15, cls = 7, ms = 20, k = 118, lv = 14, src = "mob", mb = true, sb = 1, farm = true },
+    { item = 4306, n = "Silk Cloth", q = 1, il = 25, cls = 7, ms = 20, k = 131, lv = 24, src = "mob", mb = true, sb = 1, farm = true },
+    { item = 4338, n = "Mageweave Cloth", q = 1, il = 35, cls = 7, ms = 20, k = 96, lv = 38, src = "mob", mb = true, sb = 1, farm = true },
+    { item = 14047, n = "Runecloth", q = 1, il = 50, cls = 7, ms = 20, k = 120, lv = 50, src = "mob", mb = true, sb = 1, farm = true },
+    { item = 14256, n = "Felcloth", q = 1, il = 55, cls = 7, ms = 20, k = 23, lv = 51, src = "vendor,mob,elite,dungeon", mb = true, el = true, vn = true, vp = 8000, vb = 1, vu = false, vs = 2, vm = 2, vl = "Vi'el (Winterspring)", di = 34, dn = "Dire Maul - East", dr = false, ds = true, sb = 1, farm = true },
+    { item = 2319, n = "Medium Leather Scraps", q = 1, il = 20, cls = 7, ms = 20, k = 4, lv = 18, src = "mob,skin", mb = true, sk = true, sb = 1, farm = true },
+    { item = 1206, n = "Moss Agate", q = 2, il = 25, cls = 7, ms = 20, k = 61, lv = 20, src = "mob", mb = true, sb = 1, farm = true },
+    { item = 13022, n = "Gryphonwing Long Bow", q = 3, il = 43, cls = 2, ms = 1, k = 212, lv = 38, src = "mob", mb = true, sb = 1, farm = true },
+    { item = 15417, n = "Devilsaur Leather", q = 1, il = 55, cls = 7, ms = 20, k = 3, lv = 55, src = "elite,skin", el = true, sk = true, sb = 3, farm = true },
+    { item = 8925, n = "Crystal Vial", q = 1, il = 40, cls = 7, ms = 20, k = 0, lv = 0, src = "vendor", vn = true, vp = 2500, vb = 5, vu = true, vs = 0, vm = 0, vl = "5 vendors", sb = 1, farm = true },
+    { item = 5191, n = "Cruel Barb", q = 3, il = 24, cls = 2, ms = 1, k = 0, lv = 0, src = "dungeon", di = 6, dn = "Deadmines", dr = false, ds = true, sb = 1, farm = false },
+    { item = 17012, n = "Core Leather", q = 3, il = 60, cls = 7, ms = 20, k = 0, lv = 0, src = "raid", di = 48, dn = "Molten Core", dr = true, ds = true, sb = 1, farm = false },
 }
+Mock.farmOrders = {}
+Mock.nextFarmOrder = 1
 
 Mock.CRAFTABLES = {
     { item = 11287, n = "Lesser Magic Wand", il = 10, cls = 2, sub = 19, by = "Elara" },
@@ -983,6 +990,14 @@ local function SendCraftOrders()
         Reply("CORDER", o)
     end
     Reply("CRAFT_ORDERS_END", {})
+end
+
+local function SendFarmOrders()
+    Reply("FARM_ORDERS_BEGIN", { n = #Mock.farmOrders })
+    for _, o in ipairs(Mock.farmOrders) do
+        Reply("FORDER", o)
+    end
+    Reply("FARM_ORDERS_END", {})
 end
 
 local function SendCraftables()
@@ -1246,6 +1261,8 @@ INTENTS.GET = function(f)
         SendMilestones()
     elseif what == "craftorders" then
         SendCraftOrders()
+    elseif what == "farmorders" then
+        SendFarmOrders()
     elseif what == "shopping" then
         SendShopping()
     elseif what == "craftables" then
@@ -1347,15 +1364,33 @@ INTENTS.DUNGEON_START = function(f)
         end
     end
     local runs = Codec.Int(f.runs, 1)
+    local fi = Codec.Int(f.fi, 0)
+    local fin = ""
+    if fi > 0 then
+        for _, it in ipairs(Mock.FARM_ITEMS or {}) do
+            if it.item == fi then
+                fin = it.n or ""
+                break
+            end
+        end
+        if fin == "" then
+            fin = "Item #" .. fi
+        end
+    end
     local bot = S.bots[leader]
     bot.o, bot.oz, bot.ozn = "DUNGEON", dungeon.id, dungeon.n
     bot.druns, bot.drund = runs == 0 and 255 or math.max(1, math.min(runs, 10)), 0
-    S.dungeonRuns[#S.dungeonRuns + 1] = { g = leader, d = dungeon.id, dn = dungeon.n, ph = 2, b = 0, of = 6,
-        nb = "the first boss", w = 0, left = bot.druns, done = 0, min = 0, m = members, why = "In " .. dungeon.n }
+    local run = { g = leader, d = dungeon.id, dn = dungeon.n, ph = 2, b = 0, of = fi > 0 and 1 or 6,
+        nb = fi > 0 and "target mob" or "the first boss", w = 0, left = bot.druns, done = 0, min = 0, m = members,
+        why = fi > 0 and ("In " .. dungeon.n .. " (farming " .. fin .. ")") or ("In " .. dungeon.n) }
+    if fi > 0 then
+        run.fi, run.fin, run.fd, run.ft = fi, fin, 0, 12
+    end
+    S.dungeonRuns[#S.dungeonRuns + 1] = run
     -- (What the preparation step sent, for the tests.)
     Mock.lastDungeonStart = { items = Codec.IntList(f.items) or {}, noitems = Codec.IntList(f.noitems) or {}, ia = Codec.Bool(f.ia),
         tl = Codec.Int(f.tl), em = Codec.Int(f.em),
-        cp = Codec.Int(f.cp), cpon = f.cpon, ff = f.ff, md = Codec.Int(f.md), gr = Codec.Int(f.gr), gc = Codec.Int(f.gc) }
+        cp = Codec.Int(f.cp), cpon = f.cpon, ff = f.ff, md = Codec.Int(f.md), gr = Codec.Int(f.gr), gc = Codec.Int(f.gc), fi = fi }
     Reply("BOT", BotFields(bot))
     SendDungeonRuns()
     Ack(r)
@@ -1506,9 +1541,19 @@ INTENTS.FARM_SEARCH = function(f)
             hit = string.find(string.lower(item.n), text, 1, true) ~= nil
         end
         if hit then
-            local need = item.lv + Mock.FARM_LEVELS_BELOW
-            found[#found + 1] = { item = item.item, n = item.n, q = item.q, il = item.il, cls = item.cls, k = item.k,
-                lv = item.lv, need = need, ok = (not level) or level >= need }
+            local hasWorld = item.mb or item.el or item.sk or (item.k or 0) > 0
+            local vendorOnly = item.vn and not hasWorld
+            local need = vendorOnly and 1 or ((item.lv or 0) + ((item.el and not item.mb) and 10 or Mock.FARM_LEVELS_BELOW))
+            local ok = (item.farm ~= false) and (vendorOnly or (not level) or level >= need)
+            found[#found + 1] = {
+                item = item.item, n = item.n, q = item.q, il = item.il, cls = item.cls, ms = item.ms or 1, k = item.k or 0,
+                lv = item.lv or 0, need = need, ok = ok,
+                src = item.src or "mob", mb = item.mb and true or false, el = item.el and true or false, sk = item.sk and true or false,
+                vn = item.vn and true or false, vp = item.vp or 0, vb = item.vb or 1,
+                vu = item.vu and true or false, vs = item.vs or 0, vm = item.vm or 0, vl = item.vl or "",
+                di = item.di or 0, dn = item.dn or "", dr = item.dr and true or false, ds = item.ds and true or false,
+                sb = item.sb or 1, farm = item.farm ~= false,
+            }
         end
     end
     Reply("FARM_ITEMS_BEGIN", { n = #found, q = tostring(f.q or ""), g = g })
@@ -1517,6 +1562,99 @@ INTENTS.FARM_SEARCH = function(f)
     end
     Reply("FARM_ITEMS_END", {})
     Ack(r)
+end
+
+INTENTS.FARM_ORDER_ADD = function(f)
+    local r = Codec.Int(f.r)
+    local itemId = Codec.Int(f.item, 0)
+    local tgt = math.max(0, Codec.Int(f.tgt, 0))
+    local cnt = math.max(1, math.min(5, Codec.Int(f.cnt, 1)))
+    local botsStr = tostring(f.bots or "")
+    local reqSrc = string.lower(tostring(f.src or "auto"))
+    local info
+    for _, it in ipairs(Mock.FARM_ITEMS) do
+        if it.item == itemId then
+            info = it
+        end
+    end
+    if not info or info.farm == false then
+        return ReplyError(r, "FARM_INVALID", "Item cannot be farmed in the open world; use the Dungeons tab for dungeon drops.")
+    end
+    local hasWorld = info.mb or info.el or info.sk or (info.k or 0) > 0
+    if reqSrc == "vendor" and not info.vn then
+        return ReplyError(r, "FARM_INVALID", "No open-world vendor sells that item for gold.")
+    end
+    if reqSrc == "world" and not hasWorld then
+        return ReplyError(r, "FARM_INVALID", "No open-world creature drops or skins that item.")
+    end
+    local vendorMode = (reqSrc == "vendor") or (reqSrc ~= "world" and not hasWorld and info.vn == true)
+    if vendorMode then
+        cnt = 1
+        if info.vu == false then
+            local avail = info.vs or 0
+            if avail <= 0 then
+                return ReplyError(r, "FARM_INVALID", (info.n or "Item") .. " is currently sold out at vendors.")
+            end
+            if tgt <= 0 or tgt > avail then
+                tgt = avail
+            end
+        end
+    end
+    local asgnNames, actNames = {}, {}
+    if botsStr ~= "" then
+        for token in string.gmatch(botsStr, "[^,]+") do
+            local g = tonumber(token)
+            local bot = g and S.bots[g]
+            if bot then
+                asgnNames[#asgnNames + 1] = bot.n
+                actNames[#actNames + 1] = bot.n
+                if vendorMode then
+                    break
+                end
+            end
+        end
+    else
+        for _, bot in ipairs(SortedMockBots and SortedMockBots() or {}) do
+            if #actNames >= (vendorMode and 1 or cnt) then
+                break
+            end
+            actNames[#actNames + 1] = bot.n
+        end
+        if #actNames == 0 then
+            for _, bot in pairs(S.bots) do
+                if #actNames >= (vendorMode and 1 or cnt) then
+                    break
+                end
+                actNames[#actNames + 1] = bot.n
+            end
+        end
+    end
+    local isGroup = (not vendorMode) and info.el == true and (cnt >= 2 or #asgnNames >= 2)
+    local rec = {
+        id = Mock.nextFarmOrder, item = itemId, n = info.n, q = info.q or 1,
+        have = 0, tgt = tgt, cnt = cnt,
+        asgn = botsStr, asgnn = table.concat(asgnNames, ", "), act = table.concat(actNames, ", "),
+        src = info.src or "mob", mode = vendorMode and "vendor" or "world", grp = isGroup,
+        di = info.di or 0, dn = info.dn or "", dr = info.dr and true or false,
+        note = vendorMode and "Buying from vendor into guild storage" or (isGroup and "Elite farm group active" or "Farming"),
+    }
+    Mock.nextFarmOrder = Mock.nextFarmOrder + 1
+    table.insert(Mock.farmOrders, rec)
+    SendFarmOrders()
+    Ack(r)
+end
+
+INTENTS.FARM_ORDER_DEL = function(f)
+    local r = Codec.Int(f.r)
+    local id = Codec.Int(f.id, 0)
+    for i, o in ipairs(Mock.farmOrders) do
+        if o.id == id then
+            table.remove(Mock.farmOrders, i)
+            SendFarmOrders()
+            return Ack(r)
+        end
+    end
+    ReplyError(r, "FARM_ORDER_INVALID", "No such guild farm order.")
 end
 
 INTENTS.ORDER_SET = function(f)
@@ -1931,8 +2069,9 @@ local function SendFightProfiles(g)
                     rc = rc + 1
                 end
             end
-            list[#list + 1] = { g = g, id = id, n = profile.n, tab = profile.tab, rev = profile.rev, rc = rc, rn = rn,
-                used = used, opts = #profile.options, tpl = profile.tpl or nil, tr = profile.tpl and (profile.tr or 0) or nil }
+            list[#list + 1] = { g = g, id = id, n = profile.n, tab = profile.tab, rev = profile.rev, rng = profile.rng or 0,
+                rc = rc, rn = rn, used = used, opts = #profile.options, tpl = profile.tpl or nil,
+                tr = profile.tpl and (profile.tr or 0) or nil }
         end
     end
     table.sort(list, function(a, b) return a.id < b.id end)
@@ -1963,7 +2102,8 @@ local function SendFightProfile(g, id)
         if not profile or profile.cls ~= bot.class then
             return
         end
-        begin.pn, begin.tab, begin.rev, begin.note, begin.rep = profile.n, profile.tab, profile.rev, profile.note or "", "warrior"
+        begin.pn, begin.tab, begin.rev, begin.rng, begin.note, begin.rep = profile.n, profile.tab, profile.rev, profile.rng or 0,
+            profile.note or "", "warrior"
         begin.tpl = profile.tpl or nil
         rules = profile.rules
         local own = FightState().own[g] and FightState().own[g][id] or {}
@@ -2004,6 +2144,9 @@ local MOCK_FIGHT_CONDS = {
     { k = "opt", n = "Option is on", grp = "other", vk = 0, pk = 6, min = "0", max = "0", tg = false },
 }
 local MOCK_FIGHT_SPELLS = {
+    { id = 6603, hi = 6603, n = "Auto Attack", tab = "Basic attacks" },
+    { id = 3018, hi = 3018, n = "Shoot (Bow / Gun / Crossbow)", tab = "Basic attacks" },
+    { id = 2764, hi = 2764, n = "Throw", tab = "Basic attacks" },
     { id = 78, hi = 284, n = "Heroic Strike", tab = "Arms" }, { id = 772, hi = 6546, n = "Rend", tab = "Arms" },
     { id = 6343, hi = 6343, n = "Thunder Clap", tab = "Arms" }, { id = 6673, hi = 5242, n = "Battle Shout", tab = "Fury" },
 }
@@ -2122,6 +2265,10 @@ INTENTS.FIGHT_SAVE = function(f)
     end
     old.n = (f.n and f.n ~= "") and f.n or old.n
     old.note = f.note or ""
+    if f.rng ~= nil then
+        local rng = Codec.Int(f.rng, 0)
+        old.rng = rng > 0 and math.max(5, math.min(40, rng)) or 0
+    end
     old.rules, old.options = rules, options
     old.rev = (old.rev or 1) + 1
     SendFightProfiles(g)
@@ -2183,8 +2330,8 @@ INTENTS.FIGHT_COPY = function(f)
         for i, option in ipairs(source.options) do
             options[i] = { k = option.k, n = option.n, kind = option.kind, v = option.v, min = option.min, max = option.max }
         end
-        state.profiles[id] = { id = id, cls = source.cls, tab = source.tab, rev = 1, note = source.note, rules = copied,
-            options = options, n = (f.n and f.n ~= "") and f.n or (source.n .. " copy") }
+        state.profiles[id] = { id = id, cls = source.cls, tab = source.tab, rev = 1, rng = source.rng or 0, note = source.note,
+            rules = copied, options = options, n = (f.n and f.n ~= "") and f.n or (source.n .. " copy") }
         SendFightProfiles(g)
         return Ack(r)
     end

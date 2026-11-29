@@ -17,6 +17,7 @@
 #include "GadvProtocol.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureMgr.h"
+#include "GuildBank.h"
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "StringFormat.h"
@@ -61,6 +62,7 @@ namespace
                 return false;
             }
             sBotSettings.ClearAll(guild.ownerAccount, character);
+            GuildBank::SweepGuild(guild.ownerAccount, character);
             sGadvProtocol.PushSettingValues(guild.ownerAccount, character);
             handler->PSendSysMessage("Every setting of {} is back to {}.", scope,
                 character.IsEmpty() ? "the server's defaults" : "the guild's values");
@@ -76,6 +78,8 @@ namespace
         if (IsDefaultWord(valueText))
         {
             sBotSettings.Clear(guild.ownerAccount, character, def->id);
+            if (def->id == Setting::GuildDepositAbove)
+                GuildBank::SweepGuild(guild.ownerAccount, character);
             sGadvProtocol.PushSettingValues(guild.ownerAccount, character);
             int32 const now = character.IsEmpty() ? sBotSettings.GetForGuild(guild.ownerAccount, def->id)
                 : sBotSettings.Get(character, def->id);
@@ -99,6 +103,8 @@ namespace
             return false;
         }
         sBotSettings.Set(guild.ownerAccount, character, def->id, value);
+        if (def->id == Setting::GuildDepositAbove)
+            GuildBank::SweepGuild(guild.ownerAccount, character);
         sGadvProtocol.PushSettingValues(guild.ownerAccount, character);
         handler->PSendSysMessage("{} of {}: {} (default {}).", def->key, scope, BotSettings::Format(*def, value),
             BotSettings::Format(*def, BotSettings::Default(*def)));

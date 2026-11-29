@@ -12,6 +12,7 @@
 #include "Guild.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureMgr.h"
+#include "GuildBotHolder.h"
 #include "GuildMgr.h"
 #include "Log.h"
 #include "Mail.h"
@@ -63,9 +64,18 @@ namespace
         std::string source;
     };
 
+    // One AI-played character whose gold rose above Guild.DepositAbove and waits for its world-thread sweep.
+    struct ExcessCheck
+    {
+        uint32 owner = 0;
+        ObjectGuid guid;
+        std::string source;
+    };
+
     std::mutex taxLock;
     std::unordered_map<ObjectGuid::LowType, uint32> taxRemainder;  // income x percent below 100, per character
     std::vector<Booking> taxQueue;
+    std::vector<ExcessCheck> excessQueue;
 
     std::string Text(uint64 copper)
     {
@@ -179,6 +189,107 @@ namespace
         }
         return false;
     }
+    bool SweepExcessImpl(Player* player, char const* source, bool push)
+    {
+        if (!player || !player->IsInWorld() || !IsModuleEnabled() || !player->GetGuildId())
+            return false;
+        if (!sGuildBotHolder.IsAIPlayed(player->GetGUID()))
+            return false;
+        uint32 const limit = GuildBank::DepositLimit(player);
+        if (!limit)
+            return false;
+        uint32 const money = player->GetMoney();
+        if (money <= limit)
+            return false;
+        uint32 const owner = sStorageService.GetOwnerOf(player);
+        if (!owner)
+            return false;
+        Guild* wowGuild = GuildBank::WowGuildOf(owner);
+        if (!wowGuild)
+            return false;
+
+        uint64 const bankMoney = wowGuild->GetTotalBankMoney();
+        if (bankMoney >= GUILD_BANK_MONEY_LIMIT)
+            return false;
+        uint32 const excess = uint32(std::min<uint64>(uint64(money - limit), GUILD_BANK_MONEY_LIMIT - bankMoney));
+        if (!excess)
+            return false;
+
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+        if (!wowGuild->ModifyBankMoney(trans, excess, true))
+            return false;
+        if (!player->ModifyMoney(-int32(excess)))
+        {
+            [[maybe_unused]] bool const reverted = wowGuild->ModifyBankMoney(trans, excess, false);
+            return false;
+        }
+        player->SaveGoldToDB(trans);
+        CharacterDatabase.CommitTransaction(trans);
+
+        LOG_INFO("module.ga.activity", "activity: guild bank of {}: +{} (auto-deposit above {} from {}{}), now {}",
+            wowGuild->GetName(), Text(excess), Text(limit), player->GetName(),
+            source && *source ? Acore::StringFormat(": {}", source) : std::string(),
+            Text(wowGuild->GetTotalBankMoney()));
+
+        if (push)
+        {
+            if (AdventureGuild const* guild = sGuildAdventureMgr.FindGuild(owner))
+            {
+                sGadvProtocol.PushState(*guild);
+                sGadvProtocol.PushBot(*guild, player->GetGUID(), false);
+            }
+        }
+        return true;
+    }
+}
+
+uint32 GuildBank::DepositLimit(Player const* player)
+{
+    if (!player)
+        return 0;
+    // Consistent with Guild.TaxPercent: a guild-wide bot setting does not touch the guild leader; only an explicit
+    // per-character override on the leader enables automatic deposits for it.
+    if (player->GetRank() == GR_GUILDMASTER)
+    {
+        SettingValues const own = sBotSettings.CharacterValues(player->GetGUID());
+        auto const it = own.find(uint16(Setting::GuildDepositAbove));
+        return it != own.end() && it->second > 0 ? uint32(it->second) : 0;
+    }
+    int32 const limit = sBotSettings.Get(player, Setting::GuildDepositAbove);
+    return limit > 0 ? uint32(limit) : 0;
+}
+
+bool GuildBank::SweepExcess(Player* player, char const* source)
+{
+    return SweepExcessImpl(player, source, true);
+}
+
+void GuildBank::SweepGuild(uint32 owner, ObjectGuid character)
+{
+    AdventureGuild const* guild = sGuildAdventureMgr.FindGuild(owner);
+    if (!guild)
+        return;
+    bool any = false;
+    auto tryOne = [&](ObjectGuid guid)
+    {
+        if (Player* player = sGuildBotHolder.GetPlannedPlayer(guid))
+            if (SweepExcessImpl(player, "setting changed", false))
+            {
+                sGadvProtocol.PushBot(*guild, guid, false);
+                any = true;
+            }
+    };
+    if (!character.IsEmpty())
+        tryOne(character);
+    else
+    {
+        if (!guild->leader.IsEmpty())
+            tryOne(guild->leader);
+        for (auto const& [guid, bot] : guild->bots)
+            tryOne(guid);
+    }
+    if (any)
+        sGadvProtocol.PushState(*guild);
 }
 
 Guild* GuildBank::WowGuildOf(uint32 owner)
@@ -276,52 +387,82 @@ void GuildBank::OnMoneyChanged(Player* player, int32& amount)
     if (!owner)
         return;
 
-    // The guild leader (the guild master of the WoW guild) pays no tax, whoever plays it (the owner, 2026-11-14: [quote left out]).
-    if (player->GetRank() == GR_GUILDMASTER)
-        return;
-
-    // What the gain is. The guild's own gold and the auction house's refunds are no income.
+    // Lazily resolved so both guild tax and excess-gold auto-deposit can name transfers/mails without extra lookups.
     Kind kind;
-    bool const transfer = KindOfTransfer(player, owner, uint32(amount), kind);
-    if (hint.guildMoney || kind.refund || (kind.handover && !sBotSettings.GetForGuild(owner, Setting::GuildTaxHandovers)))
+    bool transferChecked = false;
+    bool transfer = false;
+    auto ensureTransfer = [&]()
     {
-        LOG_INFO("module.ga.activity", "activity: {} got {} ({}): no guild tax on it ({})", player->GetName(), Text(uint32(amount)),
-            hint.guildMoney ? hint.what : kind.what, hint.guildMoney ? "the guild's own gold" : kind.refund ? "a refund, no income"
-            : "money handed over by the guild's own characters");
-        return;
+        if (!transferChecked)
+        {
+            transfer = KindOfTransfer(player, owner, uint32(amount), kind);
+            transferChecked = true;
+        }
+    };
+    auto describeSource = [&]() -> std::string
+    {
+        if (t_source)
+            return t_source;
+        if (transfer)
+            return kind.what;
+        if (!hint.what.empty())
+            return hint.what;
+        if (player->GetLootGUID())
+            return "looted coin";
+        return "income";
+    };
+
+    // The guild leader (the guild master of the WoW guild) pays no tax, whoever plays it (the owner, 2026-11-14: [quote left out]).
+    if (player->GetRank() != GR_GUILDMASTER)
+    {
+        // What the gain is. The guild's own gold and the auction house's refunds are no income.
+        ensureTransfer();
+        if (hint.guildMoney || kind.refund || (kind.handover && !sBotSettings.GetForGuild(owner, Setting::GuildTaxHandovers)))
+        {
+            LOG_INFO("module.ga.activity", "activity: {} got {} ({}): no guild tax on it ({})", player->GetName(), Text(uint32(amount)),
+                hint.guildMoney ? hint.what : kind.what, hint.guildMoney ? "the guild's own gold" : kind.refund ? "a refund, no income"
+                : "money handed over by the guild's own characters");
+        }
+        else if (uint32 const percent = uint32(std::clamp<int32>(sBotSettings.GetForGuild(owner, Setting::GuildTaxPercent), 0, 100)))
+        {
+            std::string source = describeSource();
+            std::lock_guard<std::mutex> lock(taxLock);
+            uint32& remainder = taxRemainder[player->GetGUID().GetCounter()];
+            uint64 const product = uint64(amount) * percent + remainder;
+            uint32 const tax = uint32(std::min<uint64>(product / 100, uint64(amount)));
+            remainder = uint32(product % 100);
+            if (tax)
+            {
+                Booking booking;
+                booking.owner = owner;
+                booking.who = player->GetName();
+                booking.gross = uint32(amount);
+                booking.tax = tax;
+                booking.percent = percent;
+                booking.source = std::move(source);
+                taxQueue.push_back(std::move(booking));
+                amount -= int32(tax);
+            }
+        }
     }
-    uint32 const percent = uint32(std::clamp<int32>(sBotSettings.GetForGuild(owner, Setting::GuildTaxPercent), 0, 100));
-    if (!percent)
-        return;
 
-    std::string source;
-    if (t_source)
-        source = t_source;
-    else if (transfer)
-        source = kind.what;
-    else if (!hint.what.empty())
-        source = hint.what;
-    else if (player->GetLootGUID())
-        source = "looted coin";
-    else
-        source = "income";
-
-    std::lock_guard<std::mutex> lock(taxLock);
-    uint32& remainder = taxRemainder[player->GetGUID().GetCounter()];
-    uint64 const product = uint64(amount) * percent + remainder;
-    uint32 const tax = uint32(std::min<uint64>(product / 100, uint64(amount)));
-    remainder = uint32(product % 100);
-    if (!tax)
-        return;
-    Booking booking;
-    booking.owner = owner;
-    booking.who = player->GetName();
-    booking.gross = uint32(amount);
-    booking.tax = tax;
-    booking.percent = percent;
-    booking.source = std::move(source);
-    taxQueue.push_back(std::move(booking));
-    amount -= int32(tax);
+    // Excess-gold auto-deposit (Guild.DepositAbove): checked after tax so guild tax applies first.
+    // Never sweep guild-bank withdrawals (hint.guildMoney) or guild purchase grants (t_noTax returned above).
+    // The actual transfer runs on the world thread in Flush() where IsAIPlayed() and ModifyBankMoney() are safe.
+    if (!hint.guildMoney)
+    {
+        uint32 const limit = DepositLimit(player);
+        if (limit && uint64(player->GetMoney()) + uint64(std::max(amount, 0)) > uint64(limit))
+        {
+            ensureTransfer();
+            ExcessCheck check;
+            check.owner = owner;
+            check.guid = player->GetGUID();
+            check.source = describeSource();
+            std::lock_guard<std::mutex> lock(taxLock);
+            excessQueue.push_back(std::move(check));
+        }
+    }
 }
 
 uint64 GuildBank::PendingTax(uint32 owner)
@@ -337,11 +478,13 @@ uint64 GuildBank::PendingTax(uint32 owner)
 void GuildBank::Flush()
 {
     std::vector<Booking> queue;
+    std::vector<ExcessCheck> sweeps;
     {
         std::lock_guard<std::mutex> lock(taxLock);
-        if (taxQueue.empty())
+        if (taxQueue.empty() && excessQueue.empty())
             return;
         queue.swap(taxQueue);
+        sweeps.swap(excessQueue);
     }
     // Each gain is booked by itself, a line each; the addon gets the new bank money once per guild.
     std::set<uint32> booked;
@@ -356,6 +499,18 @@ void GuildBank::Flush()
         }
         // No WoW guild right now: it stays held back for the next try.
         later.push_back(std::move(booking));
+    }
+    for (ExcessCheck const& check : sweeps)
+    {
+        if (Player* player = sGuildBotHolder.GetPlannedPlayer(check.guid))
+        {
+            if (SweepExcessImpl(player, check.source.empty() ? nullptr : check.source.c_str(), false))
+            {
+                booked.insert(check.owner);
+                if (AdventureGuild const* guild = sGuildAdventureMgr.FindGuild(check.owner))
+                    sGadvProtocol.PushBot(*guild, check.guid, false);
+            }
+        }
     }
     for (uint32 owner : booked)
         PushBank(owner);

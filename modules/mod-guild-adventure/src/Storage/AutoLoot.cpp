@@ -87,20 +87,30 @@ namespace
     }
 
     // The gathering spell the character can open this node with, 0 for none (the lock's skill case decides; the
-    // node's required skill rank is checked by the spell itself).
+    // node's required skill rank is checked by the spell itself). Characters on a profession-leveling mission
+    // (OrderType::Craft or gathering catch-up) skip grey nodes completely.
     uint32 GatherSpellFor(Player* player, GameObject* go)
     {
         LockEntry const* lock = sLockStore.LookupEntry(go->GetGOInfo()->GetLockId());
         if (!lock)
             return 0;
+        bool const skipGrey = sGuildBotHolder.IsAIPlayed(player->GetGUID()) && Professions::ShouldSkipGreyNodes(player->GetGUID());
         for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
         {
             if (lock->Type[i] != LOCK_KEY_SKILL)
                 continue;
             if (lock->Index[i] == LOCKTYPE_MINING && player->HasSkill(SKILL_MINING))
+            {
+                if (skipGrey && player->GetSkillValue(SKILL_MINING) >= uint32(lock->Skill[i]) + 100)
+                    continue;
                 return SpellMining;
+            }
             if (lock->Index[i] == LOCKTYPE_HERBALISM && player->HasSkill(SKILL_HERBALISM))
+            {
+                if (skipGrey && player->GetSkillValue(SKILL_HERBALISM) >= uint32(lock->Skill[i]) + 100)
+                    continue;
                 return SpellHerbGathering;
+            }
         }
         return 0;
     }
@@ -268,6 +278,18 @@ namespace
         if (allTaken)
             node->DespawnOrUnsummon(); // as mod-auto-loot: the node respawns on its timer
     }
+}
+
+bool LootService::TrySkinCorpse(Player* player, Creature* creature)
+{
+    if (!player || !creature || !player->IsAlive() || !player->HasSkill(SKILL_SKINNING))
+        return false;
+    if (creature->HasDynamicFlag(UNIT_DYNFLAG_LOOTABLE) || !creature->HasUnitFlag(UNIT_FLAG_SKINNABLE))
+        return false;
+    if (QuestInteraction::KeepsCorpse(player->GetGUID(), creature->GetEntry()))
+        return false;
+    SkinCorpse(player, creature);
+    return !creature->HasUnitFlag(UNIT_FLAG_SKINNABLE);
 }
 
 void LootService::OnCharacterUpdate(Player* player, uint32 diff)

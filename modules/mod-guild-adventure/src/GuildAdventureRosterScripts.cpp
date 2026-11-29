@@ -408,6 +408,7 @@ public:
         sRoadMap.Load();
         sProfessions.Load();
         sFarming.Load();
+        sFarming.LoadOrders();
         for (auto& [owner, guild] : sGuildAdventureMgr.GetGuilds())
             sProgressionService.ApplyUnlocks(guild);
         sGadvProtocol.Init();

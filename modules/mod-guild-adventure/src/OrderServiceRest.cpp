@@ -17,6 +17,7 @@
 #include "CombatManager.h"
 #include "Creature.h"
 #include "FightEscape.h"
+#include "FightProfiles.h"
 #include "Group.h"
 #include "MotionMaster.h"
 #include "GuildAdventureMgr.h"
@@ -964,6 +965,9 @@ void OrderService::StepWand(Player* player, BotRuntime& rt)
     uint8 const cls = player->getClass();
     if ((cls != CLASS_PRIEST && cls != CLASS_MAGE && cls != CLASS_WARLOCK) || !player->IsAlive() || !player->IsInCombat() ||
         rt.escape.active || HealthPercent(player) < MinHealth || player->GetShapeshiftForm() == FORM_SHADOW)
+        return;
+    // If the bot's active fight profile has its own explicit Shoot (Wand) rule, let that rule govern wand usage.
+    if (FightProfiles::Played const* active = FightProfiles::Active(player, 0); active && active->hasOwnWand)
         return;
     Item const* wand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
     if (!wand || wand->GetTemplate()->Class != ITEM_CLASS_WEAPON || wand->GetTemplate()->SubClass != ITEM_SUBCLASS_WEAPON_WAND)

@@ -486,7 +486,7 @@ end)
 
 for _, event in ipairs({ "CONNECTION", "GUILD", "CONTROL", "ROSTER", "BOT", "LEADER", "ZONES", "UNLOCKS", "EVENTS", "AWAY",
     "STORAGE", "LOOT", "LOOT_LOG", "RECIPES", "AUCTIONS", "PERKS", "MILESTONES", "SETTINGS", "DUNGEONS", "CRAFT_ORDERS",
-    "FARM_ITEMS", "ORDER_QUEUE", "INBOX", "BOUNTIES" }) do
+    "FARM_ITEMS", "FARM_ORDERS", "ORDER_QUEUE", "INBOX", "BOUNTIES" }) do
     GA.On(event, UI.RequestRefresh)
 end
 

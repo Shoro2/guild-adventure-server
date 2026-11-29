@@ -88,6 +88,8 @@ The game's guild bank holds your guild's gold. It is filled by:
 - the **guild tax**: a share of every copper your bots earn (looted coin, quest rewards, sales) goes into the guild
   bank at once; 10 % by default, set by the bot setting **Guild.TaxPercent**. Your own character pays no tax, and gold
   handed between your guild's characters is not taxed;
+- **automatic gold deposits**: set **Guild.DepositAbove** (per guild or per bot, off by default) to have bots deposit
+  any gold above that threshold straight into the guild bank;
 - the storage's sales and auctions.
 
 It pays the guild's part when a bot buys something at a vendor: the bot pays half from its own gold, the guild bank the

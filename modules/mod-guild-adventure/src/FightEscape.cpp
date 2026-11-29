@@ -36,6 +36,7 @@
 #include "SpellAuras.h"
 #include "TemporarySummon.h"
 #include "QuestDef.h"
+#include "QuestSupport.h"
 #include "Timer.h"
 #include "World.h"
 #include "WaypointMgr.h"
@@ -3421,6 +3422,37 @@ static bool QuestWants(Player* player, Creature const* target, BotRuntime const*
                     return true;
             }
     }
+    // Also recognize creatures needed for transitive provider sub-quests (including QuestMethod == 0 direct turn-in
+    // sub-quests that never enter player->getQuestStatusMap()).
+    std::vector<uint32> subQuests;
+    std::unordered_set<uint32> protectedItems;
+    QuestSupport::CollectTransitiveProviderSubQuests(player, 0, subQuests, protectedItems);
+    for (uint32 sqid : subQuests)
+    {
+        if (rt && rt->IsDangerous(sqid, player->GetLevel()))
+            continue;
+        Quest const* sq = sObjectMgr->GetQuestTemplate(sqid);
+        if (!sq)
+            continue;
+        if (player->GetQuestStatus(sqid) == QUEST_STATUS_COMPLETE)
+            continue;
+        if (QuestSupport::IsDirectTurnInQuest(sq) && QuestSupport::HasAllDirectTurnInItems(player, sq))
+            continue;
+        for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+        {
+            int32 const wanted = sq->RequiredNpcOrGo[i];
+            if (wanted > 0 && (uint32(wanted) == entry ||
+                (info && (uint32(wanted) == info->KillCredit[0] || uint32(wanted) == info->KillCredit[1]))))
+                return true;
+        }
+        for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+            if (uint32 const item = sq->RequiredItemId[i]; item && player->GetItemCount(item, false) < sq->RequiredItemCount[i])
+            {
+                std::vector<uint32> const sources = sWorldIndex.GetItemSourceCreatures(item);
+                if (std::find(sources.begin(), sources.end(), entry) != sources.end())
+                    return true;
+            }
+    }
     return false;
 }
 
@@ -5505,8 +5537,11 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
             // and one that keeps to its place reaches only so far. A hundred yards around Jin'Zallah, who stands
             // still 72 yards from the water hole of a Tanaris quest, set the pool aside for ten minutes: the paladin
             // that had kept away from it "had nothing in Tanaris it could safely get to" and set out across the sea.
+            // A single local pack only needs a tight keep-away circle (~45 yd) so nearby solo spawns of the same quest
+            // remain usable; a full camp warrants a slightly wider circle (75 yd) without blanketing a 200-yd field.
             if (pack || escape.camp)
-                rt.AddAvoidArea(escape.mapId, escape.fromX, escape.fromY, player->GetLevel(), AsideAvoidMs, false);
+                rt.AddAvoidArea(escape.mapId, escape.fromX, escape.fromY, player->GetLevel(), AsideAvoidMs, false,
+                    escape.camp ? 75.0f : 45.0f);
             EndAside(player, rt, threat ? (escape.camp ? "it is still in the camp, goes on" : "it is still near, goes on") :
                 (escape.camp ? "out of the camp" : standing ? "out of its reach" : "clear of it"));
             // (Out of a camp it had no business in: its task, if it has one, goes on from where it stands now.)

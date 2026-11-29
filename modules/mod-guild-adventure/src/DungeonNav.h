@@ -61,10 +61,20 @@ namespace GuildAdventure
         // drops taken out.
         uint32 BlockDrop(uint32 mapId, float topX, float topY, float topZ, float landX, float landY, float landZ);
 
+        // Whether a navmesh exists on disk for `mapId` (used so callers degrade gracefully when mmaps are absent).
+        bool HasNavMesh(uint32 mapId);
+
         // The point of the navmesh (the bots' filter, or dry ground only when `dryOnly` is set) nearest to (x, y, z)
         // within `radius` yd across (and `maxHeight` up/down when > 0, else `radius`). False without one.
         bool NearestOnMesh(uint32 mapId, float x, float y, float z, float radius, NavPoint& point, bool dryOnly = false,
             float maxHeight = 0.0f);
+
+        // The point of the navmesh (dry ground only when `dryOnly` is set) nearest to (x, y, z) within `radiusXY` yd
+        // horizontally whose world Z lies strictly in [minZ, maxZ]. Scans all polygons in the box instead of only the
+        // single closest polygon so multi-layer structures (zeppelin towers, piers over seabed) never snap to the wrong
+        // vertical layer.
+        bool NearestOnMeshInZBand(uint32 mapId, float x, float y, float z, float radiusXY, float radiusZ, float minZ,
+            float maxZ, NavPoint& point, bool dryOnly = true);
 
         // Points every `step` yd on the navmesh's surface along the straight line from `from` to `to` (a leg of a way:
         // the line lies on the navmesh), each at the surface's height, the last at `to` (or where the surface ends). A

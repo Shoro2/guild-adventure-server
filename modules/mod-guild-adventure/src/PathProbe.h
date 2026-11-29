@@ -28,6 +28,8 @@ class Map;
 class PathGenerator;
 class Unit;
 class WorldObject;
+class dtNavMesh;
+struct dtMeshTile;
 
 namespace GuildAdventure
 {
@@ -59,6 +61,15 @@ namespace GuildAdventure
     // road") and was rescued onto Acherus above it (round 200). Lines longer than 3000 yd only at their ends. Grids are
     // not unloaded by the core once created. World thread or the map thread of the source's map.
     void EnsureNavmesh(WorldObject const* source, float x, float y, float destX, float destY);
+
+    // Runtime fallback for stock AzerothCore mmaps (e.g. pre-extracted data.zip v20) built without mod-playerbots'
+    // 50-degree NAV_GROUND_STEEP tagging: when a loaded tile carries zero NAV_GROUND_STEEP polygons, tags predominantly
+    // steep (>= 60% detail-mesh area steeper than 50 deg, polygon vertical span >= 2.0 yd) NAV_GROUND polygons as
+    // NAV_GROUND_STEEP in-place so bots keep off steep mountainsides even on stock server data. Tiles that already
+    // carry NAV_GROUND_STEEP (self-extracted with mmaps_generator) are left completely untouched.
+    uint32 TagStockSteepTile(dtNavMesh* navMesh, dtMeshTile const* tile);
+    void EnsureSteepPolyTags(Map* map, bool force = false);
+    void ForgetSteepPolyTags(Map const* map);
 
     // The path from (x, y, z) to (destX, destY, destZ) on the source's map, as the point movement of `source` would
     // compute it, sampled along its whole length.

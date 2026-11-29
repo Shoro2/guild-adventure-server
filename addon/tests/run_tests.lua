@@ -2582,6 +2582,118 @@ Test("dismiss a bot: the name has to be typed in", function()
     Equal(code, "BAD_REQUEST", "the server refuses a name that does not match")
 end)
 
+Test("guild farm orders: search sources, add/delete, elite group & dungeon run jump", function()
+    GA.UI.ShowStorageView("farm")
+    Pump(0.5)
+    local view = GA.UI.StorageViewFrame("farm")
+    Check(view ~= nil and not rawget(view, "gaBroken"), "Farm orders view builds cleanly")
+    Check(view:IsVisible() and view:GetNumPoints() > 0, "Farm orders view is visible and anchored")
+
+    -- Search elite + skinning item (Devilsaur Leather)
+    Check(GA.UI.SearchGuildFarm("devilsaur"), "search for Devilsaur Leather starts")
+    Pump(0.5)
+    Equal(#GA.State.farm.items, 1, "Devilsaur Leather found")
+    local devil = GA.State.farm.items[1]
+    Equal(devil.item, 15417, "Devilsaur Leather id")
+    Equal(devil.el, true, "marked elite")
+    Equal(devil.sk, true, "marked skinning")
+    Equal(devil.sb, 3, "suggests 3 bots for elite source")
+    Equal(devil.farm, true, "farmable")
+
+    -- Add elite guild farm order with 3 auto bots -> elite farm group active
+    Check(GA.UI.AddGuildFarmOrder(15417, 20, 3, nil), "adds elite guild farm order")
+    Pump(0.5)
+    Equal(#GA.State.farmOrders, 1, "one guild farm order active")
+    Equal(GA.State.farmOrders[1].item, 15417, "order item matches")
+    Equal(GA.State.farmOrders[1].tgt, 20, "target stock matches")
+    Equal(GA.State.farmOrders[1].cnt, 3, "bot count matches")
+    Equal(GA.State.farmOrders[1].grp, true, "elite farm group formed")
+
+    -- Search vendor item (Crystal Vial) & add with specific bot
+    Check(GA.UI.SearchGuildFarm("crystal vial"), "search for vendor item")
+    Pump(0.5)
+    Equal(#GA.State.farm.items, 1, "Crystal Vial found")
+    Equal(GA.State.farm.items[1].vn, true, "marked vendor")
+    local bots = GA.State.SortedBots("lvl", true)
+    Check(GA.UI.AddGuildFarmOrder(8925, 40, 1, { bots[1].g }), "adds vendor order with specific bot")
+    Pump(0.5)
+    Equal(#GA.State.farmOrders, 2, "two guild farm orders active")
+    Check(GA.State.farmOrders[2].asgnn ~= "", "assigned bot name recorded")
+
+    -- Multi-source item (Felcloth: open world + vendor + dungeon) -> user chooses source cleanly
+    Check(GA.UI.SearchGuildFarm("felcloth"), "search for multi-source Felcloth")
+    Pump(0.5)
+    Equal(#GA.State.farm.items, 1, "Felcloth found")
+    local fel = GA.State.farm.items[1]
+    local choices = GA.UI.FarmSourceChoices(fel)
+    Equal(#choices, 3, "Felcloth exposes all 3 source choices (world, vendor, dungeon)")
+    Equal(choices[1].key, "world", "first choice is open world mobs")
+    Equal(choices[2].key, "vendor", "second choice is vendor")
+    Equal(choices[3].key, "dungeon", "third choice is dungeon")
+    Check(GA.UI.AddGuildFarmOrder(fel.item, 10, 2, nil, "world"), "adds Felcloth in open-world mode")
+    Pump(0.5)
+    local worldId = GA.State.farmOrders[#GA.State.farmOrders].id
+    Equal(GA.State.farmOrders[#GA.State.farmOrders].mode, "world", "order stored as open-world mode")
+    Check(GA.UI.QuickBuyGuildFarmItem(fel, 15), "quick-buy adds concurrent Felcloth vendor order alongside open-world order")
+    Pump(0.5)
+    local vendorId = GA.State.farmOrders[#GA.State.farmOrders].id
+    Check(vendorId ~= worldId, "both open-world and vendor orders coexist simultaneously for the same item")
+    Equal(GA.State.farmOrders[#GA.State.farmOrders].mode, "vendor", "second order stored in vendor mode")
+    Equal(GA.State.farmOrders[#GA.State.farmOrders].tgt, 2, "limited vendor stock caps quick-buy to available count (2)")
+    GA.Protocol.DeleteFarmOrder(worldId)
+    GA.Protocol.DeleteFarmOrder(vendorId)
+    Pump(0.5)
+
+    -- Search dungeon-only item (Cruel Barb, Deadmines id 6) -> farm=false, OpenDungeonRun jumps to groups tab
+    Check(GA.UI.SearchGuildFarm("cruel barb"), "search for dungeon drop")
+    Pump(0.5)
+    Equal(#GA.State.farm.items, 1, "Cruel Barb found")
+    local barb = GA.State.farm.items[1]
+    Equal(barb.farm, false, "dungeon-only item not open-world farmable")
+    Equal(barb.di, 6, "linked to Deadmines dungeon id")
+    local errCode
+    GA.Protocol.AddFarmOrder(barb.item, 1, 1, nil, function(ok, c) errCode = c end)
+    Pump(0.5)
+    Equal(errCode, "FARM_INVALID", "server refuses dungeon-only item as farm order")
+    Check(GA.UI.OpenDungeonRun(barb.di, barb.item, barb.n), "OpenDungeonRun succeeds with farm item")
+    Pump(0.5)
+    Equal(GA.UI.CurrentPage(), "groups", "jumped to Dungeons run page")
+    Equal(GA.UI.DungeonWizard.farmItem, barb.item, "wizard carries target farm item id")
+    Equal(GA.UI.DungeonWizard.farmItemName, barb.n, "wizard carries target farm item name")
+    Equal(GA.UI.DungeonWizard.runs, 0, "targeted dungeon farm defaults to Until I stop it")
+    -- Start targeted farm run and verify fi is sent and DRUN carries fi/fin
+    local activeBot
+    for _, b in pairs(GA.State.bots) do
+        if b.s == "active" then
+            activeBot = b
+            break
+        end
+    end
+    Check(activeBot ~= nil, "found active bot for targeted dungeon farm")
+    GA.UI.DungeonWizard.picked[activeBot.g] = true
+    GA.UI.DungeonWizard.step = 4
+    GA.UI.RequestRefresh()
+    Pump(0.1)
+    local groupsPage = GA.UI.Pages.groups
+    Check(groupsPage and groupsPage.clearFarm:IsShown(), "Full run clear button visible during targeted farm")
+    groupsPage.next:Click()
+    Pump(0.5)
+    Equal(GA.MockServer.lastDungeonStart.fi, barb.item, "DUNGEON_START sent farm item id")
+    Check(#GA.State.dungeonRuns > 0 and GA.State.dungeonRuns[#GA.State.dungeonRuns].fi == barb.item, "active DRUN carries fi")
+    -- Clean up mock run
+    GA.Protocol.StopDungeon(GA.State.dungeonRuns[#GA.State.dungeonRuns].g, true)
+    Pump(0.5)
+    GA.UI.OpenDungeonRun(nil)
+    Equal(GA.UI.DungeonWizard.farmItem, nil, "OpenDungeonRun(nil) clears farmItem")
+
+    -- Delete both orders cleanly
+    local id1, id2 = GA.State.farmOrders[1].id, GA.State.farmOrders[2].id
+    GA.Protocol.DeleteFarmOrder(id1)
+    GA.Protocol.DeleteFarmOrder(id2)
+    Pump(0.5)
+    Equal(#GA.State.farmOrders, 0, "guild farm orders removed")
+end)
+
 Test("textures used", function()
     local list = {}
     for path in pairs(Stub.textures) do

@@ -657,7 +657,11 @@ the owner, 2026-11-13: [quote left out] `GuildBank.cpp`.
   shows as "Guild bank". Until 2026-11-13 nothing of the module ever put gold there: junk the loot filter sells paid the
   looter, the Storage tab's Sell paid the character the owner played, auction sales were mailed to the leader, and "the
   guild paid" of a vendor purchase meant the purses of the leader and the other bots in the world.
-- **What goes in:** the guild tax; what the guild storage sells (Sell, All and Sell junk on the Storage tab); the gold
+- **What goes in:** the guild tax; automatic excess-gold deposits (`Guild.DepositAbove`, 529, per guild and per bot,
+  default 0 = off: whenever an AI-played roster bot holds more copper than the threshold — or the guild leader when
+  given an explicit per-character override — everything above it moves straight into the guild bank in one DB
+  transaction with `SaveGoldToDB`, after guild tax, never while played by hand and never during guild-funded
+  purchases); what the guild storage sells (Sell, All and Sell junk on the Storage tab); the gold
   of the storage's auctions (§8). Every deposit and withdrawal is a line in the activity log: `activity: guild bank of
   <guild>: +12s 40c (<why>), now 1g 3s 7c`; the addon's Overview gets the new number at once (`STATE^bank`).
 - **The guild tax** (bot setting `Guild.TaxPercent`, guild-wide, in the Settings tab's category "Gear and guild gold";

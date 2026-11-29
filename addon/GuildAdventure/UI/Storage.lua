@@ -2221,6 +2221,816 @@ local function RefreshShoppingView(v)
 end
 
 -------------------------------------------------------------------------------
+-- Farm orders: guild-wide farm / vendor-buy orders (docs/orders.md "Farm orders")
+-------------------------------------------------------------------------------
+
+local function HasOpenWorldSource(entry)
+    if not entry then
+        return false
+    end
+    local src = tostring(entry.src or "")
+    return entry.mb == true or entry.el == true or entry.sk == true or (entry.k or 0) > 0
+        or string.find(src, "mob", 1, true) ~= nil or string.find(src, "elite", 1, true) ~= nil
+        or string.find(src, "skin", 1, true) ~= nil
+end
+
+local function IsNonStackableItem(entry)
+    if not entry then
+        return false
+    end
+    return entry.cls == 9 or ((entry.ms or 0) == 1)
+end
+
+-- Available acquisition sources for a FARM_ITEM search result (ordered: open world, vendor, dungeon/raid).
+function UI.FarmSourceChoices(entry)
+    local list = {}
+    if not entry then
+        return list
+    end
+    if HasOpenWorldSource(entry) then
+        local src = tostring(entry.src or "")
+        local hasMob = entry.mb or (string.find(src, "mob", 1, true) ~= nil)
+        local lvlText = (entry.lv or 0) > 0 and ("lvl " .. entry.lv) or ""
+        local label
+        if entry.el and not hasMob and entry.sk then
+            label = "Open world: Elites + Skin" .. (lvlText ~= "" and (" (" .. lvlText .. ")") or "")
+        elseif entry.el and not hasMob then
+            label = "Open world: Elites" .. (lvlText ~= "" and (" (" .. lvlText .. ", group)") or " (group)")
+        elseif entry.sk and not hasMob then
+            label = "Open world: Skinning" .. (lvlText ~= "" and (" (" .. lvlText .. ")") or "")
+        elseif entry.el and hasMob then
+            label = "Open world mobs / elites" .. (lvlText ~= "" and (" (" .. lvlText .. ")") or "")
+        else
+            label = "Open world mobs" .. (lvlText ~= "" and (" (" .. lvlText .. ")") or "")
+        end
+        list[#list + 1] = { key = "world", label = label }
+    end
+    if entry.vn then
+        local detailParts = {}
+        if (entry.vp or 0) > 0 then
+            detailParts[#detailParts + 1] = GA.Data.FormatMoney(entry.vp) .. "/" .. (entry.vb or 1)
+        end
+        if entry.vu then
+            detailParts[#detailParts + 1] = "unlimited"
+        elseif (entry.vs or 0) > 0 then
+            detailParts[#detailParts + 1] = (entry.vs .. " avail")
+        elseif entry.vu == false then
+            detailParts[#detailParts + 1] = "sold out"
+        end
+        local extra = #detailParts > 0 and (" (" .. table.concat(detailParts, ", ") .. ")") or ""
+        list[#list + 1] = { key = "vendor", label = "Vendor" .. extra }
+    end
+    if (entry.di or 0) > 0 then
+        list[#list + 1] = { key = "dungeon", label = (entry.dr and "Raid: " or "Dungeon: ") .. (entry.dn or "?") }
+    end
+    return list
+end
+
+local function VendorBuyTooltipLines(entry)
+    if not entry or not entry.vn then
+        return { "No open-world vendor sells this item for gold." }
+    end
+    local lines = {}
+    local loc = (entry.vl and entry.vl ~= "") and entry.vl or "Open-world vendor"
+    local price = (entry.vp or 0) > 0 and (" (" .. GA.Data.FormatMoney(entry.vp) .. " / " .. (entry.vb or 1) .. ")") or ""
+    lines[#lines + 1] = "Vendor: |cffffffff" .. loc .. "|r" .. price
+    if entry.vu then
+        lines[#lines + 1] = "Available at vendor: |cff40ff40Unlimited|r"
+        lines[#lines + 1] = "Nearest free AUTO/IDLE bot buys up to Target into guild storage (paid from guild bank)."
+    elseif (entry.vs or 0) > 0 then
+        lines[#lines + 1] = string.format("Available at vendor: |cffffd100%d / %d|r (limited stock)", entry.vs, entry.vm or entry.vs)
+        lines[#lines + 1] = string.format("Buys at most |cffffd100%d|r (available vendor stock) with the nearest free AUTO/IDLE bot.", entry.vs)
+    else
+        lines[#lines + 1] = string.format("Available at vendor: |cffff4040Sold out (0 / %d)|r - waiting for restock.", entry.vm or 1)
+    end
+    return lines
+end
+
+local function FormatOrderSource(src, grp, mode)
+    if mode == "vendor" then
+        return " [|cff40ff80Vendor Buy|r]"
+    end
+    src = tostring(src or "")
+    local parts = {}
+    if grp then
+        parts[#parts + 1] = "|cffff8040Elite Group|r"
+        if string.find(src, "skin", 1, true) then
+            parts[#parts + 1] = "|cffffd100Skin|r"
+        end
+    else
+        if string.find(src, "mob", 1, true) then
+            parts[#parts + 1] = "Open World"
+        elseif string.find(src, "elite", 1, true) then
+            parts[#parts + 1] = "|cffff8040Elite|r"
+        end
+        if string.find(src, "skin", 1, true) then
+            parts[#parts + 1] = "|cffffd100Skin|r"
+        end
+        if #parts == 0 and string.find(src, "vendor", 1, true) then
+            parts[#parts + 1] = "|cff40ff80Vendor Buy|r"
+        end
+    end
+    return #parts > 0 and (" [" .. table.concat(parts, ", ") .. "]") or ""
+end
+
+local function CreateGuildFarmOrderRow(list)
+    local row = CreateFrame("Frame", nil, list)
+    row.shade = row:CreateTexture(nil, "BACKGROUND")
+    row.shade:SetAllPoints(row)
+    row.shade:SetTexture("Interface\\Buttons\\WHITE8X8")
+    row.item = W.Label(row, "", "GameFontHighlightSmall")
+    row.item:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -2)
+    row.item:SetWidth(320)
+    row.stock = W.Label(row, "", "GameFontHighlightSmall")
+    row.stock:SetPoint("LEFT", row.item, "RIGHT", 6, 0)
+    row.stock:SetWidth(130)
+    row.remove = W.Button(row, "Remove", 58, 18, function()
+        if row.entry then
+            Protocol.DeleteFarmOrder(row.entry.id, UI.RequestCallback(nil))
+        end
+    end)
+    row.remove:SetFrameLevel(row:GetFrameLevel() + 2)
+    row.remove:SetPoint("TOPRIGHT", row, "TOPRIGHT", -4, -1)
+    row.detail = W.Label(row, "", "GameFontDisableSmall")
+    row.detail:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 6, 2)
+    row.detail:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    return row
+end
+
+local function UpdateGuildFarmOrderRow(row, entry, index)
+    row.entry = entry
+    row.shade:SetVertexColor(1, 1, 1, index % 2 == 0 and 0.05 or 0)
+    row.item:SetText(QualityColor(entry.q) .. (entry.n or ("Item #" .. (entry.item or 0))) .. "|r"
+        .. FormatOrderSource(entry.src, entry.grp, entry.mode))
+    -- Each guild farm order tracks its own independent progress (entry.have), never global storage stock.
+    local have = entry.have or 0
+    local tgt = entry.tgt or 0
+    if tgt > 0 then
+        local color = have >= tgt and "|cff40ff40" or "|cffffd100"
+        row.stock:SetText(color .. have .. "|r / " .. tgt)
+    else
+        row.stock:SetText(have .. " |cff9d9d9d(unlimited)|r")
+    end
+    local assignText
+    if entry.asgnn and entry.asgnn ~= "" then
+        assignText = "Bots: " .. entry.asgnn
+    elseif entry.mode == "vendor" then
+        assignText = "Nearest free bot"
+    else
+        local cnt = entry.cnt or 1
+        assignText = string.format("Auto (%d bot%s)", cnt, cnt == 1 and "" or "s")
+    end
+    local activeText = (entry.act and entry.act ~= "") and ("Active: |cffffffff" .. entry.act .. "|r") or "Idle / waiting"
+    local noteText = (entry.note and entry.note ~= "") and (" - " .. entry.note) or ""
+    row.detail:SetText(assignText .. "  |  " .. activeText .. noteText)
+    W.SetEnabled(row.remove, State.IsConnected())
+end
+
+-- 1-click vendor buy from a search result row: dispatches the nearest free AUTO/IDLE bot to the vendor,
+-- capping purchase quantity at the vendor's live available stock when limited.
+function UI.QuickBuyGuildFarmItem(entry, typedTarget)
+    if not entry or not entry.vn then
+        UI.Notify("No vendor sells that item for gold.", true)
+        return false
+    end
+    local limited = (entry.vu == false)
+    local avail = entry.vs or 0
+    if limited and avail <= 0 then
+        UI.Notify(string.format("%s is currently sold out at the vendor (0 / %d) - waiting for restock.",
+            entry.n or "Item", entry.vm or 1), true)
+        return false
+    end
+    local typed = tonumber(typedTarget) or 0
+    local add
+    if IsNonStackableItem(entry) then
+        add = 1
+    else
+        add = math.max(typed > 0 and typed or 1, entry.vb or 1)
+    end
+    if limited then
+        add = math.min(add, avail)
+    end
+    Protocol.AddFarmOrder(entry.item, add, 1, nil, UI.RequestCallback(
+        string.format("Vendor buy ordered: %s (%dx; nearest free bot).", entry.n or "?", add)), "vendor")
+    return true
+end
+
+local function CreateGuildFarmItemRow(list)
+    local row = CreateFrame("Button", nil, list)
+    row.highlight = row:CreateTexture(nil, "BACKGROUND")
+    row.highlight:SetAllPoints(row)
+    row.highlight:SetTexture("Interface\\Buttons\\WHITE8X8")
+    row.label = W.Label(row, "", "GameFontHighlightSmall")
+    row.label:SetPoint("LEFT", row, "LEFT", 6, 0)
+    row.label:SetWidth(190)
+    row.run = W.Button(row, "Open Run", 74, 18, function()
+        if row.entry and (row.entry.di or 0) > 0 then
+            UI.OpenDungeonRun(row.entry.di, row.entry.item, row.entry.n)
+        end
+    end)
+    row.run:SetFrameLevel(row:GetFrameLevel() + 2)
+    row.run:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+    W.SetTooltip(row.run, function()
+        local e = row.entry
+        return e and ((e.dr and "Open Raid: " or "Open Run: ") .. (e.dn or "Dungeon")) or "Open Run"
+    end, "Opens the Dungeons tab to farm this item here (kills only mobs/bosses dropping it, then resets).")
+
+    row.buy = W.Button(row, "Buy", 44, 18, function()
+        if row.entry and row.entry.vn then
+            local v = list.view
+            local typed = v and v.target and tonumber(v.target:GetText()) or 0
+            UI.QuickBuyGuildFarmItem(row.entry, typed)
+        end
+    end)
+    row.buy:SetFrameLevel(row:GetFrameLevel() + 2)
+    W.SetTooltip(row.buy, function()
+        local e = row.entry
+        return e and ("Buy " .. (e.n or "?") .. " from vendor") or "Buy from vendor"
+    end, function()
+        return VendorBuyTooltipLines(row.entry)
+    end)
+
+    row.farm = W.Button(row, "Farm", 46, 18, function()
+        local e = row.entry
+        if not e or not HasOpenWorldSource(e) then
+            return
+        end
+        local v = list.view
+        local tgt = v and v.target and (tonumber(v.target:GetText()) or 0) or 20
+        local picked = (v and v.mode == "pick") and PickedGuildFarmGuids(v) or nil
+        if v and v.mode == "pick" and (#picked == 0) then
+            UI.Notify("Pick at least one bot from the dropdown below, or switch back to Auto.", true)
+            return
+        end
+        local cnt
+        if picked then
+            cnt = #picked
+        elseif v and v.selected == e.item then
+            cnt = v.botCount or (e.sb or 1)
+        else
+            cnt = e.sb or (v and v.botCount or 1)
+        end
+        if v then
+            v.selected = e.item
+            v.source = "world"
+            if v.mode ~= "pick" then
+                v.botCount = cnt
+            end
+        end
+        UI.AddGuildFarmOrder(e.item, tgt, cnt, picked, "world")
+    end)
+    row.farm:SetFrameLevel(row:GetFrameLevel() + 2)
+    W.SetTooltip(row.farm, function()
+        local e = row.entry
+        return e and ("Farm " .. (e.n or "?") .. " in the open world") or "Farm in open world"
+    end, function()
+        local e = row.entry
+        if not e then
+            return {}
+        end
+        local lines = {
+            string.format("Open-world creatures: %d kind%s (lowest lvl %d).", e.k or 0, (e.k or 0) == 1 and "" or "s", e.lv or 0),
+            "Click to add an Open World guild farm order (uses Target & Bots below).",
+        }
+        if (e.sb or 1) >= 2 then
+            lines[#lines + 1] = "|cffff8040Elite source:|r automatically suggests " .. e.sb .. " bots in a farm group."
+        end
+        return lines
+    end)
+
+    row.info = W.Label(row, "", "GameFontDisableSmall", "RIGHT")
+    row.info:SetPoint("LEFT", row.label, "RIGHT", 6, 0)
+    row.info:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    row:SetScript("OnClick", function(self)
+        local entry = self.entry
+        if not entry then
+            return
+        end
+        local v = list.view
+        v.selected = entry.item
+        local choices = UI.FarmSourceChoices(entry)
+        v.source = choices[1] and choices[1].key or nil
+        if v.mode ~= "pick" then
+            v.botCount = entry.sb or 1
+        end
+        if v.source == "vendor" then
+            local have = State.FarmStock(entry.item, 0)
+            if IsNonStackableItem(entry) then
+                v.target:SetText(tostring(have + 1))
+            elseif entry.vu == false and (entry.vs or 0) > 0 then
+                local cur = tonumber(v.target:GetText()) or 0
+                if cur <= have or cur > have + entry.vs then
+                    v.target:SetText(tostring(have + entry.vs))
+                end
+            end
+        end
+        UI.RequestRefresh()
+    end)
+    return row
+end
+
+local function UpdateGuildFarmItemRow(row, entry)
+    row.entry = entry
+    local v = row:GetParent().view
+    local selected = v.selected == entry.item
+    row.highlight:SetVertexColor(1, 0.82, 0, selected and 0.18 or 0)
+    row.label:SetText((selected and "|cffffd100" or QualityColor(entry.q)) .. (entry.n or "?") .. "|r")
+    local parts = {}
+    local tags = UI.FarmSourceTags and UI.FarmSourceTags(entry) or ""
+    if tags ~= "" then
+        parts[#parts + 1] = tags
+    end
+    if entry.vn and (entry.vp or 0) > 0 then
+        parts[#parts + 1] = GA.Data.FormatMoney(entry.vp) .. "/" .. (entry.vb or 1)
+    elseif (entry.lv or 0) > 0 then
+        parts[#parts + 1] = "lvl " .. entry.lv
+    end
+    if (entry.sb or 1) >= 2 then
+        parts[#parts + 1] = "suggest " .. entry.sb .. " bots"
+    end
+    row.info:SetText(table.concat(parts, "  "))
+
+    local connected = State.IsConnected()
+    local hasRun = (entry.di or 0) > 0
+    local hasBuy = entry.vn == true
+    local hasFarm = HasOpenWorldSource(entry)
+    local leftMost = nil
+
+    if hasRun then
+        row.run:SetText(entry.dr and "Open Raid" or "Open Run")
+        row.run:Show()
+        W.SetEnabled(row.run, connected)
+        leftMost = row.run
+    else
+        row.run:Hide()
+    end
+
+    if hasBuy then
+        row.buy:ClearAllPoints()
+        if leftMost then
+            row.buy:SetPoint("RIGHT", leftMost, "LEFT", -4, 0)
+        else
+            row.buy:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+        end
+        local soldOut = (entry.vu == false and (entry.vs or 0) <= 0)
+        row.buy:SetText(soldOut and "|cff808080Buy|r" or "Buy")
+        row.buy:Show()
+        -- Keep enabled when connected so hover tooltip always shows live vendor stock (even when sold out).
+        W.SetEnabled(row.buy, connected)
+        leftMost = row.buy
+    else
+        row.buy:Hide()
+    end
+
+    if hasFarm then
+        row.farm:ClearAllPoints()
+        if leftMost then
+            row.farm:SetPoint("RIGHT", leftMost, "LEFT", -4, 0)
+        else
+            row.farm:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+        end
+        row.farm:Show()
+        W.SetEnabled(row.farm, connected)
+        leftMost = row.farm
+    else
+        row.farm:Hide()
+    end
+
+    row.info:ClearAllPoints()
+    row.info:SetPoint("LEFT", row.label, "RIGHT", 6, 0)
+    if leftMost then
+        row.info:SetPoint("RIGHT", leftMost, "LEFT", -6, 0)
+    else
+        row.info:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    end
+end
+
+local function PickedGuildFarmGuids(v)
+    local out = {}
+    for _, bot in ipairs(State.SortedBots("n", false)) do
+        if v.pickedBots[bot.g] then
+            out[#out + 1] = bot.g
+        end
+    end
+    return out
+end
+
+function UI.SearchGuildFarm(text)
+    local query = UI.FarmQuery and UI.FarmQuery(text) or nil
+    if not query then
+        UI.Notify("Type at least two letters of the item's name, or its id.", true)
+        return false
+    end
+    Protocol.FarmSearch(0, query, UI.RequestCallback(nil))
+    return true
+end
+
+function UI.AddGuildFarmOrder(item, targetStock, botCount, bots, source)
+    if not item then
+        UI.Notify("Search for an item and pick it from the results first.", true)
+        return false
+    end
+    local tgt = math.max(0, tonumber(targetStock) or 0)
+    if source == "vendor" and tgt <= 0 then
+        UI.Notify("Set a Target stock above 0 for vendor buying.", true)
+        return false
+    end
+    Protocol.AddFarmOrder(item, tgt, math.max(1, math.min(5, tonumber(botCount) or 1)),
+        bots, UI.RequestCallback(nil), source)
+    return true
+end
+
+local function CreateFarmOrdersView(parent)
+    local v = CreateFrame("Frame", nil, parent)
+    v.mode = "auto"
+    v.botCount = 1
+    v.pickedBots = {}
+    v.source = nil
+
+    v.title = W.Label(v, "Guild farm orders (free AUTO / IDLE bots farm or buy items into guild storage):", "GameFontNormalSmall")
+    v.title:SetPoint("TOPLEFT", v, "TOPLEFT", 4, -2)
+    v.title:SetPoint("RIGHT", v, "RIGHT", -4, 0)
+
+    local ordersPanel = W.Panel(v)
+    ordersPanel:SetPoint("TOPLEFT", v, "TOPLEFT", 0, -18)
+    ordersPanel:SetPoint("TOPRIGHT", v, "TOPRIGHT", 0, -18)
+    ordersPanel:SetHeight(156)
+    v.orders = W.ScrollList(ordersPanel, { rowHeight = 32, createRow = CreateGuildFarmOrderRow, updateRow = UpdateGuildFarmOrderRow })
+    v.orders:SetPoint("TOPLEFT", ordersPanel, "TOPLEFT", 6, -6)
+    v.orders:SetPoint("BOTTOMRIGHT", ordersPanel, "BOTTOMRIGHT", -6, 6)
+    v.ordersEmpty = W.Label(ordersPanel, "", "GameFontDisable", "CENTER")
+    v.ordersEmpty:SetPoint("CENTER", ordersPanel, "CENTER", 0, 0)
+    v.ordersEmpty:SetWidth(520)
+
+    local searchLabel = W.Label(v, "Find item:", "GameFontNormalSmall")
+    searchLabel:SetPoint("TOPLEFT", ordersPanel, "BOTTOMLEFT", 4, -10)
+    v.search = W.EditBox(v, 170, false, 60)
+    v.search:SetPoint("LEFT", searchLabel, "RIGHT", 8, 0)
+    v.search:SetScript("OnEnterPressed", function(self)
+        self:ClearFocus()
+        UI.SearchGuildFarm(self:GetText())
+    end)
+    v.find = W.Button(v, "Search", 66, 20, function()
+        UI.SearchGuildFarm(v.search:GetText())
+    end)
+    v.find:SetPoint("LEFT", v.search, "RIGHT", 6, 0)
+    local scopeNote = W.Label(v, "|cff9d9d9dDrops, skinning, elites (group), vendors & dungeons/raids|r", "GameFontDisableSmall")
+    scopeNote:SetPoint("LEFT", v.find, "RIGHT", 10, 0)
+    scopeNote:SetPoint("RIGHT", v, "RIGHT", -4, 0)
+
+    if hooksecurefunc and ChatEdit_InsertLink then
+        hooksecurefunc("ChatEdit_InsertLink", function(link)
+            if link and v.search:IsVisible() and v.search.gaFocused and string.match(link, "item:%d+") then
+                v.search:SetText(string.match(link, "%[(.-)%]") or "")
+                v.search:ClearFocus()
+                UI.SearchGuildFarm(link)
+            end
+        end)
+    end
+
+    local resultPanel = W.Panel(v)
+    resultPanel:SetPoint("TOPLEFT", ordersPanel, "BOTTOMLEFT", 0, -32)
+    resultPanel:SetPoint("BOTTOMRIGHT", v, "BOTTOMRIGHT", 0, 82)
+    v.results = W.ScrollList(resultPanel, { rowHeight = 20, createRow = CreateGuildFarmItemRow, updateRow = UpdateGuildFarmItemRow })
+    v.results.view = v
+    v.results:SetPoint("TOPLEFT", resultPanel, "TOPLEFT", 6, -6)
+    v.results:SetPoint("BOTTOMRIGHT", resultPanel, "BOTTOMRIGHT", -6, 6)
+    v.resultEmpty = W.Label(resultPanel, "", "GameFontDisable", "CENTER")
+    v.resultEmpty:SetPoint("CENTER", resultPanel, "CENTER", 0, 0)
+    v.resultEmpty:SetWidth(520)
+
+    -- Bottom row 1: Source picker (when an item has multiple sources) + Target stock + primary action button
+    local srcLabel = W.Label(v, "Source:", "GameFontNormalSmall")
+    srcLabel:SetPoint("BOTTOMLEFT", v, "BOTTOMLEFT", 4, 56)
+    v.sourceDD = W.DropDown(v, 225, function()
+        local results = (State.farm.g == 0 or not State.farm.g) and State.farm.items or {}
+        local selected
+        for _, entry in ipairs(results) do
+            if entry.item == v.selected then
+                selected = entry
+            end
+        end
+        local items = {}
+        for _, ch in ipairs(UI.FarmSourceChoices(selected)) do
+            items[#items + 1] = { text = ch.label, value = ch.key }
+        end
+        if #items == 0 then
+            items[1] = { text = "|cff808080Select an item above|r", isTitle = true }
+        end
+        return items
+    end)
+    v.sourceDD:SetPoint("LEFT", srcLabel, "RIGHT", -10, -2)
+    v.sourceDD.onSelect = function(value)
+        v.source = value
+        if value == "vendor" then
+            local results = (State.farm.g == 0 or not State.farm.g) and State.farm.items or {}
+            for _, entry in ipairs(results) do
+                if entry.item == v.selected and IsNonStackableItem(entry) then
+                    v.target:SetText("1")
+                end
+            end
+        end
+        UI.RequestRefresh()
+    end
+
+    local tgtLabel = W.Label(v, "Target:", "GameFontNormalSmall")
+    tgtLabel:SetPoint("LEFT", v.sourceDD, "RIGHT", -6, 2)
+    v.target = W.EditBox(v, 52, true, 6)
+    v.target:SetPoint("LEFT", tgtLabel, "RIGHT", 6, 0)
+    v.target:SetText("20")
+    W.SetTooltip(v.target, "Target stock", {
+        "Open world mobs: target stock in guild storage (0 = farm continuously).",
+        "Vendor (Shopping list): minimum stock bots keep filled at vendors they visit.",
+        "Row Buy button: one-off immediate buy by the nearest free bot (capped at vendor stock).",
+    })
+
+    v.add = W.Button(v, "Add order", 118, 22, function()
+        local results = (State.farm.g == 0 or not State.farm.g) and State.farm.items or {}
+        local selected
+        for _, entry in ipairs(results) do
+            if entry.item == v.selected then
+                selected = entry
+            end
+        end
+        if not selected then
+            UI.Notify("Search for an item and pick it from the results first.", true)
+            return
+        end
+        local src = v.source
+        if src == "dungeon" then
+            if (selected.di or 0) > 0 then
+                UI.OpenDungeonRun(selected.di, selected.item, selected.n)
+            end
+            return
+        end
+        if src == "vendor" then
+            local tgt = math.max(1, tonumber(v.target:GetText()) or 0)
+            Protocol.SetShoppingItem(selected.item, tgt, true, UI.RequestCallback(
+                string.format("Added %s (min %d) to the guild Shopping list.", selected.n or "?", tgt)))
+            return
+        end
+        local picked = v.mode == "pick" and PickedGuildFarmGuids(v) or nil
+        if v.mode == "pick" and (#picked == 0) then
+            UI.Notify("Pick at least one bot from the dropdown, or switch back to Auto.", true)
+            return
+        end
+        local cnt = v.mode == "pick" and #picked or v.botCount
+        UI.AddGuildFarmOrder(selected.item, tonumber(v.target:GetText()) or 0, cnt, picked, "world")
+    end)
+    v.add:SetPoint("BOTTOMRIGHT", v, "BOTTOMRIGHT", -2, 51)
+    W.SetTooltip(v.add, function()
+        local results = (State.farm.g == 0 or not State.farm.g) and State.farm.items or {}
+        local selected
+        for _, entry in ipairs(results) do
+            if entry.item == v.selected then
+                selected = entry
+            end
+        end
+        if selected and v.source == "vendor" then
+            return "Add " .. (selected.n or "?") .. " to Shopping list"
+        elseif selected and v.source == "dungeon" then
+            return (selected.dr and "Open Raid: " or "Open Run: ") .. (selected.dn or "Dungeon")
+        end
+        return "Add guild farm order"
+    end, function()
+        local results = (State.farm.g == 0 or not State.farm.g) and State.farm.items or {}
+        local selected
+        for _, entry in ipairs(results) do
+            if entry.item == v.selected then
+                selected = entry
+            end
+        end
+        if selected and v.source == "vendor" then
+            local lines = {
+                "Creates or updates a Shopping list entry (Storage -> Shopping list).",
+                "Bots automatically restock up to Target whenever they visit a vendor anyway (no extra trips).",
+                "Use the row Buy button above to send the nearest free bot immediately once.",
+            }
+            local stockLines = VendorBuyTooltipLines(selected)
+            if stockLines[1] then
+                lines[#lines + 1] = stockLines[1]
+            end
+            if stockLines[2] then
+                lines[#lines + 1] = stockLines[2]
+            end
+            return lines
+        elseif selected and v.source == "dungeon" then
+            return { "Opens the Dungeons tab with " .. (selected.dn or "that dungeon") .. " pre-selected." }
+        end
+        return {
+            "Open world mobs: free AUTO/IDLE bots farm the item (2+ bots auto-group for elites).",
+            "Vendor: adds a passive entry to the guild Shopping list.",
+            "Dungeon / Raid: opens the Dungeons run window for that instance.",
+        }
+    end)
+
+    -- Bottom row 2: Refresh + Bots selector
+    v.reload = W.Button(v, "Refresh", 66, 20, function()
+        Protocol.Get("farmorders")
+    end)
+    v.reload:SetPoint("BOTTOMLEFT", v, "BOTTOMLEFT", 0, 26)
+
+    local modeLabel = W.Label(v, "Bots:", "GameFontNormalSmall")
+    modeLabel:SetPoint("LEFT", v.reload, "RIGHT", 10, 0)
+    v.modeDD = W.DropDown(v, 152, function()
+        if v.source == "vendor" then
+            return {
+                { text = "Nearest free bot", value = "auto:1" },
+                { text = "Pick specific bot...", value = "pick" },
+            }
+        end
+        return {
+            { text = "Auto: 1 free bot", value = "auto:1" },
+            { text = "Auto: 2 free bots", value = "auto:2" },
+            { text = "Auto: 3 free bots (group)", value = "auto:3" },
+            { text = "Auto: 4 free bots", value = "auto:4" },
+            { text = "Auto: 5 free bots", value = "auto:5" },
+            { text = "Pick specific bots...", value = "pick" },
+        }
+    end)
+    v.modeDD:SetPoint("LEFT", modeLabel, "RIGHT", -10, -2)
+    v.modeDD.onSelect = function(value)
+        if value == "pick" then
+            v.mode = "pick"
+        else
+            v.mode = "auto"
+            v.botCount = tonumber(string.match(tostring(value), "^auto:(%d+)$")) or 1
+        end
+        UI.RequestRefresh()
+    end
+
+    v.pickDD = W.DropDown(v, 140, function()
+        local items = {}
+        for _, bot in ipairs(State.SortedBots("lvl", true)) do
+            local checked = v.pickedBots[bot.g] == true
+            items[#items + 1] = {
+                text = (checked and "|cff40ff40[x]|r " or "|cff808080[ ]|r ") .. (bot.n or "?") .. " (lvl " .. (bot.lvl or 1) .. ")",
+                value = bot.g,
+            }
+        end
+        if #items == 0 then
+            items[1] = { text = "|cff808080No bots recruited|r", isTitle = true }
+        end
+        return items
+    end)
+    v.pickDD:SetPoint("LEFT", v.modeDD, "RIGHT", -24, 0)
+    v.pickDD.onSelect = function(guid)
+        if not guid then
+            return
+        end
+        if v.source == "vendor" then
+            if v.pickedBots[guid] then
+                v.pickedBots[guid] = nil
+            else
+                v.pickedBots = { [guid] = true }
+            end
+        elseif v.pickedBots[guid] then
+            v.pickedBots[guid] = nil
+        else
+            local picked = PickedGuildFarmGuids(v)
+            if #picked >= 5 then
+                UI.Notify("At most 5 bots can be picked for one farm order.", true)
+                return
+            end
+            v.pickedBots[guid] = true
+        end
+        UI.RequestRefresh()
+    end
+
+    v.hint = W.Label(v, "", "GameFontDisableSmall")
+    v.hint:SetPoint("BOTTOMLEFT", v, "BOTTOMLEFT", 4, 6)
+    v.hint:SetPoint("RIGHT", v, "RIGHT", -4, 0)
+    return v
+end
+
+local function RefreshFarmOrdersView(v)
+    if State.IsConnected() and not v.asked then
+        v.asked = true
+        Protocol.Get("farmorders")
+    elseif not State.IsConnected() then
+        v.asked = false
+    end
+
+    v.orders:SetItems(State.farmOrders)
+    if not State.IsConnected() then
+        v.ordersEmpty:SetText("Not connected.")
+    elseif #State.farmOrders > 0 then
+        v.ordersEmpty:SetText("")
+    elseif not State.farmOrdersLoaded then
+        v.ordersEmpty:SetText("Loading guild farm orders...")
+    else
+        v.ordersEmpty:SetText("No guild farm orders yet.\n\nSearch for an item below (mob drop, skinning, elite, vendor or dungeon drop) and choose its source.")
+    end
+
+    local results = (State.farm.g == 0 or not State.farm.g) and State.farm.items or {}
+    v.results:SetItems(results)
+    if not State.IsConnected() then
+        v.resultEmpty:SetText("")
+    elseif #results > 0 then
+        v.resultEmpty:SetText("")
+    elseif State.farm.loaded and (State.farm.g == 0 or not State.farm.g) then
+        v.resultEmpty:SetText("No matching drop, skinning, vendor or dungeon item found.")
+    else
+        v.resultEmpty:SetText("Type a name or item id (or shift-click an item) and press Search.")
+    end
+
+    local selected
+    for _, entry in ipairs(results) do
+        if entry.item == v.selected then
+            selected = entry
+        end
+    end
+
+    local choices = UI.FarmSourceChoices(selected)
+    local chosen
+    for _, ch in ipairs(choices) do
+        if ch.key == v.source then
+            chosen = ch
+            break
+        end
+    end
+    if not chosen and choices[1] then
+        chosen = choices[1]
+        v.source = chosen.key
+    elseif not selected then
+        v.source = nil
+    end
+
+    local connected = State.IsConnected()
+    if chosen then
+        v.sourceDD:SetSelected(chosen.key, chosen.label)
+        v.sourceDD:SetEnabled(connected and #choices > 0)
+    else
+        v.sourceDD:SetSelected(nil, "Select an item...")
+        v.sourceDD:SetEnabled(false)
+    end
+
+    local isDungeon = chosen and chosen.key == "dungeon"
+    local isVendor = chosen and chosen.key == "vendor"
+
+    if v.mode == "pick" then
+        v.modeDD:SetSelected("pick", "Pick specific bots...")
+        local picked = PickedGuildFarmGuids(v)
+        v.pickDD:Show()
+        v.pickDD:SetSelected(nil, #picked > 0 and (#picked .. " bot" .. (#picked == 1 and "" or "s") .. " picked") or "Choose bots...")
+    else
+        local label = v.botCount == 3 and "Auto: 3 free bots (group)" or
+            string.format("Auto: %d free bot%s", v.botCount, v.botCount == 1 and "" or "s")
+        v.modeDD:SetSelected("auto:" .. v.botCount, label)
+        v.pickDD:Hide()
+    end
+
+    local targetOn = connected and selected ~= nil and not isDungeon
+    local botControlsOn = connected and selected ~= nil and not isDungeon and not isVendor
+    W.SetEditEnabled(v.target, targetOn)
+    v.modeDD:SetEnabled(botControlsOn)
+    v.pickDD:SetEnabled(botControlsOn)
+    W.SetEnabled(v.find, connected)
+    W.SetEnabled(v.reload, connected)
+
+    if isDungeon then
+        v.add:SetText(selected.dr and "Open Raid" or "Open Run")
+        W.SetEnabled(v.add, connected and (selected.di or 0) > 0)
+    elseif isVendor then
+        v.add:SetText("To shopping list")
+        W.SetEnabled(v.add, connected and selected ~= nil)
+    else
+        v.add:SetText("Add order")
+        W.SetEnabled(v.add, connected and selected ~= nil and chosen ~= nil)
+    end
+
+    if selected and chosen then
+        local multiNote = #choices > 1 and "  |cff9d9d9d(multiple sources - change Source above)|r" or ""
+        if chosen.key == "dungeon" then
+            v.hint:SetText(QualityColor(selected.q) .. (selected.n or "?") .. "|r: click |cff6fa8ff"
+                .. (selected.dr and "Open Raid" or "Open Run") .. "|r to set up a run in " .. (selected.dn or "that dungeon") .. "." .. multiNote)
+        elseif chosen.key == "vendor" then
+            local stockHint
+            if selected.vu then
+                stockHint = "unlimited vendor stock"
+            elseif (selected.vs or 0) > 0 then
+                stockHint = string.format("%d available at %s", selected.vs,
+                    (selected.vl and selected.vl ~= "") and selected.vl or "vendor")
+            else
+                stockHint = "currently sold out at vendor"
+            end
+            v.hint:SetText(QualityColor(selected.q) .. (selected.n or "?")
+                .. "|r: adds to Shopping list (" .. stockHint .. "; row Buy sends nearest bot once)." .. multiNote)
+        else
+            local extra = ""
+            if selected.el and not selected.mb then
+                extra = " (elite source - 2+ bots auto-form a farm group)"
+            elseif selected.sk then
+                extra = " (skinning source - prioritizes bots with Skinning)"
+            end
+            v.hint:SetText("Open world mobs for " .. QualityColor(selected.q) .. (selected.n or "?") .. "|r" .. extra .. "." .. multiNote)
+        end
+    else
+        v.hint:SetText("Pick an item from the results, choose Source (open world, vendor or dungeon), set Target and Bots.")
+    end
+end
+
+-------------------------------------------------------------------------------
 -- Page
 -------------------------------------------------------------------------------
 
@@ -2229,6 +3039,7 @@ local VIEWS = {
     { key = "loot", label = "Loot filter", create = CreateLootView, refresh = RefreshLootView },
     { key = "log", label = "Recent loot", create = CreateLogView, refresh = RefreshLogView },
     { key = "orders", label = "Craft orders", create = CreateOrdersView, refresh = RefreshOrdersView },
+    { key = "farm", label = "Farm orders", create = CreateFarmOrdersView, refresh = RefreshFarmOrdersView },
     { key = "shopping", label = "Shopping list", create = CreateShoppingView, refresh = RefreshShoppingView },
 }
 
@@ -2293,11 +3104,11 @@ local function Create(parent)
     f.buttons = {}
     local x = 0
     for i, def in ipairs(VIEWS) do
-        local b = W.Button(f, def.label, 110, 22, function()
+        local b = W.Button(f, def.label, 96, 22, function()
             ShowView(def.key)
         end)
         b:SetPoint("TOPLEFT", f, "TOPLEFT", x, -4)
-        x = x + 114
+        x = x + 100
         f.buttons[i] = b
     end
     f.body = CreateFrame("Frame", nil, f)

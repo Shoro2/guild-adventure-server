@@ -174,6 +174,8 @@ void WorldIndex::Build()
     _questEnders.clear();
     _zoneQuests.clear();
     _questZone.clear();
+    _classSpellQuests.clear();
+    _questTaughtSpells.clear();
     _itemSources.clear();
     _itemVendors.clear();
     _questContainers.clear();
@@ -286,21 +288,125 @@ void WorldIndex::IndexQuests()
     addRelations(sObjectMgr->GetCreatureQuestInvolvedRelationMap(), false, _questEnders);
     addRelations(sObjectMgr->GetGOQuestInvolvedRelationMap(), true, _questEnders);
 
+    auto classFromSort = [](int32 sort) -> uint8
+    {
+        switch (-sort)
+        {
+            case QUEST_SORT_WARRIOR:      return CLASS_WARRIOR;
+            case QUEST_SORT_PALADIN:      return CLASS_PALADIN;
+            case QUEST_SORT_HUNTER:       return CLASS_HUNTER;
+            case QUEST_SORT_ROGUE:        return CLASS_ROGUE;
+            case QUEST_SORT_PRIEST:       return CLASS_PRIEST;
+            case QUEST_SORT_DEATH_KNIGHT: return CLASS_DEATH_KNIGHT;
+            case QUEST_SORT_SHAMAN:       return CLASS_SHAMAN;
+            case QUEST_SORT_MAGE:         return CLASS_MAGE;
+            case QUEST_SORT_WARLOCK:      return CLASS_WARLOCK;
+            case QUEST_SORT_DRUID:        return CLASS_DRUID;
+            default:                      return 0;
+        }
+    };
+
+    std::unordered_map<uint32, uint8> classOfQuest;
+    std::unordered_map<uint32, std::vector<uint32>> directTaught;
     for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
     {
         int32 const sort = quest->GetZoneOrSort();
-        if (sort <= 0)
-            continue;
+        if (sort > 0)
+        {
+            uint32 const zone = FoldToZone(uint32(sort));
+            if (!zone)
+                continue;
 
-        uint32 const zone = FoldToZone(uint32(sort));
-        if (!zone)
+            _questZone[questId] = zone;
+            _zoneQuests[zone].push_back(questId);
             continue;
+        }
 
-        _questZone[questId] = zone;
-        _zoneQuests[zone].push_back(questId);
+        uint8 const classId = sort < 0 ? classFromSort(sort) : 0;
+        if (!classId)
+            continue;
+        classOfQuest[questId] = classId;
+
+        uint32 const rewardSpell = quest->GetRewSpellCast() > 0 ? uint32(quest->GetRewSpellCast()) : quest->GetRewSpell();
+        if (SpellInfo const* info = rewardSpell ? sSpellMgr->GetSpellInfo(rewardSpell) : nullptr)
+        {
+            std::vector<uint32> spells;
+            for (auto const& eff : info->Effects)
+            {
+                if (eff.Effect != SPELL_EFFECT_LEARN_SPELL || !eff.TriggerSpell)
+                    continue;
+                SpellInfo const* taught = sSpellMgr->GetSpellInfo(eff.TriggerSpell);
+                if (!taught || taught->IsPassive())
+                    continue;
+                if (std::find(spells.begin(), spells.end(), eff.TriggerSpell) == spells.end())
+                    spells.push_back(eff.TriggerSpell);
+            }
+            if (!spells.empty())
+                directTaught[questId] = std::move(spells);
+        }
+    }
+
+    // Build forward links across quests of the same class so every prerequisite step in a spell-teaching class chain
+    // (e.g. Hunter pet taming, Druid Bear/Aquatic Form, Shaman totems, Warlock demon binding) inherits the active spells
+    // taught downstream in its chain.
+    std::unordered_map<uint32, std::vector<uint32>> nextClassQuests;
+    for (auto const& [questId, classId] : classOfQuest)
+    {
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest)
+            continue;
+        auto addEdge = [&](uint32 fromId, uint32 toId)
+        {
+            if (!fromId || !toId || fromId == toId)
+                return;
+            auto fromItr = classOfQuest.find(fromId);
+            auto toItr = classOfQuest.find(toId);
+            if (fromItr == classOfQuest.end() || toItr == classOfQuest.end() || fromItr->second != toItr->second)
+                return;
+            auto& edges = nextClassQuests[fromId];
+            if (std::find(edges.begin(), edges.end(), toId) == edges.end())
+                edges.push_back(toId);
+        };
+        addEdge(questId, quest->GetNextQuestInChain());
+        addEdge(questId, quest->GetNextQuestId());
+        if (int32 const prev = quest->GetPrevQuestId(); prev > 0)
+            addEdge(uint32(prev), questId);
+    }
+
+    constexpr uint32 MaxChainDepth = 12;
+    for (auto const& [questId, classId] : classOfQuest)
+    {
+        std::vector<uint32> taught;
+        std::unordered_set<uint32> visited;
+        std::deque<std::pair<uint32, uint32>> queue;
+        visited.insert(questId);
+        queue.emplace_back(questId, 0u);
+        while (!queue.empty())
+        {
+            auto [cur, depth] = queue.front();
+            queue.pop_front();
+            if (auto itr = directTaught.find(cur); itr != directTaught.end())
+                for (uint32 spellId : itr->second)
+                    if (std::find(taught.begin(), taught.end(), spellId) == taught.end())
+                        taught.push_back(spellId);
+            if (depth >= MaxChainDepth)
+                continue;
+            if (auto nextItr = nextClassQuests.find(cur); nextItr != nextClassQuests.end())
+                for (uint32 nextId : nextItr->second)
+                    if (visited.insert(nextId).second)
+                        queue.emplace_back(nextId, depth + 1);
+        }
+        if (!taught.empty())
+        {
+            std::sort(taught.begin(), taught.end());
+            _questTaughtSpells[questId] = std::move(taught);
+            _classSpellQuests[classId].push_back(questId);
+        }
     }
 
     for (auto& [zone, quests] : _zoneQuests)
+        std::sort(quests.begin(), quests.end());
+    for (auto& [classId, quests] : _classSpellQuests)
         std::sort(quests.begin(), quests.end());
 }
 
@@ -1072,15 +1178,19 @@ TravelLink WorldIndex::DeeprunTramLink(bool toIronforge)
 
 void WorldIndex::ResolveLinkRegions() const
 {
-    auto resolve = [](TransportStop const& stop, Region& region, std::string& name)
+    auto resolve = [](TransportStop const& stop, Region& region, std::string& name, uint32* zoneOut = nullptr)
     {
-        if (region != Region::None)
+        if (region != Region::None && !zoneOut)
             return;
         Map* map = sMapMgr->FindBaseNonInstanceMap(stop.mapId);
         if (!map)
             return;
         uint32 zone = 0, area = 0;
         map->GetZoneAndAreaId(PHASEMASK_NORMAL, zone, area, stop.x, stop.y, stop.z);
+        if (zoneOut)
+            *zoneOut = zone;
+        if (region != Region::None)
+            return;
         region = GetRegionAt(stop.mapId, stop.x, stop.y, stop.z);
         // The zone, not the area: a docked ship lies in the bay ("The Long Wash"), the zone is what players know. Rut'theran
         // Village is named itself (its zone is Teldrassil, which also names the top of the tree).
@@ -1090,8 +1200,14 @@ void WorldIndex::ResolveLinkRegions() const
 
     for (TravelLink& link : _links)
     {
+        uint32 toZoneId = 0;
         resolve(link.from, link.fromRegion, link.fromName);
-        resolve(link.to, link.toRegion, link.toName);
+        resolve(link.to, link.toRegion, link.toName, (link.areaTrigger || link.gameObject) && !link.minLevel ? &toZoneId : nullptr);
+        // Portals that land directly in a high-level contested zone (such as The Exodar's Portal to Blasted Lands)
+        // must not be chosen as the 1-leg route for low-level bots over safe multi-leg ships.
+        if (toZoneId && (link.areaTrigger || link.gameObject) && !link.minLevel)
+            if (GuildAdventure::ZoneTemplate const* toZone = sGuildAdventureMgr.GetZone(toZoneId); toZone && toZone->minLevel > 15)
+                link.minLevel = uint8(toZone->minLevel - 3);
         if (link.areaTrigger && link.name.empty() && link.fromRegion != Region::None && link.toRegion != Region::None)
             link.name = Acore::StringFormat("the portal to {}", link.toName);
         // (Once: the regions are resolved again after the maps load.)
@@ -1114,7 +1230,7 @@ namespace
     }
 }
 
-int32 WorldIndex::CountTravelLegs(Region from, Region to, TeamId team) const
+int32 WorldIndex::CountTravelLegs(Region from, Region to, TeamId team, uint8 level) const
 {
     if (from == to)
         return 0;
@@ -1135,6 +1251,8 @@ int32 WorldIndex::CountTravelLegs(Region from, Region to, TeamId team) const
             if (link.fromRegion != here || link.toRegion == Region::None || link.fromRegion == link.toRegion)
                 continue;
             if (!ServesTeam(link, team))
+                continue;
+            if (level && link.minLevel && level < link.minLevel)
                 continue;
             if (legs.count(uint8(link.toRegion)))
                 continue;
@@ -1163,9 +1281,9 @@ bool WorldIndex::IsRegionBeyondCap(Region region) const
 }
 
 TravelLink const* WorldIndex::NextTravelLink(Region from, Region to, TeamId team, uint32 mapId, float x, float y,
-    uint32 destMap, float destX, float destY) const
+    uint32 destMap, float destX, float destY, uint8 level) const
 {
-    int32 const total = CountTravelLegs(from, to, team);
+    int32 const total = CountTravelLegs(from, to, team, level);
     if (total <= 0)
         return nullptr;
 
@@ -1179,9 +1297,11 @@ TravelLink const* WorldIndex::NextTravelLink(Region from, Region to, TeamId team
             continue;
         if (!ServesTeam(link, team))
             continue;
+        if (level && link.minLevel && level < link.minLevel)
+            continue;
         if (link.toRegion != to && IsRegionBeyondCap(link.toRegion))
             continue;
-        if (CountTravelLegs(link.toRegion, to, team) != total - 1)
+        if (CountTravelLegs(link.toRegion, to, team, level) != total - 1)
             continue;
         float const dx = link.from.x - x;
         float const dy = link.from.y - y;
@@ -1204,9 +1324,11 @@ TravelLink const* WorldIndex::NextTravelLink(Region from, Region to, TeamId team
                     continue;
                 if (!ServesTeam(onward, team))
                     continue;
+                if (level && onward.minLevel && level < onward.minLevel)
+                    continue;
                 if (onward.toRegion != to && IsRegionBeyondCap(onward.toRegion))
                     continue;
-                if (onward.from.mapId != link.to.mapId || CountTravelLegs(onward.toRegion, to, team) != total - 2)
+                if (onward.from.mapId != link.to.mapId || CountTravelLegs(onward.toRegion, to, team, level) != total - 2)
                     continue;
                 float const nx = onward.from.x - link.to.x;
                 float const ny = onward.from.y - link.to.y;
@@ -1528,6 +1650,30 @@ std::vector<uint32> const& WorldIndex::GetQuestsRewarding(uint32 itemId) const
 {
     auto itr = _itemRewardQuests.find(itemId);
     return itr != _itemRewardQuests.end() ? itr->second : EmptyIds;
+}
+
+std::vector<uint32> const& WorldIndex::GetClassSpellQuests(uint8 classId) const
+{
+    auto itr = _classSpellQuests.find(classId);
+    return itr != _classSpellQuests.end() ? itr->second : EmptyIds;
+}
+
+bool WorldIndex::QuestTeachesUnlearnedSpell(Player const* player, uint32 questId) const
+{
+    if (!player || !questId)
+        return false;
+    auto itr = _questTaughtSpells.find(questId);
+    if (itr == _questTaughtSpells.end())
+        return false;
+    for (uint32 spellId : itr->second)
+    {
+        bool known = player->HasSpell(spellId);
+        for (uint32 next = sSpellMgr->GetNextSpellInChain(spellId); !known && next; next = sSpellMgr->GetNextSpellInChain(next))
+            known = player->HasSpell(next);
+        if (!known)
+            return true;
+    }
+    return false;
 }
 
 std::vector<SpawnPoint> WorldIndex::GetItemVendors(uint32 itemId) const

@@ -12,6 +12,7 @@
 #include <string>
 
 class Item;
+struct ItemTemplate;
 class Player;
 class Quest;
 
@@ -21,6 +22,14 @@ namespace GuildAdventure
 
     namespace Fishing
     {
+        // True when the item / template is a fishing pole.
+        bool IsPole(ItemTemplate const* proto);
+        bool IsPole(Item const* item);
+        // True when the character currently holds a fishing pole in its main hand.
+        bool HasPoleEquipped(Player const* player);
+        // True for equipment that occupies main hand or off hand (weapons, shields, off-hand holdables) — slots
+        // temporarily displaced while a two-handed fishing pole is equipped.
+        bool IsHandGear(ItemTemplate const* proto);
         // The fishing spell the character knows (its highest rank), 0 for none.
         uint32 SpellOf(Player const* player);
         // The fishing pole the character has (in its hand or in its bags), nullptr for none.

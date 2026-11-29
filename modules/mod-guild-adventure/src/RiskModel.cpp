@@ -94,8 +94,8 @@ namespace
     constexpr float SaferSpotExtraDistance = 250.0f;
     // The nearest spawn is taken as it is below this danger (no search).
     constexpr float CalmDanger = 1.0f;
-    // At most this many candidates get the terrain lookups of a closer look.
-    constexpr std::size_t MaxSpotCandidates = 12;
+    // At most this many candidates in the local pass get the terrain lookups of a closer look.
+    constexpr std::size_t MaxSpotCandidates = 20;
     constexpr float CaveDanger = 1.5f;
     // Deaths: how long a death is remembered, how close two deaths are "the same place", how long an area stays set
     // aside (an area set aside for its foes' level lasts until the bot has the level, at most FoeAreaMs).
@@ -1507,14 +1507,22 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
         return Dist2d(s.x, s.y, clusterCx, clusterCy) < clusterEdgeMinR ? InteriorPenaltyYards : 0.0f;
     };
 
+    float const roadsMin = sBotSettings.GetFloat(player, Setting::RoadsMinDistance);
+    auto crossesAvoid = [&](SpawnPoint const& spawn)
+    {
+        return !spawns.empty() && spawn.mapId == player->GetMapId() &&
+            Dist2d(player->GetPositionX(), player->GetPositionY(), spawn.x, spawn.y) <= roadsMin &&
+            rt.CrossesAvoidedArea(spawn.mapId, player->GetPositionX(), player->GetPositionY(), spawn.x, spawn.y, level);
+    };
+
     float const nearestDistance = Dist2d(player->GetPositionX(), player->GetPositionY(), nearest.x, nearest.y);
     float nearestDanger = 0.0f;
-    bool const nearestUsable = usable(nearest, nearestDanger);
+    bool const nearestUsable = !crossesAvoid(nearest) && usable(nearest, nearestDanger);
     float const nearestEdgePen = edgePenalty(nearest);
     if (nearestUsable && nearestDanger <= CalmDanger && nearestEdgePen <= 0.0f)
         return nearest;
 
-    // The other spawns in reach, nearest first.
+    // Pass 1: other spawns within SaferSpotExtraDistance of the nearest spawn, nearest first.
     std::vector<std::pair<float, SpawnPoint const*>> candidates;
     for (SpawnPoint const& spawn : spawns)
     {
@@ -1540,11 +1548,17 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
         bestCost = nearestDistance + nearestDanger * YardsPerDangerPoint + nearestEdgePen;
     }
     Region const region = GetRegion(player);
+    std::vector<std::pair<float, float>> rejected;
+    if (!nearestUsable)
+        rejected.emplace_back(nearest.x, nearest.y);
     for (auto const& [distance, spawn] : candidates)
     {
         float danger = 0.0f;
-        if (!usable(*spawn, danger))
+        if (crossesAvoid(*spawn) || !usable(*spawn, danger))
+        {
+            rejected.emplace_back(spawn->x, spawn->y);
             continue;
+        }
         float const cost = distance + danger * YardsPerDangerPoint + edgePenalty(*spawn);
         if (best && cost >= bestCost)
             continue;
@@ -1553,6 +1567,66 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
             continue;
         best = *spawn;
         bestCost = cost;
+    }
+    if (best || spawns.empty())
+        return best;
+
+    // Pass 2 (zone-wide fallback): when every spawn in the local cluster sits in a crowded camp or behind a pack
+    // avoid, search spatially-distinct spawn clusters across the rest of the zone so the bot moves to a less-crowded
+    // spawn of the quest mobs instead of postponing the entire quest.
+    constexpr float FallbackMaxDistance = 2500.0f;
+    constexpr float ClusterSkipYards = 40.0f;
+    constexpr std::size_t MaxZoneChecks = 120;
+    constexpr std::size_t MaxFallbackJudge = 36;
+    std::vector<std::pair<float, SpawnPoint const*>> farCandidates;
+    for (SpawnPoint const& spawn : spawns)
+    {
+        if (spawn.mapId != player->GetMapId() || rt.IsAvoided(spawn))
+            continue;
+        float const distance = Dist2d(player->GetPositionX(), player->GetPositionY(), spawn.x, spawn.y);
+        if (distance > FallbackMaxDistance)
+            continue;
+        farCandidates.emplace_back(distance, &spawn);
+    }
+    std::sort(farCandidates.begin(), farCandidates.end(), [](auto const& a, auto const& b)
+    {
+        return a.first < b.first || (a.first == b.first && a.second->spawnId < b.second->spawnId);
+    });
+    std::size_t zoneChecks = 0;
+    std::size_t judgeChecks = 0;
+    for (auto const& [distance, spawn] : farCandidates)
+    {
+        if (best && distance >= bestCost)
+            break;
+        if (zoneChecks >= MaxZoneChecks || judgeChecks >= MaxFallbackJudge)
+            break;
+        bool nearRejected = false;
+        for (auto const& [rx, ry] : rejected)
+            if (Dist2d(spawn->x, spawn->y, rx, ry) < ClusterSkipYards)
+            {
+                nearRejected = true;
+                break;
+            }
+        if (nearRejected)
+            continue;
+        ++zoneChecks;
+        if (sWorldIndex.GetSpawnRegion(*spawn) != region || (zoneId && sWorldIndex.GetSpawnZone(*spawn) != zoneId))
+            continue;
+        ++judgeChecks;
+        float danger = 0.0f;
+        if (crossesAvoid(*spawn) || !usable(*spawn, danger))
+        {
+            rejected.emplace_back(spawn->x, spawn->y);
+            continue;
+        }
+        float const cost = distance + danger * YardsPerDangerPoint;
+        if (!best || cost < bestCost)
+        {
+            best = *spawn;
+            bestCost = cost;
+            if (danger <= CalmDanger)
+                break;
+        }
     }
     return best;
 }

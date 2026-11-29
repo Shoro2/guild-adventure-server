@@ -7,6 +7,7 @@
 #include "Bag.h"
 #include "BotDriver.h"
 #include "Creature.h"
+#include "Fishing.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
 #include "GuildBudget.h"
@@ -217,6 +218,8 @@ std::string Gear::Warning(Player const* bot)
     auto weapon = [&](uint8 slot, char const* name)
     {
         Item const* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        if (slot == EQUIPMENT_SLOT_MAINHAND && Fishing::IsPole(item))
+            return;
         if (!item)
             add(Acore::StringFormat("no {}", name));
         else if (item->GetTemplate()->ItemLevel + gap <= level)

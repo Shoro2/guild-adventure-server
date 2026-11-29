@@ -120,8 +120,11 @@ namespace
     constexpr uint32 LogGapMs = 30 * IN_MILLISECONDS;
     // A movement shorter than this is a step on the spot (turning, a small correction).
     constexpr float MinDistance = 3.0f;
-    // A swimmer's movement may run this far through solid ground (LeavesTheGround's own limit for it).
+    // A swimmer's movement may run this far through solid ground (LeavesTheGround's own limit for it), or this far
+    // through the air (bank transitions; PathProbe skips water samples from offGround, so air for a swimmer means
+    // flying above water or land).
     constexpr float SwimmerSolid = 3.0f;
+    constexpr float SwimmerAir = 8.0f;
 }
 
 GroundGuard& GroundGuard::Instance()
@@ -153,6 +156,11 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
     // (Where the movement ends: a plain navmesh path is walkable ground by construction, its mesh may lie a little under
     // the terrain on a slope; a straight line ends where it was sent.)
     float underFloor = swimming ? UnderTheFloor(player, x, y, z) : 0.0f;
+    if (swimming && usesPath && path.GetPath().size() >= 2)
+    {
+        G3D::Vector3 const& end = path.GetPath().back();
+        underFloor = std::max(underFloor, UnderTheFloor(player, end.x, end.y, end.z));
+    }
     if (!swimming && !(usesPath && path.GetPathType() == PATHFIND_NORMAL))
     {
         G3D::Vector3 end(x, y, z);
@@ -228,10 +236,14 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
     bool const intoWater = swimsAcross || (!swimming && !usesPath && report.valid && player->GetMap()->IsDungeon() &&
         report.throughSolid <= 1.0f && fall >= 2.0f && (fall <= GroundDropYards || (fall <= WaterDropYards &&
         player->GetMap()->IsInWater(player->GetPhaseMask(), x, y, z + 0.5f, player->GetCollisionHeight()))));
-    bool const throughWall = !swimming && report.valid && !usesPath && !intoWater && distance >= MinDistance &&
-        ThroughWall(player, x, y, z);
+    bool const targetInWater = player->GetMap()->IsInWater(player->GetPhaseMask(), x, y,
+        WaterProbeZ(player->GetMap(), x, y, z), player->GetCollisionHeight());
+    bool const throughWall = report.valid && !usesPath && !intoWater && distance >= MinDistance &&
+        (!swimming || !targetInWater) && ThroughWall(player, x, y, z);
+    bool const swimmerLeaves = report.throughSolid > SwimmerSolid ||
+        report.offGround - report.throughSolid > SwimmerAir;
     bool const leaves = underFloor > 0.0f || throughWall || (report.valid && !intoWater &&
-        (swimming ? report.throughSolid > SwimmerSolid : (report.LeavesTheGround() || climbsAir || offMesh)));
+        (swimming ? swimmerLeaves : (report.LeavesTheGround() || climbsAir || offMesh)));
     // A drop the bot could not climb back from: the walk jumps down a ledge, and from below no way leads back to where
     // it stands. (The guild leader dropped into the Searing Gorge's Cauldron, whose floor only the scaffold lifts join
     // to the rim, fought there and was taken out by a rescue; a target down there is not worth the jump.)
@@ -338,18 +350,20 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
             player->GetPositionZ(), x, y, z, chase ? " (its chase in a fight)" : "", report.endZ - player->GetPositionZ(),
             gaveUp ? "; it leaves the quest giver there alone" : "");
     else if ((log || gaveUp) && throughWall && !report.LeavesTheGround() && !climbsAir && !offMesh)
-        LOG_INFO(ActivityLog, "activity: {} does not walk from ({:.0f}, {:.0f}, {:.0f}) to ({:.0f}, {:.0f}, {:.0f}){}: a straight line of "
-            "{:.0f} yd through a wall{}", player->GetName(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z,
-            chase ? " (its chase in a fight)" : "", player->GetExactDist(x, y, z), gaveUp ? "; it leaves the quest giver there alone" : "");
+        LOG_INFO(ActivityLog, "activity: {} does not {} from ({:.0f}, {:.0f}, {:.0f}) to ({:.0f}, {:.0f}, {:.0f}){}: a straight line of "
+            "{:.0f} yd through a wall{}", player->GetName(), swimming ? "swim" : "walk", player->GetPositionX(), player->GetPositionY(),
+            player->GetPositionZ(), x, y, z, chase ? " (its chase in a fight)" : "", player->GetExactDist(x, y, z),
+            gaveUp ? "; it leaves the quest giver there alone" : "");
     else if ((log || gaveUp) && offMesh && !report.LeavesTheGround() && !climbsAir)
         LOG_INFO(ActivityLog, "activity: {} does not walk from ({:.0f}, {:.0f}, {:.0f}) to ({:.0f}, {:.0f}, {:.0f}){}: the path finder has no "
             "walkable ground there (a straight line of {:.0f} yd onto it){}", player->GetName(), player->GetPositionX(), player->GetPositionY(),
             player->GetPositionZ(), x, y, z, chase ? " (its chase in a fight)" : "", player->GetExactDist(x, y, z),
             gaveUp ? "; it leaves the quest giver there alone" : "");
     else if (log || gaveUp)
-        LOG_INFO(ActivityLog, "activity: {} does not walk from ({:.0f}, {:.0f}, {:.0f}) to ({:.0f}, {:.0f}, {:.0f}){}: the way leaves the "
-            "ground ({}){}", player->GetName(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z,
-            chase ? " (its chase in a fight)" : "", DescribeShort(report), gaveUp ? "; it leaves the quest giver there alone" : "");
+        LOG_INFO(ActivityLog, "activity: {} does not {} from ({:.0f}, {:.0f}, {:.0f}) to ({:.0f}, {:.0f}, {:.0f}){}: the way leaves the "
+            "ground ({}){}", player->GetName(), swimming ? "swim" : "walk", player->GetPositionX(), player->GetPositionY(),
+            player->GetPositionZ(), x, y, z, chase ? " (its chase in a fight)" : "", DescribeShort(report),
+            gaveUp ? "; it leaves the quest giver there alone" : "");
     else if (GetSettings().debug)
         LOG_INFO("module", "mod-guild-adventure: ground guard: {} refused again ({} in a row): {}", player->GetName(), count,
             DescribeShort(report));
@@ -736,8 +750,40 @@ public:
     }
 };
 
+class GuildAdventureSteepNavMapScript : public AllMapScript
+{
+public:
+    GuildAdventureSteepNavMapScript() : AllMapScript("GuildAdventureSteepNavMapScript", {
+        ALLMAPHOOK_ON_CREATE_MAP,
+        ALLMAPHOOK_ON_DESTROY_MAP,
+        ALLMAPHOOK_ON_PLAYER_ENTER_ALL,
+        ALLMAPHOOK_ON_MAP_UPDATE
+    }) { }
+
+    void OnCreateMap(Map* map) override
+    {
+        EnsureSteepPolyTags(map, true);
+    }
+
+    void OnDestroyMap(Map* map) override
+    {
+        ForgetSteepPolyTags(map);
+    }
+
+    void OnPlayerEnterAll(Map* map, Player* /*player*/) override
+    {
+        EnsureSteepPolyTags(map, true);
+    }
+
+    void OnMapUpdate(Map* map, uint32 /*diff*/) override
+    {
+        EnsureSteepPolyTags(map, false);
+    }
+};
+
 void AddGuildAdventureGroundScripts()
 {
     new GuildAdventureGroundPlayerScript();
     new GuildAdventureGroundSpellScript();
+    new GuildAdventureSteepNavMapScript();
 }

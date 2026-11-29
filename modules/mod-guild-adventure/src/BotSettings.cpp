@@ -415,6 +415,10 @@ namespace
             GA_BOOL(guildTaxHandovers),
             "Tax money handed over within the guild",
             "On: money a bot gets by trade or mail from your own characters or another character of the guild is taxed too. Off: it is no income and goes untaxed (the money was taxed when it was earned)." },
+        { Setting::GuildDepositAbove, "Guild.DepositAbove", "gear", SettingType::Money, 0, 1000000000, 10000, 1, "", true, false, "",
+            GA_INT(guildDepositAbove),
+            "Deposit gold above",
+            "When an AI-played bot holds more gold than this, everything above it goes straight into the guild bank (after guild tax). 0 = off. Guild-wide values apply to roster bots; the guild leader only deposits when you set a value of its own on the leader, and never while you play a character by hand." },
 
         // --- Class and training ----------------------------------------------------------------------------------
         { Setting::AutoLearnClassSpells, "AutoLearnClassSpells", "class", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
@@ -549,10 +553,14 @@ namespace
             GA_BOOL(professionsCraftOrders),
             "Work on the guild's craft orders",
             "On a town trip a bot makes what the guild ordered (Storage tab, Craft orders) when it knows a recipe for it: from its bags and the guild storage, the result goes into the guild storage. Materials a vendor sells are bought from the guild's budget." },
+        { Setting::ProfessionsCraftOrderAutoSupply, "Professions.CraftOrderAutoSupply", "professions", SettingType::Bool, 0, 1, 1, 1, "", false, false, "",
+            GA_BOOL(professionsCraftOrderAutoSupply),
+            "Auto-create sub-craft & farm orders for craft orders",
+            "When an open craft order lacks materials, automatically create sub-craft orders for craftable materials, guild farm orders for non-craftable open-world drops, and shopping list entries for vendor-only reagents. Off: no automatic orders are created (on-demand disenchanting still follows its own setting)." },
         { Setting::ProfessionsDisenchantForOrders, "Professions.DisenchantForOrders", "professions", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(professionsDisenchantForOrders),
             "Disenchant storage items for materials",
-            "When a craft order or an enchanter's own skill-up lacks dust or essences, an enchanter turns green and blue weapons and armour of the guild storage that nobody of the guild would wear into their materials (at most three per town trip). Every item is named in the activity log." },
+            "When a craft order or an enchanter's own skill-up lacks dust, essences, shards or crystals, the guild's enchanter disenchants unused gear of the guild storage into their materials (green/blue, plus spare non-upgrade epics keeping at least one copy when a crystal is needed). Every item is named in the activity log." },
 
         // --- Guild chat ------------------------------------------------------------------------------------------
         { Setting::BotGuildChatMinSeconds, "BotGuildChat.MinSeconds", "chat", SettingType::Int, 0, 3600, 5, 1, "s", false, false, "",

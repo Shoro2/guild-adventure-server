@@ -137,6 +137,7 @@ namespace GuildAdventure
         bool tram = false;             // Deeprun Tram (map 369) between Stormwind and Ironforge
         float triggerRadius = 0.0f;
         char faction = 'C';            // 'A', 'H', 'C'
+        uint8 minLevel = 0;            // minimum safe level for portals landing in a high-level zone (0 = any level)
         std::string name;              // the ship's name
         TransportStop from;
         TransportStop to;
@@ -172,6 +173,12 @@ public:
     [[nodiscard]] std::vector<uint32> const& GetZoneQuests(uint32 zoneId) const;
     // The zone a quest belongs to (QuestSortID folded to its zone), 0 for class, profession and holiday quests.
     [[nodiscard]] uint32 GetQuestZone(uint32 questId) const;
+    // Class quests (ZoneOrSort matching a player class) whose quest or follow-up chain teaches at least one active
+    // spell via SPELL_EFFECT_LEARN_SPELL.
+    [[nodiscard]] std::vector<uint32> const& GetClassSpellQuests(uint8 classId) const;
+    // True when the quest is an indexed spell-teaching class quest (or a prerequisite step in its chain) and the player
+    // does not yet know at least one active spell taught by that chain.
+    [[nodiscard]] bool QuestTeachesUnlearnedSpell(Player const* player, uint32 questId) const;
 
     // Spawn points of the creatures and game objects that start / end the quest.
     [[nodiscard]] std::vector<GuildAdventure::SpawnPoint> GetQuestStarters(uint32 questId) const;
@@ -257,9 +264,9 @@ public:
     // yet (their map was not loaded) are resolved on the way.
     // The destination (destMap, destX, destY) counts too: the arrival dock nearer to it wins.
     [[nodiscard]] GuildAdventure::TravelLink const* NextTravelLink(GuildAdventure::Region from, GuildAdventure::Region to,
-        TeamId team, uint32 mapId, float x, float y, uint32 destMap, float destX, float destY) const;
+        TeamId team, uint32 mapId, float x, float y, uint32 destMap, float destX, float destY, uint8 level = 0) const;
     // Number of legs of that route (0 = same region, -1 = unreachable).
-    [[nodiscard]] int32 CountTravelLegs(GuildAdventure::Region from, GuildAdventure::Region to, TeamId team) const;
+    [[nodiscard]] int32 CountTravelLegs(GuildAdventure::Region from, GuildAdventure::Region to, TeamId team, uint8 level = 0) const;
     // A region no zone within the server's level cap lies in (Outland and Northrend at a cap of 60): a route may end
     // there, never pass through it.
     [[nodiscard]] bool IsRegionBeyondCap(GuildAdventure::Region region) const;
@@ -316,6 +323,8 @@ private:
     std::unordered_map<uint32, std::vector<std::pair<uint32, bool>>> _questEnders;
     std::unordered_map<uint32, std::vector<uint32>> _zoneQuests;
     std::unordered_map<uint32, uint32> _questZone;
+    std::unordered_map<uint8, std::vector<uint32>> _classSpellQuests;                      // class -> spell-teaching class quests (including chain prereqs)
+    std::unordered_map<uint32, std::vector<uint32>> _questTaughtSpells;                    // quest -> active spells taught by quest or its chain
     std::unordered_map<uint32, std::vector<std::pair<uint32, bool>>> _itemSources;         // item -> (entry, is GO)
     std::unordered_map<uint64, float> _itemSourceChance;                                   // (item, entry, is GO) -> percent
     std::unordered_map<uint32, std::vector<std::pair<uint32, bool>>> _itemVendors;         // item -> (vendor entry, false)

@@ -67,12 +67,6 @@ namespace
         return std::sqrt(dx * dx + dy * dy);
     }
 
-    bool IsPole(Item const* item)
-    {
-        ItemTemplate const* proto = item ? item->GetTemplate() : nullptr;
-        return proto && proto->Class == ITEM_CLASS_WEAPON && proto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE;
-    }
-
     // The water at a point: its surface when it is deep enough to fish in, INVALID_HEIGHT else.
     float SurfaceAt(Player const* player, float x, float y, float z)
     {
@@ -134,6 +128,39 @@ namespace
     }
 }
 
+bool Fishing::IsPole(ItemTemplate const* proto)
+{
+    return proto && proto->Class == ITEM_CLASS_WEAPON && proto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE;
+}
+
+bool Fishing::IsPole(Item const* item)
+{
+    return item && IsPole(item->GetTemplate());
+}
+
+bool Fishing::HasPoleEquipped(Player const* player)
+{
+    return player && IsPole(player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND));
+}
+
+bool Fishing::IsHandGear(ItemTemplate const* proto)
+{
+    if (!proto || (proto->Class != ITEM_CLASS_WEAPON && proto->Class != ITEM_CLASS_ARMOR))
+        return false;
+    switch (proto->InventoryType)
+    {
+        case INVTYPE_WEAPON:
+        case INVTYPE_2HWEAPON:
+        case INVTYPE_WEAPONMAINHAND:
+        case INVTYPE_WEAPONOFFHAND:
+        case INVTYPE_SHIELD:
+        case INVTYPE_HOLDABLE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 uint32 Fishing::SpellOf(Player const* player)
 {
     for (uint32 spell : FishingSpells)
@@ -144,15 +171,15 @@ uint32 Fishing::SpellOf(Player const* player)
 
 Item* Fishing::FindPole(Player const* player)
 {
-    if (Item* hand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND); IsPole(hand))
+    if (Item* hand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND); Fishing::IsPole(hand))
         return hand;
     for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
-        if (Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot); IsPole(item))
+        if (Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot); Fishing::IsPole(item))
             return item;
     for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END; ++bagSlot)
         if (Bag* bag = player->GetBagByPos(bagSlot))
             for (uint32 i = 0; i < bag->GetBagSize(); ++i)
-                if (Item* item = bag->GetItemByPos(uint8(i)); IsPole(item))
+                if (Item* item = bag->GetItemByPos(uint8(i)); Fishing::IsPole(item))
                     return item;
     return nullptr;
 }
@@ -407,13 +434,181 @@ bool Fishing::FindShore(Player* player, float x, float y, float z, float reach, 
 
 void OrderService::RestoreWeapon(Player* player, BotRuntime& rt)
 {
-    if (!rt.fishWeapon)
+    if (!player || !player->IsInWorld() || !player->IsAlive())
         return;
-    Item* weapon = player->GetItemByGuid(rt.fishWeapon);
     Item* hand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
-    if (weapon && !weapon->IsEquipped() && (!hand || IsPole(hand)))
-        player->SwapItem(weapon->GetPos(), uint16(INVENTORY_SLOT_BAG_0) << 8 | EQUIPMENT_SLOT_MAINHAND);
-    rt.fishWeapon.Clear();
+    bool const holdingPole = Fishing::IsPole(hand);
+    if (!holdingPole && !rt.fishWeapon && !rt.fishOffHand)
+        return;
+
+    // Stop an active fishing channel so weapon swaps succeed immediately (e.g. pulled into combat or a dungeon).
+    if (Spell const* channeled = player->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
+        if (uint32 const fishSpell = Fishing::SpellOf(player); fishSpell && channeled->GetSpellInfo()->Id == fishSpell)
+            player->InterruptSpell(CURRENT_CHANNELED_SPELL);
+
+    // Wait for the next tick if another cast or CC blocks swapping; never drop rt.fishWeapon/fishOffHand on a failed try.
+    if (player->HasUnitState(UNIT_STATE_CONFUSED | UNIT_STATE_STUNNED | UNIT_STATE_FLEEING | UNIT_STATE_CASTING))
+        return;
+
+    auto tryEquip = [&](Item* item, uint8 slot) -> bool
+    {
+        if (!item || item->IsEquipped() || !player->IsInventoryPos(item->GetPos()))
+            return false;
+        uint16 dest = 0;
+        if (player->CanEquipItem(slot, dest, item, true) != EQUIP_ERR_OK)
+            return false;
+        player->SwapItem(item->GetPos(), dest);
+        return player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot) == item;
+    };
+
+    // 1. Restore the saved main-hand weapon if we still remember its GUID.
+    if (rt.fishWeapon)
+    {
+        Item* weapon = player->GetItemByGuid(rt.fishWeapon);
+        if (!weapon || weapon->IsEquipped())
+            rt.fishWeapon.Clear();
+        else if (!hand || holdingPole)
+        {
+            if (tryEquip(weapon, EQUIPMENT_SLOT_MAINHAND))
+            {
+                LOG_INFO(ActivityLog, "activity: {} put its fishing pole away and re-equipped {}", player->GetName(),
+                    weapon->GetTemplate()->Name1);
+                rt.fishWeapon.Clear();
+            }
+        }
+        else
+            rt.fishWeapon.Clear(); // a combat weapon is already in hand
+    }
+
+    hand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+
+    // 2. Fallback when still holding a fishing pole (e.g. after a server restart or relog where rt.fishWeapon was
+    //    lost in RAM): equip the strongest usable combat weapon (+ off-hand/shield) from the bot's bags.
+    if (Fishing::IsPole(hand))
+    {
+        auto canWearTemplate = [&](ItemTemplate const* proto) -> bool
+        {
+            if (!proto || player->CanUseItem(proto) != EQUIP_ERR_OK)
+                return false;
+            uint32 const skill = proto->GetSkill();
+            return !skill || player->GetSkillValue(skill) > 0;
+        };
+        auto scoreItem = [&](Item const* item) -> float
+        {
+            float const s = BotDriver::ItemScore(player, item->GetEntry(), item->GetItemRandomPropertyId());
+            return s > 0.0f ? s : float(item->GetTemplate()->ItemLevel) * 0.01f;
+        };
+        auto forEachBagItem = [&](auto&& fn)
+        {
+            for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+                fn(player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
+            for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END; ++bagSlot)
+                if (Bag* bag = player->GetBagByPos(bagSlot))
+                    for (uint32 i = 0; i < bag->GetBagSize(); ++i)
+                        fn(bag->GetItemByPos(uint8(i)));
+        };
+
+        Item* bestTwo = nullptr;
+        float bestTwoScore = -1.0f;
+        Item* bestOne = nullptr;
+        float bestOneScore = -1.0f;
+        Item* bestOff = nullptr;
+        float bestOffScore = -1.0f;
+
+        auto isOffHandKind = [&](ItemTemplate const* proto) -> bool
+        {
+            return proto->InventoryType == INVTYPE_SHIELD || proto->InventoryType == INVTYPE_HOLDABLE ||
+                proto->InventoryType == INVTYPE_WEAPONOFFHAND ||
+                (proto->InventoryType == INVTYPE_WEAPON && player->CanDualWield());
+        };
+
+        forEachBagItem([&](Item* item)
+        {
+            if (!item || item->IsEquipped() || Fishing::IsPole(item))
+                return;
+            ItemTemplate const* proto = item->GetTemplate();
+            if (!proto || !Fishing::IsHandGear(proto) || !canWearTemplate(proto))
+                return;
+            uint16 dest = 0;
+            if (proto->InventoryType == INVTYPE_2HWEAPON)
+            {
+                if (player->CanEquipItem(EQUIPMENT_SLOT_MAINHAND, dest, item, true) == EQUIP_ERR_OK)
+                    if (float const s = scoreItem(item); !bestTwo || s > bestTwoScore)
+                    {
+                        bestTwo = item;
+                        bestTwoScore = s;
+                    }
+            }
+            else if (proto->InventoryType == INVTYPE_WEAPON || proto->InventoryType == INVTYPE_WEAPONMAINHAND)
+            {
+                if (player->CanEquipItem(EQUIPMENT_SLOT_MAINHAND, dest, item, true) == EQUIP_ERR_OK)
+                    if (float const s = scoreItem(item); !bestOne || s > bestOneScore)
+                    {
+                        bestOne = item;
+                        bestOneScore = s;
+                    }
+            }
+            // Note: do not call CanEquipItem(OFFHAND) yet while the 2H fishing pole is still in main hand;
+            // canWearTemplate checks level/class/skill, and tryEquip validates OFFHAND after swapping main hand.
+            if (isOffHandKind(proto))
+                if (float const s = scoreItem(item); !bestOff || s > bestOffScore)
+                {
+                    bestOff = item;
+                    bestOffScore = s;
+                }
+        });
+
+        // For dual-wielders, do not count the exact same 1H item in both hands: pick a distinct second off-hand.
+        if (bestOff && bestOff == bestOne)
+        {
+            bestOff = nullptr;
+            bestOffScore = -1.0f;
+            forEachBagItem([&](Item* item)
+            {
+                if (!item || item == bestOne || item->IsEquipped() || Fishing::IsPole(item))
+                    return;
+                ItemTemplate const* proto = item->GetTemplate();
+                if (!proto || !isOffHandKind(proto) || !canWearTemplate(proto))
+                    return;
+                if (float const s = scoreItem(item); !bestOff || s > bestOffScore)
+                {
+                    bestOff = item;
+                    bestOffScore = s;
+                }
+            });
+        }
+
+        float const oneTotal = bestOne ? bestOneScore + (bestOff ? bestOffScore : 0.0f) : -1.0f;
+        Item* chosenMain = (bestTwo && (!bestOne || bestTwoScore > oneTotal)) ? bestTwo : bestOne;
+        if (chosenMain && tryEquip(chosenMain, EQUIPMENT_SLOT_MAINHAND))
+        {
+            std::string equipped = chosenMain->GetTemplate()->Name1;
+            if (chosenMain == bestOne && bestOff && !player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND))
+                if (tryEquip(bestOff, EQUIPMENT_SLOT_OFFHAND))
+                    equipped += " + " + bestOff->GetTemplate()->Name1;
+            LOG_INFO(ActivityLog, "activity: {} put its fishing pole away and equipped {} from its bags",
+                player->GetName(), equipped);
+        }
+    }
+
+    // 3. Restore the saved off-hand/shield once the main hand is no longer a 2H weapon or fishing pole.
+    if (rt.fishOffHand)
+    {
+        hand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+        Item* off = player->GetItemByGuid(rt.fishOffHand);
+        bool const mainIsTwoHand = hand && hand->GetTemplate()->InventoryType == INVTYPE_2HWEAPON;
+        if (!off || off->IsEquipped() || (mainIsTwoHand && !Fishing::IsPole(hand)))
+            rt.fishOffHand.Clear();
+        else if (!Fishing::IsPole(hand) && !player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND))
+        {
+            if (tryEquip(off, EQUIPMENT_SLOT_OFFHAND))
+            {
+                LOG_INFO(ActivityLog, "activity: {} re-equipped {} in its off hand after fishing", player->GetName(),
+                    off->GetTemplate()->Name1);
+                rt.fishOffHand.Clear();
+            }
+        }
+    }
 }
 
 bool OrderService::PlanFishing(GuildBot const& bot, Player* player, BotRuntime& rt, uint32 nearCasts)
@@ -514,6 +709,7 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
     if (!spell || !pole)
     {
         ClearTask(rt, 0, "no fishing pole");
+        RestoreWeapon(player, rt);
         return false;
     }
     // What it is here for: the fish of a quest, or its skill.
@@ -528,12 +724,14 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
         if (!open)
         {
             ClearTask(rt, 0, "objective done");
+            RestoreWeapon(player, rt);
             return false;
         }
     }
     else if (task.fishCasts >= (task.fishCastLimit ? task.fishCastLimit : SkillCasts) || !Professions::HasWork(bot, player, SKILL_FISHING))
     {
         ClearTask(rt, 0, "fished");
+        RestoreWeapon(player, rt);
         return false;
     }
     if (now - task.startedAt > FishMaxMs || player->GetFreeInventorySpace() < 2)
@@ -541,6 +739,7 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
         if (task.questId && task.hasSpot)
             rt.Avoid(task.spot, PlaceGapMs);
         ClearTask(rt, 0, player->GetFreeInventorySpace() < 2 ? "bags full" : "fishing time over");
+        RestoreWeapon(player, rt);
         return false;
     }
     // Attacked: its weapon back into its hand; the fight is playerbots'.
@@ -644,10 +843,12 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
     if (BotDriver::GetRpgState(player) != RpgState::Rest)
         BotDriver::Rest(player);
     Item* hand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
-    if (!IsPole(hand))
+    if (!Fishing::IsPole(hand))
     {
         if (hand && !rt.fishWeapon)
             rt.fishWeapon = hand->GetGUID();
+        if (Item* off = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND); off && !rt.fishOffHand)
+            rt.fishOffHand = off->GetGUID();
         player->SwapItem(pole->GetPos(), uint16(INVENTORY_SLOT_BAG_0) << 8 | EQUIPMENT_SLOT_MAINHAND);
         return true;
     }
@@ -692,9 +893,10 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
         {
             LOG_INFO(ActivityLog, "activity: {} cannot cast its line at ({:.0f}, {:.0f}) map {} (spell {}, cast result {}, pole in hand {})",
                 bot.name, task.spot.x, task.spot.y, uint32(task.spot.mapId), spell, uint32(result),
-                IsPole(player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND)) ? "yes" : "no");
+                Fishing::IsPole(player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND)) ? "yes" : "no");
             rt.AddAvoidArea(task.spot.mapId, task.spot.x, task.spot.y, 255, PlaceGapMs, false);
             ClearTask(rt, 5 * IN_MILLISECONDS, "cannot fish here");
+            RestoreWeapon(player, rt);
             return false;
         }
         return true;

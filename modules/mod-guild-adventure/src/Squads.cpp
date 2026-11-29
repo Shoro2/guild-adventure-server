@@ -5,6 +5,7 @@
 #include "Squads.h"
 #include "CharacterCache.h"
 #include "DatabaseEnv.h"
+#include "Farming.h"
 #include "GameTime.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
@@ -114,7 +115,8 @@ void SquadService::Delete(ObjectGuid member) const
     CharacterDatabase.Execute("DELETE FROM ga_bot_squad WHERE bot_guid = {}", member.GetCounter());
 }
 
-bool SquadService::Set(AdventureGuild& guild, ObjectGuid member, ObjectGuid leader, std::string& error, bool automatic, uint32 quest)
+bool SquadService::Set(AdventureGuild& guild, ObjectGuid member, ObjectGuid leader, std::string& error, bool automatic, uint32 quest,
+    uint32 farmOrder)
 {
     Settings const& settings = GetSettings();
     GuildBot const* memberBot = guild.FindBot(member);
@@ -134,7 +136,7 @@ bool SquadService::Set(AdventureGuild& guild, ObjectGuid member, ObjectGuid lead
         if (itr == _links.end())
             return true;
         LOG_INFO("module", "mod-guild-adventure: {} leaves its squad", memberBot->name);
-        bool const stored = itr->second.quest == 0;
+        bool const stored = itr->second.quest == 0 && itr->second.farmOrder == 0;
         _links.erase(itr);
         if (stored)
             Delete(member);
@@ -169,29 +171,31 @@ bool SquadService::Set(AdventureGuild& guild, ObjectGuid member, ObjectGuid lead
         return false;
     }
     std::vector<ObjectGuid> members = GetMembers(leader);
+    bool const temporary = quest != 0 || farmOrder != 0;
     bool const already = std::find(members.begin(), members.end(), member) != members.end();
-    // (The owner's choice over a quest partner link to the same leader: the link stays, but is stored from now on.)
-    if (already && !quest)
-        if (auto itr = _links.find(member); itr != _links.end() && itr->second.quest)
+    // (The owner's choice over a temporary link to the same leader: the link stays, but is stored from now on.)
+    if (already && !temporary)
+        if (auto itr = _links.find(member); itr != _links.end() && (itr->second.quest || itr->second.farmOrder))
         {
             itr->second.quest = 0;
+            itr->second.farmOrder = 0;
             itr->second.automatic = automatic;
             Save(member, itr->second);
         }
     if (already)
         return true;
-    // (Not for the group of a dungeon or raid run: its size is the dungeon's, up to the 40 of a raid; the run window and
-    // StartDungeonGroup hold it to that.)
-    if (!_anyLevel && members.size() + 2 > settings.squadsMaxSize)
+    // (Not for the group of a dungeon or raid run: its size is the dungeon's, up to the 40 of a raid; a farm group
+    // allows up to 5 bots.)
+    uint32 const maxSize = farmOrder ? 5u : settings.squadsMaxSize;
+    if (!_anyLevel && members.size() + 2 > maxSize)
     {
-        error = Acore::StringFormat("the squad of {} is full ({} characters at most)", leaderBot->name, settings.squadsMaxSize);
+        error = Acore::StringFormat("the squad of {} is full ({} characters at most)", leaderBot->name, maxSize);
         return false;
     }
     uint8 const memberLevel = LevelOf(*memberBot);
     uint8 const leaderLevel = LevelOf(*leaderBot);
-    // (Not for the group of a dungeon run: the guild leader sends whom he wants, also bots that have outgrown a dungeon
-    // beside ones at its level. The owner: [quote left out].)
-    if (!_anyLevel && std::abs(int32(memberLevel) - int32(leaderLevel)) > int32(settings.squadsMaxLevelGap))
+    // (Not for a dungeon run or guild farm group: the guild leader sends whom he wants.)
+    if (!_anyLevel && !farmOrder && std::abs(int32(memberLevel) - int32(leaderLevel)) > int32(settings.squadsMaxLevelGap))
     {
         error = Acore::StringFormat("{} (level {}) and {} (level {}) are more than {} levels apart", memberBot->name, uint32(memberLevel),
             leaderBot->name, uint32(leaderLevel), uint32(settings.squadsMaxLevelGap));
@@ -203,14 +207,17 @@ bool SquadService::Set(AdventureGuild& guild, ObjectGuid member, ObjectGuid lead
     link.setAt = uint32(GameTime::GetGameTime().count());
     link.automatic = automatic;
     link.quest = quest;
-    // (A stored link the member had before: a quest partner link replaces it only in memory.)
-    if (auto old = _links.find(member); old != _links.end() && old->second.quest == 0 && quest)
+    link.farmOrder = farmOrder;
+    // (A stored link the member had before: a temporary link replaces it only in memory.)
+    if (auto old = _links.find(member); old != _links.end() && old->second.quest == 0 && old->second.farmOrder == 0 && temporary)
         Delete(member);
     _links[member] = link;
-    if (!quest)
+    if (!temporary)
         Save(member, link);
     LOG_INFO("module", "mod-guild-adventure: {} joins the squad of {}{}", memberBot->name, leaderBot->name,
-        quest ? Acore::StringFormat(" (quest partners for quest {})", quest) : automatic ? std::string(" (automatic)") : std::string());
+        farmOrder ? Acore::StringFormat(" (farm group for order {})", farmOrder) :
+        quest ? Acore::StringFormat(" (quest partners for quest {})", quest) :
+        automatic ? std::string(" (automatic)") : std::string());
     return true;
 }
 
@@ -220,7 +227,7 @@ void SquadService::Forget(ObjectGuid bot)
     {
         if (itr->first == bot || itr->second.leader == bot)
         {
-            if (!itr->second.quest)
+            if (!itr->second.quest && !itr->second.farmOrder)
                 Delete(itr->first);
             itr = _links.erase(itr);
         }
@@ -275,6 +282,33 @@ std::vector<ObjectGuid> SquadService::GetPartnerMembers() const
     return members;
 }
 
+uint32 SquadService::GetFarmOrder(ObjectGuid member) const
+{
+    auto itr = _links.find(member);
+    return itr != _links.end() ? itr->second.farmOrder : 0;
+}
+
+uint32 SquadService::GetLedFarmOrder(ObjectGuid leader) const
+{
+    for (auto const& [member, link] : _links)
+        if (link.leader == leader && link.farmOrder)
+            return link.farmOrder;
+    return 0;
+}
+
+void SquadService::ClearFarmOrder(uint32 farmOrderId)
+{
+    if (!farmOrderId)
+        return;
+    for (auto itr = _links.begin(); itr != _links.end();)
+    {
+        if (itr->second.farmOrder == farmOrderId)
+            itr = _links.erase(itr);
+        else
+            ++itr;
+    }
+}
+
 bool SquadService::HasMet(ObjectGuid member) const
 {
     auto itr = _links.find(member);
@@ -319,7 +353,7 @@ SquadState SquadService::GetState(AdventureGuild const& guild, ObjectGuid member
     if (!leader)
         return SquadState::Away;
     uint8 const memberLevel = LevelOf(*memberBot);
-    if (leaderBot->order.type != OrderType::Dungeon &&
+    if (leaderBot->order.type != OrderType::Dungeon && !itr->second.farmOrder &&
         std::abs(int32(memberLevel) - int32(leader->GetLevel())) > int32(GetSettings().squadsMaxLevelGap))
         return SquadState::LevelGap;
     if (leaderPlayer)
@@ -408,7 +442,7 @@ void SquadService::AutoPair(AdventureGuild& guild)
     {
         if (bot.state != BotState::Active || (bot.order.type != OrderType::Auto && bot.order.type != OrderType::LevelZone))
             continue;
-        if (_links.count(guid) || !GetMembers(guid).empty())
+        if (_links.count(guid) || !GetMembers(guid).empty() || sFarming.IsWorkingGuildFarm(guid))
             continue;
         if (Player* player = sGuildBotHolder.GetAIDrivenPlayer(guid); player && player->IsInWorld() && player->IsAlive())
             loose.push_back(player);
@@ -457,8 +491,10 @@ std::vector<std::string> SquadService::DescribeGuild(AdventureGuild const& guild
         {
             GuildBot const* memberBot = guild.FindMember(member);
             uint32 const quest = GetPartnerQuest(member);
+            uint32 const farmOrder = GetFarmOrder(member);
             line += Acore::StringFormat(" {} (level {}, {}{})", memberBot ? memberBot->name : member.ToString(),
                 memberBot ? uint32(LevelOf(*memberBot)) : 0u, ToToken(GetState(guild, member)),
+                farmOrder ? Acore::StringFormat(", farm group for order {}{}", farmOrder, HasMet(member) ? "" : ", on its way") :
                 quest ? Acore::StringFormat(", quest partner for quest {}{}", quest, HasMet(member) ? "" : ", on its way") :
                 IsAutomatic(member) ? std::string(", automatic") : std::string());
         }

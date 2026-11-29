@@ -49,7 +49,7 @@ using GuildAdventure::Gadv::Message;
 
 namespace
 {
-    constexpr char const* ModuleVersion = "0.1.3";
+    constexpr char const* ModuleVersion = "0.2.0";
     constexpr uint32 PartialTimeoutMs = 15 * IN_MILLISECONDS;
     constexpr std::size_t MaxPartials = 4;
     constexpr uint32 DeltaIntervalMs = 2000;
@@ -426,6 +426,10 @@ void GadvProtocol::HandleMessage(uint32 accountId, Player* player, Message const
         OnSettingSet(accountId, *guild, message);
     else if (op == "FARM_SEARCH")
         OnFarmSearch(accountId, *guild, message);
+    else if (op == "FARM_ORDER_ADD")
+        OnFarmOrderAdd(accountId, *guild, message);
+    else if (op == "FARM_ORDER_DEL")
+        OnFarmOrderDelete(accountId, *guild, message);
     else if (op == "SHOP_SET")
         OnShoppingSet(accountId, *guild, message);
     else if (op == "SHOP_DEL")
@@ -508,9 +512,9 @@ void GadvProtocol::OnGet(uint32 accountId, Player* player, AdventureGuild& guild
     {
         std::optional<int64> const g = message.GetInt("g");
         ObjectGuid const guid = g ? ObjectGuid::Create<HighGuid::Player>(uint32(*g)) : ObjectGuid::Empty;
-        if (!g || !guild.FindBot(guid))
+        if (!g || !guild.FindMember(guid))
         {
-            Error(accountId, r, "UNKNOWN_BOT", "No such guild bot.");
+            Error(accountId, r, "UNKNOWN_BOT", "No such guild character.");
             return;
         }
         PushBot(guild, guid, true);
@@ -543,9 +547,9 @@ void GadvProtocol::OnGet(uint32 accountId, Player* player, AdventureGuild& guild
     {
         std::optional<int64> const g = message.GetInt("g");
         ObjectGuid const guid = g ? ObjectGuid::Create<HighGuid::Player>(uint32(*g)) : ObjectGuid::Empty;
-        if (!g || !guild.FindBot(guid))
+        if (!g || !guild.FindMember(guid))
         {
-            Error(accountId, r, "UNKNOWN_BOT", "No such guild bot.");
+            Error(accountId, r, "UNKNOWN_BOT", "No such guild character.");
             return;
         }
         if (what == "fightprofiles")
@@ -563,6 +567,8 @@ void GadvProtocol::OnGet(uint32 accountId, Player* player, AdventureGuild& guild
         SendCraftOrders(accountId, guild);
     else if (what == "craftables")
         SendCraftables(accountId, guild);
+    else if (what == "farmorders")
+        SendFarmOrders(accountId, guild);
     else if (what == "events")
         SendEvents(accountId, guild);
     else if (what == "storage")
@@ -600,7 +606,7 @@ void GadvProtocol::OnGet(uint32 accountId, Player* player, AdventureGuild& guild
         if (std::optional<int64> const g = message.GetInt("g"))
         {
             ObjectGuid const guid = ObjectGuid::Create<HighGuid::Player>(uint32(*g));
-            crafter = guid == player->GetGUID() ? player : (guild.FindBot(guid) ? ObjectAccessor::FindPlayer(guid) : nullptr);
+            crafter = guid == player->GetGUID() ? player : (guild.FindMember(guid) ? ObjectAccessor::FindPlayer(guid) : nullptr);
         }
         if (!crafter || !crafter->IsInWorld())
         {

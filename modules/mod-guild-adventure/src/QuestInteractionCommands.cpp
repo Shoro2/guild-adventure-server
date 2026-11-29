@@ -139,8 +139,12 @@ namespace
                 ++result.counts["loot"];
             else if (item == quest->GetSrcItemId())
                 ++result.counts["given with the quest"];
+            else if (!sWorldIndex.GetQuestsRewarding(item).empty())
+                ++result.counts["provider sub-quest"];
+            else if (!sWorldIndex.GetItemVendors(item).empty())
+                ++result.counts["vendor"];
             else
-                Gap(result, "item without a loot source (vendor, reference loot, spell, gossip)", questId);
+                Gap(result, "item without a loot source (reference loot, spell, gossip)", questId);
         }
 
         if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT))

@@ -37,6 +37,7 @@
 #include "QuestEvents.h"
 #include "QuestSupport.h"
 #include "RiskModel.h"
+#include "Squads.h"
 #include "StringFormat.h"
 #include "Timer.h"
 #include "WorldIndex.h"
@@ -309,7 +310,7 @@ namespace
 }
 
 Unit* OrderService::PickGrindTarget(Player* player, BotRuntime const& rt, SpawnPoint const& spot, uint8 minLevel, uint8 maxLevel,
-    bool skins, uint32 dropsItem, float around) const
+    bool skins, uint32 dropsItem, float around, bool allowElite) const
 {
     float const Around = around > 0.0f ? around : 70.0f; // of the spot
     constexpr float StrongNeighbour = 20.0f;
@@ -324,6 +325,7 @@ Unit* OrderService::PickGrindTarget(Player* player, BotRuntime const& rt, SpawnP
     // (A farm order's targets lie far below the bot: what stands next to one is only too strong above the bot's own
     // level, not above the targets'.)
     uint8 const strongLevel = dropsItem ? std::max<uint8>(maxLevel, player->GetLevel()) : maxLevel;
+    uint32 const squadTogether = allowElite ? sSquadService.CountTogether(player, 45.0f) : 1u;
     float const range = Dist2d(player, spot) + Around;
     std::list<Unit*> units;
     Acore::AnyUnfriendlyUnitInObjectRangeCheck check(player, player, range);
@@ -340,15 +342,20 @@ Unit* OrderService::PickGrindTarget(Player* player, BotRuntime const& rt, SpawnP
     {
         Creature* creature = unit->ToCreature();
         if (!creature || !creature->IsAlive() || creature->IsCritter() || creature->IsPet() || creature->IsTotem() ||
-            creature->isElite() || creature->GetLevel() < minLevel || creature->GetLevel() > maxLevel ||
+            (!allowElite && creature->isElite()) || creature->GetLevel() < minLevel || creature->GetLevel() > maxLevel ||
             !player->IsValidAttackTarget(creature) || !player->CanSeeOrDetect(creature) ||
             creature->GetExactDist2d(spot.x, spot.y) > Around)
             continue;
-        if (skins && (!Professions::IsSkinKind(creature->GetEntry()) || !Professions::CanSkin(player, creature->GetLevel())))
+        if (skins && !dropsItem && (!Professions::IsSkinKind(creature->GetEntry()) || !Professions::CanSkin(player, creature->GetLevel())))
             continue;
-        // A farm order: only what drops its item.
-        if (dropsItem && sFarming.YieldOf(creature->GetEntry(), dropsItem) <= 0.0f)
-            continue;
+        // A farm order: creatures that drop or (when skinHunt) skin the item.
+        if (dropsItem)
+        {
+            bool const matchDrop = sFarming.YieldOf(creature->GetEntry(), dropsItem) > 0.0f;
+            bool const matchSkin = skins && sFarming.SkinYieldOf(creature->GetEntry(), dropsItem) > 0.0f;
+            if (!matchDrop && !matchSkin)
+                continue;
+        }
         // Not a creature of a holiday that does not attack by itself (the Wild Turkeys of Pilgrim's Bounty: its spawn is a
         // game event's), a farm order's excepted.
         if (!dropsItem && !creature->IsHostileTo(player) && sWorldIndex.IsEventSpawn(creature->GetSpawnId()))
@@ -376,18 +383,19 @@ Unit* OrderService::PickGrindTarget(Player* player, BotRuntime const& rt, SpawnP
             // 57 and 58, came out at no more than 60 by their health and damage and were no strong neighbours for a
             // level-60 paladin.)
             constexpr int32 EliteLevelsBelow = 5;
-            bool const strongElite = other->ToCreature()->isElite() &&
+            bool const otherIsElite = other->ToCreature()->isElite();
+            bool const strongElite = otherIsElite && !(allowElite && squadTogether >= 2 && other->GetLevel() <= maxLevel) &&
                 int32(other->GetLevel()) + EliteLevelsBelow >= int32(player->GetLevel());
             if (!strongElite && Escape::StrengthOfCreature(other->ToCreature()) <= strongLevel)
                 continue;
-            float const room = other->ToCreature()->isElite() ? StrongEliteYards : StrongNeighbour;
+            float const room = otherIsElite ? StrongEliteYards : StrongNeighbour;
             if (other->GetExactDist2d(creature) <= room)
             {
                 strongNeighbour = true;
                 break;
             }
             // (And an elite beside the straight way from the bot to the target.)
-            if (other->ToCreature()->isElite())
+            if (otherIsElite && strongElite)
             {
                 float const ax = player->GetPositionX(), ay = player->GetPositionY();
                 float const bx = creature->GetPositionX() - ax, by = creature->GetPositionY() - ay;
@@ -423,7 +431,8 @@ Unit* OrderService::PickGrindTarget(Player* player, BotRuntime const& rt, SpawnP
                 ++company;
                 packLevel = std::max<uint8>(packLevel, other->GetLevel());
             }
-        if (company && !Risk::CanFight(player, rt, packLevel, company + 1))
+        if (company && !(allowElite && squadTogether >= 2 && company < squadTogether) &&
+            !Risk::CanFight(player, rt, packLevel, company + 1))
             continue;
         float const distance = player->GetDistance(creature) + float(company) * CompanyPenalty;
         if (best && distance >= bestDistance)

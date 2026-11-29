@@ -129,6 +129,7 @@ namespace GuildAdventure
         GuildTaxPercent = 526,
         UnlocksPayFrom = 527,
         GuildTaxHandovers = 528,
+        GuildDepositAbove = 529,
         // Class and training (600s)
         AutoLearnClassSpells = 601,
         ClassAbilitiesEnable = 602,
@@ -164,6 +165,7 @@ namespace GuildAdventure
         ProfessionsProcessAbove = 922,
         ProfessionsProcessStock = 923,
         ProfessionsEnchantMinItemLevel = 924,
+        ProfessionsCraftOrderAutoSupply = 925,
         // Guild chat (700s)
         BotGuildChatMinSeconds = 701,
         BotGuildChatMaxSeconds = 702,

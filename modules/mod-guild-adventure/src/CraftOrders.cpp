@@ -12,6 +12,7 @@
 #include "Creature.h"
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
+#include "Farming.h"
 #include "GadvProtocol.h"
 #include "GameTime.h"
 #include "GuildAdventureConfig.h"
@@ -31,6 +32,7 @@
 #include "Professions.h"
 #include "ScriptMgr.h"
 #include "SharedDefines.h"
+#include "ShoppingList.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "StorageService.h"
@@ -48,11 +50,39 @@ namespace
 {
     constexpr char const* ActivityLog = "module.ga.activity";
     // Orders a guild can have open, and the most one order asks for.
-    constexpr uint32 MaxOrders = 30;
+    constexpr uint32 MaxOrders = 40;
     constexpr uint32 MaxAmount = 200;
-    // The most of one material bought at one vendor visit, and items disenchanted from the storage at one town trip.
+    // The most of one material bought at one vendor visit, and items disenchanted from the storage per trip / supply pass.
     constexpr uint32 MaxBuyPerVisit = 20;
     constexpr uint32 MaxDisenchantPerTrip = 3;
+    constexpr uint32 MaxDisenchantPerResolve = 5;
+    constexpr uint32 SupplyResolveIntervalMs = 30 * IN_MILLISECONDS;
+    constexpr uint8  MaxSupplyWaves = 4;
+
+    bool IsLongCooldownRecipe(SpellInfo const* spell)
+    {
+        return spell && (spell->RecoveryTime >= HOUR * IN_MILLISECONDS || spell->CategoryRecoveryTime >= HOUR * IN_MILLISECONDS);
+    }
+
+    // True when `spell` converts some reagent R into `product`, and R itself has a profession recipe that takes
+    // `product` back as a reagent (e.g. Lesser <-> Greater Essence, Mote <-> Primal, Crystallized <-> Eternal).
+    bool IsReversibleConversion(uint32 product, SpellInfo const* spell)
+    {
+        if (!spell || !product)
+            return false;
+        for (uint8 i = 0; i < MAX_SPELL_REAGENTS; ++i)
+        {
+            if (spell->Reagent[i] <= 0 || !spell->ReagentCount[i])
+                continue;
+            uint32 const reagent = uint32(spell->Reagent[i]);
+            for (uint32 revId : sProfessions.RecipesFor(reagent))
+                if (SpellInfo const* rev = sSpellMgr->GetSpellInfo(revId))
+                    for (uint8 j = 0; j < MAX_SPELL_REAGENTS; ++j)
+                        if (rev->Reagent[j] > 0 && uint32(rev->Reagent[j]) == product)
+                            return true;
+        }
+        return false;
+    }
 
     std::string ItemName(uint32 entry)
     {
@@ -267,7 +297,26 @@ std::string CraftOrders::MissingMaterials(Player* player, SpellInfo const* spell
         uint32 const entry = uint32(spell->Reagent[i]);
         uint32 const have = Have(player, owner, entry);
         if (have < spell->ReagentCount[i])
-            missing += Acore::StringFormat("{}{} x {}", missing.empty() ? "" : ", ", spell->ReagentCount[i] - have, ItemName(entry));
+        {
+            char const* tag = "";
+            if (owner)
+            {
+                if (sCraftOrders.HasOpen(owner, entry))
+                    tag = " [craft order]";
+                else if (sFarming.HasOpenOrder(owner, entry))
+                    tag = " [farm order]";
+                else
+                {
+                    for (ShoppingEntry const& se : sShoppingList.Get(owner))
+                        if (se.entry == entry && se.enabled)
+                        {
+                            tag = " [shopping list]";
+                            break;
+                        }
+                }
+            }
+            missing += Acore::StringFormat("{}{} x {}{}", missing.empty() ? "" : ", ", spell->ReagentCount[i] - have, ItemName(entry), tag);
+        }
     }
     return missing;
 }
@@ -315,6 +364,12 @@ std::string CraftOrders::MissingTool(Player* player, SpellInfo const* spell, Spe
 
 bool CraftOrders::Add(AdventureGuild const& guild, uint32 item, uint32 count, std::string& code, std::string& text)
 {
+    return AddInternal(guild, item, count, true, code, text);
+}
+
+bool CraftOrders::AddInternal(AdventureGuild const& guild, uint32 item, uint32 count, bool userInitiated,
+    std::string& code, std::string& text)
+{
     ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
     if (!proto || sProfessions.RecipesFor(item).empty())
     {
@@ -327,6 +382,12 @@ bool CraftOrders::Add(AdventureGuild const& guild, uint32 item, uint32 count, st
         code = "CRAFT_ORDER_INVALID";
         text = Acore::StringFormat("Order between 1 and {} at a time.", MaxAmount);
         return false;
+    }
+    if (userInitiated)
+    {
+        _dismissedCraft.erase(guild.ownerAccount);
+        _dismissedFarm.erase(guild.ownerAccount);
+        _nextSupplyCheck[guild.ownerAccount] = 0;
     }
     std::vector<CraftOrder>& orders = _orders[guild.ownerAccount];
     // The same item again adds to its order.
@@ -355,6 +416,18 @@ bool CraftOrders::Add(AdventureGuild const& guild, uint32 item, uint32 count, st
     return true;
 }
 
+void CraftOrders::NoteDismissedCraft(uint32 owner, uint32 item)
+{
+    if (owner && item)
+        _dismissedCraft[owner].insert(item);
+}
+
+void CraftOrders::NoteDismissedFarm(uint32 owner, uint32 item)
+{
+    if (owner && item)
+        _dismissedFarm[owner].insert(item);
+}
+
 bool CraftOrders::HasOpen(uint32 owner, uint32 item) const
 {
     auto itr = _orders.find(owner);
@@ -372,12 +445,14 @@ bool CraftOrders::Remove(AdventureGuild const& guild, uint32 id, std::string& te
         for (auto order = itr->second.begin(); order != itr->second.end(); ++order)
             if (order->id == id)
             {
+                uint32 const removedItem = order->item;
                 text = Acore::StringFormat("The order of {} x {} is taken back ({} were made).", order->amount, ItemName(order->item), order->made);
                 // (A bot that is at it finishes its casts; what it makes stays in its bags like anything it crafts.)
                 for (auto job = _jobs.begin(); job != _jobs.end();)
                     job = job->second.orderId == id ? _jobs.erase(job) : std::next(job);
                 Erase(id);
                 itr->second.erase(order);
+                NoteDismissedCraft(guild.ownerAccount, removedItem);
                 return true;
             }
     text = "No such order.";
@@ -496,6 +571,17 @@ Player* CraftOrders::BestEnchanter(AdventureGuild const& guild, uint32* skill)
             best = member;
     if (skill)
         *skill = best ? best->GetSkillValue(SKILL_ENCHANTING) : 0;
+    return best;
+}
+
+Player* CraftOrders::BestScribe(AdventureGuild const& guild, uint32* skill)
+{
+    Player* best = nullptr;
+    for (Player* member : Members(guild))
+        if (member->HasSkill(SKILL_INSCRIPTION) && (!best || member->GetSkillValue(SKILL_INSCRIPTION) > best->GetSkillValue(SKILL_INSCRIPTION)))
+            best = member;
+    if (skill)
+        *skill = best ? best->GetSkillValue(SKILL_INSCRIPTION) : 0;
     return best;
 }
 
@@ -621,86 +707,424 @@ uint32 CraftOrders::DisenchantSurplus(AdventureGuild const& guild, Player* playe
 
 uint32 CraftOrders::DisenchantForMaterials(AdventureGuild const& guild, Player* player, std::vector<uint32> const& wanted, char const* purpose)
 {
-    if (wanted.empty() || !sBotSettings.IsOn(player, Setting::ProfessionsDisenchantForOrders) || !player->HasSkill(SKILL_ENCHANTING))
+    if (wanted.empty() || !player)
+        return 0;
+    uint32 const owner = guild.ownerAccount;
+    std::map<uint32, uint32> targets;
+    for (uint32 material : wanted)
+        if (material)
+            targets[material] = sStorageService.GetAmount(owner, material, 0) + 1;
+    return DisenchantForMaterials(guild, player, targets, purpose, MaxDisenchantPerTrip);
+}
+
+uint32 CraftOrders::DisenchantForMaterials(AdventureGuild const& guild, Player* player, std::map<uint32, uint32> const& targetAmounts,
+    char const* purpose, uint32 maxItems)
+{
+    if (targetAmounts.empty() || !maxItems || !player || !sBotSettings.IsOn(player, Setting::ProfessionsDisenchantForOrders) ||
+        !player->HasSkill(SKILL_ENCHANTING))
         return 0;
     std::vector<Player*> const members = Members(guild);
     uint32 const skill = player->GetSkillValue(SKILL_ENCHANTING);
     uint32 const owner = guild.ownerAccount;
-    // Green and blue weapons and armour (the owner, 2026-11-13) the enchanter's skill is enough for.
-    std::vector<StorageItem> pieces;
+
+    // Green and blue weapons/armour, plus spare non-upgrade epics (always keeping at least max(wearers, 1) copy) when
+    // one of the needed materials (e.g. Nexus/Void/Abyss Crystal) comes from disenchanting epics.
+    struct Candidate
+    {
+        StorageItem stored;
+        uint8 quality = 0;
+        bool bop = false;
+        uint32 keepMin = 0; // minimum copies that must remain in storage (above reserve)
+    };
+    std::vector<Candidate> pieces;
     for (StorageItem const& stored : sStorageService.List(owner))
     {
         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(stored.entry);
-        if (proto && CanDisenchant(stored.entry) && (proto->Quality == ITEM_QUALITY_UNCOMMON || proto->Quality == ITEM_QUALITY_RARE) &&
-            uint32(proto->RequiredDisenchantSkill) <= skill)
-            pieces.push_back(stored);
+        if (!proto || !CanDisenchant(stored.entry) || uint32(proto->RequiredDisenchantSkill) > skill)
+            continue;
+        if (proto->Quality != ITEM_QUALITY_UNCOMMON && proto->Quality != ITEM_QUALITY_RARE && proto->Quality != ITEM_QUALITY_EPIC)
+            continue;
+        Candidate cand;
+        cand.stored = stored;
+        cand.quality = uint8(proto->Quality);
+        cand.bop = proto->Bonding == BIND_WHEN_PICKED_UP;
+        if (proto->Quality == ITEM_QUALITY_EPIC)
+        {
+            uint32 const wearers = uint32(std::count_if(members.begin(), members.end(), [&](Player* member)
+            {
+                return BotDriver::IsUpgrade(member, stored.entry, stored.randomProperty) ||
+                    sRoleService.IsRoleUpgrade(member, stored.entry, stored.randomProperty);
+            }));
+            cand.keepMin = std::max<uint32>(wearers, 1);
+            if (stored.amount <= cand.keepMin)
+                continue;
+        }
+        pieces.push_back(cand);
     }
-    // What is still missing: a material counts as served once the storage has more of it than when the look began.
-    std::map<uint32, uint32> before;
-    for (uint32 material : wanted)
-        if (material)
-            before[material] = sStorageService.GetAmount(owner, material, 0);
+
+    constexpr float MinChance = 15.0f;
     uint32 done = 0;
-    while (done < MaxDisenchantPerTrip && !pieces.empty())
+    while (done < maxItems && !pieces.empty())
     {
         std::vector<uint32> lacking;
-        for (auto const& [material, amount] : before)
-            if (sStorageService.GetAmount(owner, material, 0) <= amount)
+        for (auto const& [material, target] : targetAmounts)
+            if (material && sStorageService.GetAmount(owner, material, 0) < target)
                 lacking.push_back(material);
         if (lacking.empty())
             break;
-        // The piece most likely to give what is missing (armour for dust, a weapon for an essence), and none that gives
-        // it less than about one time in seven. (With "any piece whose table holds it" an enchanter took nine pieces for the
-        // dust and the essence of one rod, most of them shields for an essence they give one time in five.)
-        // Surplus crafted gear comes first (SurplusOf: what nobody can wear, then spare copies), the likeliest piece
-        // within a rank (the owner, 2026-11-13).
-        constexpr float MinChance = 15.0f;
+
+        // Best candidate: surplus crafted gear first, then lowest quality (green -> blue -> epic), then BoE before BoP,
+        // then highest chance to yield a missing material (at least 15 %).
         std::size_t best = pieces.size();
         float bestChance = 0.0f;
         uint32 bestRank = 0;
+        uint8 bestQuality = 255;
+        bool bestBop = true;
         for (std::size_t i = 0; i < pieces.size(); ++i)
         {
+            Candidate const& c = pieces[i];
+            uint32 const curAmount = sStorageService.GetAmount(owner, c.stored.entry, c.stored.randomProperty);
+            if (curAmount <= c.keepMin)
+                continue;
             float chance = 0.0f;
             for (uint32 material : lacking)
-                chance = std::max(chance, DisenchantChance(pieces[i].entry, material));
+                chance = std::max(chance, DisenchantChance(c.stored.entry, material));
             if (chance < MinChance)
                 continue;
-            uint32 const rank = SurplusOf(members, pieces[i].entry, pieces[i].randomProperty,
-                sStorageService.GetAmount(owner, pieces[i].entry, pieces[i].randomProperty)).rank;
-            if (best == pieces.size() || rank > bestRank || (rank == bestRank && chance > bestChance))
+            uint32 const rank = SurplusOf(members, c.stored.entry, c.stored.randomProperty, curAmount).rank;
+            bool const better = best == pieces.size() || (
+                rank != bestRank ? (rank > bestRank)
+                : c.quality != bestQuality ? (c.quality < bestQuality)
+                : c.bop != bestBop ? (!c.bop)
+                : (chance > bestChance));
+            if (better)
             {
                 best = i;
                 bestChance = chance;
                 bestRank = rank;
+                bestQuality = c.quality;
+                bestBop = c.bop;
             }
         }
         if (best == pieces.size())
             break;
-        StorageItem const piece = pieces[best];
-        pieces.erase(pieces.begin() + best);
-        // Not one somebody of the guild in the world would put on (a surplus copy is none: its wearers keep theirs).
-        if (!bestRank && std::any_of(members.begin(), members.end(), [&](Player* member)
+        Candidate& chosen = pieces[best];
+        // For green/blue non-surplus items, never disenchant something any guild member in the world would equip.
+        if (chosen.quality != ITEM_QUALITY_EPIC && !bestRank && std::any_of(members.begin(), members.end(), [&](Player* member)
             {
-                return BotDriver::IsUpgrade(member, piece.entry, piece.randomProperty) ||
-                    sRoleService.IsRoleUpgrade(member, piece.entry, piece.randomProperty);
+                return BotDriver::IsUpgrade(member, chosen.stored.entry, chosen.stored.randomProperty) ||
+                    sRoleService.IsRoleUpgrade(member, chosen.stored.entry, chosen.stored.randomProperty);
             }))
+        {
+            pieces.erase(pieces.begin() + best);
             continue;
-        if (DisenchantStored(guild, piece.entry, piece.randomProperty, 1, purpose, player).done)
+        }
+        if (DisenchantStored(guild, chosen.stored.entry, chosen.stored.randomProperty, 1, purpose, player).done)
+        {
             ++done;
+            if (sStorageService.GetAmount(owner, chosen.stored.entry, chosen.stored.randomProperty) <= chosen.keepMin)
+                pieces.erase(pieces.begin() + best);
+        }
+        else
+            pieces.erase(pieces.begin() + best);
     }
     return done;
 }
 
 bool CraftOrders::DisenchantForOrder(AdventureGuild const& guild, Player* player, SpellInfo const* spell)
 {
-    // Only when what is missing is something disenchanting gives (dust, essences, shards).
+    // Any guild enchanter in the world can disenchant from guild storage for an open craft order's dust/essences/shards/crystals.
+    Player* enchanter = player && player->HasSkill(SKILL_ENCHANTING) ? player : BestEnchanter(guild);
+    if (!enchanter)
+        return false;
     uint32 const owner = guild.ownerAccount;
-    std::vector<uint32> wanted;
+    std::map<uint32, uint32> targets;
     for (uint8 i = 0; i < MAX_SPELL_REAGENTS; ++i)
-        if (spell->Reagent[i] > 0 && spell->ReagentCount[i] && Have(player, owner, uint32(spell->Reagent[i])) < spell->ReagentCount[i])
-            if (IsDisenchantProduct(uint32(spell->Reagent[i])))
-                wanted.push_back(uint32(spell->Reagent[i]));
-    return DisenchantForMaterials(guild, player, wanted, "for a craft order") != 0;
+        if (spell->Reagent[i] > 0 && spell->ReagentCount[i])
+        {
+            uint32 const entry = uint32(spell->Reagent[i]);
+            uint32 const have = Have(player, owner, entry);
+            if (have < spell->ReagentCount[i] && IsDisenchantProduct(entry))
+            {
+                uint32 const inStorage = sStorageService.GetAmount(owner, entry, 0);
+                targets[entry] = inStorage + (spell->ReagentCount[i] - have);
+            }
+        }
+    return DisenchantForMaterials(guild, enchanter, targets, "for a craft order", MaxDisenchantPerTrip) != 0;
+}
+
+bool CraftOrders::MillForOrder(AdventureGuild const& guild, Player* player, SpellInfo const* spell)
+{
+    Player* scribe = player && player->HasSkill(SKILL_INSCRIPTION) ? player : BestScribe(guild);
+    if (!scribe)
+        return false;
+    uint32 const owner = guild.ownerAccount;
+    uint32 milled = 0;
+    for (uint8 i = 0; i < MAX_SPELL_REAGENTS; ++i)
+        if (spell->Reagent[i] > 0 && spell->ReagentCount[i])
+        {
+            uint32 const entry = uint32(spell->Reagent[i]);
+            uint32 const have = Have(player, owner, entry);
+            if (have < spell->ReagentCount[i] && sProfessions.IsPigment(entry))
+            {
+                uint32 const target = sStorageService.GetAmount(owner, entry, 0) + (spell->ReagentCount[i] - have);
+                milled += sProfessions.MillStored(owner, scribe, entry, target, 5);
+            }
+        }
+    return milled != 0;
+}
+
+void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
+{
+    uint32 const owner = guild.ownerAccount;
+    auto itr = _orders.find(owner);
+    if (itr == _orders.end() || itr->second.empty())
+        return;
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    uint32& nextCheck = _nextSupplyCheck[owner];
+    if (!force && nextCheck && now < nextCheck)
+        return;
+    nextCheck = now + SupplyResolveIntervalMs;
+
+    std::vector<Player*> const members = Members(guild);
+    if (members.empty())
+        return;
+
+    auto findGuildRecipe = [&](uint32 item, std::set<uint32> const& blocked, bool allowLongCooldown, Player*& outMaker) -> SpellInfo const*
+    {
+        outMaker = nullptr;
+        SpellInfo const* fallbackSpell = nullptr;
+        Player* fallbackMaker = nullptr;
+        for (Player* member : members)
+        {
+            for (uint32 spellId : sProfessions.RecipesFor(item))
+            {
+                if (!member->HasSpell(spellId))
+                    continue;
+                SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId);
+                if (!spell || !CraftService::IsCraftRecipe(spell))
+                    continue;
+                // Cycle guard: reject any recipe whose reagents include an item already being produced in this chain.
+                bool cyclic = false;
+                for (uint8 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+                    if (spell->Reagent[r] > 0 && spell->ReagentCount[r] && blocked.count(uint32(spell->Reagent[r])))
+                    {
+                        cyclic = true;
+                        break;
+                    }
+                if (cyclic)
+                    continue;
+                bool const longCd = IsLongCooldownRecipe(spell);
+                if (longCd && !allowLongCooldown)
+                    continue;
+                if (!longCd)
+                {
+                    outMaker = member;
+                    return spell;
+                }
+                if (!fallbackSpell)
+                {
+                    fallbackSpell = spell;
+                    fallbackMaker = member;
+                }
+            }
+        }
+        outMaker = fallbackMaker;
+        return fallbackSpell;
+    };
+
+    bool changedCraft = false;
+    bool changedFarm = false;
+    bool changedShopping = false;
+    uint32 disenchantBudget = MaxDisenchantPerResolve;
+
+    for (uint8 wave = 0; wave < MaxSupplyWaves; ++wave)
+    {
+        auto curItr = _orders.find(owner);
+        if (curItr == _orders.end() || curItr->second.empty())
+            break;
+
+        // Snapshot open items so sub-orders never create a dependency loop back onto an existing open order.
+        std::set<uint32> openItems;
+        for (CraftOrder const& order : curItr->second)
+            if (order.made < order.amount)
+                openItems.insert(order.item);
+
+        // Aggregate total guild demand per reagent across all open craft orders that have a known guild crafter.
+        std::map<uint32, uint32> demand;
+        std::map<uint32, std::string> demandFor;
+        for (CraftOrder const& order : curItr->second)
+        {
+            if (order.made >= order.amount)
+                continue;
+            Player* crafter = nullptr;
+            SpellInfo const* spell = nullptr;
+            for (Player* member : members)
+            {
+                if (SpellInfo const* candidate = KnownRecipe(member, order.item))
+                {
+                    crafter = member;
+                    spell = candidate;
+                    if (MissingTool(member, candidate, nullptr).empty())
+                        break;
+                }
+            }
+            if (!spell || !crafter)
+                continue;
+            uint32 const remaining = order.amount - order.made;
+            uint32 const perCast = CreatedPerCast(spell, order.item);
+            uint32 const castsNeeded = (remaining + perCast - 1) / perCast;
+            for (uint8 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+            {
+                if (spell->Reagent[r] <= 0 || !spell->ReagentCount[r])
+                    continue;
+                uint32 const entry = uint32(spell->Reagent[r]);
+                demand[entry] += spell->ReagentCount[r] * castsNeeded;
+                if (demandFor.find(entry) == demandFor.end())
+                    demandFor[entry] = ItemName(order.item);
+            }
+        }
+
+        if (demand.empty())
+            break;
+
+        // 1. On-demand disenchanting by the guild's best enchanter in the world.
+        if (disenchantBudget > 0)
+        {
+            if (Player* enchanter = BestEnchanter(guild))
+            {
+                std::map<uint32, uint32> deTargets;
+                for (auto const& [entry, want] : demand)
+                    if (IsDisenchantProduct(entry) && sStorageService.GetAmount(owner, entry, 0) < want)
+                        deTargets[entry] = want;
+                if (!deTargets.empty())
+                {
+                    uint32 const did = DisenchantForMaterials(guild, enchanter, deTargets, "for a guild craft order", disenchantBudget);
+                    disenchantBudget = did < disenchantBudget ? (disenchantBudget - did) : 0u;
+                }
+            }
+        }
+
+        // 2. On-demand milling by the guild's best scribe in the world.
+        if (Player* scribe = BestScribe(guild))
+        {
+            for (auto const& [entry, want] : demand)
+                if (sProfessions.IsPigment(entry) && sStorageService.GetAmount(owner, entry, 0) < want)
+                    sProfessions.MillStored(owner, scribe, entry, want, 5);
+        }
+
+        // Steps 3-5 (auto-creating sub-craft orders, shopping list entries and guild farm orders) are controlled by
+        // the guild-wide Professions.CraftOrderAutoSupply setting.
+        if (!sBotSettings.GetForGuild(owner, Setting::ProfessionsCraftOrderAutoSupply))
+            break;
+
+        bool addedSubCraft = false;
+        auto const& dismissedCraft = _dismissedCraft[owner];
+        auto const& dismissedFarm = _dismissedFarm[owner];
+
+        for (auto const& [entry, want] : demand)
+        {
+            uint32 const have = sStorageService.GetAmount(owner, entry, 0);
+            if (have >= want)
+                continue;
+            uint32 const shortfall = want - have;
+
+            // 3. Craftable by a guild member -> auto-create a sub-craft order (unless cyclic / dismissed / already open).
+            FarmItem const farmInfo = sFarming.InspectItem(entry, guild.team);
+            bool const hasWorldFarm = farmInfo.hasNormal || farmInfo.hasSkin || farmInfo.hasElite;
+            Player* maker = nullptr;
+            // Do not use a long-cooldown transmute (e.g. Undeath->Water) when the item is directly farmable in the open world.
+            SpellInfo const* subSpell = findGuildRecipe(entry, openItems, !hasWorldFarm, maker);
+            if (subSpell && maker)
+            {
+                uint32 orderCount = std::min(shortfall, MaxAmount);
+                bool allowOrder = true;
+                // Reversible conversion (e.g. Greater <-> Lesser Essence): only order what current stock can actually convert.
+                if (IsReversibleConversion(entry, subSpell))
+                {
+                    uint32 const canCast = CraftService::CraftableCount(maker, subSpell);
+                    uint32 const perCast = CreatedPerCast(subSpell, entry);
+                    if (!canCast)
+                        allowOrder = false;
+                    else
+                        orderCount = std::min(orderCount, canCast * perCast);
+                }
+                if (allowOrder && orderCount > 0 && !HasOpen(owner, entry) && !dismissedCraft.count(entry))
+                {
+                    std::string code, text;
+                    if (AddInternal(guild, entry, orderCount, false, code, text))
+                    {
+                        LOG_INFO(ActivityLog, "activity: craft orders need {} x {} (for {}): created craft order ({} can make it)",
+                            orderCount, ItemName(entry), demandFor[entry], maker->GetName());
+                        changedCraft = true;
+                        addedSubCraft = true;
+                        openItems.insert(entry);
+                    }
+                }
+                // If it's a normal craftable item (not a reversible essence conversion with 0 input), do not also create a farm order.
+                if (allowOrder || !IsReversibleConversion(entry, subSpell))
+                    continue;
+            }
+
+            // Skip farming pure disenchant products / pigments (handled by disenchanting / milling above).
+            if (IsDisenchantProduct(entry) || sProfessions.IsPigment(entry))
+                continue;
+
+            // 4. Vendor-only reagent -> add to / top up the guild's shopping list.
+            if (farmInfo.hasVendor && !hasWorldFarm)
+            {
+                ItemTemplate const* proto = sObjectMgr->GetItemTemplate(entry);
+                if (proto && !sShoppingList.RefuseReason(proto, guild.team) && !dismissedFarm.count(entry))
+                {
+                    uint32 const targetMin = std::min<uint32>(want, 500);
+                    uint32 existingMin = 0;
+                    bool existingEnabled = false;
+                    for (ShoppingEntry const& se : sShoppingList.Get(owner))
+                        if (se.entry == entry)
+                        {
+                            existingMin = se.min;
+                            existingEnabled = se.enabled;
+                            break;
+                        }
+                    if (!existingEnabled || existingMin < targetMin)
+                    {
+                        std::string err;
+                        if (sShoppingList.Set(owner, guild.team, ShoppingEntry { entry, std::max(existingMin, targetMin), true }, err))
+                        {
+                            LOG_INFO(ActivityLog, "activity: craft orders need {} x {} (for {}): added to the guild shopping list (min {})",
+                                shortfall, ItemName(entry), demandFor[entry], std::max(existingMin, targetMin));
+                            changedShopping = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // 5. Non-craftable item available in the open world -> auto-create a guild farm order.
+            if (hasWorldFarm && !sFarming.HasOpenOrder(owner, entry) && !dismissedFarm.count(entry))
+            {
+                std::string code, text;
+                uint32 const farmTarget = std::clamp<uint32>(shortfall, 1, MaxAmount);
+                uint8 const bots = std::max<uint8>(1, farmInfo.suggestedBots);
+                if (sFarming.AddOrder(guild, entry, farmTarget, bots, {}, FarmSource::World, code, text))
+                {
+                    LOG_INFO(ActivityLog, "activity: craft orders need {} x {} (for {}): created guild farm order ({} bot{})",
+                        farmTarget, ItemName(entry), demandFor[entry], uint32(bots), bots == 1 ? "" : "s");
+                    changedFarm = true;
+                }
+            }
+        }
+
+        if (!addedSubCraft)
+            break;
+    }
+
+    if (changedCraft)
+        sGadvProtocol.PushCraftOrders(guild);
+    if (changedFarm)
+        sGadvProtocol.PushFarmOrders(guild);
+    if (changedShopping)
+        sGadvProtocol.PushShopping(owner);
 }
 
 bool CraftOrders::Work(AdventureGuild& guild, Player* player, std::string& text)
@@ -745,7 +1169,7 @@ bool CraftOrders::Work(AdventureGuild& guild, Player* player, std::string& text)
         if (spell->RequiresSpellFocus && !Professions::FocusNear(player, spell->RequiresSpellFocus))
             continue;
         uint32 craftable = CraftService::CraftableCount(player, spell);
-        if (!craftable && DisenchantForOrder(guild, player, spell))
+        if (!craftable && (DisenchantForOrder(guild, player, spell) || MillForOrder(guild, player, spell)))
             craftable = CraftService::CraftableCount(player, spell);
         if (!craftable)
             continue;
@@ -1183,7 +1607,8 @@ namespace
                 { "add", HandleAdd, SEC_ADMINISTRATOR, Console::Yes },
                 { "del", HandleDel, SEC_ADMINISTRATOR, Console::Yes },
                 { "work", HandleWork, SEC_ADMINISTRATOR, Console::Yes },
-                { "disenchant", HandleDisenchant, SEC_ADMINISTRATOR, Console::Yes }
+                { "disenchant", HandleDisenchant, SEC_ADMINISTRATOR, Console::Yes },
+                { "resolve", HandleResolve, SEC_ADMINISTRATOR, Console::Yes }
             };
             static ChatCommandTable adminTable =
             {
@@ -1274,6 +1699,17 @@ namespace
                 return false;
             handler->SendSysMessage(sCraftOrders.DisenchantStored(*guild, item, 0, std::max<uint32>(1, count.value_or(1)),
                 "on an administrator's command").text);
+            return true;
+        }
+
+        static bool HandleResolve(ChatHandler* handler, PlayerIdentifier target)
+        {
+            AdventureGuild* guild = GuildOf(handler, target);
+            if (!guild)
+                return false;
+            sCraftOrders.ResolveSupply(*guild, true);
+            for (std::string const& line : sCraftOrders.Lines(*guild))
+                handler->SendSysMessage(line);
             return true;
         }
     };

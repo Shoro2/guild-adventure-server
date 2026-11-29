@@ -4,6 +4,7 @@
 #include "DetourNavMeshQuery.h"
 #include "Log.h"
 #include "Map.h"
+#include "PathProbe.h"
 #include "StringFormat.h"
 #include "Timer.h"
 #include "MapDefines.h"
@@ -342,12 +343,14 @@ namespace
                 unsigned char* data = static_cast<unsigned char*>(dtAlloc(header.size, DT_ALLOC_PERM));
                 bool const got = data && std::fread(data, header.size, 1, in) == 1;
                 std::fclose(in);
-                if (!got || dtStatusFailed(nav->mesh->addTile(data, int(header.size), DT_TILE_FREE_DATA, 0, nullptr)))
+                dtTileRef tileRef = 0;
+                if (!got || dtStatusFailed(nav->mesh->addTile(data, int(header.size), DT_TILE_FREE_DATA, 0, &tileRef)))
                 {
                     if (data)
                         dtFree(data);
                     continue;
                 }
+                TagStockSteepTile(nav->mesh, nav->mesh->getTileByRef(tileRef));
                 ++tiles;
             }
             nav->query = tiles ? dtAllocNavMeshQuery() : nullptr;
@@ -462,11 +465,11 @@ namespace
         return result;
     }
 
-    // The tiles around both ends (world coordinates), OpenMargin yards beyond them.
-    void LoadOpenTiles(OpenNav& nav, float ax, float ay, float bx, float by)
+    // The tiles around both ends (world coordinates), `margin` yards beyond them.
+    void LoadOpenTiles(OpenNav& nav, float ax, float ay, float bx, float by, float margin = OpenMargin)
     {
-        float const minX = std::min(ax, bx) - OpenMargin, maxX = std::max(ax, bx) + OpenMargin;
-        float const minY = std::min(ay, by) - OpenMargin, maxY = std::max(ay, by) + OpenMargin;
+        float const minX = std::min(ax, bx) - margin, maxX = std::max(ax, bx) + margin;
+        float const minY = std::min(ay, by) - margin, maxY = std::max(ay, by) + margin;
         for (OpenNav::TileFile& tile : nav.files)
         {
             // (Detour's axes: bmin[0] is the world's y, bmin[2] its x.)
@@ -485,12 +488,14 @@ namespace
                 got = data && std::fread(data, header.size, 1, in) == 1;
             }
             std::fclose(in);
-            if (!got || dtStatusFailed(nav.mesh->addTile(data, int(header.size), DT_TILE_FREE_DATA, 0, nullptr)))
+            dtTileRef tileRef = 0;
+            if (!got || dtStatusFailed(nav.mesh->addTile(data, int(header.size), DT_TILE_FREE_DATA, 0, &tileRef)))
             {
                 if (data)
                     dtFree(data);
                 continue;
             }
+            TagStockSteepTile(nav.mesh, nav.mesh->getTileByRef(tileRef));
             ++nav.loaded;
         }
     }
@@ -506,7 +511,22 @@ namespace
         static dtPolyRef polys[MaxPolys];
         int polyCount = 0;
         dtStatus const status = query->findPath(fromRef, toRef, from, to, &filter, polys, &polyCount, MaxPolys);
-        if (dtStatusFailed(status) || polyCount <= 0 || polys[polyCount - 1] != toRef)
+        bool reached = !dtStatusFailed(status) && polyCount > 0 && polys[polyCount - 1] == toRef;
+        // Reverse-A* fallback on node-pool exhaustion (DT_OUT_OF_NODES): escaping a dead-end U-shaped pier or
+        // peninsula (e.g. Auberdine South Pier) can exhaust the open list before backing out the bottleneck, whereas
+        // searching backwards from the open destination into the pier converges in a fraction of the nodes.
+        if (!reached && !dtStatusFailed(status) && (status & DT_OUT_OF_NODES))
+        {
+            int revCount = 0;
+            dtStatus const revStatus = query->findPath(toRef, fromRef, to, from, &filter, polys, &revCount, MaxPolys);
+            if (!dtStatusFailed(revStatus) && revCount > 0 && polys[revCount - 1] == fromRef)
+            {
+                std::reverse(polys, polys + revCount);
+                polyCount = revCount;
+                reached = true;
+            }
+        }
+        if (!reached)
             return false;
         static float points[MaxCorners * 3];
         int count = 0;
@@ -1096,6 +1116,14 @@ bool DungeonNav::FindWayLocked(uint32 mapId, float fromX, float fromY, float fro
     return true;
 }
 
+bool DungeonNav::HasNavMesh(uint32 mapId)
+{
+    std::lock_guard<std::mutex> guard(lock);
+    if (IsOpenWorld(mapId))
+        return LoadOpen(mapId) != nullptr;
+    return Load(mapId) != nullptr;
+}
+
 bool DungeonNav::NearestOnMesh(uint32 mapId, float x, float y, float z, float radius, NavPoint& point, bool dryOnly,
     float maxHeight)
 {
@@ -1106,7 +1134,7 @@ bool DungeonNav::NearestOnMesh(uint32 mapId, float x, float y, float z, float ra
         OpenNav* open = LoadOpen(mapId);
         if (!open)
             return false;
-        LoadOpenTiles(*open, x, y, x, y);
+        LoadOpenTiles(*open, x, y, x, y, std::max(radius + 32.0f, 64.0f));
         query = open->query;
     }
     else if (MapNav* nav = Load(mapId))
@@ -1132,6 +1160,74 @@ bool DungeonNav::NearestOnMesh(uint32 mapId, float x, float y, float z, float ra
     if (dx * dx + dy * dy > radius * radius || dz > vert)
         return false;
     point = found;
+    return true;
+}
+
+bool DungeonNav::NearestOnMeshInZBand(uint32 mapId, float x, float y, float z, float radiusXY, float radiusZ, float minZ,
+    float maxZ, NavPoint& point, bool dryOnly)
+{
+    if (radiusXY <= 0.0f || minZ > maxZ)
+        return false;
+    std::lock_guard<std::mutex> guard(lock);
+    dtNavMeshQuery* query = nullptr;
+    if (IsOpenWorld(mapId))
+    {
+        OpenNav* open = LoadOpen(mapId);
+        if (!open)
+            return false;
+        LoadOpenTiles(*open, x, y, x, y, std::max(radiusXY + 32.0f, 64.0f));
+        query = open->query;
+    }
+    else if (MapNav* nav = Load(mapId))
+        query = nav->query;
+    if (!query)
+        return false;
+    dtQueryFilter filter;
+    BotFilter(filter);
+    if (dryOnly)
+    {
+        filter.setIncludeFlags(NAV_GROUND);
+        filter.setExcludeFlags(NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP | NAV_WATER);
+    }
+    float const midZ = 0.5f * (minZ + maxZ);
+    float const vert = std::max(radiusZ, 0.5f * (maxZ - minZ) + 2.0f);
+    float const centre[3] = { y, midZ, x };
+    float const extents[3] = { radiusXY, vert, radiusXY };
+    float const probe[3] = { y, z, x };
+    constexpr int MaxBandPolys = 256;
+    dtPolyRef refs[MaxBandPolys];
+    int refCount = 0;
+    if (dtStatusFailed(query->queryPolygons(centre, extents, &filter, refs, &refCount, MaxBandPolys)) || refCount <= 0)
+        return false;
+    float const maxXY2 = radiusXY * radiusXY;
+    float bestDist2 = 1e30f;
+    NavPoint bestPoint;
+    bool foundAny = false;
+    for (int i = 0; i < refCount; ++i)
+    {
+        float closest[3];
+        if (dtStatusFailed(query->closestPointOnPoly(refs[i], probe, closest, nullptr)))
+            continue;
+        NavPoint const cand = ToWorld(closest);
+        if (cand.z < minZ || cand.z > maxZ)
+            continue;
+        float const dx = cand.x - x;
+        float const dy = cand.y - y;
+        float const xy2 = dx * dx + dy * dy;
+        if (xy2 > maxXY2)
+            continue;
+        float const dz = cand.z - z;
+        float const d2 = xy2 + dz * dz;
+        if (!foundAny || d2 < bestDist2)
+        {
+            bestDist2 = d2;
+            bestPoint = cand;
+            foundAny = true;
+        }
+    }
+    if (!foundAny)
+        return false;
+    point = bestPoint;
     return true;
 }
 

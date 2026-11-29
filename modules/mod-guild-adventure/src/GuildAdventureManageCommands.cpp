@@ -260,6 +260,7 @@ public:
             { "hub",     HandleAdminHub,     SEC_ADMINISTRATOR, Console::Yes },
             { "dungeon", HandleAdminDungeon, SEC_ADMINISTRATOR, Console::Yes },
             { "farm",    HandleAdminFarm,    SEC_ADMINISTRATOR, Console::Yes },
+            { "gfarm",   HandleAdminGuildFarm, SEC_ADMINISTRATOR, Console::Yes },
             { "quests",  HandleAdminQuests,  SEC_ADMINISTRATOR, Console::Yes },
             { "path",    HandleAdminPath,    SEC_ADMINISTRATOR, Console::Yes },
             { "navway",  HandleAdminNavWay,  SEC_ADMINISTRATOR, Console::Yes },
@@ -547,11 +548,11 @@ public:
     // .ga admin spec <bot> <template id | default | manual>
     static bool HandleAdminSpec(ChatHandler* handler, PlayerIdentifier target, std::string choice)
     {
-        AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfBot(target.GetGUID());
-        GuildBot const* bot = guild ? guild->FindBot(target.GetGUID()) : nullptr;
+        AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(target.GetGUID());
+        GuildBot const* bot = guild ? guild->FindMember(target.GetGUID()) : nullptr;
         if (!bot)
         {
-            handler->SendErrorMessage(Acore::StringFormat("{} is not a guild bot.", target.GetName()), false);
+            handler->SendErrorMessage(Acore::StringFormat("{} is not a guild member.", target.GetName()), false);
             return false;
         }
         uint32 templateId = SpecDefault;
@@ -568,11 +569,15 @@ public:
             templateId = *id;
         }
         std::string error;
-        if (!sSpecService.Assign(guild->ownerAccount, bot->guid, bot->classId, templateId, sGuildBotHolder.GetAIDrivenPlayer(bot->guid), error))
+        Player* inWorld = sGuildBotHolder.GetPlannedPlayer(bot->guid);
+        if (!inWorld)
+            inWorld = ObjectAccessor::FindConnectedPlayer(bot->guid);
+        if (!sSpecService.Assign(guild->ownerAccount, bot->guid, bot->classId, templateId, inWorld, error))
         {
             handler->SendErrorMessage(Acore::StringFormat("{}: {}.", bot->name, error), false);
             return false;
         }
+        PushBot(*guild, bot->guid, false);
         handler->PSendSysMessage("{}: {}", bot->name, SpecLine(*bot));
         return true;
     }
@@ -1075,6 +1080,95 @@ public:
         return true;
     }
 
+    // ".ga admin gfarm <character> <list|search|add|del> [arg1] [arg2] [arg3] [arg4] [arg5]"
+    static bool HandleAdminGuildFarm(ChatHandler* handler, PlayerIdentifier target, std::string action,
+        Optional<std::string> arg1, Optional<uint32> arg2, Optional<uint32> arg3, Optional<std::string> arg4,
+        Optional<std::string> arg5)
+    {
+        AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(target.GetGUID());
+        if (!guild)
+        {
+            handler->SendErrorMessage(Acore::StringFormat("{} does not belong to an adventure guild.", target.GetName()), false);
+            return false;
+        }
+        if (action == "list")
+        {
+            auto views = sFarming.DescribeOrders(*guild);
+            handler->PSendSysMessage("Guild farm orders ({}):", views.size());
+            for (GuildFarmOrderView const& v : views)
+                handler->PSendSysMessage("  #{} {} ({}) [{}|mode={}]: {}/{}, cnt={}, group={}, active=[{}], assigned=[{}], note={}",
+                    v.order.id, v.itemName, v.order.item, v.sourceTag, v.sourceMode, v.have, v.order.targetStock, uint32(v.order.botCount),
+                    v.order.eliteGroup ? "yes" : "no", v.activeNames, v.assignedNames, v.note);
+            return true;
+        }
+        if (action == "search")
+        {
+            std::string const q = arg1.value_or("");
+            auto items = sFarming.Search(q, guild->team, 10);
+            handler->PSendSysMessage("Farm search '{}' ({} results):", q, items.size());
+            for (FarmItem const& it : items)
+                handler->PSendSysMessage("  {} ({}) [{}] lvl={} kinds={} sb={} ms={} farm={} vendor={}c/{}({}) [{}] dungeon={}:{}({})",
+                    it.name, it.item, Farming::SourceTag(it), uint32(it.lowestLevel), it.kinds, uint32(it.suggestedBots), it.maxStack,
+                    it.farmable ? "yes" : "no", it.vendorPrice, it.vendorBundle,
+                    !it.hasVendor ? "-" : (it.vendorUnlimited ? "unlimited" : Acore::StringFormat("{}/{}", it.vendorStock, it.vendorMaxStock)),
+                    it.vendorLabel, it.dungeonId, it.dungeonName, it.dungeonRaid ? "raid" : "dun");
+            return true;
+        }
+        if (action == "add")
+        {
+            uint32 const item = arg1 ? uint32(std::strtoul(arg1->c_str(), nullptr, 10)) : 0u;
+            uint32 const targetStock = arg2.value_or(0);
+            uint8 const botCount = uint8(std::clamp<uint32>(arg3.value_or(1), 1, Farming::MaxBotsPerOrder));
+            std::vector<ObjectGuid> assigned;
+            FarmSource source = FarmSource::Auto;
+            if (arg4 && !arg4->empty())
+            {
+                if (*arg4 == "world" || *arg4 == "vendor" || *arg4 == "auto")
+                    source = Farming::ParseSourceMode(*arg4);
+                else if (*arg4 != "-")
+                {
+                    std::size_t start = 0;
+                    while (start < arg4->size())
+                    {
+                        std::size_t const comma = arg4->find(',', start);
+                        std::string const part = arg4->substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                        uint32 const low = uint32(std::strtoul(part.c_str(), nullptr, 10));
+                        if (low)
+                            assigned.push_back(ObjectGuid::Create<HighGuid::Player>(low));
+                        if (comma == std::string::npos)
+                            break;
+                        start = comma + 1;
+                    }
+                }
+            }
+            if (arg5 && !arg5->empty())
+                source = Farming::ParseSourceMode(*arg5);
+            std::string code, text;
+            if (!sFarming.AddOrder(*guild, item, targetStock, botCount, assigned, source, code, text))
+            {
+                handler->SendErrorMessage(Acore::StringFormat("{}: {}", code, text), false);
+                return false;
+            }
+            handler->PSendSysMessage("Guild farm order added/updated for item {} (target {}, bots {}, mode {}).",
+                item, targetStock, uint32(botCount), Farming::SourceModeToken(source));
+            return true;
+        }
+        if (action == "del")
+        {
+            uint32 const id = arg1 ? uint32(std::strtoul(arg1->c_str(), nullptr, 10)) : 0u;
+            std::string text;
+            if (!sFarming.RemoveOrder(*guild, id, text))
+            {
+                handler->SendErrorMessage(text, false);
+                return false;
+            }
+            handler->PSendSysMessage("Guild farm order #{} removed.", id);
+            return true;
+        }
+        handler->SendErrorMessage("Usage: .ga admin gfarm <char> <list|search|add|del> ...", false);
+        return false;
+    }
+
     // ".ga admin spot <character> <x> <y> <z> [<creature entry>]": how the risk model judges a spot for the character
     // (the target, the hostile creatures that would join, what the fight would cost it, whether it would work there).
     static bool HandleAdminSpot(ChatHandler* handler, PlayerIdentifier target, float x, float y, float z, Optional<uint32> entry)
@@ -1307,6 +1401,7 @@ public:
         sRoadMap.Load();
         sProfessions.Load();
         sFarming.Load();
+        sFarming.LoadOrders();
         sQuestSupport.Load();
         for (auto& [owner, guild] : sGuildAdventureMgr.GetGuilds())
             sProgressionService.ApplyUnlocks(guild);

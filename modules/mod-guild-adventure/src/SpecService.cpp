@@ -339,7 +339,7 @@ std::string SpecService::Apply(Player* bot, SpecTemplate const& spec, bool reset
         learned == 1 ? "" : "s", spec.name, ::Summary(after));
 }
 
-std::string SpecService::Maintain(Player* bot)
+std::string SpecService::Maintain(Player* bot, bool allowFirstTimeReset)
 {
     if (!GetSettings().specsEnable || !bot || bot->GetLevel() < 10)
         return "";
@@ -371,7 +371,9 @@ std::string SpecService::Maintain(Player* bot)
     if (firstTime)
     {
         // Talents chosen before the templates existed (by mod-playerbots' premade specs): once, they give way.
-        reset = !FitsTemplate(bot, *spec);
+        // Never silently wipe a guild leader's pre-existing hand-picked talents on first sight; only an explicit Assign
+        // resets them.
+        reset = allowFirstTimeReset && !FitsTemplate(bot, *spec);
         _assigned[low] = SpecDefault;
         StoreAssignment(low, SpecDefault, false);
     }

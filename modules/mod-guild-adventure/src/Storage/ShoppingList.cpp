@@ -476,3 +476,147 @@ std::string ShoppingList::BuyAt(Player* player, Creature* vendor, std::string* s
         sGadvProtocol.PushShopping(owner); // today's spending; the storage's counts come with its own deltas
     return bought;
 }
+
+uint32 ShoppingList::BuyItemForFarm(Player* player, Creature* vendor, uint32 itemEntry, uint32 targetStock, std::string& note,
+    bool isRemaining)
+{
+    note.clear();
+    if (!player || !vendor || !vendor->IsVendor() || !itemEntry)
+    {
+        note = "not at a vendor";
+        return 0;
+    }
+    uint32 const owner = sStorageService.GetOwnerOf(player);
+    if (!owner)
+    {
+        note = "not in a guild";
+        return 0;
+    }
+    uint32 slot = 0;
+    VendorItem const* vendorItem = SlotOf(vendor, itemEntry, slot);
+    if (!vendorItem)
+    {
+        note = "vendor does not sell this item";
+        return 0;
+    }
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemEntry);
+    if (!proto || proto->BuyPrice <= 0)
+    {
+        note = "item cannot be bought";
+        return 0;
+    }
+    if (char const* refused = RefuseReason(proto, player->GetTeamId()))
+    {
+        note = refused;
+        return 0;
+    }
+    uint32 want = 0;
+    if (isRemaining)
+        want = targetStock > 0 ? targetStock : std::max<uint32>(1, proto->GetMaxStackSize());
+    else
+    {
+        uint32 const have = sStorageService.GetStoredOfEntry(owner, itemEntry) + player->GetItemCount(itemEntry);
+        want = targetStock > 0 ? (have < targetStock ? targetStock - have : 0u) : std::max<uint32>(1, proto->GetMaxStackSize());
+    }
+    if (!want)
+        return 0;
+
+    uint32 const bundle = std::max<uint32>(1, proto->BuyCount);
+    uint32 bundles = (want + bundle - 1) / bundle;
+    if (vendorItem->maxcount)
+    {
+        uint32 const stockBundles = vendor->GetVendorItemCurrentCount(vendorItem) / bundle;
+        if (!stockBundles)
+        {
+            note = "vendor stock is sold out";
+            return 0;
+        }
+        bundles = std::min(bundles, stockBundles);
+    }
+
+    float const discount = player->GetReputationPriceDiscount(vendor);
+    auto priceOf = [&](uint32 n) { return uint64(std::floor(float(uint32(proto->BuyPrice) * n) * discount)); };
+    uint64 const one = std::max<uint64>(1, priceOf(1));
+    uint32 const perCall = std::max<uint32>(1, std::min<uint32>(255, std::max<uint32>(1, proto->GetMaxStackSize()) / bundle));
+    auto planCost = [&](uint32 n)
+    {
+        uint64 total = 0;
+        for (uint32 rest = n; rest;)
+        {
+            uint32 const chunk = std::min(rest, perCall);
+            total += priceOf(chunk);
+            rest -= chunk;
+        }
+        return total;
+    };
+
+    bool const fromPurse = sBotSettings.GetForGuild(owner, Setting::ShoppingFromPurse) != 0;
+    uint64 const bank = GuildBank::Money(owner);
+    uint64 const payable = fromPurse ? bank + player->GetMoney() : bank;
+    bundles = uint32(std::min<uint64>(bundles, payable / one));
+    while (bundles && planCost(bundles) > payable)
+        --bundles;
+    if (!bundles)
+    {
+        note = Acore::StringFormat("{} costs {} and the guild bank has {}", proto->Name1, Money(one), Money(bank));
+        return 0;
+    }
+
+    std::string const vendorName = vendor->GetName();
+    uint64 const cost = planCost(bundles);
+    uint64 const fromBank = std::min(cost, bank);
+    if (fromBank && !GuildBank::Withdraw(owner, fromBank, Acore::StringFormat("for farm order: {} buys {} x {} at {}",
+        player->GetName(), bundles * bundle, proto->Name1, vendorName)))
+    {
+        note = Acore::StringFormat("the guild bank could not pay {} for {}", Money(fromBank), proto->Name1);
+        return 0;
+    }
+    if (fromBank)
+    {
+        GuildBank::NoTax noTax;
+        player->ModifyMoney(int32(fromBank));
+    }
+
+    uint32 const moneyBefore = player->GetMoney();
+    uint32 got = 0;
+    BuyingScope const buying;
+    for (uint32 remaining = bundles; remaining;)
+    {
+        uint32 const now = std::min(remaining, perCall);
+        uint32 const before = player->GetItemCount(itemEntry);
+        player->BuyItemFromVendorSlot(vendor->GetGUID(), slot, itemEntry, uint8(now), NULL_BAG, NULL_SLOT);
+        uint32 const after = player->GetItemCount(itemEntry);
+        uint32 const gained = after > before ? after - before : 0;
+        if (!gained)
+            break;
+        player->DestroyItemCount(itemEntry, gained, true);
+        sStorageService.Add(owner, proto, 0, gained);
+        got += gained;
+        remaining -= now;
+    }
+    uint64 const spent = moneyBefore > player->GetMoney() ? moneyBefore - player->GetMoney() : 0;
+    if (fromBank > spent)
+    {
+        uint64 const back = fromBank - spent;
+        player->ModifyMoney(-int32(back));
+        GuildBank::Deposit(owner, back, Acore::StringFormat("back from {}: farm purchase cost less", player->GetName()));
+    }
+    if (!got)
+    {
+        note = Acore::StringFormat("{} could not buy {} (bags full or vendor refused)", player->GetName(), proto->Name1);
+        return 0;
+    }
+    sStorageService.Touch(player);
+    uint64 const ownPart = spent > fromBank ? spent - fromBank : 0;
+    std::string const payer = ownPart ? Acore::StringFormat("{} from the guild bank, {} from its own gold", Money(spent - ownPart),
+        Money(ownPart)) : Acore::StringFormat("{} from the guild bank", Money(spent));
+    LOG_INFO(ActivityLog, "activity: {} bought {} x {} at {} for a farm order ({}): guild storage has {}",
+        player->GetName(), got, proto->Name1, vendorName, payer, sStorageService.GetStoredOfEntry(owner, itemEntry));
+    sLootService.AddStorageLog(owner, player->GetGUID(), itemEntry, 0, got, LootService::LogBought, spent,
+        Acore::StringFormat("bought at {} for a farm order, {}", vendorName, payer));
+    if (vendorItem->maxcount && got < want)
+        note = "vendor stock is sold out";
+    else if (got < want)
+        note = Acore::StringFormat("bought {}, guild bank short for the rest", got);
+    return got;
+}

@@ -94,8 +94,10 @@ namespace GuildAdventure
         // one when it next enters the world.
         bool Assign(uint32 owner, ObjectGuid botGuid, uint8 classId, uint32 templateId, Player* botInWorld, std::string& error);
 
-        // Login and level-up of an AI-played bot. Returns what was done for the log ("" = nothing).
-        std::string Maintain(Player* bot);
+        // Login and level-up of an AI-played bot. allowFirstTimeReset=false keeps a guild leader's pre-existing
+        // hand-picked talents intact on first sight (only explicit Assign resets them). Returns what was done for the
+        // log ("" = nothing).
+        std::string Maintain(Player* bot, bool allowFirstTimeReset = true);
         // Dungeon roles (DungeonRoles.h): while a bot's second talent spec is active (a dungeon run) it plays by the
         // template of its role instead of the one it levels with. Not stored: the role service sets it again.
         void SetRunTemplate(ObjectGuid botGuid, uint32 templateId);

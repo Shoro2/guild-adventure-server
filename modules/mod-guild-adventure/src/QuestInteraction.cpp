@@ -66,6 +66,8 @@ namespace
     bool _creditLoaded = false;
     std::unordered_map<uint32, std::vector<uint32>> _keyObjects;         // key item -> game objects whose lock it opens
     bool _keysLoaded = false;
+    std::unordered_map<uint32, std::vector<uint32>> _gooberSummons;      // summoned creature -> goober game objects whose event summons it
+    bool _gooberSummonsLoaded = false;
     std::vector<uint32> const NoEntries;
 
     // What a spell script checks and no data names: the caster near a creature. The Ooze Buster of "Corrosion Prevention"
@@ -423,6 +425,37 @@ namespace
         return !anyCase;
     }
 
+    // Game objects of type GAMEOBJECT_TYPE_GOOBER whose event_scripts row summons a creature that has no static spawn
+    // (e.g. Statue of Queen Azshara 181964 -> event 11027 -> Atoph the Bloodcursed 17715 for "Ending the Bloodcurse").
+    void LoadGooberSummons()
+    {
+        if (_gooberSummonsLoaded)
+            return;
+        _gooberSummonsLoaded = true;
+        std::unordered_map<uint32, std::vector<uint32>> eventSummons;
+        if (QueryResult rows = WorldDatabase.Query("SELECT id, datalong FROM event_scripts WHERE command = 10 AND datalong > 0"))
+        {
+            do
+            {
+                uint32 const eventId = rows->Fetch()[0].Get<uint32>();
+                uint32 const creatureEntry = rows->Fetch()[1].Get<uint32>();
+                AddUnique(eventSummons[eventId], creatureEntry);
+            } while (rows->NextRow());
+        }
+        if (eventSummons.empty())
+            return;
+        for (auto const& [entry, info] : *sObjectMgr->GetGameObjectTemplates())
+        {
+            if (info.type != GAMEOBJECT_TYPE_GOOBER || !info.goober.eventId || !OpensWithoutSkill(&info))
+                continue;
+            auto const itr = eventSummons.find(info.goober.eventId);
+            if (itr == eventSummons.end())
+                continue;
+            for (uint32 creatureEntry : itr->second)
+                AddUnique(_gooberSummons[creatureEntry], entry);
+        }
+    }
+
     // A friendly SmartAI creature whose gossip choice leads to it turning on the player: its script sets a faction hostile
     // to players or starts attacking. If it also follows, the place where it turns is a "distance to creature" event.
     std::optional<InteractionPlan> PlanProvoke(Player* player, uint32 entry)
@@ -718,6 +751,38 @@ namespace
             return plan;
         }
 
+        // A creature with no static spawn that is summoned by clicking a quest goober (e.g. Statue of Queen Azshara
+        // summoning Atoph the Bloodcursed for quest 9683 "Ending the Bloodcurse"): use the goober and fight what comes.
+        if (sWorldIndex.GetCreatureSpawns(entry).empty())
+        {
+            LoadGooberSummons();
+            if (auto const goobers = _gooberSummons.find(entry); goobers != _gooberSummons.end())
+            {
+                std::vector<uint32> matching;
+                for (uint32 goEntry : goobers->second)
+                {
+                    GameObjectTemplate const* goInfo = sObjectMgr->GetGameObjectTemplate(goEntry);
+                    if (!goInfo || sWorldIndex.GetGameObjectSpawns(goEntry).empty())
+                        continue;
+                    if (goInfo->goober.questId && goInfo->goober.questId != quest->GetQuestId())
+                        continue;
+                    matching.push_back(goEntry);
+                }
+                if (!matching.empty())
+                {
+                    InteractionPlan plan;
+                    plan.kind = InteractionKind::UseObject;
+                    plan.target = InteractionTarget::GameObject;
+                    plan.targetEntries = std::move(matching);
+                    plan.range = ObjectUseRange;
+                    plan.bringsCreature = true;
+                    plan.brought = entry;
+                    plan.describe = Acore::StringFormat("use {} and fight {}", ObjectName(plan.targetEntries.front()), CreatureName(entry));
+                    return plan;
+                }
+            }
+        }
+
         // A friendly creature that killing cannot credit: a scripted NPC that wants the bot's help (heal, buff).
         CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(entry);
         if (!info)
@@ -763,6 +828,8 @@ namespace
                 plan.target = InteractionTarget::GameObject;
                 plan.targetEntries = named ? conditions.gameObjects : std::vector<uint32>{ entry };
                 plan.range = std::min(RangeOf(spell), 10.0f);
+                if (!conditions.nearObjects.empty() && conditions.nearDistance > 0.0f)
+                    plan.range = std::min(plan.range, std::clamp(conditions.nearDistance - 3.0f, ObjectUseRange, 20.0f));
             }
             else
             {
@@ -825,6 +892,8 @@ namespace
                 plan.target = InteractionTarget::GameObject;
                 plan.targetEntries = conditions.gameObjects;
                 plan.range = std::min(plan.range, 10.0f);
+                if (!conditions.nearObjects.empty() && conditions.nearDistance > 0.0f)
+                    plan.range = std::min(plan.range, std::clamp(conditions.nearDistance - 3.0f, ObjectUseRange, 20.0f));
             }
             else
                 WhereToStand(spell, conditions, plan);
@@ -1257,6 +1326,8 @@ void QuestInteraction::ClearCache()
     _creditSources.clear();
     _keyObjects.clear();
     _keysLoaded = false;
+    _gooberSummons.clear();
+    _gooberSummonsLoaded = false;
     _creditLoaded = false;
     _plans.clear();
     _explore.clear();

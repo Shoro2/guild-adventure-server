@@ -117,6 +117,7 @@ bool CraftService::Start(Player* player, uint32 spellId, uint32 count, std::stri
         BotDriver::ApplyProfile(player, StrategyProfile::Hold);
         player->StopMoving();
         player->GetMotionMaster()->MoveIdle();
+        GuildBotHolder::ClearStaleMovingFlags(player);
     }
 
     _jobs[player->GetGUID()] = job;
@@ -223,6 +224,27 @@ void CraftService::Update(uint32 /*diff*/)
             {
                 player->Dismount();
                 player->RemoveAurasByType(SPELL_AURA_MOUNTED);
+                if (sGuildBotHolder.IsWatched(player->GetGUID()))
+                {
+                    // Dismounting sends SMSG_FORCE_RUN_SPEED_CHANGE to the watched client; let its
+                    // CMSG_FORCE_RUN_SPEED_CHANGE_ACK arrive before casting so its in-flight MovementInfo does not
+                    // overwrite m_movementInfo.flags mid-cast and cancel the craft.
+                    job.dismountedAt = std::max<uint32>(getMSTime(), 1);
+                    ++itr;
+                    continue;
+                }
+            }
+            if (job.dismountedAt && getMSTimeDiff(job.dismountedAt, getMSTime()) < 400)
+            {
+                ++itr;
+                continue;
+            }
+            job.dismountedAt = 0;
+            if (player->isMoving() && sGuildBotHolder.IsAIPlayed(player->GetGUID()))
+            {
+                player->StopMoving();
+                player->GetMotionMaster()->MoveIdle();
+                GuildBotHolder::ClearStaleMovingFlags(player);
             }
             if (player->isMoving() && (!job.stillSince || getMSTimeDiff(job.stillSince, getMSTime()) < 5 * IN_MILLISECONDS))
             {

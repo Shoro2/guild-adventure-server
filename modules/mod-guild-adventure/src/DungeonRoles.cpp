@@ -3,7 +3,9 @@
  */
 
 #include "DungeonRoles.h"
+#include "Dungeons.h"
 #include "DungeonSupplies.h"
+#include "Fishing.h"
 #include "SpellInfo.h"
 #include "Bag.h"
 #include "BotDriver.h"
@@ -77,7 +79,7 @@ namespace
 
     SetPlace PlaceOf(ItemTemplate const* proto)
     {
-        if (!proto || (proto->Class != ITEM_CLASS_WEAPON && proto->Class != ITEM_CLASS_ARMOR))
+        if (!proto || (proto->Class != ITEM_CLASS_WEAPON && proto->Class != ITEM_CLASS_ARMOR) || Fishing::IsPole(proto))
             return PlaceNone;
         switch (proto->InventoryType)
         {
@@ -701,6 +703,8 @@ bool RoleService::IsRoleUpgrade(Player* bot, uint32 itemEntry, int32 randomPrope
     if (!state || state->role == DungeonRole::None || !GetSettings().rolesEnable)
         return false;
     ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemEntry);
+    if (!proto || (Fishing::HasPoleEquipped(bot) && Fishing::IsHandGear(proto)))
+        return false;
     SetPlace const group = PlaceOf(proto);
     if (!WantedBy(bot->getClass(), state->role, proto, group) || !CanWear(bot, proto))
         return false;
@@ -1394,7 +1398,7 @@ void RoleService::Step(AdventureGuild& guild, GuildBot const& bot, Player* playe
     uint32 const now = getMSTime();
     if (state->nextStep && now < state->nextStep)
         return;
-    if (!IsQuiet(player))
+    if (!IsQuiet(player) || Fishing::HasPoleEquipped(player))
         return;
     state->nextStep = std::max<uint32>(now + StepMs, 1);
 
@@ -1455,7 +1459,7 @@ std::string RoleService::TakeFromStorage(Player* bot, uint32 owner, std::vector<
     BotRole* state = bot ? Find(bot->GetGUID()) : nullptr;
     Settings const& settings = GetSettings();
     if (!state || state->role == DungeonRole::None || state->worn || !settings.rolesEnable || !settings.rolesFromStorage ||
-        !IsQuiet(bot))
+        !IsQuiet(bot) || Fishing::HasPoleEquipped(bot))
         return "";
     AdventureGuild* guild = sGuildAdventureMgr.FindGuild(owner);
     if (!guild)
@@ -1676,6 +1680,7 @@ namespace
                 { "roleset", HandleRoleSet, SEC_ADMINISTRATOR, Console::Yes },
                 { "rolescore", HandleRoleScore, SEC_ADMINISTRATOR, Console::Yes },
                 { "dungeonrun", HandleDungeonRun, SEC_ADMINISTRATOR, Console::Yes },
+                { "dungeonfarm", HandleDungeonFarm, SEC_ADMINISTRATOR, Console::Yes },
                 { "dungeonstop", HandleDungeonStop, SEC_ADMINISTRATOR, Console::Yes },
                 { "dungeondone", HandleDungeonDone, SEC_ADMINISTRATOR, Console::Yes },
                 { "dungeonskip", HandleDungeonSkip, SEC_ADMINISTRATOR, Console::Yes },
@@ -1693,19 +1698,25 @@ namespace
             return commandTable;
         }
 
-        // .ga admin dungeonrun <dungeon id> <runs> <bot> [<bot> ...] [bosses | rooms | bigpulls]: what the addon's run window
-        // starts (test aid): the bots become a group for the run and are taken into the dungeon; 0 runs = until it is
-        // stopped. The first tank leads, else the first bot. The last word is the run window's mode (else the bosses).
+        // .ga admin dungeonrun <dungeon id> <runs> <bot> [<bot> ...] [bosses | rooms | bigpulls | tribute] [farm=<itemId>]:
+        // what the addon's run window starts (test aid): the bots become a group for the run and are taken into the
+        // dungeon; 0 runs = until it is stopped. The first tank leads, else the first bot.
         static bool HandleDungeonRun(ChatHandler* handler, uint32 dungeonId, uint32 runs, Tail names)
         {
             AdventureGuild* guild = nullptr;
             std::vector<ObjectGuid> bots;
             int32 mode = -1;
+            uint32 farmItem = 0;
             for (std::string_view token : Acore::Tokenize(names, ' ', false))
             {
                 if (token == "bosses" || token == "rooms" || token == "bigpulls" || token == "tribute")
                 {
                     mode = token == "bosses" ? OrderService::ModeBosses : token == "rooms" ? OrderService::ModeRooms : token == "tribute" ? OrderService::ModeTribute : OrderService::ModeBigPulls;
+                    continue;
+                }
+                if (token.size() > 5 && token.substr(0, 5) == "farm=")
+                {
+                    farmItem = Acore::StringTo<uint32>(token.substr(5)).value_or(0);
                     continue;
                 }
                 ObjectGuid const guid = sCharacterCache->GetCharacterGuidByName(std::string(token));
@@ -1721,16 +1732,51 @@ namespace
             }
             std::string error;
             OrderService::DungeonRunOptions options;
-            options.hasRules = true;
-            options.rules = OrderService::DefaultFightRules();
-            options.rules.mode = uint8(std::max<int32>(mode, 0));
+            if (mode >= 0)
+            {
+                options.hasRules = true;
+                options.rules = OrderService::DefaultFightRules();
+                options.rules.mode = uint8(mode);
+            }
+            options.farmItem = farmItem;
+            bool const hasOptions = mode >= 0 || farmItem > 0;
             if (!guild || !sOrderService.StartDungeonGroup(*guild, dungeonId, bots, ObjectGuid::Empty,
-                    runs == 0 ? OrderService::DungeonRunsEndless : runs, error, false, mode >= 0 ? &options : nullptr))
+                    runs == 0 ? OrderService::DungeonRunsEndless : runs, error, false, hasOptions ? &options : nullptr))
             {
                 handler->SendErrorMessage(Acore::StringFormat("Not started: {}.", error.empty() ? "name the bots of the group" : error), false);
                 return false;
             }
-            handler->PSendSysMessage("A group of {} goes into dungeon {}.", bots.size(), dungeonId);
+            if (farmItem)
+            {
+                ItemTemplate const* proto = sObjectMgr->GetItemTemplate(farmItem);
+                handler->PSendSysMessage("A group of {} goes into dungeon {} farming {} ({}).", bots.size(), dungeonId,
+                    proto ? proto->Name1 : std::string("?"), farmItem);
+            }
+            else
+                handler->PSendSysMessage("A group of {} goes into dungeon {}.", bots.size(), dungeonId);
+            return true;
+        }
+
+        // .ga admin dungeonfarm <dungeon id> <item id>: preview targeted dungeon item farm targets (bosses + trash spawns).
+        static bool HandleDungeonFarm(ChatHandler* handler, uint32 dungeonId, uint32 itemId)
+        {
+            DungeonPlan const* plan = sDungeons.GetPlan(dungeonId);
+            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+            if (!plan || !proto)
+            {
+                handler->SendErrorMessage("Unknown dungeon or item id.", false);
+                return false;
+            }
+            OrderService::DungeonFarmPreview const preview = sOrderService.PreviewDungeonFarm(dungeonId, itemId, TEAM_ALLIANCE, true);
+            std::string bosses;
+            for (std::string const& b : preview.bosses)
+                bosses += (bosses.empty() ? "" : ", ") + b;
+            std::string kinds;
+            for (std::string const& k : preview.trashKinds)
+                kinds += (kinds.empty() ? "" : ", ") + k;
+            handler->PSendSysMessage("{} ({}) in {} (id {}, map {}): {} target boss(es) [{}], {} trash spawn(s) [{}].",
+                proto->Name1, itemId, plan->name, plan->id, plan->mapId, preview.bosses.size(),
+                bosses.empty() ? "none" : bosses, preview.trashSpawns, kinds.empty() ? "none" : kinds);
             return true;
         }
 

@@ -27,6 +27,7 @@
 #define MOD_GUILD_ADVENTURE_GUILD_BANK_H
 
 #include "Define.h"
+#include "ObjectGuid.h"
 #include <string>
 
 class Guild;
@@ -68,8 +69,17 @@ namespace GuildAdventure
         };
 
         // PlayerScript::OnPlayerMoneyChanged (any thread): holds the guild tax back from what a roster bot earns and
-        // queues its booking.
+        // queues its booking, and queues an excess-gold sweep when Guild.DepositAbove is exceeded.
         void OnMoneyChanged(Player* player, int32& amount);
+        // Any thread: the copper threshold above which `player` auto-deposits into the guild bank (0 = off).
+        // Guild-wide values apply to roster bots; the guild leader only uses an explicit per-character override.
+        uint32 DepositLimit(Player const* player);
+        // World thread: moves every copper above DepositLimit(player) from an AI-played character straight into its
+        // guild bank (atomic DB transaction). Returns true when copper moved.
+        bool SweepExcess(Player* player, char const* source = nullptr);
+        // World thread: sweeps one character (when non-empty) or every AI-played member of owner's guild now
+        // (called when Guild.DepositAbove changes).
+        void SweepGuild(uint32 owner, ObjectGuid character = ObjectGuid::Empty);
         // Hooks that name the next gain of a character (same thread, within a second): a quest reward
         // (OnPlayerQuestComputeXP comes right before the reward money), an item sold to a vendor (OnPlayerCanSellItem),
         // and a withdrawal from the WoW guild bank (GuildScript::OnMemberWitdrawMoney: the guild's own gold, no tax).

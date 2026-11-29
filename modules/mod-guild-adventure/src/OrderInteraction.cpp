@@ -86,10 +86,10 @@ namespace
     }
 
     // A spawn is set aside by its id; a POI spot has none, so the area around it is.
-    void AvoidSpot(BotRuntime& rt, SpawnPoint const& spot, uint32 durationMs)
+    void AvoidSpot(BotRuntime& rt, SpawnPoint const& spot, uint32 durationMs, bool respawnOnly = false, bool wasDown = false)
     {
         if (spot.spawnId)
-            rt.Avoid(spot, durationMs);
+            rt.Avoid(spot, durationMs, respawnOnly, wasDown);
         else
             rt.AddAvoidArea(spot.mapId, spot.x, spot.y, 255, durationMs, false);
     }
@@ -248,6 +248,7 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
         {
             task.misses = 0;
             task.spellIndex = 0;
+            task.anyActOk = true;
             if (task.actTarget && std::find(task.usedTargets.begin(), task.usedTargets.end(), task.actTarget) == task.usedTargets.end())
                 task.usedTargets.push_back(task.actTarget);
             LOG_INFO(ActivityLog, "activity: {} quest {} progress {}/{} ({})", bot.name, task.questId, have, need, plan.describe);
@@ -641,7 +642,12 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
         uint32 const patience = plan.target == InteractionTarget::Creature ? TargetWaitMs : 5 * IN_MILLISECONDS;
         if (since > patience)
         {
-            AvoidSpot(rt, task.spot, RetryMs);
+            // Only mark a spot respawnOnly when the target actually went away, was absent on arrival, or at least one
+            // act succeeded: a spot where every cast failed its spell check (e.g. SPELL_FAILED_CASTER_AURASTATE) must
+            // not be revived every 30 s by checkActiveQuestRespawn in an infinite loop.
+            bool const down = OrderService::IsSpawnDown(player, task.spot);
+            bool const respawnOnly = down || !task.acts || task.anyActOk;
+            AvoidSpot(rt, task.spot, respawnOnly ? RetryMs : AvoidSpawnMs, respawnOnly, down);
             ClearTask(rt, 5 * IN_MILLISECONDS, task.acts ? "nothing left to act on here" : "no target in sight");
             return false;
         }
@@ -663,6 +669,11 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             (plan.kind == InteractionKind::UseItem && plan.target == InteractionTarget::GameObject) ? anchor->ToGameObject() : nullptr;
         bool outOfReach = useObject ? !useObject->IsAtInteractDistance(player,
             plan.kind == InteractionKind::UseItem ? sSpellMgr->GetSpellInfo(plan.spellId) : nullptr) : player->GetDistance(anchor) > plan.range;
+        // Large game objects (e.g. Irradiated Power Crystal, size 3.74) pass IsAtInteractDistance at 22+ yd even when
+        // the item spell has a stricter CONDITION_NEAR_GAMEOBJECT (15 yd -> plan.range 10 yd); enforce plan.range too.
+        if (!outOfReach && plan.kind == InteractionKind::UseItem && plan.target == InteractionTarget::GameObject && plan.range > 0.0f &&
+            player->GetDistance(anchor) > plan.range)
+            outOfReach = true;
         // Near a creature (StandNear): within its reach and within the item's range of the target, or the bot walks to a
         // point on the line from that creature to the target (standFromNear from it, less than the range from the target).
         Position standAt = anchor->GetPosition();
@@ -841,6 +852,8 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             // spells that want it as their target after all.
             WorldObject* useOn = plan.target != InteractionTarget::None ? target : (task.acts % 2 == 1 ? anchor : nullptr);
             uint32 const result = QuestInteraction::UseItem(player, plan.itemId, plan.spellId, useOn);
+            if (result == SPELL_CAST_OK)
+                task.anyActOk = true;
             // The use started a channel (the Ooze Channel): the AI waits from the first moment (see the cast check above).
             bool const channels = player->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr;
             if (channels)
@@ -868,6 +881,8 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             }
             uint32 const spellId = task.spells[task.spellIndex++];
             SpellCastResult const result = player->CastSpell(target->ToUnit(), spellId, false);
+            if (result == SPELL_CAST_OK)
+                task.anyActOk = true;
             done = Acore::StringFormat("cast {} (result {})", spellId, uint32(result));
             break;
         }
@@ -906,6 +921,7 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             }
             std::string const how = QuestInteraction::UseGameObject(player, object);
             uint32 const taken = object->GetGoType() == GAMEOBJECT_TYPE_CHEST ? QuestInteraction::TakeObjectLoot(player, object, needed) : 0;
+            task.anyActOk = true;
             done = Acore::StringFormat("used object, looted {} ({})", taken, how);
             task.usedTargets.push_back(object->GetGUID());
             break;

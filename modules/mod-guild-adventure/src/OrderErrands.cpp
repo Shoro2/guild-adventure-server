@@ -140,9 +140,10 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
     TeamId const team = player->GetTeamId();
     uint8 const level = player->GetLevel();
     Region const here = GetRegion(player);
-    // A quest far below the bot (grey: its hand-in gives next to nothing).
+    // A quest far below the bot (grey: its hand-in gives next to nothing), unless it teaches an unlearned class spell.
     Quest const* questTemplate = sObjectMgr->GetQuestTemplate(questId);
-    bool const grey = questTemplate && uint32(player->GetQuestLevel(questTemplate)) <= Acore::XP::GetGrayLevel(level);
+    bool const classSpell = sWorldIndex.QuestTeachesUnlearnedSpell(player, questId);
+    bool const grey = !classSpell && questTemplate && uint32(player->GetQuestLevel(questTemplate)) <= Acore::XP::GetGrayLevel(level);
 
     auto block = bot.questBlocks.find(questId);
     if (block != bot.questBlocks.end() && block->second.blocked)
@@ -230,7 +231,7 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
             reason = "the quest is far below its level: its hand-in is not worth a voyage";
             return std::nullopt;
         }
-        int32 const legs = sWorldIndex.CountTravelLegs(here, there, team);
+        int32 const legs = sWorldIndex.CountTravelLegs(here, there, team, player->GetLevel());
         if (legs < 1 || legs > ErrandMaxLegs)
         {
             reason = legs < 1 ? "no ship, zeppelin or portal goes there" : "too many legs";
@@ -249,7 +250,7 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
             return std::nullopt;
         }
         TravelLink const* link = sWorldIndex.NextTravelLink(here, there, team, player->GetMapId(), player->GetPositionX(),
-            player->GetPositionY(), spot.mapId, spot.x, spot.y);
+            player->GetPositionY(), spot.mapId, spot.x, spot.y, player->GetLevel());
         if (!link || link->from.mapId != player->GetMapId())
         {
             reason = "no ship, zeppelin or portal goes there";
@@ -363,7 +364,17 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
         }
         if (errands.empty())
             return false;
-        if (errands.size() < ErrandBatch && FreeQuestSlots(player) >= ErrandLogPressure)
+        // Completed class quests that teach a spell the bot has not yet learned bypass errand batching and go first.
+        bool const hasClassSpell = std::any_of(errands.begin(), errands.end(), [&](ErrandOption const& errand)
+        {
+            return sWorldIndex.QuestTeachesUnlearnedSpell(player, errand.questId);
+        });
+        if (hasClassSpell)
+            std::erase_if(errands, [&](ErrandOption const& errand)
+            {
+                return !sWorldIndex.QuestTeachesUnlearnedSpell(player, errand.questId);
+            });
+        else if (errands.size() < ErrandBatch && FreeQuestSlots(player) >= ErrandLogPressure)
         {
             if (!all && !distant)
                 return false;
@@ -408,7 +419,7 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
     if (here != there)
     {
         TravelLink const* link = sWorldIndex.NextTravelLink(here, there, team, player->GetMapId(), player->GetPositionX(),
-            player->GetPositionY(), rt.errandSpot.mapId, rt.errandSpot.x, rt.errandSpot.y);
+            player->GetPositionY(), rt.errandSpot.mapId, rt.errandSpot.x, rt.errandSpot.y, player->GetLevel());
         if (!link)
         {
             DropErrand(bot, rt, "no ship, zeppelin or portal goes there from here");

@@ -7,6 +7,7 @@
 #include "Bag.h"
 #include "DungeonRoles.h"
 #include "Farming.h"
+#include "Fishing.h"
 #include "OrderService.h"
 #include "BotDriver.h"
 #include "BotSettings.h"
@@ -729,6 +730,18 @@ namespace
             for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
                 if (quest->RequiredItemId[i] == entry && quest->RequiredItemCount[i])
                     return true;
+            // Also keep items required by transitive provider sub-quests of this open quest (e.g. Scourgestones
+            // for Argent Dawn Valor Tokens, Elemental Charms for Essence of the Exile, Hops for Thunderbrew Lager,
+            // Power Crystals for Un'Goro Crystal Pylons) so the loot filter / reputation turn-in sweep does not
+            // move them into guild storage or sell them before the sub-quest can be turned in.
+            if (status == QUEST_STATUS_INCOMPLETE)
+            {
+                std::vector<uint32> subQuests;
+                std::unordered_set<uint32> protectedItems;
+                QuestSupport::CollectTransitiveProviderSubQuests(player, questId, subQuests, protectedItems);
+                if (protectedItems.count(entry))
+                    return true;
+            }
         }
         return false;
     }
@@ -769,6 +782,9 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
     // Ammunition in the bags is Ammo::Trim's (Ammunition.h): what goes back into the storage, what is sold.
     if (fromBags && item->GetTemplate()->Class == ITEM_CLASS_PROJECTILE)
         return;
+    // While fishing, the bot's real combat weapon and off-hand sit in its bags: leave hand gear alone during bag sweeps.
+    if (fromBags && Fishing::HasPoleEquipped(player) && Fishing::IsHandGear(item->GetTemplate()))
+        return;
     // A container a bot loots (a clam, a bag of loot, a crate, a lockbox it can pick) is opened at once (the owner,
     // 2026-11-13: [quote left out]): what comes out is loot like any other and comes back through the filter. One it cannot open right now (a
     // fight, full bags) waits in its bags for the next look (OpenContainersStep). A lockbox it cannot pick, and a
@@ -792,9 +808,10 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
     // What the character's farm order is for (the order FARM, Farming.h) goes into the guild storage: the leader sent
     // it out for exactly this item. It is never junk, and neither Material Haulers nor the bot's own use of it holds
     // it back; a rule of the guild that names it still decides.
-    bool const farmed = ai && verdict.result == LR::ResultNoRule && Farming::IsOrderItem(player->GetGUID(), facts.entry);
-    if (farmed && !fromBags)
-        sOrderService.OnFarmLoot(player->GetGUID(), item->GetCount());
+    bool const isOrderItem = ai && Farming::IsOrderItem(player->GetGUID(), facts.entry);
+    if (isOrderItem && !fromBags)
+        sOrderService.OnFarmLoot(player->GetGUID(), facts.entry, item->GetCount());
+    bool const farmed = isOrderItem && verdict.result == LR::ResultNoRule;
     bool const junk = !farmed && verdict.result == LR::ResultNoRule
         && IsJunk(owner, item->GetTemplate(), item->GetItemRandomPropertyId(), JunkQuality(player), KeepWornGear(player));
     if (farmed)
@@ -1066,6 +1083,9 @@ char const* LootService::WornGearKeeps(Player* player, Item* item) const
     if (IsToolOf(player, proto) || (proto->Class == ITEM_CLASS_WEAPON &&
         (proto->SubClass == ITEM_SUBCLASS_WEAPON_MISC || proto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE)))
         return "a tool";
+    if (sOrderService.IsFishingWeapon(player->GetGUID(), item->GetGUID()) ||
+        (Fishing::HasPoleEquipped(player) && Fishing::IsHandGear(proto)))
+        return "fishing: hand gear stays until the pole is put away";
     if (BotDriver::WantsItem(player, item))
         return "it would wear it";
     if (sRoleService.Wants(player, item) || sRoleService.IsRoleUpgrade(player, proto->ItemId, randomProperty))
@@ -1238,7 +1258,12 @@ namespace
                 if (quest->ItemDrop[i] == entry)
                     return true;
         }
-        return false;
+        // Also protect items required by transitive provider sub-quests (e.g. Hops for Thunderbrew Lager,
+        // Elemental Charms for Essence of the Exile, Power Crystals for Un'Goro Pylons).
+        std::vector<uint32> subQuests;
+        std::unordered_set<uint32> protectedItems;
+        QuestSupport::CollectTransitiveProviderSubQuests(player, 0, subQuests, protectedItems);
+        return protectedItems.count(entry) != 0;
     }
 }
 
@@ -1532,7 +1557,9 @@ bool LootService::KeepWornGearOfGuild(uint32 owner)
 
 bool LootService::WouldWear(Player* player, ItemTemplate const* proto)
 {
-    if (!player || !proto || player->CanUseItem(proto) != EQUIP_ERR_OK)
+    if (!player || !proto || Fishing::IsPole(proto) || player->CanUseItem(proto) != EQUIP_ERR_OK)
+        return false;
+    if (Fishing::HasPoleEquipped(player) && Fishing::IsHandGear(proto))
         return false;
     uint8 const slot = player->FindEquipSlot(proto, NULL_SLOT, true);
     if (slot == NULL_SLOT)

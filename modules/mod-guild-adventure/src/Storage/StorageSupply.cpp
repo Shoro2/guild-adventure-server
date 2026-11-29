@@ -9,6 +9,7 @@
 #include "BotDriver.h"
 #include "DungeonRoles.h"
 #include "DungeonSupplies.h"
+#include "Fishing.h"
 #include "GearUpkeep.h"
 #include "GuildAdventureSettings.h"
 #include "Item.h"
@@ -426,7 +427,10 @@ namespace
     std::string TakeGear(Player* bot, uint32 owner, std::vector<StorageItem> const& stock)
     {
         // Armour cannot be changed in a fight, a weapon not while a cast runs (an auto shot too): the next look.
-        if (bot->IsInCombat() || bot->IsNonMeleeSpellCast(false) || bot->HasUnitState(UNIT_STATE_CASTING))
+        // Also wait until fishing ends so we neither compare weapons against a fishing pole nor let EquipUpgrades
+        // unequip the pole mid-fishing or cache a skipped storage fingerprint.
+        if (bot->IsInCombat() || bot->IsNonMeleeSpellCast(false) || bot->HasUnitState(UNIT_STATE_CASTING) ||
+            Fishing::HasPoleEquipped(bot))
             return "";
         if (std::string const wore = WearBagDuplicates(bot); !wore.empty())
             LOG_INFO(ActivityLog, "activity: {} puts on what it carried beside an older one of its kind: {}", bot->GetName(), wore);

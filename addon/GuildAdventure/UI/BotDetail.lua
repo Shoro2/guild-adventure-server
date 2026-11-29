@@ -226,12 +226,45 @@ function UI.FarmQuery(text)
     return nil
 end
 
--- A row of the farm order's item list: the name in its quality colour, and what the bot lacks for it.
+-- Compact human-readable source tags for a FARM_ITEM entry (shared with Storage -> Farm orders).
+function UI.FarmSourceTags(entry)
+    if not entry then
+        return ""
+    end
+    local tags = {}
+    local src = tostring(entry.src or "")
+    local hasMob = entry.mb or (string.find(src, "mob", 1, true) ~= nil) or ((entry.k or 0) > 0 and not entry.el and not entry.sk)
+    if entry.vn then
+        tags[#tags + 1] = "|cff40ff80Vendor|r"
+    end
+    if hasMob then
+        tags[#tags + 1] = "Mob"
+    end
+    if entry.el then
+        tags[#tags + 1] = "|cffff8040Elite|r"
+    end
+    if entry.sk then
+        tags[#tags + 1] = "|cffffd100Skin|r"
+    end
+    if (entry.di or 0) > 0 then
+        local label = (entry.dr and "Raid: " or "Dungeon: ") .. (entry.dn or "?")
+        tags[#tags + 1] = "|cff6fa8ff" .. label .. "|r"
+    end
+    return table.concat(tags, ", ")
+end
+
+-- A row of the farm order's item list: the name in its quality colour, source tag, and what the bot lacks for it.
 function UI.FarmItemText(entry, bot)
     local c = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[entry.q or 1]
     local color = c and c.hex or "|cffffffff"
     local text = color .. (entry.n or "?") .. "|r"
-    if entry.ok == false then
+    local tags = UI.FarmSourceTags(entry)
+    if tags ~= "" then
+        text = text .. " [" .. tags .. "]"
+    end
+    if entry.farm == false then
+        text = text .. " |cff9d9d9d(run)|r"
+    elseif entry.ok == false then
         text = text .. string.format(" |cff808080(from level %d)|r", entry.need or 0)
     end
     return text
@@ -443,11 +476,15 @@ local function CreateOrders(parent)
     f.farmSearch:SetPoint("LEFT", f.farmEdit, "RIGHT", 6, 0)
     f.farmEdit:Hide()
     f.farmSearch:Hide()
+    f.zoneInfo = W.Label(left, "", "GameFontHighlightSmall")
+    f.zoneInfo:SetPoint("TOPLEFT", f.zoneDD, "BOTTOMLEFT", 16, -4)
+    f.zoneInfo:SetWidth(340)
+
     -- The target stock: the order ends when the guild storage holds that many (0: it farms on and on).
-    f.farmTargetLabel = W.Label(left, "Target stock (0 = no limit)", "GameFontNormalSmall")
+    f.farmTargetLabel = W.Label(left, "Target (0 = none)", "GameFontNormalSmall")
     f.farmTargetLabel:SetPoint("TOPLEFT", f.zoneInfo, "BOTTOMLEFT", 0, -10)
-    f.farmTarget = W.EditBox(left, 60, true, 7)
-    f.farmTarget:SetPoint("LEFT", f.farmTargetLabel, "RIGHT", 12, 0)
+    f.farmTarget = W.EditBox(left, 48, true, 7)
+    f.farmTarget:SetPoint("LEFT", f.farmTargetLabel, "RIGHT", 8, 0)
     f.farmTarget:SetScript("OnTextChanged", function(self)
         local value = self:GetNumber() or 0
         if f.draft and TargetKind(f.draft.o) == "item" and value ~= (f.draft.count or 0) then
@@ -457,6 +494,13 @@ local function CreateOrders(parent)
     end)
     f.farmTargetLabel:Hide()
     f.farmTarget:Hide()
+    f.farmDungeonBtn = W.Button(left, "Open Run", 175, 20, function()
+        if f.farmDungeonId and f.farmDungeonId > 0 then
+            UI.OpenDungeonRun(f.farmDungeonId, f.farmDungeonItem, f.farmDungeonItemName)
+        end
+    end)
+    f.farmDungeonBtn:SetPoint("LEFT", f.farmTarget, "RIGHT", 8, 0)
+    f.farmDungeonBtn:Hide()
     -- A shift-clicked item goes into the search box while it has the focus.
     if hooksecurefunc and ChatEdit_InsertLink then
         hooksecurefunc("ChatEdit_InsertLink", function(link)
@@ -467,9 +511,6 @@ local function CreateOrders(parent)
             end
         end)
     end
-    f.zoneInfo = W.Label(left, "", "GameFontHighlightSmall")
-    f.zoneInfo:SetPoint("TOPLEFT", f.zoneDD, "BOTTOMLEFT", 16, -4)
-    f.zoneInfo:SetWidth(340)
 
     f.autoAdvance = W.CheckBox(left, "Move on to the next zone when out-levelled", function(self)
         f.draft.aa = W.IsChecked(self)
@@ -781,25 +822,53 @@ local function RefreshOrders(f, bot)
         f.farmSearch:Hide()
         f.farmTargetLabel:Hide()
         f.farmTarget:Hide()
+        f.farmDungeonBtn:Hide()
     end
     if needsItem then
         f.zoneLabel:SetText("Item to farm")
         local mine = State.farm.g == bot.g
         local entry = d.zone and mine and State.FarmItem(d.zone) or nil
         local name = entry and entry.n or d.itemName
+        f.farmDungeonId = entry and entry.di or 0
+        f.farmDungeonItem = entry and entry.item or d.zone or 0
+        f.farmDungeonItemName = name or ""
+        if entry and (entry.di or 0) > 0 then
+            f.farmDungeonBtn:SetText((entry.dr and "Open Raid: " or "Open Run: ") .. (entry.dn or "Dungeon"))
+            f.farmDungeonBtn:Show()
+            W.SetEnabled(f.farmDungeonBtn, State.IsConnected())
+        else
+            f.farmDungeonBtn:Hide()
+        end
         if d.zone and name and name ~= "" then
             f.zoneDD:SetSelected(d.zone, name)
             if entry then
-                f.zoneInfo:SetText(string.format("%d kind%s of creature drop it, the lowest at level %d.%s", entry.k or 0,
-                    (entry.k or 0) == 1 and "" or "s", entry.lv or 0, entry.ok == false and
-                    (" |cffff8040" .. (bot.n or "It") .. " needs level " .. (entry.need or 0) .. " for it and will tell you so.|r") or ""))
+                local parts = {}
+                if entry.vn then
+                    parts[#parts + 1] = string.format("Sold by vendors (%s for %d).",
+                        Data.FormatMoney(entry.vp or 0), entry.vb or 1)
+                end
+                if (entry.k or 0) > 0 then
+                    local kindDesc = entry.el and "elite creature" or (entry.sk and "skinnable creature" or "creature")
+                    parts[#parts + 1] = string.format("%d %s%s (lowest lvl %d).", entry.k or 0, kindDesc,
+                        (entry.k or 0) == 1 and "" or "s", entry.lv or 0)
+                end
+                if (entry.di or 0) > 0 then
+                    parts[#parts + 1] = string.format("Drops in %s (%s).", entry.dn or "?", entry.dr and "raid" or "dungeon")
+                end
+                if entry.farm == false then
+                    parts[#parts + 1] = "|cffffd100Use Open Run to farm this in a group.|r"
+                elseif entry.ok == false then
+                    parts[#parts + 1] = "|cffff8040" .. (bot.n or "It") .. " needs level " .. (entry.need or 0)
+                        .. (entry.el and " solo (or use Storage -> Farm orders for an elite group)." or " for it.") .. "|r"
+                end
+                f.zoneInfo:SetText(table.concat(parts, " "))
             else
                 f.zoneInfo:SetText("")
             end
         else
             local found = mine and #State.farm.items or 0
             f.zoneDD:SetSelected(nil, found > 0 and (found .. " found: choose one") or "Search for an item first")
-            f.zoneInfo:SetText("|cff9d9d9dType a name or an item id (or shift-click an item) and search. Only what creatures drop can be farmed.|r")
+            f.zoneInfo:SetText("|cff9d9d9dType a name or an item id (or shift-click an item) and search. Supports drops, skinning, elites, vendors and dungeons.|r")
         end
         f.autoAdvance:Hide()
         f.runsLabel:Hide()

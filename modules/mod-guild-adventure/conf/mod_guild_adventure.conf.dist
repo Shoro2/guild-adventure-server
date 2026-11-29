@@ -1086,6 +1086,7 @@ GuildAdventure.Professions.CraftGear = 0
 #        Default:     1 - (Enabled) and 1 - (Enabled)
 
 GuildAdventure.Professions.CraftOrders = 1
+GuildAdventure.Professions.CraftOrderAutoSupply = 1
 GuildAdventure.Professions.DisenchantForOrders = 1
 
 #
@@ -1456,6 +1457,17 @@ GuildAdventure.Perks.GoldPerPoint = 100
 #        Default:     0
 
 GuildAdventure.Guild.TaxHandovers = 0
+
+#
+#    GuildAdventure.Guild.DepositAbove
+#        Description: Automatic excess-gold deposit into the WoW guild bank, in copper (the owner, 2026-11-29). Whenever
+#                     an AI-played roster bot holds more money than this, every copper above the limit is moved
+#                     straight into the guild bank (after guild tax). 0 = disabled. Guild-wide values apply to
+#                     roster bots only; the guild leader only deposits when given a per-character override of its
+#                     own, and never while controlled by hand. Bot setting Guild.DepositAbove (per guild and per bot).
+#        Default:     0 (disabled)
+
+GuildAdventure.Guild.DepositAbove = 0
 
 #
 #    GuildAdventure.Specs.Enable

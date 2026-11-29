@@ -56,14 +56,17 @@ minutes.
 
 ## Farm item
 
-The bot hunts the creatures that drop the item you choose, in groups it can reach on foot, only creatures at least four
-levels below it, on another continent if it must. What it loots of that item goes into the guild storage.
+You can farm items either on one bot (in the bot's **Orders** sub-tab) or as a **guild-wide farm order** (in the
+**Storage** tab's **Farm orders** view, or via the inline **Farm** / **Buy** buttons on storage items and recipes):
 
-1. In the Orders sub-tab choose **Farm item**.
-2. Search for the item (a name, an item id or a shift-clicked item). The list shows what creatures drop, with "(from
-   level N)" where the bot is still too low.
-3. Set a **Target stock**: when the guild storage holds that many, the order ends and the bot goes back to the
-   Autopilot. 0 means it farms on and on.
+- **Sources:** choose between **World** (mobs, gathering nodes, skinning, elites in small groups, travelling to a richer
+  continent when local spawns are sparse), **Vendor** (routes the nearest bot or uses the Shopping list with live vendor
+  stock caps), or **Dungeon** (targeted dungeon item runs that exit and reset automatically once the target drops or all
+  sources in the instance are cleared).
+- **Multiple orders:** you can run several concurrent guild farm orders, even for the same item, each with its own
+  persisted progress toward its target count.
+- **Target stock:** when the target count is reached, the order finishes and the bot returns to its previous order or
+  the Autopilot. Setting 0 farms continuously.
 
 When nothing drops the item within the bot's reach, you get a message that says why, and the bot waits at an inn.
 

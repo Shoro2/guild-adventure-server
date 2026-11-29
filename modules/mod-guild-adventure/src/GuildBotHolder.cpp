@@ -10,6 +10,7 @@
 #include "Group.h"
 #include "Log.h"
 #include "Map.h"
+#include "MoveSpline.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
 #include "PlayerbotAI.h"
@@ -444,8 +445,10 @@ bool GuildBotHolder::StartWatch(Player* player)
     }
 
     // What the client was doing (a run, a click-to-move) ends here; the AI starts from a standing character. A cast
-    // in progress and a fight go on.
+    // in progress and a fight go on. Clear any client-side moving flags as well, since watch mode drops client
+    // MSG_MOVE_STOP / MSG_MOVE_HEARTBEAT packets once enabled.
     StopMovementIfSafe(player);
+    ClearStaleMovingFlags(player);
 
     // A PlayerbotAI on the client session, as playerbots' own "self bot" (PlayerbotMgr::HandlePlayerbotCommand "self")
     // but without a master: never the character itself (playerbots would treat it as a person at the keyboard), and
@@ -631,6 +634,21 @@ void GuildBotHolder::UpdatePlaceholders()
         if (player)
             LOG_INFO("module", "mod-guild-adventure: {} is out of the group of bots: its placeholder AI is gone", player->GetName());
     }
+}
+
+bool GuildBotHolder::ClearStaleMovingFlags(Player* player)
+{
+    if (!player || !player->IsInWorld() || player->IsInFlight() || player->GetTransport())
+        return false;
+    if (player->movespline && !player->movespline->Finalized())
+        return false;
+    if (!player->HasUnitMovementFlag(MOVEMENTFLAG_MASK_MOVING))
+        return false;
+    player->RemoveUnitMovementFlag(MOVEMENTFLAG_MASK_MOVING);
+    player->m_movementInfo.fallTime = 0;
+    if (!player->IsRooted())
+        player->SendMovementFlagUpdate();
+    return true;
 }
 
 bool GuildBotHolder::IsWatched(ObjectGuid guid) const

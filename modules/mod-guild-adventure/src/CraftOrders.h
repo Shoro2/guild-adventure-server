@@ -119,20 +119,30 @@ public:
     // skill that takes (0 for an item that cannot be).
     static bool CanDisenchant(uint32 item);
     static uint32 DisenchantSkill(uint32 item);
-    // The guild's character in the world with the highest Enchanting skill (nullptr: nobody of them has the
-    // profession); `skill` gets its skill.
+    // The guild's character in the world with the highest Enchanting / Inscription skill (nullptr if none); `skill` gets its skill.
     static Player* BestEnchanter(GuildAdventure::AdventureGuild const& guild, uint32* skill = nullptr);
+    static Player* BestScribe(GuildAdventure::AdventureGuild const& guild, uint32* skill = nullptr);
     // Whether disenchanting the item can give `material` (the world's disenchant tables, read at startup), and
     // whether disenchanting gives the material at all.
     [[nodiscard]] bool DisenchantGives(uint32 item, uint32 material) const;
     // ... and how likely, in percent (0: never).
     [[nodiscard]] float DisenchantChance(uint32 item, uint32 material) const;
     [[nodiscard]] bool IsDisenchantProduct(uint32 material) const { return _disenchantProducts.count(material) != 0; }
-    // Bot setting Professions.DisenchantForOrders: `player`, an enchanter, turns green and blue weapons and armour of
-    // the guild storage nobody of the guild would wear into their materials, when disenchanting them can give one
-    // of `wanted`; at most three per call. `purpose` goes into each log line. Returns how many.
+    // Bot setting Professions.DisenchantForOrders: `player`, an enchanter, turns unused weapons and armour of the
+    // guild storage into their materials, when disenchanting them can give one of `wanted` (green/blue, plus spare
+    // non-upgrade epics keeping at least 1 copy when a crystal is needed). `purpose` goes into each log line.
     uint32 DisenchantForMaterials(GuildAdventure::AdventureGuild const& guild, Player* player, std::vector<uint32> const& wanted,
         char const* purpose);
+    uint32 DisenchantForMaterials(GuildAdventure::AdventureGuild const& guild, Player* player, std::map<uint32, uint32> const& targetAmounts,
+        char const* purpose, uint32 maxItems = 3);
+    // Resolves missing materials across all open craft orders of `guild`: disenchants on demand via the guild's
+    // enchanters, mills stored herbs via scribes, creates sub-craft orders for craftable reagents, adds vendor-only
+    // reagents to the shopping list, and creates guild farm orders for non-craftable farmable items. Throttled to
+    // once every 30 s per guild unless `force` is true.
+    void ResolveSupply(GuildAdventure::AdventureGuild& guild, bool force = false);
+    // User explicitly removed an order: do not auto-recreate it until a new craft order is added.
+    void NoteDismissedCraft(uint32 owner, uint32 item);
+    void NoteDismissedFarm(uint32 owner, uint32 item);
     // Surplus crafted gear (the owner, 2026-11-13: [quote left out]). How many copies of a kind of item in the guild storage
     // an enchanter may disenchant as surplus, and why: a weapon or armour piece a profession recipe makes
     // - that nobody of `members` (the guild's characters in the world) can put on: every copy, rank 2;
@@ -198,9 +208,13 @@ private:
     // The tool (a totem item or a totem category) the recipe asks for and the character lacks: its name, empty when
     // it has what it needs. `toolRecipe` gets a recipe the character knows that makes such a tool, if any.
     static std::string MissingTool(Player* player, SpellInfo const* spell, SpellInfo const** toolRecipe);
-    // Bot setting Professions.DisenchantForOrders: an enchanter turns green and blue weapons and armour of the guild
-    // storage nobody of the guild would wear into their materials when an order's recipe lacks dust or essences.
+    // Bot setting Professions.DisenchantForOrders: the guild's enchanter turns eligible weapons and armour of the guild
+    // storage into their materials when an order's recipe lacks dust, essences, shards or crystals.
     bool DisenchantForOrder(GuildAdventure::AdventureGuild const& guild, Player* player, SpellInfo const* spell);
+    // Milling on demand via the guild's scribe when an order's recipe lacks inscription pigments.
+    bool MillForOrder(GuildAdventure::AdventureGuild const& guild, Player* player, SpellInfo const* spell);
+    bool AddInternal(GuildAdventure::AdventureGuild const& guild, uint32 item, uint32 count, bool userInitiated,
+        std::string& code, std::string& text);
 
     std::map<uint32, std::vector<GuildAdventure::CraftOrder>> _orders; // by owner account
     std::unordered_map<ObjectGuid, Job> _jobs;                          // by crafter
@@ -209,6 +223,9 @@ private:
     std::mutex _createdLock;
     std::vector<Created> _created;                                      // what characters made, until their next step
     std::unordered_map<ObjectGuid, time_t> _unwornLook;                 // by character: its next look at self-made gear in its bags
+    std::unordered_map<uint32, uint32> _nextSupplyCheck;                // owner -> next ResolveSupply ms
+    std::unordered_map<uint32, std::set<uint32>> _dismissedCraft;       // owner -> user-removed craft items
+    std::unordered_map<uint32, std::set<uint32>> _dismissedFarm;        // owner -> user-removed farm items
     uint32 _nextId = 1;
 };
 

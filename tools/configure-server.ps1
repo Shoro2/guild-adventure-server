@@ -135,9 +135,13 @@ Write-Conf (Join-Path $modConfigs 'playerbots.conf.dist') (Join-Path $modConfigs
     'PlayerbotsDatabaseInfo'             = DbInfo $GA.Databases.Playerbots
     'Playerbots.Updates.EnableDatabases' = '1'
     'Playerbots.Enabled'                 = '1'
-    'Playerbots.RandomBotAutologin'      = '0'
-    'Playerbots.MinRandomBots'           = '0'
-    'Playerbots.MaxRandomBots'           = '0'
+    'Playerbots.RandomBotAutologin'            = '0'
+    'Playerbots.MinRandomBots'                 = '0'
+    'Playerbots.MaxRandomBots'                 = '0'
+    'Playerbots.RandomBotGuildCount'           = '0'
+    'Playerbots.RandomBotArenaTeam2v2Count'    = '0'
+    'Playerbots.RandomBotArenaTeam3v3Count'    = '0'
+    'Playerbots.RandomBotArenaTeam5v5Count'    = '0'
     'Playerbots.AddClassAccountPoolSize' = '0'
     'Playerbots.MaxAddedBots'            = '40'
     'Playerbots.AllowGuildBots'          = '1'
@@ -164,6 +168,7 @@ Write-Conf (Join-Path $modConfigs 'playerbots.conf.dist') (Join-Path $modConfigs
     # flight paths, no raid cheats; no summon to the master when a bot joins its party.
     'Playerbots.BotCheats'                        = '""'
     'Playerbots.SummonWhenGroup'                  = '0'
+    'Playerbots.EnableFishingWithMaster'          = '0'
     # The module spends the guild bots' talent points along their talent templates (docs/specs.md); with 1
     # mod-playerbots would spend them first with its premade specs.
     'Playerbots.AutoPickTalentsForPlayerControlledBots' = '0'

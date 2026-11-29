@@ -50,6 +50,8 @@ namespace GuildAdventure::FightProfiles
         std::string name;
         Slot slot = Slot::Solo;
         bool byDefault = false;             // the default template of its class and tree, not a profile of its slot
+        uint8 pullRange = 0;                // 0 = default by class/spec; 5..40 = pull engagement range (no kiting)
+        bool hasOwnWand = false;            // true when profile has an explicit enabled Shoot (Wand) rule
     };
 
     // The strategies a list stands for in the character's engine now (sorted).
@@ -71,6 +73,8 @@ namespace GuildAdventure::FightProfiles
 
     // What a character plays by now in an engine (nullptr: the default).
     Played const* Active(Player* player, uint8 engine);
+    // Active combat profile's pull range in yards (0 = default by class/spec; 5..40 = approach range on pull only, no kiting).
+    uint8 PullRange(Player* player);
     // Why the character does not play the profile of its slot (empty: it does, or it has none).
     std::string Refusal(ObjectGuid guid);
     // The talent tree a profile is made for and asked against (mod-playerbots' tree of the character).

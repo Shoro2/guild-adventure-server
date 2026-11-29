@@ -25,6 +25,9 @@
 #include "Creature.h"
 #include "CreatureGroups.h"
 #include "DatabaseEnv.h"
+#include "DBCStores.h"
+#include "Farming.h"
+#include "Fishing.h"
 #include "GameObject.h"
 #include "GameObjectAI.h"
 #include "GameTime.h"
@@ -49,6 +52,7 @@
 #include "GroundGuard.h"
 #include "GuildBotHolder.h"
 #include "LootMgr.h"
+#include "LootService.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
 #include "GuildAdventureUtil.h"
@@ -61,6 +65,7 @@
 #include "PathGenerator.h"
 #include "PathProbe.h"
 #include "Pet.h"
+#include "Professions.h"
 #include "Readiness.h"
 #include "RoadMap.h"
 #include "WaypointMgr.h"
@@ -476,6 +481,48 @@ namespace
         float const dx = player->GetPositionX() - x;
         float const dy = player->GetPositionY() - y;
         return std::sqrt(dx * dx + dy * dy);
+    }
+
+    bool IsAttackableByTeam(uint32 factionTemplateId, TeamId team)
+    {
+        FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(factionTemplateId);
+        FactionTemplateEntry const* own = sFactionTemplateStore.LookupEntry(team == TEAM_HORDE ? 2u : 1u);
+        return faction && own && !faction->IsFriendlyTo(*own);
+    }
+
+    // Closest dungeon wing plan on `mapId` to `(x, y)` (matches Farming::EnsureDungeonIndex for multi-wing maps).
+    uint32 ClosestWingOnMap(uint32 mapId, float x, float y)
+    {
+        uint32 bestId = 0;
+        float bestDist = std::numeric_limits<float>::max();
+        uint32 matches = 0;
+        for (DungeonPlan const& plan : sDungeons.GetPlans())
+        {
+            if (plan.mapId != mapId)
+                continue;
+            ++matches;
+            float d = std::hypot(x - plan.inX, y - plan.inY);
+            for (DungeonBoss const& boss : plan.bosses)
+                d = std::min(d, std::hypot(x - boss.x, y - boss.y));
+            if (d < bestDist)
+            {
+                bestDist = d;
+                bestId = plan.id;
+            }
+        }
+        return matches ? bestId : 0u;
+    }
+
+    // Known encounter prerequisites where killing boss A unlocks/spawns boss B when not already wired via DungeonBoss::before.
+    uint32 PrereqBossOf(uint32 bossEntry)
+    {
+        switch (bossEntry)
+        {
+            case 3977: return 3976;  // High Inquisitor Whitemane <- Scarlet Commander Mograine
+            case 5709: return 5710;  // Shade of Eranikus <- Jammal'an the Prophet
+            case 11502: return 12018; // Ragnaros <- Majordomo Executus
+            default: return 0;
+        }
     }
 
     // A line in the chat of the character its owner plays in a dungeon group.
@@ -4481,6 +4528,10 @@ void OrderService::StepDungeonEnter(GuildBot const& bot, Player* leader, BotRunt
             member->ResurrectPlayer(0.5f);
             member->SpawnCorpseBones();
         }
+        if (!handPlayed)
+            if (BotRuntime* other = FindRuntime(guid))
+                if (other->fishWeapon || other->fishOffHand || Fishing::HasPoleEquipped(member))
+                    RestoreWeapon(member, *other);
         Position const spot = leader->GetNearPosition(2.0f, float(M_PI));
         member->TeleportTo(plan.mapId, spot.GetPositionX(), spot.GetPositionY(), leader->GetPositionZ(), leader->GetOrientation());
         if (BotRuntime* other = FindRuntime(guid))
@@ -4890,6 +4941,8 @@ DungeonBoss const& OrderService::RunBoss(BotRuntime::DungeonRun const& run, Dung
 
 std::size_t OrderService::RunBossCount(BotRuntime::DungeonRun const& run, DungeonPlan const& plan)
 {
+    if (run.farmNoBosses)
+        return 0;
     return run.order.empty() ? plan.bosses.size() : run.order.size();
 }
 
@@ -7633,8 +7686,13 @@ void OrderService::LoadDungeonGroups()
                 if (Optional<uint32> entry = Acore::StringTo<uint32>(token))
                     (state.options.listed ? state.options.items : state.options.excluded).push_back(*entry);
             // fight: tank lead seconds, emergency health, careful pulls, pack, focus fleeing[, mode, gather yards, gather
-            // count] ("" = the server's values).
-            std::vector<std::string_view> const rules = Acore::Tokenize(ruleText, ',', false);
+            // count][, fi=<farmItemId>] ("" = the server's values).
+            std::vector<std::string_view> rules = Acore::Tokenize(ruleText, ',', false);
+            if (!rules.empty() && rules.back().size() > 3 && rules.back().substr(0, 3) == "fi=")
+            {
+                state.options.farmItem = Acore::StringTo<uint32>(rules.back().substr(3)).value_or(0);
+                rules.pop_back();
+            }
             if (rules.size() >= 5 && rules.size() <= 8)
             {
                 if (rules.size() >= 6)
@@ -7820,6 +7878,66 @@ std::vector<uint32> OrderService::GetRunItems(ObjectGuid leader)
     return items;
 }
 
+uint32 OrderService::GetRunFarmItem(ObjectGuid leader)
+{
+    LoadDungeonGroups();
+    auto itr = _dungeonGroups.find(leader.GetCounter());
+    return itr != _dungeonGroups.end() ? itr->second.options.farmItem : 0u;
+}
+
+OrderService::DungeonFarmPreview OrderService::PreviewDungeonFarm(uint32 dungeonId, uint32 item, TeamId team, bool includeSkin) const
+{
+    DungeonFarmPreview out;
+    DungeonPlan const* plan = sDungeons.GetPlan(dungeonId);
+    if (!plan || !item)
+        return out;
+
+    std::unordered_set<uint32> entries;
+    for (auto const& [entry, yield] : sFarming.Yields(item))
+        if (yield > 0.0f)
+            entries.insert(entry);
+    if (includeSkin)
+        for (auto const& [entry, yield] : sFarming.SkinYields(item))
+            if (yield > 0.0f)
+                entries.insert(entry);
+    if (entries.empty())
+        return out;
+
+    std::unordered_set<ObjectGuid::LowType> bossSpawnIds;
+    std::unordered_set<uint32> bossEntries;
+    for (DungeonBoss const& boss : plan->bosses)
+    {
+        if (!boss.entry || !entries.count(boss.entry))
+            continue;
+        CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(boss.entry);
+        if (cInfo && !IsAttackableByTeam(cInfo->faction, team))
+            continue;
+        out.bosses.push_back(boss.name);
+        if (boss.spawnId)
+            bossSpawnIds.insert(boss.spawnId);
+        bossEntries.insert(boss.entry);
+    }
+
+    std::unordered_set<std::string> seenKinds;
+    for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+    {
+        if (data.mapid != plan->mapId || !entries.count(data.id))
+            continue;
+        if (bossSpawnIds.count(spawnId) || bossEntries.count(data.id))
+            continue;
+        CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(data.id);
+        if (!cInfo || cInfo->type == CREATURE_TYPE_CRITTER || cInfo->type == CREATURE_TYPE_TOTEM ||
+            !IsAttackableByTeam(cInfo->faction, team))
+            continue;
+        if (ClosestWingOnMap(data.mapid, data.posX, data.posY) != plan->id)
+            continue;
+        ++out.trashSpawns;
+        if (out.trashKinds.size() < 12 && seenKinds.insert(cInfo->Name).second)
+            out.trashKinds.push_back(cInfo->Name);
+    }
+    return out;
+}
+
 bool OrderService::StartDungeonGroup(AdventureGuild& guild, uint32 dungeonId, std::vector<ObjectGuid> const& chosen, ObjectGuid lead,
     uint32 runs, std::string& error, bool checkUnlock, DungeonRunOptions const* options)
 {
@@ -7842,6 +7960,20 @@ bool OrderService::StartDungeonGroup(AdventureGuild& guild, uint32 dungeonId, st
     // does not start, and what is missing becomes craft orders and shopping list entries).
     else if (std::string missing; options && options->rules.mode == ModeTribute && !(missing = CheckTributeStart(guild, chosen)).empty())
         error = Acore::StringFormat("the tribute run needs from the guild storage: {}", missing);
+    else if (options && options->farmItem > 0)
+    {
+        ItemTemplate const* farmProto = sObjectMgr->GetItemTemplate(options->farmItem);
+        if (!farmProto)
+            error = Acore::StringFormat("item {} is not known", options->farmItem);
+        else if (options->hasRules && options->rules.mode == ModeTribute)
+            error = "cannot combine a tribute run with targeted item farming";
+        else
+        {
+            DungeonFarmPreview const preview = PreviewDungeonFarm(dungeonId, options->farmItem, guild.team, true);
+            if (preview.bosses.empty() && preview.trashSpawns == 0)
+                error = Acore::StringFormat("{} does not drop or skin from any creature in {}", farmProto->Name1, plan->name);
+        }
+    }
     if (!error.empty())
         return false;
 
@@ -7991,6 +8123,11 @@ bool OrderService::StartDungeonGroup(AdventureGuild& guild, uint32 dungeonId, st
             ruleList = Acore::StringFormat("{},{},{},{},{},{},{},{}", state.options.rules.tankLeadSeconds, state.options.rules.emergencyHealth,
                 state.options.rules.carefulPulls ? 1 : 0, state.options.rules.carefulPullPack, state.options.rules.focusFleeing ? 1 : 0,
                 uint32(state.options.rules.mode), state.options.rules.gatherYards, state.options.rules.gatherCount);
+        }
+        if (options->farmItem)
+        {
+            state.options.farmItem = options->farmItem;
+            ruleList += (ruleList.empty() ? "" : ",") + Acore::StringFormat("fi={}", state.options.farmItem);
         }
     }
     _dungeonGroups[leader->guid.GetCounter()] = state;
@@ -8732,14 +8869,32 @@ std::vector<OrderService::DungeonRunStatus> OrderService::GetDungeonRunStatus(Ad
         status.runsLeft = GetDungeonRuns(guid);
         status.runsDone = GetDungeonRunsDone(guid);
         status.members = sSquadService.GetMembers(guid);
+        status.farmItem = GetRunFarmItem(guid);
+        if (status.farmItem)
+            if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(status.farmItem))
+                status.farmItemName = proto->Name1;
         if (BotRuntime const* rt = FindRuntime(guid))
         {
             BotRuntime::DungeonRun const& run = rt->dungeon;
             status.phase = run.id ? (run.phase == PhaseInside ? 2 : 1) : 0;
             status.bossesDown = run.bossesDown;
             status.wipes = run.wipes;
-            if (plan && run.phase == PhaseInside && run.boss < RunBossCount(run, *plan))
-                status.nextBoss = RunBoss(run, *plan, run.boss).name;
+            if (plan && run.phase == PhaseInside)
+            {
+                if (status.farmItem && run.farmPlanned)
+                {
+                    std::size_t const bossCount = RunBossCount(run, *plan);
+                    status.bosses = uint8(std::min<std::size_t>(bossCount, 255));
+                    status.farmTotal = run.farmTotal;
+                    status.farmDone = run.farmTotal >= run.farmLeft ? (run.farmTotal - run.farmLeft) : 0;
+                    if (run.boss < bossCount)
+                        status.nextBoss = RunBoss(run, *plan, run.boss).name;
+                    else if (!run.farmTargetName.empty())
+                        status.nextBoss = run.farmTargetName;
+                }
+                else if (run.boss < RunBossCount(run, *plan))
+                    status.nextBoss = RunBoss(run, *plan, run.boss).name;
+            }
             status.minutes = run.startedAt ? getMSTimeDiff(run.startedAt, getMSTime()) / (MINUTE * IN_MILLISECONDS) : 0;
             status.why = rt->why;
         }
@@ -9036,17 +9191,34 @@ void OrderService::EndDungeonRun(AdventureGuild& guild, GuildBot& bot, Player* p
     DungeonPlan const* plan = sDungeons.GetPlan(rt.dungeon.id ? rt.dungeon.id : bot.order.zoneId);
     std::string const name = plan ? plan->name : "the dungeon";
     uint32 const minutes = rt.dungeon.startedAt ? getMSTimeDiff(rt.dungeon.startedAt, getMSTime()) / (MINUTE * IN_MILLISECONDS) : 0;
-    LOG_INFO(ActivityLog, "activity: {} ends its dungeon run in {} after {} min: {} ({} of {} bosses, {} wipe{}{}; {})", bot.name, name, minutes,
-        how, uint32(rt.dungeon.bossesDown), plan ? uint32(plan->bosses.size()) : 0u, uint32(rt.dungeon.wipes),
-        rt.dungeon.wipes == 1 ? "" : "s", rt.dungeon.holds || rt.dungeon.pulls || rt.dungeon.fleeing || rt.dungeon.rescues ?
-        Acore::StringFormat("; the group held back for its tank in {} fight{}, {} careful pull{}, {} fleeing creature{} focused, went to "
-            "help a member under attack {} time{}", uint32(rt.dungeon.holds), rt.dungeon.holds == 1 ? "" : "s", uint32(rt.dungeon.pulls),
-            rt.dungeon.pulls == 1 ? "" : "s", uint32(rt.dungeon.fleeing), rt.dungeon.fleeing == 1 ? "" : "s", uint32(rt.dungeon.rescues),
-            rt.dungeon.rescues == 1 ? "" : "s") : std::string(), DescribeDungeonMetrics(rt.dungeon.metrics));
-    RecordEvent(guild, "DUNGEON", bot.guid, done ?
-        Acore::StringFormat("{}'s group finished {} ({} bosses, {} min).", bot.name, name, uint32(rt.dungeon.bossesDown), minutes) :
-        Acore::StringFormat("{}'s run in {} is over: {} ({} bosses down).", bot.name, name, how, uint32(rt.dungeon.bossesDown)),
-        player->GetLevel(), player->GetZoneId());
+    uint32 const farmItem = rt.dungeon.farmItem ? rt.dungeon.farmItem : GetRunFarmItem(bot.guid);
+    if (farmItem)
+    {
+        ItemTemplate const* farmProto = sObjectMgr->GetItemTemplate(farmItem);
+        std::string const farmName = farmProto ? farmProto->Name1 : Acore::StringFormat("item {}", farmItem);
+        LOG_INFO(ActivityLog, "activity: {} ends its dungeon farm run for {} in {} after {} min: {} ({} target boss{}, {} target mob{}, {} wipe{})",
+            bot.name, farmName, name, minutes, how, uint32(rt.dungeon.bossesDown), rt.dungeon.bossesDown == 1 ? "" : "es",
+            rt.dungeon.farmKills, rt.dungeon.farmKills == 1 ? "" : "s", uint32(rt.dungeon.wipes), rt.dungeon.wipes == 1 ? "" : "s");
+        RecordEvent(guild, "DUNGEON", bot.guid, done ?
+            Acore::StringFormat("{}'s group finished farming {} in {} ({} bosses, {} mobs, {} min).", bot.name, farmName, name,
+                uint32(rt.dungeon.bossesDown), rt.dungeon.farmKills, minutes) :
+            Acore::StringFormat("{}'s farm run for {} in {} ended: {}.", bot.name, farmName, name, how),
+            player->GetLevel(), player->GetZoneId());
+    }
+    else
+    {
+        LOG_INFO(ActivityLog, "activity: {} ends its dungeon run in {} after {} min: {} ({} of {} bosses, {} wipe{}{}; {})", bot.name, name, minutes,
+            how, uint32(rt.dungeon.bossesDown), plan ? uint32(plan->bosses.size()) : 0u, uint32(rt.dungeon.wipes),
+            rt.dungeon.wipes == 1 ? "" : "s", rt.dungeon.holds || rt.dungeon.pulls || rt.dungeon.fleeing || rt.dungeon.rescues ?
+            Acore::StringFormat("; the group held back for its tank in {} fight{}, {} careful pull{}, {} fleeing creature{} focused, went to "
+                "help a member under attack {} time{}", uint32(rt.dungeon.holds), rt.dungeon.holds == 1 ? "" : "s", uint32(rt.dungeon.pulls),
+                rt.dungeon.pulls == 1 ? "" : "s", uint32(rt.dungeon.fleeing), rt.dungeon.fleeing == 1 ? "" : "s", uint32(rt.dungeon.rescues),
+                rt.dungeon.rescues == 1 ? "" : "s") : std::string(), DescribeDungeonMetrics(rt.dungeon.metrics));
+        RecordEvent(guild, "DUNGEON", bot.guid, done ?
+            Acore::StringFormat("{}'s group finished {} ({} bosses, {} min).", bot.name, name, uint32(rt.dungeon.bossesDown), minutes) :
+            Acore::StringFormat("{}'s run in {} is over: {} ({} bosses down).", bot.name, name, how, uint32(rt.dungeon.bossesDown)),
+            player->GetLevel(), player->GetZoneId());
+    }
 
     // The end boss fell: the guild has finished the dungeon (once more), which opens the next one.
     if (done && plan && rt.dungeon.endBossDown)
@@ -9399,9 +9571,8 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
                 other->hasLastPosition = false;
             }
         }
-        // (A raid's gear repaired where it stands, as between two runs: its wipes leave it at half its durability.)
-        if (plan->raid)
-            DungeonUpkeep(guild, *leaderBot, group);
+        // Repair gear after a wipe (5-man dungeons and raids alike) so long room-clear runs never leave weapons broken.
+        DungeonUpkeep(guild, *leaderBot, group);
         // (What the group uses out of the guild storage went with its deaths: once more for everybody.)
         lead->dungeon.suppliesPending.clear();
         lead->dungeon.suppliesGiven.clear();
@@ -9425,6 +9596,467 @@ namespace
 {
     // When the run first saw each character its owner plays by hand in a group (world thread only).
     std::unordered_map<ObjectGuid, uint32> guestSeenAt;
+}
+
+void OrderService::InitDungeonFarmPlan(GuildBot const& bot, Player* player, DungeonPlan const& plan,
+    std::vector<Player*> const& group, BotRuntime::DungeonRun& run, uint32 farmItem)
+{
+    run.farmItem = farmItem;
+    run.farmPlanned = true;
+    run.farmNoBosses = false;
+    run.farmEntries.clear();
+    run.farmSpawns.clear();
+    run.farmDoneSpawns.clear();
+    run.farmSkipSpawns.clear();
+    run.farmSkipGuids.clear();
+    run.farmTargetSpawn = 0;
+    run.farmTargetGuid.Clear();
+    run.farmTargetSince = 0;
+    run.farmTargetBest = 0.0f;
+    run.farmHopSpawn = 0;
+    run.farmHopGuid.Clear();
+    run.farmKills = 0;
+    run.farmLootSince = 0;
+    run.farmPullCount = 0;
+    run.farmTargetName.clear();
+
+    bool groupSkins = false;
+    for (Player* member : group)
+        if (member && member->HasSkill(SKILL_SKINNING))
+            groupSkins = true;
+    run.farmGroupSkins = groupSkins;
+
+    for (auto const& [entry, yield] : sFarming.Yields(farmItem))
+        if (yield > 0.0f)
+            run.farmEntries.insert(entry);
+    if (groupSkins)
+        for (auto const& [entry, yield] : sFarming.SkinYields(farmItem))
+            if (yield > 0.0f)
+                run.farmEntries.insert(entry);
+    // If only skinning drops exist in this dungeon and nobody has Skinning yet, still note why instead of running all bosses.
+    bool skinOnlyWithoutSkinner = false;
+    if (run.farmEntries.empty())
+    {
+        for (auto const& [entry, yield] : sFarming.SkinYields(farmItem))
+            if (yield > 0.0f)
+                skinOnlyWithoutSkinner = true;
+    }
+
+    // 1. Target bosses from plan.bosses (plus prerequisite stops via DungeonBoss::before or PrereqBossOf).
+    std::vector<uint8> fullOrder;
+    if (plan.bosses.size() > 1)
+        fullOrder = BossOrder(player, plan);
+    else if (plan.bosses.size() == 1)
+        fullOrder.push_back(0);
+
+    std::vector<bool> included(plan.bosses.size(), false);
+    TeamId const team = player->GetTeamId();
+    for (std::size_t i = 0; i < plan.bosses.size(); ++i)
+    {
+        DungeonBoss const& boss = plan.bosses[i];
+        if (!boss.entry || !run.farmEntries.count(boss.entry))
+            continue;
+        CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(boss.entry);
+        if (cInfo && !IsAttackableByTeam(cInfo->faction, team))
+            continue;
+        included[i] = true;
+    }
+    for (int pass = 0; pass < 8; ++pass)
+    {
+        bool changed = false;
+        for (std::size_t i = 0; i < plan.bosses.size(); ++i)
+        {
+            if (!included[i])
+                continue;
+            uint32 const entry = plan.bosses[i].entry;
+            uint32 const prereq = PrereqBossOf(entry);
+            for (std::size_t j = 0; j < plan.bosses.size(); ++j)
+            {
+                if (included[j])
+                    continue;
+                if ((plan.bosses[j].before && plan.bosses[j].before == entry) ||
+                    (prereq && plan.bosses[j].entry == prereq))
+                {
+                    included[j] = true;
+                    changed = true;
+                }
+            }
+        }
+        if (!changed)
+            break;
+    }
+
+    run.order.clear();
+    std::unordered_set<ObjectGuid::LowType> bossSpawnIds;
+    std::unordered_set<uint32> bossEntries;
+    std::string bossNames;
+    for (uint8 idx : fullOrder)
+    {
+        if (idx >= plan.bosses.size() || !included[idx])
+            continue;
+        run.order.push_back(idx);
+        DungeonBoss const& boss = plan.bosses[idx];
+        if (boss.spawnId)
+            bossSpawnIds.insert(boss.spawnId);
+        if (boss.entry)
+            bossEntries.insert(boss.entry);
+        bossNames += (bossNames.empty() ? "" : ", ") + boss.name;
+    }
+    run.farmNoBosses = run.order.empty();
+
+    // 2. Non-boss target mob spawns on this dungeon wing.
+    std::unordered_set<std::string> trashKindSet;
+    std::string trashKinds;
+    for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+    {
+        if (data.mapid != plan.mapId || !run.farmEntries.count(data.id))
+            continue;
+        if (bossSpawnIds.count(spawnId) || bossEntries.count(data.id))
+            continue;
+        CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(data.id);
+        if (!cInfo || cInfo->type == CREATURE_TYPE_CRITTER || cInfo->type == CREATURE_TYPE_TOTEM ||
+            !IsAttackableByTeam(cInfo->faction, team))
+            continue;
+        if (ClosestWingOnMap(data.mapid, data.posX, data.posY) != plan.id)
+            continue;
+        run.farmSpawns.push_back({ spawnId, data.id, data.posX, data.posY, data.posZ, cInfo->Name });
+        if (trashKindSet.size() < 8 && trashKindSet.insert(cInfo->Name).second)
+            trashKinds += (trashKinds.empty() ? "" : ", ") + cInfo->Name;
+    }
+
+    run.farmTotal = uint32(run.order.size() + run.farmSpawns.size());
+    run.farmLeft = run.farmTotal;
+    ItemTemplate const* itemProto = sObjectMgr->GetItemTemplate(farmItem);
+    std::string const itemName = itemProto ? itemProto->Name1 : Acore::StringFormat("item {}", farmItem);
+    LOG_INFO(ActivityLog, "activity: {}'s group farms {} (item {}) in {}: {} target boss{} ({}), {} target mob spawn{}{}{}",
+        bot.name, itemName, farmItem, plan.name, run.order.size(), run.order.size() == 1 ? "" : "es",
+        bossNames.empty() ? "none" : bossNames, run.farmSpawns.size(), run.farmSpawns.size() == 1 ? "" : "s",
+        trashKinds.empty() ? std::string() : " [" + trashKinds + "]",
+        skinOnlyWithoutSkinner ? " (skinning item, but no skinner in the group)" : "");
+}
+
+bool OrderService::StepDungeonFarmMobs(AdventureGuild& guild, GuildBot const& bot, Player* player, BotRuntime& rt,
+    DungeonPlan const& plan, std::vector<Player*> const& group, Player* guest)
+{
+    BotRuntime::DungeonRun& run = rt.dungeon;
+    if (!run.farmItem || run.farmEntries.empty())
+        return false;
+
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    ItemTemplate const* itemProto = sObjectMgr->GetItemTemplate(run.farmItem);
+    std::string const itemName = itemProto ? itemProto->Name1 : Acore::StringFormat("item {}", run.farmItem);
+
+    // 1. Finish any active combat or careful pull first.
+    if (player->IsInCombat() || rt.pull.active)
+    {
+        PauseStuck(rt);
+        rt.why = Acore::StringFormat("In {} (farming {}): fighting ({} left)", plan.name, itemName, run.farmLeft);
+        return true;
+    }
+
+    // 2. Wait for pending loot / rolls and skinnable target corpses before moving on.
+    bool ownerPlays = guest && guest->GetMapId() == plan.mapId;
+    for (Player* member : group)
+        ownerPlays = ownerPlays || !sGuildBotHolder.IsAIPlayed(member->GetGUID());
+    Creature* lootCorpse = nullptr;
+    bool rolling = false;
+    bool const hasLoot = LootPending(player, lootCorpse, rolling);
+
+    Creature* skinCorpse = nullptr;
+    Player* skinner = nullptr;
+    if (!hasLoot && run.farmGroupSkins)
+    {
+        std::list<Creature*> dead;
+        player->GetDeadCreatureListInGrid(dead, 35.0f);
+        float bestSkinDist = 1000.0f;
+        for (Creature* c : dead)
+        {
+            if (!c || c->HasDynamicFlag(UNIT_DYNFLAG_LOOTABLE) || !c->HasUnitFlag(UNIT_FLAG_SKINNABLE))
+                continue;
+            if (sFarming.SkinYieldOf(c->GetEntry(), run.farmItem) <= 0.0f)
+                continue;
+            for (Player* member : group)
+            {
+                if (!member || !member->IsAlive() || member->IsInCombat() || member->GetMapId() != plan.mapId)
+                    continue;
+                if (!member->HasSkill(SKILL_SKINNING) || !Professions::CanSkin(member, c->GetLevel()))
+                    continue;
+                float const d = member->GetDistance(c);
+                if (d < bestSkinDist)
+                {
+                    bestSkinDist = d;
+                    skinCorpse = c;
+                    skinner = member;
+                }
+            }
+        }
+    }
+
+    if (hasLoot || skinCorpse)
+    {
+        if (!run.farmLootSince)
+            run.farmLootSince = now;
+        if (getMSTimeDiff(run.farmLootSince, now) < (ownerPlays ? LootWaitOwnerMs : LootWaitMs))
+        {
+            PauseStuck(rt);
+            if (hasLoot)
+            {
+                rt.why = Acore::StringFormat("In {} (farming {}): looting{}", plan.name, itemName, rolling ? " (rolling)" : "");
+                if (lootCorpse && !player->IsWithinDistInMap(lootCorpse, 4.0f) &&
+                    (BotDriver::GetRpgState(player) != RpgState::GoCamp || getMSTimeDiff(rt.task.lastAssert, now) >= AssertMs))
+                {
+                    DungeonGoTo(player, plan.mapId, lootCorpse->GetPositionX(), lootCorpse->GetPositionY(), lootCorpse->GetPositionZ());
+                    rt.task.lastAssert = now;
+                }
+            }
+            else if (skinCorpse && skinner)
+            {
+                rt.why = Acore::StringFormat("In {} (farming {}): {} skins {}", plan.name, itemName, skinner->GetName(), skinCorpse->GetName());
+                if (skinner->IsWithinDistInMap(skinCorpse, 5.0f))
+                    LootService::TrySkinCorpse(skinner, skinCorpse);
+                else if (getMSTimeDiff(rt.task.lastAssert, now) >= AssertMs)
+                {
+                    DungeonGoTo(skinner, plan.mapId, skinCorpse->GetPositionX(), skinCorpse->GetPositionY(), skinCorpse->GetPositionZ());
+                    rt.task.lastAssert = now;
+                }
+            }
+            return true;
+        }
+    }
+    run.farmLootSince = 0;
+
+    // 3. If our previous dynamic target died (spawnId == 0), count the kill once.
+    if (!run.farmTargetGuid.IsEmpty() && run.farmTargetSpawn == 0)
+    {
+        Creature* prev = ObjectAccessor::GetCreature(*player, run.farmTargetGuid);
+        if (!prev || !prev->IsAlive())
+        {
+            ++run.farmKills;
+            run.farmTargetGuid.Clear();
+        }
+    }
+
+    // 4. Refresh remaining targets (static wing spawns + any live matching creatures already spawned in this wing).
+    struct Candidate
+    {
+        bool live = false;
+        Creature* creature = nullptr;
+        ObjectGuid::LowType spawnId = 0;
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        std::string name;
+        float euclidDist = 0.0f;
+    };
+    std::vector<Candidate> candidates;
+    std::unordered_set<ObjectGuid> seenLiveGuids;
+    Map* map = player->GetMap();
+
+    for (BotRuntime::DungeonRun::FarmSpawn const& sp : run.farmSpawns)
+    {
+        if (run.farmDoneSpawns.count(sp.spawnId) || run.farmSkipSpawns.count(sp.spawnId))
+            continue;
+        if (map->GetCreatureRespawnTime(sp.spawnId) != 0)
+        {
+            run.farmDoneSpawns.insert(sp.spawnId);
+            ++run.farmKills;
+            continue;
+        }
+        Creature* live = nullptr;
+        bool foundDead = false;
+        auto const bounds = map->GetCreatureBySpawnIdStore().equal_range(sp.spawnId);
+        for (auto itr = bounds.first; itr != bounds.second; ++itr)
+            if (itr->second && itr->second->IsInWorld())
+            {
+                if (itr->second->IsAlive())
+                    live = itr->second;
+                else
+                    foundDead = true;
+            }
+        if (live)
+        {
+            if (!player->IsValidAttackTarget(live) && live->IsFriendlyTo(player))
+            {
+                run.farmDoneSpawns.insert(sp.spawnId);
+                continue;
+            }
+            if (run.farmSkipGuids.count(live->GetGUID()))
+                continue;
+            seenLiveGuids.insert(live->GetGUID());
+            candidates.push_back({ true, live, sp.spawnId, live->GetPositionX(), live->GetPositionY(), live->GetPositionZ(),
+                live->GetName(), player->GetExactDist(live) });
+            continue;
+        }
+        if (foundDead)
+        {
+            run.farmDoneSpawns.insert(sp.spawnId);
+            ++run.farmKills;
+            continue;
+        }
+        // Unloaded or absent (e.g. spawn pool didn't pick this spawn): once the group is right at its spot and nothing
+        // lives there, mark it cleared so we move on cleanly.
+        if (Dist2dTo(player, sp.x, sp.y) <= 35.0f && std::fabs(player->GetPositionZ() - sp.z) <= 12.0f)
+        {
+            run.farmDoneSpawns.insert(sp.spawnId);
+            continue;
+        }
+        candidates.push_back({ false, nullptr, sp.spawnId, sp.x, sp.y, sp.z, sp.name, player->GetExactDist(sp.x, sp.y, sp.z) });
+    }
+
+    // Also include any loaded living creature in this wing matching `farmEntries` (catches dynamic/patrol/pooled spawns).
+    std::unordered_set<uint32> doneBossEntries;
+    for (uint8 idx : run.order)
+        if (idx < plan.bosses.size() && plan.bosses[idx].entry)
+            doneBossEntries.insert(plan.bosses[idx].entry);
+    for (auto const& [spawnId, other] : map->GetCreatureBySpawnIdStore())
+    {
+        if (!other || !other->IsAlive() || !other->IsInWorld())
+            continue;
+        if (seenLiveGuids.count(other->GetGUID()) || run.farmSkipGuids.count(other->GetGUID()))
+            continue;
+        if (!run.farmEntries.count(other->GetEntry()) || doneBossEntries.count(other->GetEntry()))
+            continue;
+        if (spawnId && (run.farmDoneSpawns.count(spawnId) || run.farmSkipSpawns.count(spawnId)))
+            continue;
+        if (!player->IsValidAttackTarget(other) && other->IsFriendlyTo(player))
+            continue;
+        if (ClosestWingOnMap(plan.mapId, other->GetPositionX(), other->GetPositionY()) != plan.id)
+            continue;
+        seenLiveGuids.insert(other->GetGUID());
+        candidates.push_back({ true, other, spawnId, other->GetPositionX(), other->GetPositionY(), other->GetPositionZ(),
+            other->GetName(), player->GetExactDist(other) });
+    }
+
+    run.farmLeft = uint32(candidates.size());
+    run.farmTotal = std::max(run.farmTotal, uint32(run.bossesDown) + run.farmKills + run.farmLeft);
+    if (candidates.empty())
+    {
+        run.farmTargetName.clear();
+        return false;
+    }
+
+    // 5. Pick the nearest remaining target (shortest navmesh path among the 8 closest by 3D distance).
+    std::sort(candidates.begin(), candidates.end(), [](Candidate const& a, Candidate const& b)
+    {
+        return a.euclidDist < b.euclidDist;
+    });
+    std::size_t const checkCount = std::min<std::size_t>(candidates.size(), 8);
+    std::size_t bestIdx = 0;
+    float bestScore = std::numeric_limits<float>::max();
+    float bestWayDist = candidates[0].euclidDist;
+    for (std::size_t i = 0; i < checkCount; ++i)
+    {
+        Candidate const& c = candidates[i];
+        float wayDist = c.euclidDist;
+        float navLen = 0.0f;
+        bool const hasNav = sDungeonNav.FindWay(plan.mapId, player->GetPositionX(), player->GetPositionY(),
+            player->GetPositionZ(), c.x, c.y, c.z, nullptr, &navLen, map);
+        if (hasNav)
+            wayDist = navLen;
+        float score = hasNav ? navLen : c.euclidDist * 1.5f;
+        if (c.live && c.euclidDist < 45.0f)
+            score -= 5.0f;
+        if (score < bestScore)
+        {
+            bestScore = score;
+            bestIdx = i;
+            bestWayDist = wayDist;
+        }
+    }
+
+    Candidate const& target = candidates[bestIdx];
+    run.farmTargetName = target.name;
+
+    ObjectGuid const targetGuid = target.creature ? target.creature->GetGUID() : ObjectGuid::Empty;
+    bool const sameTarget = (target.spawnId != 0 && target.spawnId == run.farmTargetSpawn) ||
+        (target.spawnId == 0 && !targetGuid.IsEmpty() && targetGuid == run.farmTargetGuid);
+    if (!sameTarget)
+    {
+        run.farmTargetSpawn = target.spawnId;
+        run.farmTargetGuid = targetGuid;
+        run.farmTargetSince = now;
+        run.farmTargetBest = bestWayDist;
+    }
+    else if (bestWayDist < run.farmTargetBest - 5.0f)
+    {
+        run.farmTargetBest = bestWayDist;
+        run.farmTargetSince = now;
+    }
+    else if (getMSTimeDiff(run.farmTargetSince, now) >= MINUTE * IN_MILLISECONDS)
+    {
+        bool const hoppedAlready = (target.spawnId != 0 && run.farmHopSpawn == target.spawnId) ||
+            (!targetGuid.IsEmpty() && run.farmHopGuid == targetGuid);
+        if (GetSettings().dungeonsHopWhenNoWay && !hoppedAlready && NoWayOnFoot(player, target.x, target.y, target.z))
+        {
+            run.farmHopSpawn = target.spawnId;
+            run.farmHopGuid = targetGuid;
+            float hx = 0.0f, hy = 0.0f, hz = 0.0f;
+            if (FindHopSpot(player, target.x, target.y, target.z, hx, hy, hz))
+            {
+                LOG_INFO(ActivityLog, "activity: {}'s group finds no way on foot to {} (farming {}) in {}: it is put near it",
+                    bot.name, target.name, itemName, plan.name);
+                TakeGuestAlong(bot, player, hx, hy, hz, Acore::StringFormat("no way on foot to {}", target.name));
+                for (Player* member : group)
+                {
+                    if (!member->IsAlive() || member->GetMapId() != plan.mapId)
+                        continue;
+                    member->NearTeleportTo(hx, hy, hz, member->GetOrientation());
+                    if (BotRuntime* other = FindRuntime(member->GetGUID()))
+                        other->hasLastPosition = false;
+                }
+                run.farmTargetSince = now;
+                run.farmTargetBest = 1000.0f;
+                return true;
+            }
+        }
+        if (target.spawnId)
+            run.farmSkipSpawns.insert(target.spawnId);
+        if (!targetGuid.IsEmpty())
+            run.farmSkipGuids.insert(targetGuid);
+        LOG_INFO(ActivityLog, "activity: {}'s group does not get to {} (farming {}, {:.0f} yd away) in {} in a minute: it is left",
+            bot.name, target.name, itemName, target.euclidDist, plan.name);
+        run.farmTargetSpawn = 0;
+        run.farmTargetGuid.Clear();
+        return true;
+    }
+
+    // 6. Engage live target when in reach & LOS, else navigate via StepDungeonWay + DungeonGoTo.
+    PauseStuck(rt);
+    rt.why = Acore::StringFormat("In {} (farming {}): {} ({} left, {})", plan.name, itemName, target.name, run.farmLeft,
+        RoughDistance(target.euclidDist));
+    if (target.live && target.creature && target.euclidDist <= 30.0f && player->IsWithinLOSInMap(target.creature))
+    {
+        if (!DungeonGate(guild, bot, player, rt, plan, group, guest, Acore::StringFormat("the pull of {}", target.name),
+                65000 + run.farmPullCount, false))
+            return true;
+        ++run.farmPullCount;
+        float const at[3] = { player->GetPositionX(), player->GetPositionY(), player->GetPositionZ() };
+        if (!GetFightRules(bot.guid).carefulPulls || !Escape::BeginPull(player, rt, target.creature, at))
+            BotDriver::Attack(player, target.creature, false);
+        return true;
+    }
+
+    float wayX = target.x, wayY = target.y, wayZ = target.z;
+    if (StepDungeonWay(guild, bot, player, rt, plan, group, guest, target.x, target.y, target.z, wayX, wayY, wayZ))
+        return true;
+    if (getMSTimeDiff(run.farmTargetSince, now) >= 25 * IN_MILLISECONDS)
+    {
+        if (getMSTimeDiff(rt.task.lastAssert, now) >= 2 * IN_MILLISECONDS || !player->isMoving())
+        {
+            if (BotDriver::GetRpgState(player) == RpgState::GoCamp)
+                BotDriver::Rest(player);
+            player->GetMotionMaster()->MovePoint(0, wayX, wayY, wayZ);
+            rt.task.lastAssert = now;
+        }
+        return true;
+    }
+    if (BotDriver::GetRpgState(player) != RpgState::GoCamp || getMSTimeDiff(rt.task.lastAssert, now) >= 2 * AssertMs ||
+        std::fabs(wayX - run.wayX) + std::fabs(wayY - run.wayY) > 6.0f)
+    {
+        DungeonGoTo(player, plan.mapId, wayX, wayY, wayZ);
+        rt.task.lastAssert = now;
+        run.wayX = wayX;
+        run.wayY = wayY;
+    }
+    return true;
 }
 
 void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* player, BotRuntime& rt)
@@ -9784,6 +10416,12 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                 // (No wait for a drink out of the guild storage any more: a character takes one piece there at the
                 // moment it drinks, StorageSupply::TakeOne; the old wait for a stack held every start for three minutes.)
             }
+        // Put away any fishing pole BEFORE dungeon role sets are swapped or anyone enters the instance (prevents
+        // EnterDungeonMode from stashing a fishing pole as levelling gear and ensures DPS bots bring real weapons).
+        for (Player* member : group)
+            if (BotRuntime* memberRt = FindRuntime(member->GetGUID()))
+                if (memberRt->fishWeapon || memberRt->fishOffHand || Fishing::HasPoleEquipped(member))
+                    RestoreWeapon(member, *memberRt);
         // Tanks and healers by their dungeon role: the talents of the role and the dungeon set, here at the entrance.
         for (Player* member : group)
             if (GuildBot const* memberBot = guild.FindBot(member->GetGUID()))
@@ -9928,6 +10566,8 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         // Archaedas, ran out of the 90 s and went back to use the first altar again before it came.)
         if (run.objectSince && (busy || gap > StepGapMs))
             run.objectSince = std::min(run.objectSince + gap, now);
+        if (run.farmTargetSince && (busy || gap > StepGapMs))
+            run.farmTargetSince = std::min(run.farmTargetSince + gap, now);
         run.lastStep = now;
         // (Where the leader stands while it could walk: the hop comes sooner when it stands still.)
         if (busy || !run.stillSince || player->GetExactDist2d(run.stillX, run.stillY) > StillYards)
@@ -9953,6 +10593,42 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
     // The group rests together when somebody is below the trigger (package P6b).
     if (!run.eventSince && StepDungeonGroupRest(guild, bot, player, rt, *plan, group))
         return;
+    // Mid-run field repair (5-man dungeons & raids): during long room clears (e.g. Wailing Caverns, BRD), repair any
+    // member out of combat as soon as an equipped item drops to <= 20% durability so weapons never break mid-run.
+    if (GetSettings().dungeonsFieldRepair)
+    {
+        static std::unordered_map<ObjectGuid, uint32> midRunRepairRetryAt;
+        constexpr float MidRunRepairAt = 20.0f;
+        constexpr uint32 MidRunRepairRetryMs = 5 * MINUTE * IN_MILLISECONDS;
+        for (Player* member : group)
+        {
+            if (!member || !member->IsAlive() || member->IsInCombat() || member->GetMapId() != plan->mapId)
+                continue;
+            if (!guild.FindMember(member->GetGUID()))
+                continue;
+            auto const retryIt = midRunRepairRetryAt.find(member->GetGUID());
+            if (retryIt != midRunRepairRetryAt.end() && now < retryIt->second)
+                continue;
+            float worst = 100.0f;
+            for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+                if (Item const* item = member->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                    if (uint32 const most = item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY))
+                        worst = std::min(worst, 100.0f * float(item->GetUInt32Value(ITEM_FIELD_DURABILITY)) / float(most));
+            if (worst > MidRunRepairAt)
+                continue;
+            uint32 const before = member->GetMoney();
+            member->DurabilityRepairAll(true, 1.0f, false);
+            uint32 const paid = before - std::min(before, member->GetMoney());
+            if (paid)
+            {
+                midRunRepairRetryAt.erase(member->GetGUID());
+                LOG_INFO(ActivityLog, "activity: {} repairs its gear mid-run in {} (worst durability was {:.0f}%, paid {}c)",
+                    member->GetName(), plan->name, worst, paid);
+            }
+            else
+                midRunRepairRetryAt[member->GetGUID()] = now + MidRunRepairRetryMs;
+        }
+    }
     // The buff plan (package P8).
     StepDungeonBuffPlan(guild, bot, player, rt, *plan, group, guest);
     // What the group uses out of the guild storage: each character once at the start of a run and once after a wipe
@@ -10004,7 +10680,10 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         if (group.size() >= sSquadService.GetMembers(bot.guid).size() + 1 || getMSTimeDiff(run.tributeSince, now) > 30 * IN_MILLISECONDS)
             BeginTribute(guild, bot, *plan, run, group);
     }
-    if (run.order.empty() && plan->bosses.size() > 1)
+    uint32 const farmItem = GetRunFarmItem(bot.guid);
+    if (farmItem && !run.farmPlanned)
+        InitDungeonFarmPlan(bot, player, *plan, group, run, farmItem);
+    else if (!farmItem && run.order.empty() && plan->bosses.size() > 1)
         run.order = BossOrder(player, *plan);
     if (run.tribute && StepTribute(guild, bot, player, rt, *plan, group, guest))
         return;
@@ -10620,7 +11299,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                 required += other.IsEvent() ? 0 : 1;
             }
             ++run.required;
-            if (boss.last || (!anyLast && run.required == required))
+            if (boss.last || (!anyLast && !run.farmItem && run.required == required))
                 run.endBossDown = true;
             if (!rt.dungeon.metrics.bossesJudged.count(boss.entry))
                 ++rt.dungeon.metrics.bossUnseen;
@@ -11551,27 +12230,46 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         }
         return;
     }
+    // Targeted item farm run: hunt all remaining non-boss mobs in this wing that drop or skin the target item,
+    // then exit and reset immediately once every target mob & boss is down.
+    if (run.farmItem && StepDungeonFarmMobs(guild, bot, player, rt, *plan, group, guest))
+        return;
     // A tribute run: Mizzle, the tribute, the guards' buffs first.
     if (run.tribute && run.bossesDown && StepTributeEnd(guild, bot, player, rt, *plan, group, guest))
         return;
-    // Through: the group stays for its loot, then it leaves (the owner: 30 seconds after the end boss).
-    if (GetSettings().dungeonsTeleport && run.bossesDown && GetSettings().dungeonsLingerSeconds)
+    bool const farmProgress = run.farmItem ? (run.bossesDown > 0 || run.farmKills > 0) : (run.bossesDown > 0);
+    // Through: the group stays for its loot, then it leaves (the owner: 30 seconds after the end boss; targeted item farm
+    // runs with no manual player already waited for corpse loot/skinning so they reset quickly after 5 s).
+    uint32 const lingerSeconds = (run.farmItem && !(guest && guest->GetMapId() == plan->mapId))
+        ? std::min<uint32>(GetSettings().dungeonsLingerSeconds, 5u)
+        : GetSettings().dungeonsLingerSeconds;
+    if (GetSettings().dungeonsTeleport && farmProgress && lingerSeconds)
     {
         if (!run.endSince)
         {
             run.endSince = now;
-            LOG_INFO(ActivityLog, "activity: {}'s group is through with {}: it leaves in {} s", bot.name, plan->name,
-                GetSettings().dungeonsLingerSeconds);
+            LOG_INFO(ActivityLog, "activity: {}'s group is through with {}: it leaves in {} s", bot.name, plan->name, lingerSeconds);
             if (guest && guest->GetMapId() == plan->mapId)
                 TellGuest(guest, Acore::StringFormat("Your group is through with {}: it leaves in {} seconds{}.", plan->name,
-                    GetSettings().dungeonsLingerSeconds, GetSettings().dungeonsTakeOwnerAlong ? ", and you with it" : ""));
+                    lingerSeconds, GetSettings().dungeonsTakeOwnerAlong ? ", and you with it" : ""));
         }
         uint32 const stayed = getMSTimeDiff(run.endSince, now) / IN_MILLISECONDS;
-        if (stayed < GetSettings().dungeonsLingerSeconds)
+        if (stayed < lingerSeconds)
         {
-            rt.why = Acore::StringFormat("Through with {}: leaving in {} s", plan->name, GetSettings().dungeonsLingerSeconds - stayed);
+            rt.why = Acore::StringFormat("Through with {}: leaving in {} s", plan->name, lingerSeconds - stayed);
             return;
         }
+    }
+    if (run.farmItem)
+    {
+        ItemTemplate const* farmProto = sObjectMgr->GetItemTemplate(run.farmItem);
+        std::string const farmName = farmProto ? farmProto->Name1 : Acore::StringFormat("item {}", run.farmItem);
+        std::string const how = farmProgress
+            ? Acore::StringFormat("all targets for {} are down ({} boss{}, {} mob{})", farmName,
+                uint32(run.bossesDown), run.bossesDown == 1 ? "" : "es", run.farmKills, run.farmKills == 1 ? "" : "s")
+            : Acore::StringFormat("no targets for {} could be reached", farmName);
+        EndDungeonRun(guild, bot, player, rt, how, farmProgress);
+        return;
     }
     EndDungeonRun(guild, bot, player, rt, run.bossesDown ? "every boss it could get to is down" : "it got to no boss",
         run.bossesDown > 0);

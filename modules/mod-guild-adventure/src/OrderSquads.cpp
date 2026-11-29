@@ -18,7 +18,9 @@
 #include "DungeonRoles.h"
 #include "DungeonNav.h"
 #include "Dungeons.h"
+#include "Farming.h"
 #include "FightEscape.h"
+#include "ItemTemplate.h"
 #include "BotDriver.h"
 #include "BotSettings.h"
 #include "CellImpl.h"
@@ -174,6 +176,14 @@ namespace
         return quest ? quest->GetTitle() : std::to_string(questId);
     }
 
+    std::string FarmItemName(uint32 farmOrderId)
+    {
+        if (GuildFarmOrder const* gfo = sFarming.FindOrder(farmOrderId))
+            if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(gfo->item))
+                return proto->Name1;
+        return Acore::StringFormat("order {}", farmOrderId);
+    }
+
     uint32 FreeQuestSlots(Player const* player)
     {
         uint32 free = 0;
@@ -308,36 +318,43 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     // leader at the Cenarion Hold inn for half an hour). Not a quest partner (its pair's rules part it).
     uint32 const capLevel = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
     bool leaderCapIdle = false;
-    if (following && player->GetLevel() < capLevel && leader->GetLevel() >= capLevel && !sSquadService.GetPartnerQuest(bot.guid))
+    if (following && player->GetLevel() < capLevel && leader->GetLevel() >= capLevel &&
+        !sSquadService.GetPartnerQuest(bot.guid) && !sSquadService.GetFarmOrder(bot.guid))
         if (auto lead = _runtime.find(leader->GetGUID()); lead != _runtime.end() && lead->second.capIdleUntil)
         {
             leaderCapIdle = true;
             following = false;
         }
 
-    // Quest partners (QuestPartners.h): the quest of the partner squad it is in; a member that has not met its leader yet
-    // walks to it (StepPartnerMeet) instead of following: playerbots' follow walks straight, and the catch-up teleport
-    // is for a way the leader has just taken, not for the way to a new partner.
+    // Quest partners (QuestPartners.h) and guild farm groups (Farming.h): a member that has not met its leader yet
+    // travels to it (StepPartnerMeet / StepRejoinTravel) instead of mod-playerbots straight follow.
     uint32 const memberQuest = bot.guid == guild.leader ? 0 : sSquadService.GetPartnerQuest(bot.guid);
+    uint32 const memberFarm = bot.guid == guild.leader ? 0 : sSquadService.GetFarmOrder(bot.guid);
     squad.partnerQuest = memberQuest ? memberQuest : sSquadService.GetLedPartnerQuest(bot.guid);
+    squad.farmOrder = memberFarm ? memberFarm : sSquadService.GetLedFarmOrder(bot.guid);
     bool meeting = false;
-    if (following && memberQuest && !sSquadService.HasMet(bot.guid))
+    if (following && (memberQuest || memberFarm) && !sSquadService.HasMet(bot.guid))
     {
         if (leader->GetMapId() == player->GetMapId() && player->IsWithinDistInMap(leader, PartnerMeetYards))
         {
             sSquadService.MarkMet(bot.guid);
-            LOG_INFO(ActivityLog, "activity: {} met its quest partner {} for quest {} \"{}\": it follows it until the quest is done",
-                bot.name, leader->GetName(), memberQuest, QuestName(memberQuest));
+            if (memberFarm)
+                LOG_INFO(ActivityLog, "activity: {} met its farm group leader {} for \"{}\": following and hunting together",
+                    bot.name, leader->GetName(), FarmItemName(memberFarm));
+            else
+                LOG_INFO(ActivityLog, "activity: {} met its quest partner {} for quest {} \"{}\": it follows it until the quest is done",
+                    bot.name, leader->GetName(), memberQuest, QuestName(memberQuest));
             // The leader leaves what it was doing (a walk elsewhere, an errand) for the quest: its next plan takes the
             // quest first (PlanQuests). Not on a ship or a flight.
-            if (auto lead = _runtime.find(leader->GetGUID()); lead != _runtime.end() && !leader->IsInFlight() && !leader->GetTransport() &&
-                lead->second.task.kind != TaskKind::Voyage)
-            {
-                if (lead->second.task.kind != TaskKind::None && lead->second.task.questId != memberQuest)
-                    ClearTask(lead->second, 0, "its quest partner has come");
-                lead->second.errandQuest = 0;
-                lead->second.errandStuck = 0;
-            }
+            if (memberQuest)
+                if (auto lead = _runtime.find(leader->GetGUID()); lead != _runtime.end() && !leader->IsInFlight() && !leader->GetTransport() &&
+                    lead->second.task.kind != TaskKind::Voyage)
+                {
+                    if (lead->second.task.kind != TaskKind::None && lead->second.task.questId != memberQuest)
+                        ClearTask(lead->second, 0, "its quest partner has come");
+                    lead->second.errandQuest = 0;
+                    lead->second.errandStuck = 0;
+                }
         }
         else
             meeting = true;
@@ -858,11 +875,14 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
                     if (Unit* foe = FirstAttacker(member))
                         BotDriver::Attack(player, foe);
             }
-            else if (memberRt && memberRt->squad.meeting && sameMap && !memberRt->squad.rejoinFar)
+            else if (memberRt && memberRt->squad.meeting && sameMap && !memberRt->squad.rejoinFar &&
+                !(memberRt->squad.farmOrder && distance > FarRejoinWalkYards))
             {
-                // A quest partner on its way: the leader stands until it has come (as long as the meeting may take).
+                // A quest partner or farm group member on its way: the leader stands until it has come.
                 consider(1, memberRt->squad.rejoining ? Acore::StringFormat("{} comes back along the roads ({:.0f} yd)", member->GetName(),
-                    distance) : Acore::StringFormat("{} comes to team up for \"{}\" ({:.0f} yd)", member->GetName(),
+                    distance) : memberRt->squad.farmOrder ? Acore::StringFormat("{} comes to join farm group for \"{}\" ({:.0f} yd)",
+                    member->GetName(), FarmItemName(memberRt->squad.farmOrder), distance) :
+                    Acore::StringFormat("{} comes to team up for \"{}\" ({:.0f} yd)", member->GetName(),
                     QuestName(memberRt->squad.partnerQuest), distance));
                 partnerComing = true;
             }
@@ -1068,7 +1088,9 @@ void OrderService::RunSquadMember(AdventureGuild& /*guild*/, GuildBot& bot, Play
         rt.why = Acore::StringFormat("Squad: waiting where it is for {} to come back for it", leader->GetName());
         return;
     }
-    std::string const with = rt.squad.partnerQuest ? Acore::StringFormat("{}, its quest partner for \"{}\"", leader->GetName(),
+    std::string const with = rt.squad.farmOrder ? Acore::StringFormat("{}, farm group for \"{}\"", leader->GetName(),
+        FarmItemName(rt.squad.farmOrder)) :
+        rt.squad.partnerQuest ? Acore::StringFormat("{}, its quest partner for \"{}\"", leader->GetName(),
         QuestName(rt.squad.partnerQuest)) : leader->GetName();
     if (!leader->IsAlive())
         rt.why = Acore::StringFormat("Squad: waiting for {} to come back to life", with);
@@ -1081,6 +1103,12 @@ void OrderService::RunSquadMember(AdventureGuild& /*guild*/, GuildBot& bot, Play
     if (leader->IsInCombat() && !player->IsInCombat() && player->IsWithinDistInMap(leader, AssistYards))
         if (Unit* foe = FirstAttacker(leader))
             BotDriver::Attack(player, foe);
+
+    // Skinner follower in a guild farm group: walk to and skin looted skinnable corpses of the group's kills.
+    if (rt.squad.farmOrder && !player->IsInCombat() && !leader->IsInCombat() && player->HasSkill(SKILL_SKINNING))
+        if (GuildFarmOrder const* gfo = sFarming.FindOrder(rt.squad.farmOrder))
+            if (StepFarmLoot(player, rt, gfo->item, true))
+                return;
 
     uint32 const now = getMSTime();
     if (now < rt.squad.nextQuests)
@@ -1378,8 +1406,9 @@ void OrderService::StepPartnerMeet(AdventureGuild& guild, GuildBot& bot, Player*
     Player* leader = ObjectAccessor::FindConnectedPlayer(rt.squad.leader);
     if (!leader || !leader->IsInWorld())
         return;
-    // A member far behind travels after its leader (ships, flights); the last stretch comes back here.
-    if (rt.squad.rejoining && rt.squad.rejoinFar && (leader->GetMapId() != player->GetMapId() ||
+    // A member far behind (or a farm-group member far from its leader) travels after its leader (ships, flights);
+    // the last stretch comes back here.
+    if (((rt.squad.rejoining && rt.squad.rejoinFar) || rt.squad.farmOrder) && (leader->GetMapId() != player->GetMapId() ||
         player->GetDistance2d(leader) > FarRejoinWalkYards || rt.task.kind == TaskKind::Voyage || rt.squad.meetAt))
     {
         StepRejoinTravel(guild, bot, player, rt);
@@ -1397,6 +1426,8 @@ void OrderService::StepPartnerMeet(AdventureGuild& guild, GuildBot& bot, Player*
     float const distance = player->GetDistance2d(leader);
     rt.why = rejoining ? Acore::StringFormat("Squad: walking back to {} along the roads ({:.0f} yd; no way on foot from here)",
         leader->GetName(), distance) :
+        rt.squad.farmOrder ? Acore::StringFormat("Farm group: walking to {} for \"{}\" ({:.0f} yd)",
+        leader->GetName(), FarmItemName(rt.squad.farmOrder), distance) :
         Acore::StringFormat("Quest partner: walking to {} to team up for \"{}\" ({:.0f} yd)", leader->GetName(), title, distance);
     if (!player->IsAlive() || player->IsInCombat() || player->IsInFlight() || player->IsBeingTeleported())
         return;

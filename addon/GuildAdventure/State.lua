@@ -38,9 +38,10 @@ function State.Reset()
     State.craftOrdersLoaded = false
     State.craftables = {}
     State.craftablesLoaded = false
-    -- The last answer of the farm order's item picker: q = the text asked for, g = the bot, items = { item, n, q, il,
-    -- cls, k, lv, need, ok }
+    -- The last answer of the farm order's item picker and the guild-wide farm orders.
     State.farm = { q = "", g = 0, items = {}, loaded = false }
+    State.farmOrders = {}
+    State.farmOrdersLoaded = false
     -- The guild storage's shopping list (docs/storage.md "Shopping list"): items in the server's order { e, n, min, on,
     -- have, price, bc }, today's spending and the budgets (copper); the last answer of its item search.
     State.shopping = { items = {}, day = 0, cap = 0, visit = 0, srv = true, max = 60, loaded = false }
@@ -462,6 +463,26 @@ end
 function State.ReplaceFarmItems(list, meta)
     State.farm = { q = meta and meta.q or "", g = meta and meta.g or 0, items = list or {}, loaded = true }
     GA.Fire("FARM_ITEMS")
+end
+
+-- Guild-wide farm orders: { id, item, n, q, have, tgt, cnt, asgn, asgnn, act, src, grp, di, dn, dr, note }
+function State.ReplaceFarmOrders(list)
+    State.farmOrders = list or {}
+    State.farmOrdersLoaded = true
+    GA.Fire("FARM_ORDERS")
+end
+
+function State.FarmStock(entry, fallback)
+    if State.storage.loaded then
+        local total = 0
+        for _, item in pairs(State.storage.items) do
+            if item.e == entry then
+                total = total + (item.n or 0)
+            end
+        end
+        return total
+    end
+    return fallback or 0
 end
 
 -- The guild storage's shopping list (docs/protocol.md section 7.25)

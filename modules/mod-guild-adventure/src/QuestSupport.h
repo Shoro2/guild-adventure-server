@@ -87,6 +87,24 @@ public:
     // For .ga admin quests scripted: the zone quests up to a quest level that are left alone as script events.
     [[nodiscard]] std::vector<std::string> DescribeScripted(uint32 maxLevel) const;
 
+    // Recursive provider sub-quest and game-object lock helpers (shared by OrderService, LootService, and FightEscape).
+    // Returns true when `player` can actually open `goEntry` (unlocked, open-type with skill 0, or matching key/spell/skill).
+    [[nodiscard]] static bool CanOpenGameObjectLock(Player* player, uint32 goEntry);
+    // True for QuestMethod == 0 / IsAutoComplete direct turn-in quests that never enter player->getQuestStatusMap().
+    [[nodiscard]] static bool IsDirectTurnInQuest(Quest const* quest);
+    // True when `player` carries all RequiredItemId[] counts (and required money, if negative) for a direct turn-in quest.
+    [[nodiscard]] static bool HasAllDirectTurnInItems(Player* player, Quest const* quest);
+    // True when `provQ` is a valid provider sub-quest (normal, repeatable, or direct turn-in) for `parentQuestId`.
+    // If `provQ` is gated behind an uncompleted PrevQuestId > 0, sets `outLockedByPrev` to that prerequisite quest id.
+    [[nodiscard]] static bool IsProviderSubQuestCandidate(Player* player, Quest const* provQ, uint32 parentQuestId,
+        uint32& outLockedByPrev);
+    // Collects all transitive provider sub-quests (and their PrevQuestId prerequisites, up to depth 4) plus all item IDs
+    // required by those quests for `rootQuestId` (or for every incomplete/complete logged quest when `rootQuestId == 0`).
+    static void CollectTransitiveProviderSubQuests(Player* player, uint32 rootQuestId, std::vector<uint32>& outSubQuests,
+        std::unordered_set<uint32>& outProtectedItems);
+    // True when `questId` is needed as a transitive provider sub-quest (or prerequisite) for an active logged quest.
+    [[nodiscard]] static bool IsNeededAsProviderSubQuest(Player* player, uint32 questId);
+
 private:
     QuestSupport() = default;
 

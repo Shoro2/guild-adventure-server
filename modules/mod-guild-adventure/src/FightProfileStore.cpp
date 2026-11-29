@@ -412,7 +412,14 @@ void FP::Store::Load()
     _botOptions.clear();
     _nextId = 1;
 
-    if (QueryResult result = CharacterDatabase.Query("SELECT id, owner_account, class, tab, name, note, template_key, revision "
+    // Seamless upgrade for installations whose ga_fight_profile table predates pull_range.
+    if (QueryResult tableCheck = CharacterDatabase.Query("SHOW TABLES LIKE 'ga_fight_profile'"))
+    {
+        if (!CharacterDatabase.Query("SHOW COLUMNS FROM ga_fight_profile LIKE 'pull_range'"))
+            CharacterDatabase.DirectExecute("ALTER TABLE ga_fight_profile ADD COLUMN pull_range TINYINT UNSIGNED NOT NULL DEFAULT 0 AFTER tab");
+    }
+
+    if (QueryResult result = CharacterDatabase.Query("SELECT id, owner_account, class, tab, pull_range, name, note, template_key, revision "
         "FROM ga_fight_profile"))
     {
         do
@@ -423,10 +430,12 @@ void FP::Store::Load()
             profile.owner = fields[1].Get<uint32>();
             profile.classId = fields[2].Get<uint8>();
             profile.tab = fields[3].Get<uint8>();
-            profile.name = fields[4].Get<std::string>();
-            profile.note = fields[5].Get<std::string>();
-            profile.templateKey = fields[6].Get<std::string>();
-            profile.revision = fields[7].Get<uint32>();
+            uint8 const rawRange = fields[4].Get<uint8>();
+            profile.pullRange = rawRange ? std::clamp<uint8>(rawRange, MinPullRange, MaxPullRange) : 0u;
+            profile.name = fields[5].Get<std::string>();
+            profile.note = fields[6].Get<std::string>();
+            profile.templateKey = fields[7].Get<std::string>();
+            profile.revision = fields[8].Get<uint32>();
             _nextId = std::max(_nextId, profile.id + 1);
             _profiles[profile.id] = std::move(profile);
         } while (result->NextRow());
@@ -710,6 +719,12 @@ std::string FP::Store::CheckRule(StoredProfile const& profile, Rule const& rule)
             break;
         case ActionKind::Spell:
         {
+            if (IsBasicAttackSpell(rule.ref))
+            {
+                if (!ClassCanUseBasicAttack(profile.classId, rule.ref))
+                    return "that basic attack is not available for this class";
+                break;
+            }
             SpellInfo const* info = sSpellMgr->GetSpellInfo(rule.ref);
             if (!info)
                 return Acore::StringFormat("no spell {}", rule.ref);
@@ -753,6 +768,8 @@ bool FP::Store::Save(StoredProfile profile, std::vector<std::string>& errors, ui
         errors.push_back("a profile keeps its class");
     if (!profile.classId || profile.classId >= MAX_CLASSES || profile.tab > 2)
         errors.push_back("an unknown class or talent tree");
+    if (profile.pullRange)
+        profile.pullRange = std::clamp<uint8>(profile.pullRange, MinPullRange, MaxPullRange);
     profile.name = Clean(profile.name, MaxProfileName);
     profile.note = Clean(profile.note, MaxProfileNote);
     if (profile.name.empty())
@@ -803,9 +820,9 @@ void FP::Store::WriteProfile(StoredProfile const& profile)
     CharacterDatabase.EscapeString(note);
     CharacterDatabase.EscapeString(key);
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-    trans->Append("REPLACE INTO ga_fight_profile (id, owner_account, class, tab, name, note, template_key, revision, created_at, "
-        "updated_at) VALUES ({}, {}, {}, {}, '{}', '{}', '{}', {}, {}, {})", profile.id, profile.owner, uint32(profile.classId),
-        uint32(profile.tab), name, note, key, profile.revision, now, now);
+    trans->Append("REPLACE INTO ga_fight_profile (id, owner_account, class, tab, pull_range, name, note, template_key, revision, created_at, "
+        "updated_at) VALUES ({}, {}, {}, {}, {}, '{}', '{}', '{}', {}, {}, {})", profile.id, profile.owner, uint32(profile.classId),
+        uint32(profile.tab), uint32(profile.pullRange), name, note, key, profile.revision, now, now);
     trans->Append("DELETE FROM ga_fight_profile_rule WHERE profile_id = {}", profile.id);
     trans->Append("DELETE FROM ga_fight_profile_option WHERE profile_id = {}", profile.id);
     uint32 position[2] = { 0, 0 };

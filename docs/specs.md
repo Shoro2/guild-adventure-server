@@ -75,10 +75,12 @@ A template is a list of talent points in the order they are spent, level 10 firs
 bot), else a template id. `SpecService::GetEffective`.
 
 - **Maintain** (`OrderService::UpdateBot`, on the first tick after a login, after a level-up, and every five minutes;
-  out of combat; not for the guild leader): the bot spends its free talent points along its template, skipping points
-  it has already and points it cannot learn. The first time the module sees a bot (no row yet), talents that do not fit
-  its template are reset once, for free: that is how the bots mod-playerbots had specced move to their class default.
-  Later a bot's talents are never reset by this step, so points the leader spent by hand stay.
+  out of combat; also for an AI-played/watched guild leader unless switched to *Manual*): the bot spends its free
+  talent points along its template, skipping points it has already and points it cannot learn. The first time the
+  module sees a roster bot (no row yet), talents that do not fit its template are reset once, for free: that is how the
+  bots mod-playerbots had specced move to their class default (for the guild leader, `allowFirstTimeReset = false` keeps
+  pre-existing hand-picked talents intact on first sight; only an explicit `Assign` resets them). Later a bot's talents
+  are never reset by this step, so points the leader spent by hand stay.
 - **Assign** (`SpecService::Assign`, the leader's choice): the bot's talents are reset for free and learned again by the
   new template at once; a bot in a fight or dead gets it at its next quiet moment (the planner looks every second
   while `SpecService::HasPendingReset`; log line "gets the talent template ... at its next quiet moment", then the

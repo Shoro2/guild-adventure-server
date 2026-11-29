@@ -45,6 +45,33 @@ namespace GuildAdventure::FightProfiles
     constexpr uint32 MaxOptionsPerProfile = 12;
     constexpr std::size_t MaxProfileName = 48;
     constexpr std::size_t MaxProfileNote = 200;
+    // Built-in basic attack spells selectable as Spell rules (ActionKind::Spell).
+    constexpr uint32 SpellAutoAttack  = 6603; // Auto Attack (melee, all classes)
+    constexpr uint32 SpellShootWand   = 5019; // Shoot (wand - Priest, Mage, Warlock)
+    constexpr uint32 SpellAutoShot    = 75;   // Auto Shot (bow/gun/crossbow - Hunter)
+    constexpr uint32 SpellShootRanged = 3018; // Shoot (bow/gun/crossbow - Warrior, Rogue)
+    constexpr uint32 SpellThrow       = 2764; // Throw (thrown weapon - Warrior, Rogue)
+    constexpr uint8  MinPullRange     = 5;
+    constexpr uint8  MaxPullRange     = 40;
+
+    inline bool IsBasicAttackSpell(uint32 spellId)
+    {
+        return spellId == SpellAutoAttack || spellId == SpellShootWand || spellId == SpellAutoShot ||
+            spellId == SpellShootRanged || spellId == SpellThrow;
+    }
+
+    inline bool ClassCanUseBasicAttack(uint8 classId, uint32 spellId)
+    {
+        switch (spellId)
+        {
+            case SpellAutoAttack:  return true;
+            case SpellShootWand:   return classId == 5 || classId == 8 || classId == 9; // Priest, Mage, Warlock
+            case SpellAutoShot:    return classId == 3; // Hunter
+            case SpellShootRanged: return classId == 1 || classId == 4 || classId == 3; // Warrior, Rogue, Hunter
+            case SpellThrow:       return classId == 1 || classId == 4; // Warrior, Rogue
+            default:               return false;
+        }
+    }
 
     enum class ListKind : uint8
     {
@@ -168,6 +195,7 @@ namespace GuildAdventure::FightProfiles
         uint32 owner = 0;
         uint8 classId = 0;
         uint8 tab = 0;            // the talent tree it is made for
+        uint8 pullRange = 0;      // 0 = default by class/spec; 5..40 = engagement range on pull (no kiting when mob closes in)
         std::string name;
         std::string note;
         std::string templateKey;  // the strategies its template came from, e.g. "aoe,boost,cc,frost"

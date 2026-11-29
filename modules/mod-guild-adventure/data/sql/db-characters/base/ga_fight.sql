@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS `ga_fight_profile` (
     `owner_account` INT UNSIGNED     NOT NULL,
     `class`         TINYINT UNSIGNED NOT NULL,
     `tab`           TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'the talent tree (0-2) it is made for',
+    `pull_range`    TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '0 = default by class/spec, 5..40 = engagement range on pull (no kiting)',
     `name`          VARCHAR(48)      NOT NULL,
     `note`          VARCHAR(200)     NOT NULL DEFAULT '',
     `template_key`  VARCHAR(128)     NOT NULL DEFAULT '' COMMENT 'the mod-playerbots strategies its template came from',

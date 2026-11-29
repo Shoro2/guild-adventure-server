@@ -168,7 +168,8 @@ INSERT INTO `ga_transport_route` (`entry`, `faction`, `name`) VALUES
 (175080, 'H', 'The Iron Eagle'),     -- Grom'gol - Orgrimmar
 (176495, 'H', 'The Purple Princess'),-- Grom'gol - Undercity
 (181689, 'H', 'Cloudkisser'),        -- Undercity - Vengeance Landing
-(186238, 'H', 'The Mighty Wind');    -- Orgrimmar - Warsong Hold
+(186238, 'H', 'The Mighty Wind'),    -- Orgrimmar - Warsong Hold
+(190549, 'H', 'The Zephyr');         -- Orgrimmar - Thunder Bluff
 
 -- Guild perks (PerkService, docs/guild-management.md "Guild perks"): permanent upgrades for every guild character, bought
 -- with guild points (the achievement points of the guild's achievements). perk_key tells the module what the perk does

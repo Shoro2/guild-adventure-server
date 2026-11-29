@@ -67,11 +67,12 @@ public:
     // squad has one leader and at most GuildAdventure.Squads.MaxSize characters; a leader follows nobody and a member
     // leads nobody. `error` says why not, for the owner.
     // `quest` != 0: a quest partner link (QuestPartners.h), not stored.
+    // `farmOrder` != 0: a guild farm group link (Farming.h), not stored, up to 5 characters, no level gap limit.
     // (While this is set, Set does not look at the levels: the group of a dungeon run, OrderService::StartDungeonGroup.)
     void AllowAnyLevel(bool on) { _anyLevel = on; }
     bool _anyLevel = false;
     bool Set(GuildAdventure::AdventureGuild& guild, ObjectGuid member, ObjectGuid leader, std::string& error, bool automatic = false,
-        uint32 quest = 0);
+        uint32 quest = 0, uint32 farmOrder = 0);
     // The bot left the guild: its link and the links of its members go.
     void Forget(ObjectGuid bot);
 
@@ -85,6 +86,10 @@ public:
     [[nodiscard]] uint32 GetPartnerQuest(ObjectGuid member) const;
     [[nodiscard]] uint32 GetLedPartnerQuest(ObjectGuid leader) const;
     [[nodiscard]] std::vector<ObjectGuid> GetPartnerMembers() const;
+    // Guild farm group (Farming.h): the guild farm order of a member's/leader's temporary farm group (0 = none).
+    [[nodiscard]] uint32 GetFarmOrder(ObjectGuid member) const;
+    [[nodiscard]] uint32 GetLedFarmOrder(ObjectGuid leader) const;
+    void ClearFarmOrder(uint32 farmOrderId);
     [[nodiscard]] bool HasMet(ObjectGuid member) const;
     // The game time a link was set (0 = no link).
     [[nodiscard]] uint32 GetSetAt(ObjectGuid member) const;
@@ -116,8 +121,9 @@ private:
         ObjectGuid leader;
         uint32 setAt = 0;
         bool automatic = false;
-        uint32 quest = 0;    // a quest partner link: not stored
-        bool met = false;    // ... the member has met its leader
+        uint32 quest = 0;     // a quest partner link: not stored
+        uint32 farmOrder = 0; // a guild farm group link: not stored
+        bool met = false;     // ... the member has met its leader
     };
 
     void Save(ObjectGuid member, Link const& link) const;

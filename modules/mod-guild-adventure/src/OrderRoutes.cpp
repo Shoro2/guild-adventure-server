@@ -351,14 +351,79 @@ namespace
         return player->GetMap()->isInLineOfSight(ax, ay, az + 0.5f, bx, by, bz + 0.5f, player->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS,
             VMAP::ModelIgnoreFlags::Nothing);
     }
+
+    // Explicit 3+ point surface/ramp spline for water legs, pier jumps, and dry-shore exits: EscortMovementGenerator
+    // uses MovebyPath directly for size >= 3 without calling PathGenerator (unlike MovePoint(..., false) which still
+    // calls init.MoveTo(..., true) in PointMovementGenerator and snaps deep-water starts down to the lakebed).
+    Movement::PointsArray BuildSurfaceSwimSpline(Player const* player, float toX, float toY, float toZ, bool toDryShore, bool jumpIn = false)
+    {
+        Map* map = player->GetMap();
+        uint32 const phaseMask = player->GetPhaseMask();
+        float const sx = player->GetPositionX(), sy = player->GetPositionY(), sz = player->GetPositionZ();
+        float const dist2d = std::hypot(toX - sx, toY - sy);
+        float const endSurf = SwimSurface(player, toX, toY);
+
+        // Edge-clearing arc off a pier/dock/low ledge into deep water: step out past the deck before descending so
+        // the bot never clips diagonally down through wooden pier planks.
+        if (!toDryShore && endSurf > INVALID_HEIGHT && sz > endSurf + 1.5f && (jumpIn || dist2d <= 20.0f))
+        {
+            Movement::PointsArray arc;
+            arc.reserve(4);
+            arc.emplace_back(sx, sy, sz);
+            arc.emplace_back(sx + (toX - sx) * 0.65f, sy + (toY - sy) * 0.65f, sz + 0.4f);
+            arc.emplace_back(toX, toY, endSurf + 0.5f);
+            arc.emplace_back(toX, toY, toZ);
+            return arc;
+        }
+
+        int const steps = std::max(2, int(std::ceil(dist2d / 12.0f)));
+        bool const divingLeg = !toDryShore && endSurf > INVALID_HEIGHT && toZ < endSurf - 3.0f;
+
+        Movement::PointsArray way;
+        way.reserve(std::size_t(steps) + 1);
+        way.emplace_back(sx, sy, sz);
+        for (int i = 1; i < steps; ++i)
+        {
+            float const t = float(i) / float(steps);
+            float const ix = sx + (toX - sx) * t;
+            float const iy = sy + (toY - sy) * t;
+            float const surf = SwimSurface(player, ix, iy);
+            float iz = sz + (toZ - sz) * t;
+            if (toDryShore)
+            {
+                if (surf > INVALID_HEIGHT)
+                    iz = surf - 0.85f;
+                else
+                {
+                    float const ground = map->GetHeight(phaseMask, ix, iy, std::max(sz, toZ) + 4.0f, true, 12.0f);
+                    if (ground > INVALID_HEIGHT)
+                        iz = ground;
+                }
+            }
+            else if (!divingLeg && surf > INVALID_HEIGHT)
+            {
+                iz = surf - 0.85f;
+            }
+            else
+            {
+                float const terrain = map->GetGridHeight(ix, iy);
+                if (terrain > INVALID_HEIGHT && iz < terrain + 0.5f)
+                    iz = terrain + 0.5f;
+            }
+            way.emplace_back(ix, iy, iz);
+        }
+        way.emplace_back(toX, toY, toZ);
+        return way;
+    }
 }
 
 bool OrderService::StepSwim(Player* player, BotTask& task, float x, float y, float z)
 {
     constexpr float MinYards = 30.0f;
+    constexpr float FromWaterMinYards = 15.0f;
     constexpr float MaxYards = 1500.0f;
     constexpr float LandingMax = 60.0f;
-    constexpr float EntryMax = 40.0f;
+    constexpr float MaxSwimLegYards = 160.0f; // keeps spline offsets well below appendPackXYZ's +/-256 yd limit
     // (The way out of a bay may lead far around: Booty Bay's mouth lies 200 yd beyond the line from its docks to the
     // Bloodsail hulks off the Wild Shore.)
     constexpr float BoxMargin = 300.0f;
@@ -383,13 +448,26 @@ bool OrderService::StepSwim(Player* player, BotTask& task, float x, float y, flo
             return point->walk ? Dist2d(player, point->x, point->y) : player->GetExactDist(point->x, point->y, point->z);
         };
         float left = leftTo(next);
-        if (left < 4.0f)
+        float reachDist = (task.swimNext + 1 < task.swim.size()) ? 6.0f : 4.0f;
+        if (next->walk && task.swimNext + 1 < task.swim.size())
+        {
+            if (task.swim[task.swimNext + 1].jump)
+                reachDist = 2.5f;
+            else if (!task.swim[task.swimNext + 1].walk)
+                reachDist = 4.0f;
+        }
+        if (left < reachDist)
         {
             if (++task.swimNext >= task.swim.size())
             {
                 LOG_INFO(ActivityLog, "activity: {} has swum to ({:.0f}, {:.0f}): the walk to its target goes on from there", player->GetName(),
                     next->x, next->y);
                 task.swim.clear();
+                // Replan cleanly from the dry shore rather than keeping stale mid-lake route/walk state.
+                task.routePlanned = false;
+                task.nextRoutePlan = 0;
+                task.walkX = task.walkY = 0.0f;
+                task.stallSince = 0;
                 return false;
             }
             next = &task.swim[task.swimNext];
@@ -410,6 +488,8 @@ bool OrderService::StepSwim(Player* player, BotTask& task, float x, float y, flo
             task.swim.clear();
             return false;
         }
+        // Hold NewRpg AI while actively following the planned swim so it does not launch competing point moves.
+        BotDriver::PauseAI(player, 2500);
         // Down to a point under the surface: nothing that holds it on the water. A shaman's AI put Water Walking on
         // Mojowind a second after its swim to a Drysnap Crawler 47 yd down began (Clam Bait, on the j5 instance,
         // 2026-11-26): on the water no character dives. The AI rests meanwhile, and the aura goes.
@@ -417,27 +497,62 @@ bool OrderService::StepSwim(Player* player, BotTask& task, float x, float y, flo
             if (float const surface = SwimSurface(player, next->x, next->y); surface > INVALID_HEIGHT && next->z < surface - 3.0f &&
                 player->GetPositionZ() > next->z + 3.0f)
             {
-                BotDriver::PauseAI(player, 2500);
                 if (player->HasAuraType(SPELL_AURA_WATER_WALK))
                     player->RemoveAurasByType(SPELL_AURA_WATER_WALK);
             }
-        if (!task.swimMovedAt || now - task.swimMovedAt >= 2 * IN_MILLISECONDS || !player->isMoving())
+        bool const splineRunning = player->isMoving() && player->movespline && !player->movespline->Finalized();
+        bool onLeg = false;
+        if (splineRunning)
+        {
+            G3D::Vector3 const dest = player->movespline->FinalDestination();
+            onLeg = std::hypot(dest.x - next->x, dest.y - next->y) <= 5.0f && std::fabs(dest.z - next->z) <= 5.0f;
+        }
+        if (!task.swimMovedAt || !onLeg)
         {
             if (BotDriver::GetRpgState(player) != RpgState::Rest)
                 BotDriver::Rest(player);
             task.swimMovedAt = now;
-            player->GetMotionMaster()->MovePoint(0, next->x, next->y, next->z, FORCED_MOVEMENT_NONE, 0.0f, 0.0f, next->walk);
+            player->GetMotionMaster()->Clear();
+            if (!next->walk)
+            {
+                if (next->jump && player->IsMounted())
+                {
+                    player->Dismount();
+                    player->RemoveAurasByType(SPELL_AURA_MOUNTED);
+                }
+                Movement::PointsArray swimWay = BuildSurfaceSwimSpline(player, next->x, next->y, next->z, false, next->jump);
+                player->GetMotionMaster()->MoveSplinePath(&swimWay, FORCED_MOVEMENT_RUN);
+            }
+            else if (IsSwimming(player) && Dist2d(player, next->x, next->y) <= 45.0f)
+            {
+                Movement::PointsArray shoreWay = BuildSurfaceSwimSpline(player, next->x, next->y, next->z, true);
+                player->GetMotionMaster()->MoveSplinePath(&shoreWay, FORCED_MOVEMENT_RUN);
+            }
+            else
+            {
+                player->GetMotionMaster()->MovePoint(0, next->x, next->y, next->z, FORCED_MOVEMENT_NONE, 0.0f, 0.0f, true);
+            }
         }
         return true;
     }
-    // Only after a step towards the target was refused for having no way on the ground (UpdateBot arms it).
+    // Only after a step towards the target was refused for having no way on the ground (UpdateBot arms it) or
+    // proactively from WalkTo when swimming in deep water toward dry land or approaching a submerged target.
     float const direct = Dist2d(player, x, y);
-    if (!task.swimArmed || task.swimLooked || direct < MinYards || direct > MaxYards || player->GetMap()->IsDungeon())
+    bool const fromWater = IsSwimming(player) || IsDiving(player);
+    float const targetSurf = SwimSurface(player, x, y);
+    bool const targetInWater = targetSurf > INVALID_HEIGHT && z < targetSurf - 0.25f;
+    float const minYards = fromWater ? FromWaterMinYards : (targetInWater ? 8.0f : MinYards);
+    if (!task.swimArmed || !task.SwimTryDue(player->GetPositionX(), player->GetPositionY()) ||
+        direct < minYards || (!fromWater && direct > MaxYards) || player->GetMap()->IsDungeon())
         return false;
+    task.swimArmed = false;
     task.swimLooked = true;
+    ++task.swimTries;
+    task.swimLookedX = player->GetPositionX();
+    task.swimLookedY = player->GetPositionY();
 
     // Only a target with water beside it ...
-    bool waterNear = false;
+    bool waterNear = targetInWater;
     for (int i = 0; i < 16 && !waterNear; ++i)
         for (float r : { 20.0f, 45.0f })
             if (SwimSurface(player, x + std::cos(float(i) * SwimPi / 8.0f) * r, y + std::sin(float(i) * SwimPi / 8.0f) * r) >
@@ -448,20 +563,24 @@ bool OrderService::StepSwim(Player* player, BotTask& task, float x, float y, flo
             }
     // ... or a bot in the water whose target lies on land (the last clam of "Pearl Diving" on the sea floor of the Vile
     // Reef, the next target ashore: it was rescued as "cut off from every road").
-    bool const fromWater = IsSwimming(player) || IsDiving(player);
     if (!waterNear && !fromWater)
         return false;
 
     // The landing: the target itself when it lies in the water (a grind spot among fish on a lake's floor), else the
     // nearest point in the water from which the path finder leads to the target.
     BotTask::SwimPoint landing;
+    BotTask::SwimPoint dryExit;
     bool landed = false;
-    if (float const level = SwimSurface(player, x, y); level > INVALID_HEIGHT && z < level)
+    bool hasDryExit = false;
+    if (targetInWater)
     {
-        landing = { x, y, std::min(z, level - 0.5f) };
+        landing = { x, y, std::min(z, targetSurf - 0.85f) };
         landed = true;
     }
-    for (float r = 8.0f; r <= LandingMax && !landed && waterNear; r += 6.0f)
+    // When already swimming toward a far dry-land destination (> 250 yd), do not aim for a disconnected river/pond
+    // that happens to sit near the destination; prefer exiting our current body of water to its own dry shore first.
+    bool const tryWaterNear = waterNear && (!fromWater || direct <= 250.0f);
+    for (float r = 8.0f; r <= LandingMax && !landed && tryWaterNear; r += 6.0f)
         for (int i = 0; i < 24 && !landed; ++i)
         {
             float const px = x + std::cos(float(i) * SwimPi / 12.0f) * r;
@@ -473,177 +592,542 @@ bool OrderService::StepSwim(Player* player, BotTask& task, float x, float y, flo
             if (!report.valid || (report.type & PATHFIND_NOPATH) || report.LeavesTheGround() ||
                 std::hypot(report.endX - x, report.endY - y) > 4.0f || std::fabs(report.endZ - z) > 4.0f)
                 continue;
-            landing = { px, py, level - 0.5f };
+            landing = { px, py, level - 0.85f };
             landed = true;
         }
-    // Out of the water towards a target on land: the water near the bot from which the path finder leads onto the land
-    // on the target's side.
-    if (!landed && fromWater)
+    // Out of the water towards a target on land: march rays outward to locate real shoreline boundaries (water edge
+    // adjacent to dry walkable navmesh), rank by swim + remaining distance, and step cleanly onto dry ground.
+    auto const findShoreExit = [&]() -> bool
     {
-        constexpr float AshoreMax = 300.0f;
-        constexpr int AshoreTries = 12;
-        struct Water { float x, y, z, score; };
-        std::vector<Water> waters;
-        for (float r = 10.0f; r <= AshoreMax; r += 15.0f)
-            for (int i = 0; i < 24; ++i)
+        constexpr float AshoreMax = 450.0f;
+        constexpr float RayStep = 8.0f;
+        constexpr int Rays = 32;
+        constexpr int AshoreTries = 16;
+        struct ShoreCandidate
+        {
+            float wx, wy, wz;
+            float sx, sy, sz;
+            float score;
+        };
+        Map* map = player->GetMap();
+        uint32 const mapId = player->GetMapId();
+        uint32 const phaseMask = player->GetPhaseMask();
+        bool const hasNav = sDungeonNav.HasNavMesh(mapId);
+        float const ox = player->GetPositionX(), oy = player->GetPositionY();
+        float const baseAngle = std::atan2(y - oy, x - ox);
+        float const startSurf = SwimSurface(player, ox, oy);
+        std::vector<ShoreCandidate> shores;
+        shores.reserve(Rays);
+        for (int i = 0; i < Rays; ++i)
+        {
+            float const angle = baseAngle + float(i) * (2.0f * SwimPi / float(Rays));
+            float const dx = std::cos(angle), dy = std::sin(angle);
+            bool hasWater = startSurf > INVALID_HEIGHT;
+            float wx = ox, wy = oy, wLevel = startSurf;
+            for (float r = RayStep; r <= AshoreMax; r += RayStep)
             {
-                float const px = player->GetPositionX() + std::cos(float(i) * SwimPi / 12.0f) * r;
-                float const py = player->GetPositionY() + std::sin(float(i) * SwimPi / 12.0f) * r;
-                float const level = SwimSurface(player, px, py);
-                if (level > INVALID_HEIGHT)
-                    waters.push_back({ px, py, level, r + std::hypot(x - px, y - py) });
+                float const rx = ox + dx * r;
+                float const ry = oy + dy * r;
+                float const surf = SwimSurface(player, rx, ry);
+                if (surf > INVALID_HEIGHT)
+                {
+                    hasWater = true;
+                    wx = rx;
+                    wy = ry;
+                    wLevel = surf;
+                    continue;
+                }
+                if (!hasWater)
+                    break;
+                // Do not exit onto lava or slime.
+                LiquidData const liq = map->GetLiquidData(phaseMask, rx, ry, wLevel, player->GetCollisionHeight(), {});
+                if (liq.Flags & (MAP_LIQUID_TYPE_MAGMA | MAP_LIQUID_TYPE_SLIME))
+                    break;
+                float const ground = map->GetHeight(phaseMask, rx, ry, wLevel + 6.0f, true, 14.0f);
+                if (ground <= INVALID_HEIGHT || ground < wLevel - 0.8f || ground > wLevel + 4.5f)
+                    break;
+                NavPoint drySpot;
+                bool gotDry = false;
+                if (hasNav)
+                    gotDry = sDungeonNav.NearestOnMesh(mapId, rx, ry, ground, 14.0f, drySpot, /*dryOnly=*/true, 5.0f);
+                else
+                    gotDry = NavmeshGroundNear(player, rx, ry, ground, 10.0f, 5.0f, drySpot.x, drySpot.y, drySpot.z);
+                if (!gotDry || drySpot.z < wLevel - 0.5f || drySpot.z > wLevel + 5.0f)
+                    break;
+                float const dryWater = map->GetWaterLevel(drySpot.x, drySpot.y);
+                if (dryWater > INVALID_HEIGHT && dryWater >= drySpot.z + 0.4f)
+                    break;
+                if (std::hypot(drySpot.x - wx, drySpot.y - wy) > 32.0f)
+                    break;
+                if (!map->isInLineOfSight(wx, wy, wLevel + 0.5f, drySpot.x, drySpot.y, drySpot.z + 1.5f, phaseMask,
+                        LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                    break;
+                float const swimDist = std::hypot(wx - ox, wy - oy);
+                float const remDist = std::hypot(x - drySpot.x, y - drySpot.y);
+                shores.push_back({ wx, wy, wLevel - 0.85f, drySpot.x, drySpot.y, drySpot.z, swimDist * 1.6f + remDist });
+                break;
             }
-        std::sort(waters.begin(), waters.end(), [](Water const& a, Water const& b) { return a.score < b.score; });
+        }
+        std::sort(shores.begin(), shores.end(), [](ShoreCandidate const& a, ShoreCandidate const& b) { return a.score < b.score; });
+        bool hasFallback = false;
+        ShoreCandidate fallback{};
         int tries = 0;
-        for (Water const& water : waters)
+        for (ShoreCandidate const& shore : shores)
         {
             if (++tries > AshoreTries)
                 break;
-            PathReport const report = ProbePath(player, water.x, water.y, water.z - 0.5f, x, y, z);
+            PathReport const report = ProbePath(player, shore.sx, shore.sy, shore.sz, x, y, z);
             if (!report.valid || (report.type & PATHFIND_NOPATH) || report.straightLine || report.LeavesTheGround())
                 continue;
-            // It leads onto the land, towards the target.
-            float const endWater = player->GetMap()->GetWaterLevel(report.endX, report.endY);
-            if (std::hypot(report.endX - water.x, report.endY - water.y) < 20.0f ||
-                (endWater > INVALID_HEIGHT && report.endZ < endWater - 1.0f) ||
-                std::hypot(report.endX - x, report.endY - y) + 20.0f > std::hypot(water.x - x, water.y - y))
+            float const endWater = map->GetWaterLevel(report.endX, report.endY);
+            bool const endDry = endWater <= INVALID_HEIGHT || report.endZ >= endWater - 0.4f;
+            float const movedOnLand = std::hypot(report.endX - shore.sx, report.endY - shore.sy);
+            if (!endDry || movedOnLand < 15.0f)
                 continue;
-            landing = { water.x, water.y, water.z - 0.5f };
-            landed = true;
+            bool const approaches = std::hypot(report.endX - x, report.endY - y) + 15.0f < std::hypot(shore.sx - x, shore.sy - y);
+            if (approaches || (hasNav && sDungeonNav.FindWay(mapId, shore.sx, shore.sy, shore.sz, x, y, z, nullptr, nullptr, map)))
+            {
+                landing = { shore.wx, shore.wy, shore.wz };
+                dryExit = { shore.sx, shore.sy, shore.sz, true };
+                hasDryExit = true;
+                return true;
+            }
+            if (!hasFallback && movedOnLand >= 20.0f)
+            {
+                fallback = shore;
+                hasFallback = true;
+            }
         }
-    }
+        if (hasFallback)
+        {
+            landing = { fallback.wx, fallback.wy, fallback.wz };
+            dryExit = { fallback.sx, fallback.sy, fallback.sz, true };
+            hasDryExit = true;
+            return true;
+        }
+        return false;
+    };
+    if (!landed && fromWater)
+        landed = findShoreExit();
     if (!landed)
         return false;
 
-    // Into the water: where it swims already, or the nearest water a straight step leads to; else water further off
-    // that a walk on the ground reaches, towards the landing (a cliff top above Booty Bay: the docks below, the water
-    // beside them leads on).
-    BotTask::SwimPoint entry;
-    BotTask::SwimPoint shore;
-    bool entered = false, walkFirst = false;
-    auto const findEntry = [&](float fx, float fy, float fz)
+    // Into the water: unify safe direct pier/dock/low-ledge water jumps with closest walkable dry-shore entries and
+    // pick the lowest effective travel-time route (walking on dry land + swimming) whose water A* reaches `landing`.
+    struct EntryPlan
     {
-        if (float const here = SwimSurface(player, fx, fy); here > INVALID_HEIGHT && fz < here + 1.0f)
-        {
-            entry = { fx, fy, here - 0.5f };
-            return true;
-        }
-        for (float r = 4.0f; r <= EntryMax; r += 4.0f)
-            for (int i = 0; i < 16; ++i)
-            {
-                float const px = fx + std::cos(float(i) * SwimPi / 8.0f) * r;
-                float const py = fy + std::sin(float(i) * SwimPi / 8.0f) * r;
-                float const level = SwimSurface(player, px, py);
-                if (level <= INVALID_HEIGHT || !player->GetMap()->isInLineOfSight(fx, fy, fz + 1.5f, px, py, level + 0.5f,
-                        player->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
-                    continue;
-                entry = { px, py, level - 0.5f };
-                return true;
-            }
-        return false;
+        std::vector<BotTask::SwimPoint> approach; // dry walk waypoints (walk = true), ending at pier edge or beach
+        BotTask::SwimPoint entry;                 // water entry point (walk = false; jump = true for pier/ledge drop)
+        float walkLen = 0.0f;
+        float cost = 0.0f;
+        float drop = 0.0f;
+        bool isJump = false;
     };
-    entered = findEntry(player->GetPositionX(), player->GetPositionY(), player->GetPositionZ());
-    if (!entered)
+    std::vector<EntryPlan> entryPlans;
+    Map* map = player->GetMap();
+    uint32 const mapId = player->GetMapId();
+    uint32 const phaseMask = player->GetPhaseMask();
+    bool const hasNav = sDungeonNav.HasNavMesh(mapId);
+    float const fx = player->GetPositionX(), fy = player->GetPositionY(), fz = player->GetPositionZ();
+    float const swimWeight = player->IsMounted() ? 2.4f : 1.6f;
+
+    if (float const here = SwimSurface(player, fx, fy); here > INVALID_HEIGHT && fz < here + 1.0f)
     {
-        constexpr float ShoreMax = 250.0f;   // how far a walk to the water may lead
-        constexpr int ShoreTries = 10;       // paths asked for
-        struct Water { float x, y, z, score; };
-        std::vector<Water> waters;
-        for (float r = EntryMax; r <= ShoreMax; r += 15.0f)
-            for (int i = 0; i < 24; ++i)
+        EntryPlan plan;
+        plan.entry = { fx, fy, here - 0.5f, false, false };
+        plan.cost = std::hypot(landing.x - fx, landing.y - fy) * swimWeight;
+        entryPlans.push_back(std::move(plan));
+    }
+    else
+    {
+        // Mode 1: Direct jump/step off a pier, dock, or low waterside ledge (<= 15 yd drop into >= 2.5 yd deep open
+        // water, with clear waist+head LOS over the edge and no planks/rocks under the splash point).
+        constexpr int JumpRays = 24;
+        constexpr float JumpRayMax = 32.0f;
+        constexpr float JumpRayStep = 2.0f;
+        constexpr float MaxSafeDrop = 15.0f;
+        for (int i = 0; i < JumpRays; ++i)
+        {
+            float const angle = float(i) * (2.0f * SwimPi / float(JumpRays));
+            float const dx = std::cos(angle), dy = std::sin(angle);
+            float edgeX = fx, edgeY = fy, edgeZ = fz, prevZ = fz;
+            for (float r = JumpRayStep; r <= JumpRayMax; r += JumpRayStep)
             {
-                float const px = player->GetPositionX() + std::cos(float(i) * SwimPi / 12.0f) * r;
-                float const py = player->GetPositionY() + std::sin(float(i) * SwimPi / 12.0f) * r;
-                float const level = SwimSurface(player, px, py);
-                if (level > INVALID_HEIGHT)
-                    waters.push_back({ px, py, level, r + std::hypot(landing.x - px, landing.y - py) });
+                float const rx = fx + dx * r;
+                float const ry = fy + dy * r;
+                float const deck = map->GetHeight(phaseMask, rx, ry, prevZ + 1.5f, true, 4.0f);
+                float const surfHere = SwimSurface(player, rx, ry);
+                bool const solidStep = deck > INVALID_HEIGHT && std::fabs(deck - prevZ) <= 1.5f &&
+                    deck <= fz + 2.5f && deck >= fz - 12.0f &&
+                    (surfHere <= INVALID_HEIGHT || deck > surfHere + 0.3f);
+                if (solidStep)
+                {
+                    if (!map->isInLineOfSight(edgeX, edgeY, edgeZ + 0.85f, rx, ry, deck + 0.85f, phaseMask,
+                            LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                        break;
+                    edgeX = rx;
+                    edgeY = ry;
+                    edgeZ = deck;
+                    prevZ = deck;
+                    continue;
+                }
+                // Stepped off the deck/ledge or into the water: probe 2.5..6.5 yd past the edge for open deep water.
+                for (float extra : { 2.5f, 4.5f, 6.5f })
+                {
+                    float const wx = edgeX + dx * extra;
+                    float const wy = edgeY + dy * extra;
+                    float const level = SwimSurface(player, wx, wy);
+                    if (level <= INVALID_HEIGHT)
+                        continue;
+                    float const drop = edgeZ - level;
+                    if (drop < -1.5f || drop > MaxSafeDrop)
+                        continue;
+                    float const underSplash = map->GetHeight(phaseMask, wx, wy, edgeZ + 1.0f, true, drop + 4.5f);
+                    float const minDepth = drop > 2.0f ? 2.5f : 1.8f;
+                    if (underSplash > INVALID_HEIGHT && level - underSplash < minDepth)
+                        continue;
+                    if (!map->isInLineOfSight(edgeX, edgeY, edgeZ + 0.85f, wx, wy, edgeZ + 0.85f, phaseMask,
+                            LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing) ||
+                        !map->isInLineOfSight(edgeX, edgeY, edgeZ + 1.75f, wx, wy, edgeZ + 1.75f, phaseMask,
+                            LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing) ||
+                        !map->isInLineOfSight(wx, wy, edgeZ + 0.85f, wx, wy, level + 0.5f, phaseMask,
+                            LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing) ||
+                        !map->isInLineOfSight(edgeX, edgeY, edgeZ + 1.5f, wx, wy, level + 0.5f, phaseMask,
+                            LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                        continue;
+                    EntryPlan plan;
+                    float const toEdgeDist = std::hypot(edgeX - fx, edgeY - fy);
+                    if (toEdgeDist > 3.0f)
+                    {
+                        PathReport const toEdge = ProbePath(player, fx, fy, fz, edgeX, edgeY, edgeZ);
+                        if (!toEdge.valid || (toEdge.type & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE)) ||
+                            toEdge.straightLine || toEdge.LeavesTheGround() ||
+                            std::hypot(toEdge.endX - edgeX, toEdge.endY - edgeY) > 3.0f ||
+                            std::fabs(toEdge.endZ - edgeZ) > 2.5f)
+                            continue;
+                        plan.approach.push_back({ toEdge.endX, toEdge.endY, toEdge.endZ, true, false });
+                        plan.walkLen = toEdge.length;
+                    }
+                    else
+                        plan.walkLen = toEdgeDist;
+                    plan.drop = drop;
+                    plan.isJump = drop > 2.0f;
+                    plan.entry = { wx, wy, level - 0.85f, false, plan.isJump };
+                    plan.cost = plan.walkLen + (plan.isJump ? 6.0f : 0.0f) +
+                        std::hypot(landing.x - wx, landing.y - wy) * swimWeight;
+                    entryPlans.push_back(std::move(plan));
+                    break;
+                }
+                break;
             }
-        std::sort(waters.begin(), waters.end(), [](Water const& a, Water const& b) { return a.score < b.score; });
+        }
+
+        // Mode 2: Direct closest-shoreline entry. Scan real water<->dry shoreline transitions around BOTH `landing`
+        // (coastline facing the target) and the bot (nearby beaches south/north of piers or cliffs), deduplicate into
+        // distinct coastal clusters, and score by actual dry-navmesh walk distance + weighted swim distance.
+        struct ShoreCand
+        {
+            float sx, sy, sz;
+            float wx, wy, wLevel;
+            float heur;
+        };
+        std::vector<ShoreCand> shoreCands;
+        auto const addShoreCand = [&](float wx, float wy, float wLevel, float rx, float ry)
+        {
+            LiquidData const liq = map->GetLiquidData(phaseMask, rx, ry, wLevel, player->GetCollisionHeight(), {});
+            if (liq.Flags & (MAP_LIQUID_TYPE_MAGMA | MAP_LIQUID_TYPE_SLIME))
+                return;
+            float const ground = map->GetHeight(phaseMask, rx, ry, wLevel + 5.0f, true, 12.0f);
+            if (ground <= INVALID_HEIGHT || ground < wLevel - 0.8f || ground > wLevel + 3.8f)
+                return;
+            NavPoint drySpot;
+            bool gotDry = false;
+            if (hasNav)
+                gotDry = sDungeonNav.NearestOnMesh(mapId, rx, ry, ground, 14.0f, drySpot, /*dryOnly=*/true, 5.0f);
+            else
+                gotDry = NavmeshGroundNear(player, rx, ry, ground, 10.0f, 5.0f, drySpot.x, drySpot.y, drySpot.z);
+            if (!gotDry || drySpot.z < wLevel - 0.5f || drySpot.z > wLevel + 4.0f)
+                return;
+            float const dryWater = map->GetWaterLevel(drySpot.x, drySpot.y);
+            if (dryWater > INVALID_HEIGHT && dryWater >= drySpot.z + 0.4f)
+                return;
+            if (std::hypot(drySpot.x - wx, drySpot.y - wy) > 28.0f)
+                return;
+            if (!map->isInLineOfSight(drySpot.x, drySpot.y, drySpot.z + 1.5f, wx, wy, wLevel + 0.5f, phaseMask,
+                    LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                return;
+            float const heur = std::hypot(drySpot.x - fx, drySpot.y - fy) +
+                std::hypot(landing.x - wx, landing.y - wy) * swimWeight;
+            constexpr float ClusterYards = 24.0f;
+            for (ShoreCand& existing : shoreCands)
+            {
+                if (std::hypot(existing.sx - drySpot.x, existing.sy - drySpot.y) < ClusterYards)
+                {
+                    if (heur < existing.heur)
+                        existing = { drySpot.x, drySpot.y, drySpot.z, wx, wy, wLevel, heur };
+                    return;
+                }
+            }
+            shoreCands.push_back({ drySpot.x, drySpot.y, drySpot.z, wx, wy, wLevel, heur });
+        };
+
+        // Fan A: 32 rays outward from `landing` to locate real beaches facing the water target.
+        constexpr int TargetRays = 32;
+        constexpr float TargetShoreMax = 380.0f;
+        constexpr float TargetRayStep = 8.0f;
+        float const landSurf = SwimSurface(player, landing.x, landing.y);
+        float const baseAng = std::atan2(fy - landing.y, fx - landing.x);
+        for (int i = 0; i < TargetRays; ++i)
+        {
+            float const angle = baseAng + float(i) * (2.0f * SwimPi / float(TargetRays));
+            float const dx = std::cos(angle), dy = std::sin(angle);
+            bool hasWater = landSurf > INVALID_HEIGHT;
+            float wx = landing.x, wy = landing.y, wLevel = landSurf;
+            for (float r = TargetRayStep; r <= TargetShoreMax; r += TargetRayStep)
+            {
+                float const rx = landing.x + dx * r;
+                float const ry = landing.y + dy * r;
+                float const surf = SwimSurface(player, rx, ry);
+                if (surf > INVALID_HEIGHT)
+                {
+                    hasWater = true;
+                    wx = rx;
+                    wy = ry;
+                    wLevel = surf;
+                    continue;
+                }
+                if (hasWater)
+                    addShoreCand(wx, wy, wLevel, rx, ry);
+                break;
+            }
+        }
+
+        // Fan B: 32 rays outward from the bot to catch adjacent beaches (e.g. south of a pier or cove).
+        constexpr int BotRays = 32;
+        constexpr float BotShoreMax = 320.0f;
+        constexpr float BotRayStep = 10.0f;
+        for (int i = 0; i < BotRays; ++i)
+        {
+            float const angle = float(i) * (2.0f * SwimPi / float(BotRays));
+            float const dx = std::cos(angle), dy = std::sin(angle);
+            bool prevOpenWater = false;
+            float prevX = fx, prevY = fy, prevLevel = INVALID_HEIGHT;
+            for (float r = BotRayStep; r <= BotShoreMax; r += BotRayStep)
+            {
+                float const rx = fx + dx * r;
+                float const ry = fy + dy * r;
+                float const surf = SwimSurface(player, rx, ry);
+                bool openWater = false;
+                if (surf > INVALID_HEIGHT)
+                {
+                    float const deck = map->GetHeight(phaseMask, rx, ry, surf + 18.0f, true, 18.0f);
+                    openWater = deck <= INVALID_HEIGHT || deck <= surf + 0.5f;
+                }
+                if (openWater && !prevOpenWater)
+                {
+                    addShoreCand(rx, ry, surf, prevX, prevY);
+                    prevOpenWater = true;
+                    prevX = rx;
+                    prevY = ry;
+                    prevLevel = surf;
+                    continue;
+                }
+                if (!openWater && prevOpenWater)
+                {
+                    addShoreCand(prevX, prevY, prevLevel, rx, ry);
+                    break;
+                }
+                prevOpenWater = openWater;
+                prevX = rx;
+                prevY = ry;
+                prevLevel = surf;
+            }
+        }
+
+        std::sort(shoreCands.begin(), shoreCands.end(), [](ShoreCand const& a, ShoreCand const& b) { return a.heur < b.heur; });
+
+        constexpr int ShoreTries = 14;
+        constexpr float MaxShoreWalkYards = 550.0f;
         int tries = 0;
-        for (Water const& water : waters)
+        int validShores = 0;
+        float bestShoreCost = 1.0e9f;
+        TeamId const team = player->GetTeamId();
+        for (ShoreCand const& cand : shoreCands)
         {
             if (++tries > ShoreTries)
                 break;
-            PathReport const report = ProbePath(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
-                water.x, water.y, water.z - 0.5f);
-            if (!report.valid || (report.type & PATHFIND_NOPATH) || report.straightLine || report.LeavesTheGround() ||
-                std::hypot(report.endX - water.x, report.endY - water.y) > 8.0f)
+            if (validShores >= 2 && cand.heur >= bestShoreCost)
+                break;
+            if (sRoadMap.InHostileTown(mapId, cand.sx, cand.sy, team))
                 continue;
-            shore = { report.endX, report.endY, report.endZ, true };
-            entry = { water.x, water.y, water.z - 0.5f };
-            entered = walkFirst = true;
-            break;
+
+            EntryPlan plan;
+            bool reachable = false;
+            PathReport const report = ProbePath(player, fx, fy, fz, cand.sx, cand.sy, cand.sz);
+            if (report.valid && !(report.type & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE)) &&
+                !report.straightLine && !report.LeavesTheGround() &&
+                std::hypot(report.endX - cand.sx, report.endY - cand.sy) <= 8.0f &&
+                std::fabs(report.endZ - cand.sz) <= 4.0f && report.length <= MaxShoreWalkYards)
+            {
+                plan.approach.push_back({ report.endX, report.endY, report.endZ, true, false });
+                plan.walkLen = report.length;
+                reachable = true;
+            }
+            else if (hasNav)
+            {
+                std::vector<NavPoint> dryCorners;
+                float dryLen = 0.0f;
+                if (sDungeonNav.FindDryWay(mapId, fx, fy, fz, cand.sx, cand.sy, cand.sz, dryCorners, &dryLen) &&
+                    dryCorners.size() >= 2 && dryLen <= MaxShoreWalkYards)
+                {
+                    // Chunk long dry walks (e.g. walking off Auberdine pier onto the southern beach) into ~65 yd
+                    // waypoints so every MovePoint leg stays well inside PathGenerator's polygon budget.
+                    float accum = 0.0f;
+                    for (std::size_t ci = 1; ci + 1 < dryCorners.size(); ++ci)
+                    {
+                        accum += std::hypot(dryCorners[ci].x - dryCorners[ci - 1].x, dryCorners[ci].y - dryCorners[ci - 1].y);
+                        if (accum >= 65.0f)
+                        {
+                            plan.approach.push_back({ dryCorners[ci].x, dryCorners[ci].y, dryCorners[ci].z, true, false });
+                            accum = 0.0f;
+                        }
+                    }
+                    plan.approach.push_back({ cand.sx, cand.sy, cand.sz, true, false });
+                    plan.walkLen = dryLen;
+                    reachable = true;
+                }
+            }
+            if (!reachable)
+                continue;
+
+            float dangerPen = 0.0f;
+            if (plan.walkLen > 45.0f)
+            {
+                uint8 const danger = sRoadMap.DangerAlong(mapId, fx, fy, cand.sx, cand.sy, team);
+                if (danger >= RoadMap::TownDanger)
+                    continue;
+                if (int32(danger) > int32(player->GetLevel()) + 4)
+                    dangerPen = 400.0f;
+            }
+            plan.entry = { cand.wx, cand.wy, cand.wLevel - 0.85f, false, false };
+            plan.cost = plan.walkLen + dangerPen + std::hypot(landing.x - cand.wx, landing.y - cand.wy) * swimWeight;
+            if (plan.cost < bestShoreCost)
+                bestShoreCost = plan.cost;
+            ++validShores;
+            entryPlans.push_back(std::move(plan));
         }
     }
-    if (!entered)
+    if (entryPlans.empty())
     {
         LOG_INFO(ActivityLog, "activity: {} finds no water to swim from towards ({:.0f}, {:.0f}): no way on the ground leads there",
             player->GetName(), x, y);
         return false;
     }
+    std::sort(entryPlans.begin(), entryPlans.end(), [](EntryPlan const& a, EntryPlan const& b) { return a.cost < b.cost; });
+
+    BotTask::SwimPoint entry = entryPlans.front().entry;
 
     // The way through the water: a search over cells of water around both ends, then straight stretches.
-    float const minX = std::min(entry.x, landing.x) - BoxMargin, maxX = std::max(entry.x, landing.x) + BoxMargin;
-    float const minY = std::min(entry.y, landing.y) - BoxMargin, maxY = std::max(entry.y, landing.y) + BoxMargin;
-    int const width = int((maxX - minX) / SwimCellYards) + 1, height = int((maxY - minY) / SwimCellYards) + 1;
-    auto const cellOf = [&](float px, float py) { return std::make_pair(int((px - minX) / SwimCellYards), int((py - minY) / SwimCellYards)); };
-    auto const keyOf = [&](int cx, int cy) { return cy * width + cx; };
-    auto const centre = [&](int cx, int cy) { return std::make_pair(minX + (float(cx) + 0.5f) * SwimCellYards, minY + (float(cy) + 0.5f) * SwimCellYards); };
-    std::unordered_map<int, int8> water; // cell -> 1 water, 0 none
-    auto const isWater = [&](int cx, int cy)
+    auto const searchWater = [&](std::vector<BotTask::SwimPoint>& outCells, uint32& outExpanded) -> bool
     {
-        if (cx < 0 || cy < 0 || cx >= width || cy >= height)
-            return false;
-        auto [itr, added] = water.emplace(keyOf(cx, cy), 0);
-        if (added)
+        float const minX = std::min(entry.x, landing.x) - BoxMargin, maxX = std::max(entry.x, landing.x) + BoxMargin;
+        float const minY = std::min(entry.y, landing.y) - BoxMargin, maxY = std::max(entry.y, landing.y) + BoxMargin;
+        int const width = int((maxX - minX) / SwimCellYards) + 1, height = int((maxY - minY) / SwimCellYards) + 1;
+        auto const cellOf = [&](float px, float py) { return std::make_pair(int((px - minX) / SwimCellYards), int((py - minY) / SwimCellYards)); };
+        auto const keyOf = [&](int cx, int cy) { return cy * width + cx; };
+        auto const centre = [&](int cx, int cy) { return std::make_pair(minX + (float(cx) + 0.5f) * SwimCellYards, minY + (float(cy) + 0.5f) * SwimCellYards); };
+        std::unordered_map<int, int8> water; // cell -> 1 water, 0 none
+        auto const isWater = [&](int cx, int cy)
         {
-            auto const [px, py] = centre(cx, cy);
-            itr->second = SwimSurface(player, px, py) > INVALID_HEIGHT ? 1 : 0;
+            if (cx < 0 || cy < 0 || cx >= width || cy >= height)
+                return false;
+            auto [itr, added] = water.emplace(keyOf(cx, cy), 0);
+            if (added)
+            {
+                auto const [px, py] = centre(cx, cy);
+                itr->second = SwimSurface(player, px, py) > INVALID_HEIGHT ? 1 : 0;
+            }
+            return itr->second == 1;
+        };
+        auto const [sx, sy] = cellOf(entry.x, entry.y);
+        auto const [gx, gy] = cellOf(landing.x, landing.y);
+        std::unordered_map<int, int> from;
+        std::unordered_map<int, float> cost;
+        using Open = std::pair<float, int>;
+        std::priority_queue<Open, std::vector<Open>, std::greater<Open>> open;
+        int const start = keyOf(sx, sy), goal = keyOf(gx, gy);
+        cost[start] = 0.0f;
+        from[start] = start;
+        open.push({ 0.0f, start });
+        bool found = false;
+        outExpanded = 0;
+        while (!open.empty() && outExpanded < MaxCells)
+        {
+            int const current = open.top().second;
+            open.pop();
+            ++outExpanded;
+            if (current == goal)
+            {
+                found = true;
+                break;
+            }
+            int const cx = current % width, cy = current / width;
+            for (int dx = -1; dx <= 1; ++dx)
+                for (int dy = -1; dy <= 1; ++dy)
+                {
+                    if (!dx && !dy)
+                        continue;
+                    int const nx = cx + dx, ny = cy + dy;
+                    int const next = keyOf(nx, ny);
+                    // (The two ends count as water: the entry may lie at the shore, the landing beside a hull.)
+                    if (next != goal && next != start && !isWater(nx, ny))
+                        continue;
+                    float const step = (dx && dy) ? 1.4142f : 1.0f;
+                    float const total = cost[current] + step;
+                    auto const known = cost.find(next);
+                    if (known != cost.end() && known->second <= total)
+                        continue;
+                    cost[next] = total;
+                    from[next] = current;
+                    open.push({ total + std::hypot(float(gx - nx), float(gy - ny)), next });
+                }
         }
-        return itr->second == 1;
-    };
-    auto const [sx, sy] = cellOf(entry.x, entry.y);
-    auto const [gx, gy] = cellOf(landing.x, landing.y);
-    std::unordered_map<int, int> from;
-    std::unordered_map<int, float> cost;
-    using Open = std::pair<float, int>;
-    std::priority_queue<Open, std::vector<Open>, std::greater<Open>> open;
-    int const start = keyOf(sx, sy), goal = keyOf(gx, gy);
-    cost[start] = 0.0f;
-    from[start] = start;
-    open.push({ 0.0f, start });
-    bool found = false;
-    uint32 expanded = 0;
-    while (!open.empty() && expanded < MaxCells)
-    {
-        int const current = open.top().second;
-        open.pop();
-        ++expanded;
-        if (current == goal)
+        if (!found)
+            return false;
+        outCells.clear();
+        for (int at = goal; ; at = from[at])
         {
+            auto const [px, py] = centre(at % width, at / width);
+            outCells.push_back({ px, py, 0.0f });
+            if (at == start)
+                break;
+        }
+        std::reverse(outCells.begin(), outCells.end());
+        outCells.front() = entry;
+        outCells.back() = landing;
+        return true;
+    };
+    std::vector<BotTask::SwimPoint> cells;
+    uint32 expanded = 0;
+    bool found = false;
+    EntryPlan const* chosenPlan = &entryPlans.front();
+    constexpr std::size_t MaxWaterAttempts = 4;
+    for (std::size_t pi = 0; pi < entryPlans.size() && pi < MaxWaterAttempts; ++pi)
+    {
+        entry = entryPlans[pi].entry;
+        if (searchWater(cells, expanded))
+        {
+            chosenPlan = &entryPlans[pi];
             found = true;
             break;
         }
-        int const cx = current % width, cy = current / width;
-        for (int dx = -1; dx <= 1; ++dx)
-            for (int dy = -1; dy <= 1; ++dy)
-            {
-                if (!dx && !dy)
-                    continue;
-                int const nx = cx + dx, ny = cy + dy;
-                int const next = keyOf(nx, ny);
-                // (The two ends count as water: the entry may lie at the shore, the landing beside a hull.)
-                if (next != goal && next != start && !isWater(nx, ny))
-                    continue;
-                float const step = (dx && dy) ? 1.4142f : 1.0f;
-                float const total = cost[current] + step;
-                auto const known = cost.find(next);
-                if (known != cost.end() && known->second <= total)
-                    continue;
-                cost[next] = total;
-                from[next] = current;
-                open.push({ total + std::hypot(float(gx - nx), float(gy - ny)), next });
-            }
+    }
+    // If waterNear picked a disconnected river/pond near a dry-land target, fall back to exiting our current lake/bay.
+    if (!found && fromWater && !hasDryExit && findShoreExit())
+    {
+        entry = entryPlans.front().entry;
+        chosenPlan = &entryPlans.front();
+        found = searchWater(cells, expanded);
     }
     if (!found)
     {
@@ -652,32 +1136,22 @@ bool OrderService::StepSwim(Player* player, BotTask& task, float x, float y, flo
             landing.y, expanded);
         return false;
     }
-    std::vector<BotTask::SwimPoint> cells;
-    for (int at = goal; ; at = from[at])
-    {
-        auto const [px, py] = centre(at % width, at / width);
-        cells.push_back({ px, py, 0.0f });
-        if (at == start)
-            break;
-    }
-    std::reverse(cells.begin(), cells.end());
-    cells.front() = entry;
-    cells.back() = landing;
-    // Straight stretches: from each point the farthest one a straight swim reaches.
+    // Straight stretches: from each point the farthest one within MaxSwimLegYards a straight swim reaches.
     std::vector<BotTask::SwimPoint> way;
     std::size_t at = 0;
     while (at + 1 < cells.size())
     {
         std::size_t reach = at + 1;
         for (std::size_t j = cells.size() - 1; j > at + 1; --j)
-            if (SwimsStraight(player, cells[at].x, cells[at].y, cells[j].x, cells[j].y))
+            if (std::hypot(cells[j].x - cells[at].x, cells[j].y - cells[at].y) <= MaxSwimLegYards &&
+                SwimsStraight(player, cells[at].x, cells[at].y, cells[j].x, cells[j].y))
             {
                 reach = j;
                 break;
             }
         BotTask::SwimPoint point = cells[reach];
         if (reach + 1 < cells.size())
-            point.z = SwimSurface(player, point.x, point.y) - 1.0f;
+            point.z = SwimSurface(player, point.x, point.y) - 0.85f;
         way.push_back(point);
         at = reach;
     }
@@ -688,34 +1162,51 @@ bool OrderService::StepSwim(Player* player, BotTask& task, float x, float y, flo
     // 2026-11-26.
     if (!way.empty())
         if (float const above = SwimSurface(player, landing.x, landing.y); above > INVALID_HEIGHT && landing.z < above - 3.0f)
-            way.insert(way.end() - 1, BotTask::SwimPoint{ landing.x, landing.y, above - 1.0f });
-    float length = Dist2d(player, entry.x, entry.y);
+            way.insert(way.end() - 1, BotTask::SwimPoint{ landing.x, landing.y, above - 0.85f });
+    float length = 0.0f;
     for (std::size_t i = 0; i < way.size(); ++i)
         length += std::hypot(way[i].x - (i ? way[i - 1].x : entry.x), way[i].y - (i ? way[i - 1].y : entry.y));
+    bool const walkFirst = !chosenPlan->approach.empty();
     task.swim.clear();
     if (walkFirst)
     {
-        length += Dist2d(player, shore.x, shore.y) + std::hypot(entry.x - shore.x, entry.y - shore.y) - Dist2d(player, entry.x, entry.y);
-        task.swim.push_back(shore);
+        length += chosenPlan->walkLen + std::hypot(entry.x - chosenPlan->approach.back().x, entry.y - chosenPlan->approach.back().y);
+        task.swim.insert(task.swim.end(), chosenPlan->approach.begin(), chosenPlan->approach.end());
     }
-    task.swim.push_back(entry);
+    else
+        length += Dist2d(player, entry.x, entry.y);
+    if (walkFirst || chosenPlan->isJump || Dist2d(player, entry.x, entry.y) >= 4.0f || way.empty())
+        task.swim.push_back(entry);
     task.swim.insert(task.swim.end(), way.begin(), way.end());
+    if (hasDryExit)
+    {
+        length += std::hypot(dryExit.x - landing.x, dryExit.y - landing.y);
+        task.swim.push_back(dryExit);
+    }
     task.swimNext = 0;
     task.swimLegSince = now;
     task.swimLegBest = task.swim.front().walk ? Dist2d(player, task.swim.front().x, task.swim.front().y) :
         player->GetExactDist(task.swim.front().x, task.swim.front().y, task.swim.front().z);
     task.swimMovedAt = 0;
+    std::string entryNote;
+    if (chosenPlan->isJump)
+        entryNote = Acore::StringFormat(", jumping in ({:.0f} yd drop){}", chosenPlan->drop,
+            walkFirst ? Acore::StringFormat(" from ({:.0f}, {:.0f})", chosenPlan->approach.back().x, chosenPlan->approach.back().y) : std::string());
+    else if (walkFirst)
+        entryNote = Acore::StringFormat(", walking {:.0f} yd to the shore at ({:.0f}, {:.0f})",
+            chosenPlan->walkLen, chosenPlan->approach.back().x, chosenPlan->approach.back().y);
     LOG_INFO(ActivityLog, "activity: {} swims to ({:.0f}, {:.0f}) for its target at ({:.0f}, {:.0f}): no way on the ground leads there; "
         "{:.0f} yd through the water over {} points, from ({:.0f}, {:.0f}){}", player->GetName(), landing.x, landing.y, x, y, length,
-        task.swim.size(), entry.x, entry.y, walkFirst ? Acore::StringFormat(", where it walks first to the shore at ({:.0f}, {:.0f})",
-        shore.x, shore.y) : std::string());
+        task.swim.size(), entry.x, entry.y, entryNote);
     return StepSwim(player, task, x, y, z);
 }
 
 bool OrderService::OwnStep(Player* player, BotTask& task, uint32 mapId, float x, float y, float z)
 {
-    constexpr float StepYards = 45.0f;       // how far one step leads along the path
+    constexpr float StepYards = 45.0f;       // how far one step leads along the path (on foot)
     constexpr uint32 StepGapMs = 1500;
+    float const stepYards = player->IsMounted() ? 80.0f : StepYards;
+    float const earlyAdvance = player->IsMounted() ? 22.0f : 10.0f;
     uint32 const now = std::max<uint32>(getMSTime(), 1);
     if (mapId != player->GetMapId() || !player->IsAlive() || player->IsInCombat() || player->IsNonMeleeSpellCast(false))
         return true;
@@ -733,7 +1224,7 @@ bool OrderService::OwnStep(Player* player, BotTask& task, uint32 mapId, float x,
     // (By its spline, not Player::isMoving: a bot's movement flags can stay set after its movement ended, and its own
     // steps then waited 20 s each.)
     if (task.ownStepAt && !player->movespline->Finalized() &&
-        player->GetExactDist(task.ownStepX, task.ownStepY, task.ownStepZ) > 4.0f && now - task.ownStepAt < 20 * IN_MILLISECONDS)
+        player->GetExactDist(task.ownStepX, task.ownStepY, task.ownStepZ) > earlyAdvance && now - task.ownStepAt < 20 * IN_MILLISECONDS)
     {
         BotDriver::PauseAI(player, HoldMs);
         return true;
@@ -768,9 +1259,9 @@ bool OrderService::OwnStep(Player* player, BotTask& task, uint32 mapId, float x,
     if (((path.GetPathType() & NoWholePath) || points.size() < 2) && !player->GetTransport())
     {
         float const straight = player->GetExactDist(x, y, z);
-        // On dense city navmeshes (Stormwind), a 45-yd step can still hit the core's 148-polygon cap; fall back to a
+        // On dense city navmeshes (Stormwind), a long step can still hit the core's 148-polygon cap; fall back to a
         // shorter 20-yd step along the same navmesh way before giving up.
-        for (float const stepAhead : { StepYards, 20.0f })
+        for (float const stepAhead : { stepYards, 20.0f })
         {
             NavPoint step;
             float length = 0.0f;
@@ -812,7 +1303,7 @@ bool OrderService::OwnStep(Player* player, BotTask& task, uint32 mapId, float x,
     for (; target < points.size(); ++target)
     {
         along += (points[target] - points[target - 1]).length();
-        if (along >= StepYards)
+        if (along >= stepYards)
             break;
     }
     target = std::min(target, points.size() - 1);
@@ -954,21 +1445,46 @@ bool OrderService::WadeOut(Player* player, BotTask& task, float x, float y, floa
         G3D::Vector3 const& goal = goals[i];
         float swum = 0.0f;
         PathGenerator surface(player);
-        if (!surface.CalculatePath(px, py, surfaceZ, goal.x, goal.y, goal.z, false) || surface.GetPathType() != PATHFIND_NORMAL)
+        constexpr uint32 SurfaceBadFlags = PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_SHORTCUT;
+        // In lakes deeper than 7 yd, PathGenerator sets PATHFIND_INCOMPLETE | PATHFIND_FARFROMPOLY_START even when the
+        // path reaches dry shore; accept incomplete/far-from-poly paths as long as shoreOf finds genuine dry ground.
+        if (!surface.CalculatePath(px, py, surfaceZ, goal.x, goal.y, goal.z, false) ||
+            (surface.GetPathType() & SurfaceBadFlags))
             continue;
         Movement::PointsArray const& points = surface.GetPath();
         std::size_t const shore = shoreOf(points, swum);
         if (!shore)
             continue;
-        // On to a few yards beyond the shore, along the path.
-        Movement::PointsArray way(points.begin(), points.begin() + shore + 1);
-        float beyond = 0.0f;
-        for (std::size_t i = shore + 1; i < points.size() && beyond < BeyondShoreYards; ++i)
+        // Keep the single MoveSplinePath span well under appendPackXYZ's +/-256 yd midpoint limit.
+        if (std::fabs(points[shore].x - px) > 180.0f || std::fabs(points[shore].y - py) > 180.0f)
+            continue;
+        // On to a few yards beyond the shore, along the path; lift underwater pre-shore waypoints to the surface so a
+        // deep-lake path does not plunge down to the lakebed.
+        Movement::PointsArray way;
+        way.reserve(shore + 8);
+        way.emplace_back(px, py, pz);
+        for (std::size_t k = 1; k <= shore; ++k)
         {
-            beyond += (points[i] - points[i - 1]).length();
-            way.push_back(points[i]);
+            G3D::Vector3 pt = points[k];
+            if (k < shore)
+            {
+                float const ptSurf = SwimSurface(player, pt.x, pt.y);
+                if (ptSurf > INVALID_HEIGHT && pt.z < ptSurf - 1.5f &&
+                    map->isInLineOfSight(way.back().x, way.back().y, way.back().z + 0.5f, pt.x, pt.y, ptSurf - 0.35f,
+                        player->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                    pt.z = ptSurf - 0.85f;
+            }
+            way.push_back(pt);
         }
-        if (way.size() < 2)
+        float beyond = 0.0f;
+        for (std::size_t k = shore + 1; k < points.size() && beyond < BeyondShoreYards; ++k)
+        {
+            if (std::fabs(points[k].x - px) > 195.0f || std::fabs(points[k].y - py) > 195.0f)
+                break;
+            beyond += (points[k] - points[k - 1]).length();
+            way.push_back(points[k]);
+        }
+        if (way.size() < 3)
             continue;
         if (BotDriver::GetRpgState(player) != RpgState::Rest)
             BotDriver::Rest(player);
@@ -1293,10 +1809,9 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
     // (Shadowfang Keep, 2026-11-24: the way from the entrance to Odo the Blindwatcher, 23 yd above it, is 620 yd through
     // the courtyard and the stables; the core's path ended below Odo, and the group was put on his floor by a teleport.
     // the owner: [quote left out].)
-    constexpr float AheadYards = 35.0f;    // the next point along the way
-    constexpr float NearYards = 12.0f;     // a destination this near is walked to straight
-    constexpr float NextYards = 10.0f;     // the next point is taken when the bot is this near the last one
-    constexpr uint32 RefreshMs = 5 * IN_MILLISECONDS;
+    // Open-world navmesh walks (task.openWay) ride at up to 16 yd/s on epic mounts: using dungeon-scale 35 yd / 10 yd
+    // steps caused a full stop every ~2 s. Scale lookahead and early-advance thresholds for cities and open terrain so
+    // each leg splices seamlessly ~3.5 s before arrival.
     BotTask& task = rt.task;
     Map* map = player->GetMap();
     if (!map || (!map->IsDungeon() && !task.openWay) || player->GetTransport() || player->IsInFlight())
@@ -1304,12 +1819,25 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
         task.navActive = false;
         return false;
     }
+    bool const openWorld = !map->IsDungeon();
+    bool inCity = false;
+    if (openWorld)
+    {
+        uint32 const areaId = map->GetAreaId(player->GetPhaseMask(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ());
+        if (AreaTableEntry const* area = areaId ? sAreaTableStore.LookupEntry(areaId) : nullptr)
+            inCity = (area->flags & (AREA_FLAG_CAPITAL | AREA_FLAG_SLAVE_CAPITAL | AREA_FLAG_SLAVE_CAPITAL2 | AREA_FLAG_SANCTUARY)) != 0;
+    }
+    bool const mounted = player->IsMounted();
+    float const aheadYards = !openWorld ? 35.0f : (inCity ? 65.0f : (mounted ? 130.0f : 90.0f));
+    float const nearYards  = !openWorld ? 12.0f : (inCity ? 14.0f : (mounted ? 20.0f : 16.0f));
+    float const nextYards  = !openWorld ? 10.0f : (inCity ? 28.0f : (mounted ? 55.0f : 35.0f));
+    uint32 const refreshMs = !openWorld ? 5 * IN_MILLISECONDS : (inCity ? 6 * IN_MILLISECONDS : 8 * IN_MILLISECONDS);
     uint32 const now = std::max<uint32>(getMSTime(), 1);
     // A point a few yards off that nothing brings the bot to (the rule is below, at the way's next point): the same for
     // a destination this near. The run's stretches give the top of a drop 4.7 yd away as the destination, which NewRpg
     // walked to from where the leader floated at the pool's edge without a yard for eight minutes (Blackfathom Deeps,
     // Ghamoo-ra, 2026-11-25, after the rule for the way's next point was in).
-    if (player->GetExactDist(x, y, z) <= NearYards)
+    if (player->GetExactDist(x, y, z) <= nearYards)
     {
         task.navActive = false;
         if (map->IsDungeon() && !player->IsInCombat() && !rt.rest.active && std::fabs(player->GetPositionZ() - z) <= 8.0f && player->GetExactDist(x, y, z) > 2.0f)
@@ -1362,14 +1890,14 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
         task.navSplineUntil = 0;
     }
     bool const sameGoal = task.navActive && std::fabs(task.navToX - x) + std::fabs(task.navToY - y) + std::fabs(task.navToZ - z) < 3.0f;
-    if (!sameGoal || getMSTimeDiff(task.navAt, now) >= RefreshMs ||
-        (!task.navDrop && player->GetExactDist(task.navX, task.navY, task.navZ) <= NextYards))
+    if (!sameGoal || getMSTimeDiff(task.navAt, now) >= refreshMs ||
+        (!task.navDrop && player->GetExactDist(task.navX, task.navY, task.navZ) <= nextYards))
     {
         NavPoint point, top;
         float length = 0.0f;
         float fromX, fromY, fromZ;
         bool const fromLanding = NavFrom(player, rt, fromX, fromY, fromZ);
-        if (!sDungeonNav.PointAlong(player->GetMapId(), fromX, fromY, fromZ, x, y, z, AheadYards, point, &length, &top, map))
+        if (!sDungeonNav.PointAlong(player->GetMapId(), fromX, fromY, fromZ, x, y, z, aheadYards, point, &length, &top, map))
         {
             task.navActive = false;
             if (!map->IsDungeon())
@@ -1431,7 +1959,7 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
             stalled = getMSTimeDiff(task.navBestAt, now) >= SurfaceStallMs;
     }
     if (task.navActive && !task.navDrop && !player->IsInCombat() && !rt.rest.active &&
-        player->GetExactDist(task.navX, task.navY, task.navZ) > NearYards &&
+        player->GetExactDist(task.navX, task.navY, task.navZ) > 12.0f &&
         (stalled || ((std::fabs(task.navSplineX - task.navX) + std::fabs(task.navSplineY - task.navY) > 1.0f) &&
             (sGroundGuard.GetRefusals(player->GetGUID(), SurfaceRefusalWindowMs, false).count > 0 ||
              (task.navRefusedAt && getMSTimeDiff(task.navRefusedAt, now) <= SurfaceRefusalWindowMs)))))
@@ -1790,14 +2318,43 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
     // Inside a dungeon along the whole navmesh's way (the core's path finder stops after 148 polygons).
     if (mapId == player->GetMapId() && ViaDungeonPath(player, rt, x, y, z))
         return;
+    // The grids on the way exist before water probes or the path finder are asked (with a grid not created after a
+    // restart, GetWaterLevel returns INVALID_HEIGHT and PathGenerator returns a straight line through the hills).
+    if (mapId == player->GetMapId())
+        EnsureNavmesh(player, player->GetPositionX(), player->GetPositionY(), x, y);
+    // Proactively arm StepSwim in two open-world cases:
+    //  1) Deep water -> dry-land target: swim along the surface to dry shore instead of letting PathGenerator snap
+    //     starts > 7 yd above the lakebed down to the floor.
+    //  2) Dry land/pier/coast -> submerged water target within 280 yd: jump cleanly off an unobstructed pier/low ledge
+    //     or walk directly to the closest beach instead of taking RoadMap/cliff detours first.
+    if (mapId == player->GetMapId() && task.SwimTryDue(player->GetPositionX(), player->GetPositionY()) &&
+        !task.swimArmed && task.swim.empty() && !player->GetTransport() && !player->GetMap()->IsDungeon() &&
+        !player->IsInCombat())
+    {
+        Map* map = player->GetMap();
+        float const px = player->GetPositionX(), py = player->GetPositionY();
+        float const dist2d = Dist2d(px, py, x, y);
+        float const targetSurf = SwimSurface(player, x, y);
+        bool const targetInWater = targetSurf > INVALID_HEIGHT && z < targetSurf - 0.25f;
+        if (IsSwimming(player) && !IsDiving(player) && dist2d >= 15.0f)
+        {
+            float const surf = SwimSurface(player, px, py);
+            bool const targetWet = targetInWater || (dist2d <= 400.0f &&
+                map->IsInWater(player->GetPhaseMask(), x, y, WaterProbeZ(map, x, y, z), player->GetCollisionHeight()));
+            if (surf > INVALID_HEIGHT && !targetWet)
+            {
+                float const floorZ = map->GetHeight(player->GetPhaseMask(), px, py, surf + 2.0f, true, 60.0f);
+                if (floorZ <= INVALID_HEIGHT || surf - floorZ >= 2.5f)
+                    task.swimArmed = true;
+            }
+        }
+        else if (!IsSwimming(player) && !IsDiving(player) && targetInWater && dist2d >= 8.0f && dist2d <= 280.0f)
+            task.swimArmed = true;
+    }
     // A target across water that no way on the ground leads to: it swims there (the Bloodsail Charts on the ships off
     // Booty Bay; the road map's only way led over the ship's pier and the Wild Shore, and every step was refused).
     if (mapId == player->GetMapId() && StepSwim(player, task, x, y, z))
         return;
-    // The grids on the way exist before the path finder is asked (the core's own path of the walk included: with a
-    // grid not created after a restart it is a straight line through the hills, which the ground check refuses).
-    if (mapId == player->GetMapId())
-        EnsureNavmesh(player, player->GetPositionX(), player->GetPositionY(), x, y);
     // Out of a canal whose floor leads nowhere: along the surface to the shore first (WadeOut), and while it swims there
     // nothing else moves it.
     if (task.wadeUntil)
@@ -1881,11 +2438,24 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                 task.ownFailStreak = 0;
                 return;
             }
+            // Route whose first node is unreachable from where the bot stands (e.g. off-road across a river): drop
+            // the stalled route after OwnFailLimit failed steps instead of waiting 30 more seconds for RouteStartMs.
+            if (task.route.found && !player->IsInCombat() && !task.noWay &&
+                Dist2d(player, task.routeStartX, task.routeStartY) < RouteStartDistance &&
+                task.ownFailStreak < 255 && ++task.ownFailStreak >= OwnFailLimit)
+            {
+                LOG_INFO(ActivityLog, "activity: {} cannot get onto its route ({}) after {} failed steps: it walks straight instead",
+                    player->GetName(), task.route.via, uint32(task.ownFailStreak));
+                task.route.found = false;
+                task.routeStartAt = 0;
+                task.ownFailStreak = 0;
+                return;
+            }
             if (!task.route.found && !player->IsInCombat() && task.ownFailStreak < 255 && ++task.ownFailStreak >= OwnFailLimit &&
                 !task.noWay)
             {
                 // Perhaps the water leads there (a ship's deck off the coast): a swim is looked for once first.
-                if (!task.swimLooked)
+                if (task.SwimTryDue(player->GetPositionX(), player->GetPositionY()))
                 {
                     task.swimArmed = true;
                     if (StepSwim(player, task, x, y, z))
@@ -2151,34 +2721,6 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                     return WalkTo(player, rt, mapId, x, y, z);
                 }
             }
-            // A short walk the road map only reaches by a long detour — or by a single-node Euclidean guess with no
-            // road links when the core's 148-polygon path finder could not reach the target in one pass (inside a city
-            // whose travel nodes sit in a few hubs while the streets between districts have direct navmesh paths): ask
-            // the whole navmesh before taking the detour or climbing up to a single hub node like Stormwind's flight
-            // master roost.
-            bool const singleNodeShort = shortNoPath && task.route.nodes <= 1;
-            if (task.route.found && direct < ShortWalk && (task.route.length > direct * ShortWalkDetour || singleNodeShort) &&
-                !player->GetMap()->Instanceable() && task.OpenTryDue(player->GetPositionX(), player->GetPositionY()))
-            {
-                float length = 0.0f;
-                std::string navWhy;
-                std::vector<NavPoint> corners;
-                std::string unsafe;
-                if (sDungeonNav.FindWay(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z, &corners, &length,
-                        player->GetMap(), &navWhy) &&
-                    (singleNodeShort || length + 60.0f < task.route.length) &&
-                    length <= std::min(2500.0f, direct * 4.0f + 200.0f) &&
-                    NavWayIsSafe(player, rt, corners, unsafe))
-                {
-                    task.openWay = true;
-                    task.navActive = false;
-                    task.route.found = false;
-                    LOG_INFO(ActivityLog, "activity: {} takes the navmesh's way ({:.0f} yd, {:.0f} yd straight) towards {} instead of the road "
-                        "({}, {:.0f} yd)", player->GetName(), length, direct, task.targetName.empty() ? std::string("its target") : task.targetName,
-                        task.route.via, task.route.length);
-                    return WalkTo(player, rt, mapId, x, y, z);
-                }
-            }
             // No walk the path finder proves leads from where the bot stands to a node, it stands under the surface (a
             // cave, a hive, a building) and it came here on foot: the way it came first, then a route from there.
             // (Inside Hive'Ashi in Silithus the route began at the node above the hive; the path finder's partial path
@@ -2201,9 +2743,9 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                 task.route.found = false;
                 return WalkTo(player, rt, mapId, x, y, z);
             }
-            // The whole navmesh first, once per task: off a mesa the path finder does not see the ramps (Thousand Needles,
-            // 2026-11-25: on the Grimtotem mesas the route's start was a guess, and the leader walked back the way it
-            // came, or was "cut off" and rescued down to the canyon, after it had walked up by the navmesh's way).
+            // The whole navmesh first, once per task (run BEFORE the short-walk detour check below so short walks
+            // with a guessed start node get the full 4000 yd navmesh budget instead of burning OpenTryDue first):
+            // off a mesa or isolated shack across a river, the path finder does not see the way onto the road.
             if (task.route.found && task.route.startGuessed && !player->GetMap()->Instanceable() &&
                 task.OpenTryDue(player->GetPositionX(), player->GetPositionY()))
             {
@@ -2234,6 +2776,34 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                     return WalkTo(player, rt, mapId, x, y, z);
                 }
             }
+            // A short walk the road map only reaches by a long detour — or by a single-node Euclidean guess with no
+            // road links when the core's 148-polygon path finder could not reach the target in one pass (inside a city
+            // whose travel nodes sit in a few hubs while the streets between districts have direct navmesh paths): ask
+            // the whole navmesh before taking the detour or climbing up to a single hub node like Stormwind's flight
+            // master roost.
+            bool const singleNodeShort = shortNoPath && task.route.nodes <= 1;
+            if (task.route.found && direct < ShortWalk && (task.route.length > direct * ShortWalkDetour || singleNodeShort) &&
+                !player->GetMap()->Instanceable() && task.OpenTryDue(player->GetPositionX(), player->GetPositionY()))
+            {
+                float length = 0.0f;
+                std::string navWhy;
+                std::vector<NavPoint> corners;
+                std::string unsafe;
+                if (sDungeonNav.FindWay(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z, &corners, &length,
+                        player->GetMap(), &navWhy) &&
+                    (singleNodeShort || length + 60.0f < task.route.length) &&
+                    length <= std::min(2500.0f, direct * 4.0f + 200.0f) &&
+                    NavWayIsSafe(player, rt, corners, unsafe))
+                {
+                    task.openWay = true;
+                    task.navActive = false;
+                    task.route.found = false;
+                    LOG_INFO(ActivityLog, "activity: {} takes the navmesh's way ({:.0f} yd, {:.0f} yd straight) towards {} instead of the road "
+                        "({}, {:.0f} yd)", player->GetName(), length, direct, task.targetName.empty() ? std::string("its target") : task.targetName,
+                        task.route.via, task.route.length);
+                    return WalkTo(player, rt, mapId, x, y, z);
+                }
+            }
             if (task.route.found && task.route.startGuessed && underSurface() &&
                 StartTrailOut(player, rt, Acore::StringFormat("no walk leads from where it stands to the road ({}) towards {}",
                     task.route.via, task.targetName.empty() ? std::string("its target") : task.targetName)))
@@ -2259,7 +2829,7 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                     // off Desolace's coast; its travel ended "stuck" at once, twice, and the errand was given up for
                     // half an hour, again and again (round 257): the swim is armed only by a refused step, and a
                     // walk that never starts refuses none.
-                    if (mapId == player->GetMapId() && !task.swimLooked)
+                    if (mapId == player->GetMapId() && task.SwimTryDue(player->GetPositionX(), player->GetPositionY()))
                     {
                         task.swimArmed = true;
                         if (StepSwim(player, task, x, y, z))
@@ -2457,19 +3027,22 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
             // graveyard above Booty Bay is a walk; a point 80 yd on, down in the tunnel, is 14 yd of rock away).
             std::size_t target = task.routeIndex;
             bool const onRoute = Dist2d(player, points[target].x, points[target].y) <= OnRouteDistance;
+            float const aheadDist = player->IsMounted() ? 105.0f : AheadDistance;
+            float const retargetDist = player->IsMounted() ? 55.0f : RetargetDistance;
+            float const bridgeDist = player->IsMounted() ? 32.0f : 18.0f;
             // (Not past the boarding stop of the next lift: the bot walks to the stop and waits there.)
-            for (float along = 0.0f; onRoute && target < liftStop && along < AheadDistance; ++target)
+            for (float along = 0.0f; onRoute && target < liftStop && along < aheadDist; ++target)
                 along += std::sqrt((points[target + 1].x - points[target].x) * (points[target + 1].x - points[target].x) +
                     (points[target + 1].y - points[target].y) * (points[target + 1].y - points[target].y));
             bool moveOn = task.routeTarget < 0 || std::size_t(task.routeTarget) > last;
             if (!moveOn && target > std::size_t(task.routeTarget))
             {
                 RoutePoint const& current = points[std::size_t(task.routeTarget)];
-                moveOn = task.routeIndex >= std::size_t(task.routeTarget) || Dist2d(player, current.x, current.y) <= RetargetDistance;
+                moveOn = task.routeIndex >= std::size_t(task.routeTarget) || Dist2d(player, current.x, current.y) <= retargetDist;
             }
             bool bridgeReady = false;
             if (auto bit = sDryBridgeWaypoints.find(player->GetGUID()); bit != sDryBridgeWaypoints.end())
-                bridgeReady = Dist2d(player, bit->second.first, bit->second.second) <= 18.0f;
+                bridgeReady = Dist2d(player, bit->second.first, bit->second.second) <= bridgeDist;
             bool const lost = BotDriver::GetRpgState(player) != RpgState::GoCamp && now - task.lastAssert >= AssertGapMs;
             if (moveOn || lost || bridgeReady || task.ownSteps)
             {
@@ -2516,7 +3089,7 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
     // Straight to the destination. Also when NewRpg still walks to a point of a route that was given up meanwhile.
     bool bridgeReady = false;
     if (auto bit = sDryBridgeWaypoints.find(player->GetGUID()); bit != sDryBridgeWaypoints.end())
-        bridgeReady = Dist2d(player, bit->second.first, bit->second.second) <= 18.0f;
+        bridgeReady = Dist2d(player, bit->second.first, bit->second.second) <= (player->IsMounted() ? 32.0f : 18.0f);
     bool const otherTarget = std::fabs(task.walkX - x) + std::fabs(task.walkY - y) > 5.0f;
     if (otherTarget || bridgeReady || task.ownSteps || (BotDriver::GetRpgState(player) != RpgState::GoCamp && now - task.lastAssert >= AssertGapMs))
     {
@@ -2637,7 +3210,15 @@ void OrderService::StepCaveWay(Player* player, BotRuntime& rt, float& x, float& 
         task.caveIndex = 0;
     }
 
-    // Do not hijack long cross-city or cross-zone walks before RoadMap gets the bot near the destination.
+    // Do not hijack long cross-city or cross-zone walks before RoadMap gets the bot near the destination, nor
+    // intermediate RoadMap waypoints inside mountain pass tunnels (e.g. Dun Morogh's North Gate Pass) where the bot is
+    // simply following the road straight through rather than entering a wild cave destination.
+    if (task.route.found && Dist2d(x, y, task.routeDestX, task.routeDestY) > 120.0f)
+    {
+        if (task.caveActive)
+            task.caveActive = false;
+        return;
+    }
     float const d2 = Dist2d(player, x, y);
     if (!task.caveActive && d2 > 200.0f)
         return;

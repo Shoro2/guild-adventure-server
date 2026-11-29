@@ -127,6 +127,8 @@ void GadvProtocol::OnDungeonStart(uint32 accountId, AdventureGuild& guild, Messa
         options.rules.gatherYards = uint32(std::clamp<int64>(message.GetInt("gr").value_or(options.rules.gatherYards), 10, 40));
         options.rules.gatherCount = uint32(std::clamp<int64>(message.GetInt("gc").value_or(options.rules.gatherCount), 2, 15));
     }
+    if (std::optional<int64> const fi = message.GetInt("fi"); fi && *fi > 0)
+        options.farmItem = uint32(*fi);
     std::string error;
     if (!sOrderService.StartDungeonGroup(guild, uint32(std::max<int64>(*d, 0)), bots,
             lead && *lead > 0 ? ObjectGuid::Create<HighGuid::Player>(uint32(*lead)) : ObjectGuid::Empty, runs, error, true, &options))
@@ -173,9 +175,12 @@ void GadvProtocol::SendDungeonRuns(uint32 accountId, AdventureGuild& guild, bool
         record.Set("g", run.leader.GetCounter()).Set("d", run.dungeon).Set("dn", run.name).Set("ph", uint32(run.phase))
             .Set("b", uint32(run.bossesDown)).Set("of", uint32(run.bosses)).Set("nb", run.nextBoss).Set("w", uint32(run.wipes))
             .Set("left", run.runsLeft).Set("done", run.runsDone).Set("min", run.minutes).Set("m", members).Set("why", run.why);
+        if (run.farmItem)
+            record.Set("fi", run.farmItem).Set("fin", run.farmItemName).Set("fd", run.farmDone).Set("ft", run.farmTotal);
         // (The minutes are left out of what counts as a change: the block would go out every minute for nothing.)
-        text += Acore::StringFormat("{}|{}|{}|{}|{}|{}|{}|{}|{}|{};", run.leader.GetCounter(), run.dungeon, uint32(run.phase),
-            uint32(run.bossesDown), run.nextBoss, uint32(run.wipes), run.runsLeft, run.runsDone, members, run.why);
+        text += Acore::StringFormat("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{};", run.leader.GetCounter(), run.dungeon, uint32(run.phase),
+            uint32(run.bossesDown), run.nextBoss, uint32(run.wipes), run.runsLeft, run.runsDone, members, run.why,
+            run.farmItem, run.farmDone, run.farmTotal);
         records.push_back(std::move(record));
     }
     Link& link = _links[accountId];

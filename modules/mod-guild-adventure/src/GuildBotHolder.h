@@ -188,6 +188,11 @@ public:
     // Every character in state Controlled, of all owners; without names (cheap enough for every tick).
     [[nodiscard]] std::vector<GuildAdventure::ManagedInfo> ListControlled() const;
 
+    // Clears stale MOVEMENTFLAG_MASK_MOVING bits on a server-driven/watched character whose spline has finalized
+    // (MoveSplineInit::Stop is a no-op once finalized, and watch mode drops client MSG_MOVE_STOP/HEARTBEAT packets
+    // while client speed-change ACKs like CMSG_FORCE_RUN_SPEED_CHANGE_ACK can still overwrite m_movementInfo.flags).
+    static bool ClearStaleMovingFlags(Player* player);
+
     void Update(); // world thread, once per tick (WorldScript::OnUpdate)
 
 protected:

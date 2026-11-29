@@ -760,9 +760,13 @@ public:
         uint32 const owner = ResolveOwner(handler, target);
         if (!owner)
             return false;
+        int32 const depositAbove = sBotSettings.GetForGuild(owner, Setting::GuildDepositAbove);
+        std::string const depositText = depositAbove > 0
+            ? Acore::StringFormat("auto-deposit above {}", GuildBudget::MoneyText(uint32(depositAbove)))
+            : std::string("auto-deposit off");
         handler->PSendSysMessage("Guild bank of account {}: {} copper; guild tax {}% of every gain of the roster bots ({} copper held "
-            "back and waiting for its booking).", owner, GuildBank::Money(owner), sBotSettings.GetForGuild(owner, Setting::GuildTaxPercent),
-            GuildBank::PendingTax(owner));
+            "back and waiting for its booking); {}.", owner, GuildBank::Money(owner), sBotSettings.GetForGuild(owner, Setting::GuildTaxPercent),
+            GuildBank::PendingTax(owner), depositText);
         return true;
     }
 

@@ -6,6 +6,7 @@
 #include "GadvProtocol.h"
 #include "GuildAdventureMgr.h"
 #include "GuildBotHolder.h"
+#include "ObjectAccessor.h"
 #include "Player.h"
 #include "ProgressionService.h"
 #include "SpecService.h"
@@ -54,7 +55,10 @@ void GadvProtocol::OnSpecSet(uint32 accountId, AdventureGuild& guild, Message co
         return;
     }
     std::string error;
-    if (!sSpecService.Assign(guild.ownerAccount, guid, bot->classId, uint32(*t), sGuildBotHolder.GetAIDrivenPlayer(guid), error))
+    Player* target = sGuildBotHolder.GetPlannedPlayer(guid);
+    if (!target)
+        target = ObjectAccessor::FindConnectedPlayer(guid);
+    if (!sSpecService.Assign(guild.ownerAccount, guid, bot->classId, uint32(*t), target, error))
     {
         Error(accountId, r, "SPEC_INVALID", Acore::StringFormat("Not assigned: {}.", error));
         return;
@@ -99,5 +103,7 @@ void GadvProtocol::OnSpecDelete(uint32 accountId, AdventureGuild& guild, Message
     SendSpecs(accountId);
     for (auto const& [guid, bot] : guild.bots)
         PushBot(guild, guid, false);
+    if (!guild.leader.IsEmpty())
+        PushBot(guild, guild.leader, false);
     Ack(accountId, r);
 }

@@ -64,6 +64,8 @@ public:
     void PushPerks(GuildAdventure::AdventureGuild const& guild);
     // Craft orders of the guild (GadvCraftOrders.cpp): the CRAFT_ORDERS block after a change.
     void PushCraftOrders(GuildAdventure::AdventureGuild const& guild);
+    // Guild-wide farm orders (GadvFarm.cpp): the FARM_ORDERS block after a change.
+    void PushFarmOrders(GuildAdventure::AdventureGuild const& guild);
     // Tiered guild achievements (GadvMilestones.cpp): the MILESTONES block after the guild reached a tier.
     void PushMilestones(GuildAdventure::AdventureGuild const& guild);
     // Guild storage and loot filter (docs/storage.md, docs/protocol.md §7.10-§7.13): storage deltas and new loot log
@@ -193,8 +195,10 @@ private:
     void OnCraftOrderDelete(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     // Bot behaviour settings (GadvSettings.cpp)
     void OnSettingSet(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
-    // The item picker of the farm order (GadvFarm.cpp)
+    // The item picker and guild-wide farm orders (GadvFarm.cpp)
     void OnFarmSearch(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnFarmOrderAdd(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnFarmOrderDelete(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     // The shopping list (GadvShopping.cpp)
     void OnShoppingSet(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnShoppingDelete(uint32 accountId, Message const& message);
@@ -231,6 +235,7 @@ private:
     void SendPerks(uint32 accountId, GuildAdventure::AdventureGuild const& guild);
     void SendCraftOrders(uint32 accountId, GuildAdventure::AdventureGuild const& guild);
     void SendCraftables(uint32 accountId, GuildAdventure::AdventureGuild const& guild);
+    void SendFarmOrders(uint32 accountId, GuildAdventure::AdventureGuild const& guild);
     void SendSettings(uint32 accountId, GuildAdventure::AdventureGuild const& guild, int64 clientSchemaVersion);
     void SendSettingDefs(uint32 accountId);
     void SendSettingValues(uint32 accountId, GuildAdventure::AdventureGuild const& guild);

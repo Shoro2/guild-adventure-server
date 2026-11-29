@@ -623,10 +623,10 @@ void GadvProtocol::OnCraft(uint32 accountId, Player* player, AdventureGuild& gui
         ObjectGuid const guid = ObjectGuid::Create<HighGuid::Player>(uint32(*g));
         if (guid != player->GetGUID())
         {
-            crafter = guild.FindBot(guid) ? ObjectAccessor::FindPlayer(guid) : nullptr;
+            crafter = guild.FindMember(guid) ? ObjectAccessor::FindPlayer(guid) : nullptr;
             if (!crafter || !crafter->IsInWorld())
             {
-                Error(accountId, r, "UNKNOWN_BOT", "That guild bot is not in the world.");
+                Error(accountId, r, "UNKNOWN_BOT", "That guild character is not in the world.");
                 return;
             }
         }

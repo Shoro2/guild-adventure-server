@@ -14,6 +14,7 @@
 #include "Perf.h"
 #include "Player.h"
 #include "StringFormat.h"
+#include "Timer.h"
 #include "Unit.h"
 #include "WorldSession.h"
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 
 using namespace GuildAdventure;
 
@@ -44,10 +46,14 @@ namespace
     // A sample this far below the surface (terrain or the top of a building) is inside something: the hill above a
     // mine, a tower. Less deep it only clips a slope on its way down, like a player who jumps off a ledge.
     constexpr float BelowSurface = 6.0f;
-    // A stretch that climbs or drops more than DropHeight and is steeper than about 68 degrees is no walk (the straight
-    // line down to a mob in the tunnel below). Ceilings and galleries on the way would otherwise pass as floors.
+    // A drop steeper than about 68 degrees is no walk (the straight line down to a mob in the tunnel below).
+    // Ceilings and galleries on the way would otherwise pass as floors.
     constexpr float DropHeight = 4.0f;
     constexpr float DropSlope = 2.5f;
+    // An uphill climb steeper than ~51 degrees over ClimbHeight is unwalkable for a WoW 3.3.5a player (players slide
+    // off slopes steeper than 50 degrees; stairs and ramps stay well below 45 degrees).
+    constexpr float ClimbHeight = 3.0f;
+    constexpr float ClimbSlope = 1.25f;
 
     // The floor a walker at the sample stands on, INVALID_HEIGHT when there is none in reach.
     float FloorAt(Map const* map, uint32 phaseMask, G3D::Vector3 const& sample)
@@ -92,13 +98,16 @@ namespace
             if (segment < 0.01f)
                 continue;
 
-            float const rise = std::fabs(to.z - from.z);
+            float const dz = to.z - from.z;
+            float const rise = std::fabs(dz);
             float const run = std::sqrt((to.x - from.x) * (to.x - from.x) + (to.y - from.y) * (to.y - from.y));
             // Straight up or down in water is a dive, not a drop.
             G3D::Vector3 const half = (from + to) * 0.5f;
             bool const dive = map->IsInWater(phaseMask, half.x, half.y, half.z, collisionHeight) &&
                 (map->IsInWater(phaseMask, to.x, to.y, to.z, collisionHeight) || map->IsInWater(phaseMask, from.x, from.y, from.z, collisionHeight));
-            if (rise > DropHeight && rise > DropSlope * run && !dive)
+            bool const steepDrop = dz < 0.0f && rise > DropHeight && rise > DropSlope * run;
+            bool const steepClimb = dz > 0.0f && dz > ClimbHeight && dz > ClimbSlope * run;
+            if ((steepDrop || steepClimb) && !dive)
             {
                 walked += segment;
                 ++report.breaks;
@@ -196,6 +205,7 @@ void GuildAdventure::EnsureNavmesh(WorldObject const* source, float x, float y, 
     float const length = std::hypot(destX - x, destY - y);
     uint32 const steps = length > MaxYards ? 1 : uint32(std::ceil(length / StepYards));
     int32 lastX = -1, lastY = -1;
+    bool created = false;
     for (uint32 i = 0; i <= steps; ++i)
     {
         float const t = steps ? float(i) / float(steps) : 0.0f;
@@ -205,8 +215,164 @@ void GuildAdventure::EnsureNavmesh(WorldObject const* source, float x, float y, 
         lastX = int32(grid.x_coord);
         lastY = int32(grid.y_coord);
         if (grid.x_coord < MAX_NUMBER_OF_GRIDS && grid.y_coord < MAX_NUMBER_OF_GRIDS && !map->IsGridCreated(grid))
+        {
             map->GetGridTerrainData(grid);
+            created = true;
+        }
     }
+    if (created)
+        EnsureSteepPolyTags(map, true);
+}
+
+namespace
+{
+    struct SteepNavState
+    {
+        std::unordered_set<dtTileRef> seenTiles;
+        bool loggedStockFallback = false;
+    };
+    std::mutex sSteepNavMutex;
+    std::unordered_map<dtNavMesh const*, SteepNavState> sSteepNavByMesh;
+    std::unordered_map<Map const*, uint32> sSteepNavLastScanMs;
+}
+
+uint32 GuildAdventure::TagStockSteepTile(dtNavMesh* navMesh, dtMeshTile const* tile)
+{
+    if (!navMesh || !tile || !tile->header || !tile->polys || !tile->verts || !tile->detailMeshes || !tile->detailTris)
+        return 0;
+
+    int const polyCount = tile->header->polyCount;
+    // Fast check: if the tile already carries any native NAV_GROUND_STEEP polygon (self-extracted with
+    // mod-playerbots' modAlmostUnwalkableTriangles), leave it untouched.
+    for (int p = 0; p < polyCount; ++p)
+        if (tile->polys[p].flags & NAV_GROUND_STEEP)
+            return 0;
+
+    // Empirical thresholds verified on stock AC v20 tiles (Stormwind, Ironforge, Dun Morogh, Elwynn):
+    //   - cos(50 deg) matches the WoW 3.3.5a client walkability limit
+    //   - vertical span >= 2.0 yd preserves curbs, doorway thresholds, and 1.6-yd walkableClimb steps in cities
+    //   - >= 60% steep detail-mesh surface area preserves wide road-edge polygons (e.g. Ironforge ramp) while
+    //     blocking steep mountainside faces
+    constexpr float CosSteep50 = 0.6427876f;
+    constexpr float MinVerticalSpan = 2.0f;
+    constexpr float MinSteepAreaFrac = 0.60f;
+
+    dtPolyRef const baseRef = navMesh->getPolyRefBase(tile);
+    uint32 tagged = 0;
+    for (int p = 0; p < polyCount; ++p)
+    {
+        dtPoly const& poly = tile->polys[p];
+        if (poly.getType() != DT_POLYTYPE_GROUND || poly.flags != NAV_GROUND || poly.vertCount < 3)
+            continue;
+
+        float minY = std::numeric_limits<float>::max();
+        float maxY = std::numeric_limits<float>::lowest();
+        for (unsigned char v = 0; v < poly.vertCount; ++v)
+        {
+            float const y = tile->verts[poly.verts[v] * 3 + 1];
+            minY = std::min(minY, y);
+            maxY = std::max(maxY, y);
+        }
+        if (maxY - minY < MinVerticalSpan)
+            continue;
+
+        dtPolyDetail const& pd = tile->detailMeshes[p];
+        auto getVert = [&](unsigned char idx) -> float const*
+        {
+            if (idx < poly.vertCount)
+                return &tile->verts[poly.verts[idx] * 3];
+            return &tile->detailVerts[(pd.vertBase + idx - poly.vertCount) * 3];
+        };
+
+        float totalArea = 0.0f;
+        float steepArea = 0.0f;
+        for (unsigned char t = 0; t < pd.triCount; ++t)
+        {
+            unsigned char const* tri = &tile->detailTris[(pd.triBase + t) * 4];
+            float const* v0 = getVert(tri[0]);
+            float const* v1 = getVert(tri[1]);
+            float const* v2 = getVert(tri[2]);
+            float const e0x = v1[0] - v0[0], e0y = v1[1] - v0[1], e0z = v1[2] - v0[2];
+            float const e1x = v2[0] - v0[0], e1y = v2[1] - v0[1], e1z = v2[2] - v0[2];
+            float const nx = e0y * e1z - e0z * e1y;
+            float const ny = e0z * e1x - e0x * e1z;
+            float const nz = e0x * e1y - e0y * e1x;
+            float const len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (len > 1e-6f)
+            {
+                float const area = 0.5f * len;
+                totalArea += area;
+                if (std::fabs(ny) / len <= CosSteep50)
+                    steepArea += area;
+            }
+        }
+        if (totalArea > 0.0f && steepArea >= MinSteepAreaFrac * totalArea)
+        {
+            dtPolyRef const ref = baseRef | dtPolyRef(p);
+            navMesh->setPolyFlags(ref, NAV_GROUND_STEEP);
+            navMesh->setPolyArea(ref, NAV_GROUND_STEEP);
+            ++tagged;
+        }
+    }
+    return tagged;
+}
+
+void GuildAdventure::EnsureSteepPolyTags(Map* map, bool force)
+{
+    if (!map)
+        return;
+    std::shared_ptr<dtNavMesh> const navMesh = map->GetMapCollisionData().GetMMapNavMeshSharedPtr();
+    if (!navMesh)
+        return;
+
+    constexpr uint32 ScanIntervalMs = 1000;
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    std::lock_guard<std::mutex> guard(sSteepNavMutex);
+    if (!force)
+    {
+        uint32& lastMs = sSteepNavLastScanMs[map];
+        if (lastMs && getMSTimeDiff(lastMs, now) < ScanIntervalMs)
+            return;
+        lastMs = now;
+    }
+
+    SteepNavState& state = sSteepNavByMesh[navMesh.get()];
+    dtNavMesh const* constMesh = navMesh.get();
+    int const maxTiles = constMesh->getMaxTiles();
+    uint32 newlyTagged = 0;
+    uint32 newlyTaggedTiles = 0;
+    for (int i = 0; i < maxTiles; ++i)
+    {
+        dtMeshTile const* tile = constMesh->getTile(i);
+        if (!tile || !tile->header)
+            continue;
+        dtTileRef const ref = constMesh->getTileRef(tile);
+        if (!state.seenTiles.insert(ref).second)
+            continue;
+        if (uint32 const n = TagStockSteepTile(navMesh.get(), tile))
+        {
+            newlyTagged += n;
+            ++newlyTaggedTiles;
+        }
+    }
+    if (newlyTagged > 0 && !state.loggedStockFallback)
+    {
+        state.loggedStockFallback = true;
+        LOG_INFO("module", "mod-guild-adventure: map {} uses stock mmaps without NAV_GROUND_STEEP flags; runtime steep-slope "
+            "fallback tagged {} steep polygons across {} tile(s) (>50 deg, dz >= 2 yd)",
+            map->GetId(), newlyTagged, newlyTaggedTiles);
+    }
+}
+
+void GuildAdventure::ForgetSteepPolyTags(Map const* map)
+{
+    if (!map)
+        return;
+    std::lock_guard<std::mutex> guard(sSteepNavMutex);
+    sSteepNavLastScanMs.erase(map);
+    if (!map->GetInstanceId())
+        if (std::shared_ptr<dtNavMesh> const navMesh = map->GetMapCollisionData().GetMMapNavMeshSharedPtr())
+            sSteepNavByMesh.erase(navMesh.get());
 }
 
 bool GuildAdventure::NavmeshGroundNear(WorldObject const* source, float x, float y, float z, float across, float upDown,
@@ -221,7 +387,7 @@ bool GuildAdventure::NavmeshGroundNear(WorldObject const* source, float x, float
         return false;
     dtQueryFilter filter;
     filter.setIncludeFlags(NAV_GROUND | NAV_WATER);
-    filter.setExcludeFlags(NAV_MAGMA | NAV_SLIME);
+    filter.setExcludeFlags(NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
     // (Detour's axes: y, z, x.)
     float const centre[3] = { y, z, x };
     float const extents[3] = { across, upDown, across };
@@ -534,9 +700,10 @@ void GuildAdventure::ApplyDryBias(WorldObject const* source, PathGenerator& path
     Unit const* unit = source->ToUnit();
     if (unit && (IsSwimming(unit) || IsDiving(unit)))
         return;
-    // Prefer dry roads & bridges (e.g. Stormwind canals) over cutting through water, and keep out of magma/slime.
+    // Prefer dry roads & bridges (e.g. Stormwind canals) over cutting through water, and keep off magma, slime, and
+    // steep (>50 deg) mountainsides (SetExcludeFlags replaces the filter mask, so NAV_GROUND_STEEP must be preserved).
     path.SetNavTerrainCost(NAV_WATER, 8.0f);
-    path.SetExcludeFlags(NAV_MAGMA | NAV_SLIME);
+    path.SetExcludeFlags(NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
 }
 
 bool GuildAdventure::PathCutsDeepWater(WorldObject const* source, PathGenerator const& path)
@@ -672,7 +839,7 @@ std::optional<CaveRoute> GuildAdventure::FindCaveNavRoute(WorldObject const* sou
     {
         dtQueryFilter filter;
         filter.setIncludeFlags(NAV_GROUND | NAV_WATER);
-        filter.setExcludeFlags(NAV_MAGMA | NAV_SLIME);
+        filter.setExcludeFlags(NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
 
         float const dtStart[3] = { ty, tz, tx };
         float const extents[3] = { 4.0f, 6.0f, 4.0f };

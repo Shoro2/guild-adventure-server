@@ -109,7 +109,7 @@ Protocol.SCHEMA = {
     -- Dungeon runs of the guild (docs/protocol.md "Dungeon runs")
     DRUNS_BEGIN = { n = "int" },
     DRUN = { g = "int", d = "int", dn = "str", ph = "int", b = "int", of = "int", nb = "str", w = "int", left = "int",
-        done = "int", min = "int", m = "intlist", why = "str" },
+        done = "int", min = "int", m = "intlist", why = "str", fi = "int", fin = "str", fd = "int", ft = "int" },
     -- The preparation step of the dungeon run window (docs/protocol.md "Dungeon runs")
     DPREP_BEGIN = { n = "int", tl = "int", em = "int", cp = "int", cpon = "bool", ff = "bool", md = "int", gr = "int", gc = "int" },
     DITEM = { e = "int", n = "str", q = "int", k = "int", amt = "int", lvl = "int" },
@@ -121,9 +121,20 @@ Protocol.SCHEMA = {
     CORDER = { id = "int", item = "int", n = "str", amt = "int", made = "int", note = "str" },
     CRAFTABLES_BEGIN = { n = "int" },
     CRAFTABLE = { item = "int", n = "str", il = "int", cls = "int", sub = "int", by = "str" },
-    -- The item picker of the farm order (docs/protocol.md §7.23)
+    -- The item picker and guild-wide farm orders (docs/protocol.md §7.23)
     FARM_ITEMS_BEGIN = { n = "int", q = "str", g = "int" },
-    FARM_ITEM = { item = "int", n = "str", q = "int", il = "int", cls = "int", k = "int", lv = "int", need = "int", ok = "bool" },
+    FARM_ITEM = {
+        item = "int", n = "str", q = "int", il = "int", cls = "int", ms = "int", k = "int", lv = "int", need = "int", ok = "bool",
+        src = "str", mb = "bool", el = "bool", sk = "bool", vn = "bool", vp = "int", vb = "int",
+        vu = "bool", vs = "int", vm = "int", vl = "str",
+        di = "int", dn = "str", dr = "bool", ds = "bool", sb = "int", farm = "bool",
+    },
+    FARM_ORDERS_BEGIN = { n = "int" },
+    FORDER = {
+        id = "int", item = "int", n = "str", q = "int", have = "int", tgt = "int", cnt = "int",
+        asgn = "str", asgnn = "str", act = "str", src = "str", mode = "str", grp = "bool",
+        di = "int", dn = "str", dr = "bool", note = "str",
+    },
     -- The guild storage's shopping list (docs/protocol.md section 7.25)
     SHOPPING_BEGIN = { n = "int", srv = "bool", day = "int", cap = "int", visit = "int", max = "int" },
     SHOP = { e = "int", n = "str", min = "int", on = "bool", have = "int", price = "int", bc = "int" },
@@ -132,10 +143,10 @@ Protocol.SCHEMA = {
     -- Fight profiles of a bot's class and one profile's rules and options (docs/protocol.md "Fight profiles")
     FPROFILES_BEGIN = { g = "int", cls = "int", tab = "int", solo = "int", grp = "int", max = "int", n = "int",
         dflt = "int", dfltg = "int" },
-    FPROF = { g = "int", id = "int", n = "str", tab = "int", rev = "int", rc = "int", rn = "int", used = "int", opts = "int",
-        tpl = "bool", tr = "int" },
-    FPROFILE_BEGIN = { g = "int", id = "int", pn = "str", tab = "int", rev = "int", note = "str", rep = "str", hid = "int",
-        live = "bool", n = "int", tpl = "bool" },
+    FPROF = { g = "int", id = "int", n = "str", tab = "int", rev = "int", rng = "int", rc = "int", rn = "int", used = "int",
+        opts = "int", tpl = "bool", tr = "int" },
+    FPROFILE_BEGIN = { g = "int", id = "int", pn = "str", tab = "int", rev = "int", rng = "int", note = "str", rep = "str",
+        hid = "int", live = "bool", n = "int", tpl = "bool" },
     FRULE = { g = "int", l = "int", k = "int", ref = "int", a = "str", tg = "str", tgt = "int", rel = "str", en = "bool",
         fl = "int", iv = "int", c = "str", d = "str", src = "str", nd = "int", kn = "bool", lv = "int" },
     -- The fight profile editor's catalogue (FP-3): conditions, the bot's class spells, its usable items.
@@ -200,6 +211,7 @@ local RECORD_BLOCK = {
     CORDER = "CRAFT_ORDERS",
     CRAFTABLE = "CRAFTABLES",
     FARM_ITEM = "FARM_ITEMS",
+    FORDER = "FARM_ORDERS",
     SHOP = "SHOPPING",
     FPROF = "FPROFILES",
     FRULE = "FPROFILE",
@@ -394,6 +406,9 @@ local BLOCK_COMMIT = {
     end,
     FARM_ITEMS = function(block)
         State.ReplaceFarmItems(block.items, block.meta)
+    end,
+    FARM_ORDERS = function(block)
+        State.ReplaceFarmOrders(block.items)
     end,
     SHOPPING = function(block)
         State.ReplaceShopping(block.items, block.meta)
@@ -740,9 +755,30 @@ function Protocol.DeleteCraftOrder(id, cb)
 end
 
 -- The item picker of the farm order (docs/protocol.md §7.23): items whose name holds the text (or the item of that
--- id) that creatures drop; g (optional) = the bot it is for, so each item says whether that bot can farm it now.
+-- id) across open-world drops, skinning, elites, vendors and dungeon/raid drops; g (optional) = the bot it is for.
 function Protocol.FarmSearch(g, text, cb)
     return Protocol.Request("FARM_SEARCH", { g = g, q = text }, cb)
+end
+
+-- Guild-wide farm orders: targetStock = 0 for unlimited, botCount = 1..5 (used when bots is empty), bots = optional
+-- list of bot guids (empty = auto-pick free AUTO/IDLE bots; nearest free bot for vendor), source = "world" | "vendor".
+function Protocol.AddFarmOrder(item, targetStock, botCount, bots, cb, source)
+    local fields = { item = item, tgt = targetStock or 0, cnt = botCount or 1 }
+    if source and source ~= "" then
+        fields.src = source
+    end
+    if bots and #bots > 0 then
+        local parts = {}
+        for _, guid in ipairs(bots) do
+            parts[#parts + 1] = tostring(guid)
+        end
+        fields.bots = table.concat(parts, ",")
+    end
+    return Protocol.Request("FARM_ORDER_ADD", fields, cb)
+end
+
+function Protocol.DeleteFarmOrder(id, cb)
+    return Protocol.Request("FARM_ORDER_DEL", { id = id }, cb)
 end
 
 -- The guild storage's shopping list (docs/protocol.md section 7.25): an item at least `min` in the guild storage (bots
@@ -849,6 +885,9 @@ function Protocol.StartDungeon(d, bots, runs, lead, cb, options)
         end
         fields.tl, fields.em, fields.cp, fields.cpon, fields.ff = options.tl, options.em, options.cp, options.cpon, options.ff
         fields.md, fields.gr, fields.gc = options.md, options.gr, options.gc
+        if (options.fi or 0) > 0 then
+            fields.fi = options.fi
+        end
     end
     return Protocol.Request("DUNGEON_START", fields, cb)
 end
@@ -922,9 +961,10 @@ local function OptionField(option)
         tostring(option.min or 0), tostring(option.max or 100) }, "\t")
 end
 
--- draft = { n, note, rules = { list 0 first, then list 1 }, options = { ... } }
+-- draft = { n, note, rng, rules = { list 0 first, then list 1 }, options = { ... } }
 function Protocol.SaveFightProfile(g, id, draft, cb)
-    local fields = { g = g, id = id, n = draft.n or "", note = draft.note or "", rc = #draft.rules, oc = #draft.options }
+    local fields = { g = g, id = id, n = draft.n or "", note = draft.note or "", rng = draft.rng or 0, rc = #draft.rules,
+        oc = #draft.options }
     for i, rule in ipairs(draft.rules) do
         fields["r" .. i] = RuleField(rule)
     end

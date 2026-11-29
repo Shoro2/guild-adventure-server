@@ -62,6 +62,7 @@ private:
         bool casting = false;     // a cast of ours was started and has not ended yet
         uint32 owner = 0;
         uint32 stillSince = 0;    // getMSTime() when the job first waited for the character to stand still (0 = not)
+        uint32 dismountedAt = 0;  // getMSTime() when a watched character dismounted, awaiting its speed-change ACK
     };
 
     void Finish(ObjectGuid character, Job const& job, std::string const& why);

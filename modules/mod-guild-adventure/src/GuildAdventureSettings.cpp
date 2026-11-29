@@ -130,6 +130,7 @@ void GuildAdventure::LoadSettings()
     settings.professionsCraftAtHub = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.CraftAtHub", true);
     settings.professionsCraftGear = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.CraftGear", false);
     settings.professionsCraftOrders = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.CraftOrders", true);
+    settings.professionsCraftOrderAutoSupply = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.CraftOrderAutoSupply", true);
     settings.professionsDisenchantForOrders = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.DisenchantForOrders", true);
     settings.professionsCraftBatch = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Professions.CraftBatch", 5), 1, 50);
     settings.botGuildChatMinSeconds = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.BotGuildChat.MinSeconds", 30), 3600);
@@ -210,6 +211,7 @@ void GuildAdventure::LoadSettings()
     settings.perksGoldPerPoint = sConfigMgr->GetOption<uint32>("GuildAdventure.Perks.GoldPerPoint", 100);
     settings.unlocksPayFrom = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Unlocks.PayFrom", 0), 2);
     settings.guildTaxHandovers = sConfigMgr->GetOption<bool>("GuildAdventure.Guild.TaxHandovers", false);
+    settings.guildDepositAbove = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Guild.DepositAbove", 0), 1000000000u);
     settings.dungeonsOpenDoors = sConfigMgr->GetOption<bool>("GuildAdventure.Dungeons.OpenDoors", true);
     settings.dungeonsMaxRuns = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Dungeons.MaxRuns", 10), 1, 50);
     settings.dungeonsFieldRepair = sConfigMgr->GetOption<bool>("GuildAdventure.Dungeons.FieldRepair", true);

@@ -166,13 +166,17 @@ namespace
             .Set("d", ConditionsText(rule.conditions)).Set("src", rule.source).Set("nd", uint32(rule.node));
         bool const spell = rule.kind == FP::ActionKind::Row || rule.kind == FP::ActionKind::Action || rule.kind == FP::ActionKind::Spell;
         if (spell && ref && live)
-            if (SpellInfo const* info = sSpellMgr->GetSpellInfo(ref))
+        {
+            if (rule.kind == FP::ActionKind::Spell && FP::IsBasicAttackSpell(ref))
+                record.Set("kn", FP::ClassCanUseBasicAttack(classId, ref));
+            else if (SpellInfo const* info = sSpellMgr->GetSpellInfo(ref))
             {
                 bool const known = info->SpellName[0] && spells.count(Lower(info->SpellName[0]));
                 record.Set("kn", known);
                 if (!known)
                     record.Set("lv", uint32(std::max(info->SpellLevel, info->BaseLevel)));
             }
+        }
         return record;
     }
 
@@ -200,13 +204,13 @@ void GadvProtocol::SendFightProfiles(uint32 accountId, AdventureGuild& guild, Ob
     std::vector<Message> records;
     for (FP::StoredProfile const* profile : sFightProfileStore.ListFor(guild.ownerAccount, member->classId))
         records.push_back(Message("FPROF").Set("g", bot.GetCounter()).Set("id", profile->id).Set("n", profile->name)
-            .Set("tab", uint32(profile->tab)).Set("rev", profile->revision)
+            .Set("tab", uint32(profile->tab)).Set("rev", profile->revision).Set("rng", uint32(profile->pullRange))
             .Set("rc", profile->CountRules(FP::ListKind::Combat)).Set("rn", profile->CountRules(FP::ListKind::OutOfCombat))
             .Set("used", uint32(sFightProfileStore.UsedBy(profile->id).size())).Set("opts", uint32(profile->options.size())));
     // The templates of no guild (FP-4): read-only, a bot can be given one as it is; tr = its role (0 solo, 1 tank, 2 heal).
     for (FP::StoredProfile const* profile : sFightProfileStore.Templates(member->classId))
         records.push_back(Message("FPROF").Set("g", bot.GetCounter()).Set("id", profile->id).Set("n", profile->name)
-            .Set("tab", uint32(profile->tab)).Set("rev", profile->revision)
+            .Set("tab", uint32(profile->tab)).Set("rev", profile->revision).Set("rng", uint32(profile->pullRange))
             .Set("rc", profile->CountRules(FP::ListKind::Combat)).Set("rn", profile->CountRules(FP::ListKind::OutOfCombat))
             .Set("used", uint32(sFightProfileStore.UsedBy(profile->id).size())).Set("opts", uint32(profile->options.size()))
             .Set("tpl", true).Set("tr", uint32(sFightProfileStore.RoleOf(profile->id))));
@@ -270,7 +274,7 @@ void GadvProtocol::SendFightProfile(uint32 accountId, AdventureGuild& guild, Obj
         if (FP::Store::IsTemplate(*profile))
             begin.Set("tpl", true);
         begin.Set("pn", profile->name).Set("tab", uint32(profile->tab)).Set("rev", profile->revision).Set("note", profile->note)
-            .Set("rep", profile->templateKey);
+            .Set("rep", profile->templateKey).Set("rng", uint32(profile->pullRange));
         for (FP::Rule const& rule : profile->rules)
             rules.push_back(RuleRecord(bot, rule, spells, member->classId, player != nullptr));
         for (FP::Option const& option : profile->options)
@@ -561,6 +565,8 @@ void GadvProtocol::OnFightSave(uint32 accountId, AdventureGuild& guild, Message 
     FP::StoredProfile profile = *old;
     profile.name = message.GetString("n", old->name);
     profile.note = message.GetString("note", old->note);
+    if (std::optional<int64> const rng = message.GetInt("rng"))
+        profile.pullRange = *rng > 0 ? uint8(std::clamp<int64>(*rng, FP::MinPullRange, FP::MaxPullRange)) : 0u;
     profile.options.clear();
     profile.rules.clear();
     std::string why;
@@ -671,8 +677,23 @@ void GadvProtocol::SendFightCatalog(uint32 accountId, AdventureGuild& guild, Obj
             if (!known || sSpellMgr->GetSpellRank(spellId) > sSpellMgr->GetSpellRank(known))
                 known = spellId;
         }
+        // Built-in basic attacks available to this class (placed under "Basic attacks" tab in the editor).
+        struct BasicEntry { uint32 id; char const* label; };
+        static constexpr BasicEntry BasicAttacks[] = {
+            { FP::SpellAutoAttack,  "Auto Attack" },
+            { FP::SpellShootWand,   "Shoot (Wand)" },
+            { FP::SpellAutoShot,    "Auto Shot" },
+            { FP::SpellShootRanged, "Shoot (Bow / Gun / Crossbow)" },
+            { FP::SpellThrow,       "Throw" },
+        };
+        for (BasicEntry const& entry : BasicAttacks)
+            if (FP::ClassCanUseBasicAttack(member->classId, entry.id))
+                spells.push_back(Message("FSP").Set("id", entry.id).Set("hi", entry.id)
+                    .Set("n", std::string(entry.label)).Set("tab", "Basic attacks"));
         for (auto const& [first, known] : best)
         {
+            if (FP::IsBasicAttackSpell(first))
+                continue;
             SpellInfo const* info = sSpellMgr->GetSpellInfo(first);
             if (!info || spells.size() >= 250)
                 continue;
