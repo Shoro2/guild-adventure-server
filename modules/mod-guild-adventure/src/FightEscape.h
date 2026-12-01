@@ -171,10 +171,11 @@ namespace GuildAdventure
         // elite on its walk: Stitches on the road to Darkshire): is (x, y) within 80 yards of where one was seen
         // last, or within 60 yards of where it walks in the next 45 seconds, for a character of `level` (it counts
         // from four levels above it, by its health and damage)? `who`: its name and level. World thread only.
-        bool RoamerNear(uint32 mapId, float x, float y, uint8 level, std::string* who = nullptr, bool* stays = nullptr);
+        bool RoamerNear(uint32 mapId, float x, float y, uint8 level, std::string* who = nullptr, bool* stays = nullptr,
+            float* atX = nullptr, float* atY = nullptr);
         // The same for a straight leg (its first 300 yards: by then the creature has moved on).
         bool RoamerOnLeg(uint32 mapId, float fromX, float fromY, float toX, float toY, uint8 level, std::string* who = nullptr,
-            bool* stays = nullptr);
+            bool* stays = nullptr, float* atX = nullptr, float* atY = nullptr);
         // Out of combat: the bot walks away from a creature, as from a roamer it keeps away from (until it is 60 yards
         // off). For a fight in which nothing happened and that the module ended (OrderService::TrackFight).
         bool WalkAway(Player* player, BotRuntime& rt, Creature* from);

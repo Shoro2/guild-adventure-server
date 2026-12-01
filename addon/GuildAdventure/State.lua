@@ -70,6 +70,7 @@ function State.Reset()
     State.orderQueues = {}
     State.inbox = {}
     State.bounties = { day = 0, next = 0, rr = false, list = {} }
+    State.bugReport = { snapshot = nil, incidents = {}, lastSaved = nil }
 end
 State.Reset()
 State.mode = "live" -- "live" | "mock"
@@ -118,6 +119,11 @@ end
 -- watches (docs/take-control.md §5.12).
 function State.IsWatching()
     return State.control.watch == true and State.control.g ~= nil
+end
+
+-- Pending take-over: the owner pressed Take over while on a flight path; watch mode stays active until landing.
+function State.IsWatchEnding()
+    return State.IsWatching() and State.control.wend == true
 end
 
 function State.MergeLeader(fields)
@@ -1206,4 +1212,29 @@ function State.ReplaceBounties(meta, list)
         list = list or {},
     }
     GA.Fire("BOUNTIES")
+end
+
+-------------------------------------------------------------------------------
+-- In-game bug reporter
+-------------------------------------------------------------------------------
+
+function State.SetBugSnapshot(snap)
+    State.bugReport.snapshot = snap or {}
+    if snap and snap["local"] ~= nil then
+        snap.isLocalhost = snap["local"] == true
+    end
+    GA.Fire("BUG_SNAPSHOT", State.bugReport.snapshot)
+end
+
+function State.SetBugIncidents(list)
+    State.bugReport.incidents = list or {}
+    GA.Fire("BUG_INCIDENTS", State.bugReport.incidents)
+end
+
+function State.SetBugSaved(res)
+    if res and res["local"] ~= nil then
+        res.isLocalhost = res["local"] == true
+    end
+    State.bugReport.lastSaved = res
+    GA.Fire("BUG_SAVED", res)
 end

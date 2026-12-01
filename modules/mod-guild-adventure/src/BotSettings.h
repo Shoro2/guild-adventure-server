@@ -91,6 +91,8 @@ namespace GuildAdventure
         SquadsQuestPartners = 311,
         TravelHearthstone = 312,
         SquadsCatchUpFallback = 313,
+        TravelAvoidMobsMounted = 314,
+        TravelAvoidMobsOnFoot = 315,
         // Vendors and provisions (400s)
         ProvisionsMinMoney = 401,
         ProvisionsBudgetPercent = 402,
@@ -166,6 +168,8 @@ namespace GuildAdventure
         ProfessionsProcessStock = 923,
         ProfessionsEnchantMinItemLevel = 924,
         ProfessionsCraftOrderAutoSupply = 925,
+        ProfessionsSkipIndoorNodes = 926,
+        ProfessionsSkipGreyNodes = 927,
         // Guild chat (700s)
         BotGuildChatMinSeconds = 701,
         BotGuildChatMaxSeconds = 702,

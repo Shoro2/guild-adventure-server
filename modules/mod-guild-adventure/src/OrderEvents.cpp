@@ -730,7 +730,10 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
                 return walkToSpot("to talk for");
             // At its spot, and it is not there (dead, respawning, on its rounds).
             if (!task.nearSince)
+            {
                 task.nearSince = now;
+                rt.stuckSince = 0;
+            }
             if (now - task.nearSince > TalkAbsentMs)
             {
                 rt.Avoid(task.spot, AvoidSpawnMs);
@@ -785,7 +788,10 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
             !(BotDriver::HasReachedVisitTarget(player, target->GetGUID()) && player->IsWithinDistInMap(target, INTERACTION_DISTANCE)))
         {
             if (!task.nearSince)
+            {
                 task.nearSince = now;
+                rt.stuckSince = 0;
+            }
             if (now - task.nearSince > TalkApproachMs)
             {
                 rt.Avoid(task.spot, AvoidSpawnMs);
@@ -855,6 +861,7 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
             player->GetSession()->HandleAreaTriggerOpcode(packet);
             task.eventEntered = true;
             task.nearSince = now;
+            rt.stuckSince = 0;
             LOG_INFO(ActivityLog, "activity: {} walks into the place of quest {} \"{}\" (area trigger {})", bot.name, questId, title,
                 plan.entry);
         }
@@ -934,6 +941,7 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
         if (enemy)
         {
             task.nearSince = now;
+            rt.stuckSince = 0;
             if (player->GetDistance(enemy) <= ClearAttackDistance && BotDriver::Attack(player, enemy))
                 rt.why = Acore::StringFormat("Fighting {} at the place of {} (\"{}\")", enemy->GetName(), task.targetName, title);
             else
@@ -951,7 +959,10 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
 
         // Nothing left: at the spawn, until its event has run.
         if (!task.nearSince)
+        {
             task.nearSince = now;
+            rt.stuckSince = 0;
+        }
         if (now - task.nearSince > StayMaxMs)
         {
             LOG_INFO(ActivityLog, "activity: {} waited {} s at the cleared place of {} for quest {} \"{}\": nothing came", bot.name,
@@ -1101,7 +1112,10 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
     {
         // The last steps: right up to it, so the follower comes within its reach.
         if (!task.nearSince)
+        {
             task.nearSince = now;
+            rt.stuckSince = 0;
+        }
         if (now - task.nearSince > LeadArriveMs)
         {
             LOG_INFO(ActivityLog, "activity: {} brought {} to {} for quest {} \"{}\" without credit", bot.name, task.targetName, endName,

@@ -227,13 +227,27 @@ INSERT INTO `ga_quest_block_template` (`quest_id`, `reason`) VALUES
 (1107, 'under water (Encrusted Tail Fins)'),
 (1119, 'timed delivery with a talk (Zanzil''s Mixture and a Fool''s Stout)'),
 (1149, 'a leap of faith off a pillar: its trigger lies in the air (Test of Faith)'),
+(2118, 'needs luring a bear into a placed trap and escorting it back (Plagued Lands)'),
 (3561, 'the ender is out of reach (Delivery to Archmage Xylem)'),
+(4023, 'needs Black Dragonflight Molt from Bael''Gar inside Blackrock Depths (A Taste of Flame)'),
 (4103, 'needs an item kept active (Salve via Hunting)'),
+(4104, 'needs an item kept active and mining nodes (Salve via Mining)'),
+(4105, 'needs an item kept active and herbalism nodes (Salve via Gathering)'),
+(4106, 'needs an item kept active and skinning (Salve via Skinning)'),
+(4107, 'needs an item kept active and disenchanting (Salve via Disenchanting)'),
+(5882, 'needs an item kept active (Salve via Hunting)'),
+(5883, 'needs an item kept active and mining nodes (Salve via Mining)'),
+(5884, 'needs an item kept active and herbalism nodes (Salve via Gathering)'),
+(5885, 'needs an item kept active and skinning (Salve via Skinning)'),
+(5886, 'needs an item kept active and disenchanting (Salve via Disenchanting)'),
+(5561, 'needs taming five kodos one by one and leading each back for a talk (Kodo Roundup)'),
+(5721, 'multi-wave raid-scale scripted battle (The Battle of Darrowshire)'),
 (8483, 'needs a talk with choices (The Dwarven Spy)'),
 (9121, 'attunement to Naxxramas, a level-80 raid in this client (The Dread Citadel - Naxxramas)'),
 (9122, 'attunement to Naxxramas, a level-80 raid in this client (The Dread Citadel - Naxxramas)'),
 (9123, 'attunement to Naxxramas, a level-80 raid in this client (The Dread Citadel - Naxxramas)'),
-(9378, 'attunement to Naxxramas, a level-80 raid in this client (The Dread Citadel - Naxxramas)');
+(9378, 'attunement to Naxxramas, a level-80 raid in this client (The Dread Citadel - Naxxramas)'),
+(9663, 'timed Elekk ride warning three NPCs by gossip across Azuremyst Isle (The Kessel Run)');
 
 -- Quest events the module cannot read from the SmartAI scripts (QuestEvents, docs/orders.md "Quest events"): quests
 -- whose event runs in a C++ script, hand-checked. `kind`: 'stay' = the event runs at `npc_entry` (the quest giver) once
@@ -259,6 +273,9 @@ INSERT INTO `ga_quest_event_template` (`quest_id`, `kind`, `npc_entry`, `end_ent
 (4740,  'clear', 10323, 0,  'WANTED: Murkdeep!: no Greymist Warrior or Hunter alive near his spot, three waves, then he comes'),
 (4491,  'lead', 9999, 9997, 'A Little Help From My Friends: Ringo follows to Spraggle Frock and faints (Spraggle''s Canteen)'),
 (5321,  'lead', 11218, 11219, 'The Sleeper Has Awakened: Kerlonian follows to Liladris and falls asleep (Horn of Awakening)'),
+(4285,  'talk_go', 164955, 0, 'The Northern Pylon: inspect Northern Crystal Pylon in Un''Goro Crater'),
+(4287,  'talk_go', 164957, 0, 'The Eastern Pylon: inspect Eastern Crystal Pylon in Un''Goro Crater'),
+(4288,  'talk_go', 164956, 0, 'The Western Pylon: inspect Western Crystal Pylon in Un''Goro Crater'),
 (5943,  'none', 11626, 0,   'Gizelton Caravan: a caravan escort in a C++ script'),
 (11198, 'none', 23905, 0,   'Take Down Tethyr!: needs the cannons of Theramore');
 

@@ -115,6 +115,8 @@ namespace GuildAdventure
         uint32 walksPostponeMinutes = 30;       // a target behind stronger creatures is left alone this long
         bool walksPlaceCheck = true;            // no hand-in or pickup where every creature around is above the bot
         uint32 travelHearthstone = 1;           // 0 only in an emergency, 1 to another continent or a capital, 2 whenever it shortens a travel
+        bool travelAvoidMobsMounted = true;     // while mounted and traveling, make a small detour around hostile creatures on the path
+        bool travelAvoidMobsOnFoot = false;     // while on foot and traveling, also make a small detour around hostile creatures on the path
         bool grindEnable = true;                // a bot without quest work in its zone grinds
         int32 grindLevelsBelow = 3;             // a grinding bot fights creatures down to this many levels below it ...
         int32 grindLevelsAbove = 0;             // ... and up to this many above
@@ -128,6 +130,8 @@ namespace GuildAdventure
         bool questsAbandonGrey = true;          // an AI-played character abandons quests that are grey for it
         bool professionsLearnInPlace = true;    // planned professions, their ranks and recipes are learned in place
         float professionsGatherDetour = 40.0f;  // a node the bot can gather this close to its way is fetched (0 = off)
+        bool professionsSkipIndoorNodes = false; // ignore mining/herb nodes that are indoors or inside caves
+        bool professionsSkipGreyNodes = false;  // ignore mining/herb nodes that are grey for the bot's current skill
         bool professionsCatchUpGathering = true; // AUTO: a gathering skill too low for the bot's zone is caught up before it quests on
         uint32 professionsCatchUpMinGap = 25;   // ... only when the skill is at least this many points behind (a catch-up is a journey)
         uint32 professionsGreenMinChance = 20;  // crafting for skill: no green recipe whose chance of a point a cast is below (%)
@@ -270,6 +274,13 @@ namespace GuildAdventure
         float balanceHealMult = 1.0f;
         uint8 balanceCurveStartLevel = 15;
         uint8 balanceCurveEndLevel = 60;
+        // In-game bug reporter (BugReportService.h): writes compressed .zip archives locally (or on server).
+        bool bugReportEnable = true;
+        std::string bugReportDir;
+        std::string bugReportScreenshotsDir;
+        uint32 bugReportMaxFiles = 50;
+        uint32 bugReportRecentMinutes = 10;
+        uint32 bugReportCooldownSeconds = 5;
     };
 
     void LoadSettings();

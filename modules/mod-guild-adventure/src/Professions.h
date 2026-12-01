@@ -30,6 +30,7 @@
 
 class Creature;
 class GameObject;
+class Map;
 class Player;
 struct ItemTemplate;
 struct VendorItemData;
@@ -277,6 +278,10 @@ public:
     // the world-thread planner and map-thread AutoLoot ignore grey mining/herbalism nodes for them. Thread-safe.
     static void SetSkipGreyNodes(ObjectGuid guid, bool on);
     [[nodiscard]] static bool ShouldSkipGreyNodes(ObjectGuid guid);
+
+    // Whether a gathering node (or its spawn position on a loaded grid) is indoors or inside a cave.
+    [[nodiscard]] static bool IsNodeIndoors(GameObject const* go);
+    [[nodiscard]] static bool IsNodeIndoors(Map* map, uint32 phaseMask, float x, float y, float z);
 
     // Whether a game object is a mining or herb node (not a quest object that opens with the same lock: a Plant
     // Bundle, a Tear of Tilloa).

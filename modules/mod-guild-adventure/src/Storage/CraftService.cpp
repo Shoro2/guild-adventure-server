@@ -8,6 +8,7 @@
 #include "GuildAdventureSettings.h"
 #include "GuildBotHolder.h"
 #include "Log.h"
+#include "LootService.h"
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -103,6 +104,27 @@ bool CraftService::Start(Player* player, uint32 spellId, uint32 count, std::stri
     {
         error = "REAGENTS";
         text = "Not enough materials in the bags and the guild storage.";
+        return false;
+    }
+    // Check bag room for crafted items up front (same check Spell::CheckItems runs, which otherwise silently fails
+    // with SPELL_FAILED_DONT_REPORT (27) and can spin catch-up smelting once per second).
+    for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+    {
+        SpellEffectInfo const& effect = spell->Effects[i];
+        if ((effect.Effect != SPELL_EFFECT_CREATE_ITEM && effect.Effect != SPELL_EFFECT_CREATE_ITEM_2) || !effect.ItemType)
+            continue;
+        ItemPosCountVec dest;
+        if (player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, effect.ItemType, 1) == EQUIP_ERR_OK)
+            continue;
+        if (sGuildBotHolder.GetPlannedPlayer(player->GetGUID()) == player)
+        {
+            sLootService.SweepBags(player);
+            dest.clear();
+            if (player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, effect.ItemType, 1) == EQUIP_ERR_OK)
+                continue;
+        }
+        error = "BAGS_FULL";
+        text = "Not enough free bag space.";
         return false;
     }
 
@@ -240,6 +262,10 @@ void CraftService::Update(uint32 /*diff*/)
                 continue;
             }
             job.dismountedAt = 0;
+            // AI bots may re-enter Druid form or Ghost Wolf between casts of a batch (SPELL_FAILED_NOT_SHAPESHIFT).
+            if (sGuildBotHolder.IsAIPlayed(player->GetGUID()) && player->GetShapeshiftForm() != FORM_NONE &&
+                (player->getClass() == CLASS_DRUID || player->GetShapeshiftForm() == FORM_GHOSTWOLF))
+                player->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
             if (player->isMoving() && sGuildBotHolder.IsAIPlayed(player->GetGUID()))
             {
                 player->StopMoving();

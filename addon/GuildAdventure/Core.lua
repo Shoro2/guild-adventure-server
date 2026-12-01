@@ -6,7 +6,7 @@ GuildAdventure = GuildAdventure or {}
 local GA = GuildAdventure
 
 GA.ADDON_NAME = "GuildAdventure"
-GA.VERSION = "0.2.0"
+GA.VERSION = "0.2.1"
 GA.PREFIX = "GADV"
 GA.PROTOCOL_VERSION = 1
 
@@ -119,6 +119,9 @@ local DEFAULTS = {
         height = 520,
         point = nil,          -- { point, relativePoint, x, y }
         controlBarPoint = nil,
+        bugButtonPoint = nil,
+        bugButtonHide = false,
+        bugAutoScreenshot = true,
         minimapAngle = 200,
         minimapHide = false,
         chatEvents = true,
@@ -178,6 +181,7 @@ eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:RegisterEvent("PLAYER_LOGIN")
 eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 eventFrame:RegisterEvent("CHAT_MSG_ADDON")
+eventFrame:RegisterEvent("DISPLAY_SIZE_CHANGED")
 eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
     if event == "ADDON_LOADED" then
         if arg1 == GA.ADDON_NAME then
@@ -192,6 +196,8 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         GA.Fire("ENTERING_WORLD")
     elseif event == "CHAT_MSG_ADDON" then
         GA.Transport.OnAddonMessage(arg1, arg2, arg3, arg4)
+    elseif event == "DISPLAY_SIZE_CHANGED" then
+        GA.Fire("DISPLAY_SIZE_CHANGED")
     end
 end)
 
@@ -204,6 +210,8 @@ local HELP = {
     "/ga roster | overview | recruit | progression - open a tab",
     "/ga reconnect - send a new handshake to the server",
     "/ga watch [on|off] - let the AI play the bot you control while you watch, or take over again",
+    "/ga bug - open the in-game bug reporter",
+    "/ga reset - reset window size and position to default",
     "/ga mock on|off - demo mode with a simulated server",
     "/ga mock reset - wipe the demo guild",
     "/ga mock renown <n> - demo: add renown points",
@@ -239,6 +247,11 @@ local function SlashHandler(input)
     elseif cmd == "debug" then
         GA.db.debug = not GA.db.debug
         GA.Print("Debug output " .. (GA.db.debug and "on" or "off") .. ".")
+    elseif cmd == "bug" or cmd == "bugreport" then
+        GA.UI.OpenBugReport()
+    elseif cmd == "reset" then
+        GA.UI.ResetWindow()
+        GA.Print("Window size and position reset.")
     elseif cmd == "mock" then
         GA.MockServer.SlashCommand(rest)
     elseif cmd == "help" then
@@ -260,3 +273,4 @@ BINDING_NAME_GUILDADVENTURE_TOGGLE = "Open or close the window"
 BINDING_NAME_GUILDADVENTURE_ROSTER = "Open the roster"
 BINDING_NAME_GUILDADVENTURE_RETURN = "Return to your leader"
 BINDING_NAME_GUILDADVENTURE_WATCH = "Watch mode: let the AI play / take over"
+BINDING_NAME_GUILDADVENTURE_BUGREPORT = "Open the bug reporter"

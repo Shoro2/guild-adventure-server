@@ -14,6 +14,7 @@ local State = GA.State
 local button
 local requestPending = false
 local wasWatching = false
+local wasEnding = false
 
 local function Watched()
     local g = State.control.g
@@ -42,7 +43,11 @@ function UI.SetWatch(on)
 end
 
 function UI.ToggleWatch()
-    UI.SetWatch(not State.IsWatching())
+    if State.IsWatchEnding() then
+        UI.SetWatch(true) -- cancel pending take-over on flight landing
+    else
+        UI.SetWatch(not State.IsWatching())
+    end
 end
 
 local function Create(bar)
@@ -55,10 +60,17 @@ local function Create(bar)
         bar.title:SetPoint("RIGHT", button, "LEFT", -4, 0)
     end
     W.SetTooltip(button, function()
+        if State.IsWatchEnding() then
+            return "Cancel take over"
+        end
         return State.IsWatching() and "Take over" or "Watch"
     end, function()
         local bot = Watched()
         local name = bot and bot.n or State.control.cn or "this bot"
+        if State.IsWatchEnding() then
+            return { "You will take over " .. name .. " automatically as soon as the flight lands.",
+                "Click to cancel and stay in watch mode." }
+        end
         if State.IsWatching() then
             return { "The AI plays " .. name .. " with its order; you watch.", "Click to take the controls back." }
         end
@@ -77,7 +89,8 @@ function UI.UpdateWatchButton()
         Create(bar)
     end
     local watching = State.IsWatching()
-    button:SetText(watching and "Take over" or "Watch")
+    local ending = State.IsWatchEnding()
+    button:SetText(ending and "Cancel" or (watching and "Take over" or "Watch"))
     W.SetEnabled(button, State.IsConnected() and (State.IsControllingBot() or watching) and not State.control.busy
         and not requestPending)
     -- a swap that waits for the end of a fight (UI.PendingSwap, UI/ControlBar.lua) keeps its own line on the bar
@@ -86,8 +99,12 @@ function UI.UpdateWatchButton()
         local bot = Watched()
         bar.title:SetText("|cff66ccffWatching:|r " .. (bot and (Data.ClassColorCode(bot.class) .. (bot.n or "?") .. "|r")
             or (State.control.cn or "?")))
-        local why = bot and bot.why or ""
-        bar.info:SetText(why ~= "" and why or "The AI plays, you watch.")
+        if ending then
+            bar.info:SetText("|cffffd100Taking over when the flight lands...|r")
+        else
+            local why = bot and bot.why or ""
+            bar.info:SetText(why ~= "" and why or "The AI plays, you watch.")
+        end
     end
     if UI.FitControlBar then
         UI.FitControlBar()
@@ -96,15 +113,25 @@ end
 
 GA.On("CONTROL", function()
     local watching = State.IsWatching()
-    if watching ~= wasWatching and State.IsConnected() and not State.control.busy then
+    local ending = State.IsWatchEnding()
+    if State.IsConnected() and not State.control.busy then
         local name = State.control.cn or "your bot"
-        if watching then
-            UI.Notify("Watch mode: the AI plays " .. name .. ". Take over whenever you like.")
-        elseif State.control.g then
-            UI.Notify("You control " .. name .. " again.")
+        if watching ~= wasWatching then
+            if watching then
+                UI.Notify("Watch mode: the AI plays " .. name .. ". Take over whenever you like.")
+            elseif State.control.g then
+                UI.Notify("You control " .. name .. " again.")
+            end
+        elseif watching and ending ~= wasEnding then
+            if ending then
+                UI.Notify(name .. " is on a flight path: you will take over automatically when it lands.")
+            else
+                UI.Notify("Take-over cancelled: watch mode continues after landing.")
+            end
         end
     end
     wasWatching = watching
+    wasEnding = ending
     UI.UpdateWatchButton()
 end)
 GA.On("CONNECTION", UI.UpdateWatchButton)

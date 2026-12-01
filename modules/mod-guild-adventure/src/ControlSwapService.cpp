@@ -10,6 +10,7 @@
 #include "Chat.h"
 #include "ClientChannel.h"
 #include "Config.h"
+#include "DBCStores.h"
 #include "DatabaseEnv.h"
 #include "GossipDef.h"
 #include "Group.h"
@@ -23,11 +24,13 @@
 #include "Map.h"
 #include "MotionMaster.h"
 #include "MoveSpline.h"
+#include "ObjectMgr.h"
 #include "PetDefines.h"
 #include "Player.h"
 #include "PlayerbotAI.h"
 #include "PlayerbotMgr.h"
 #include "Playerbots.h"
+#include "SpellAuraDefines.h"
 #include "StringFormat.h"
 #include "World.h"
 #include "WorldPacket.h"
@@ -35,6 +38,7 @@
 #include "WorldSessionMgr.h"
 #include <algorithm>
 #include <cctype>
+#include <limits>
 
 using namespace GuildAdventure;
 
@@ -135,6 +139,120 @@ namespace
             data << uint8(constant);
         }
         session->SendPacket(&data);
+    }
+
+    // Fallback when AzerothCore's Player::ContinueTaxiFlight() clears m_taxi on a curved spline (startNode == 0)
+    // during an attach to a flying character: resume from the closest waypoint on the current map, or land safely
+    // at the closer flight master node instead of stranding the player in mid-air.
+    void ResumeOrLandTaxiFlight(Player* player, std::string const& savedTaxi, uint32 savedSourceNode, uint32 savedDestNode)
+    {
+        if (!player || !player->IsInWorld())
+            return;
+
+        if (!savedTaxi.empty() && player->m_taxi.LoadTaxiDestinationsFromString(savedTaxi, player->GetTeamId(true)))
+        {
+            uint32 const sourceNode = player->m_taxi.GetTaxiSource();
+            uint32 const path = player->m_taxi.GetCurrentTaxiPath();
+            uint32 const mountDisplayId = sourceNode ? sObjectMgr->GetTaxiMountDisplayId(sourceNode, player->GetTeamId(true), true) : 0;
+            if (mountDisplayId && path < sTaxiPathNodesByPath.size() && !sTaxiPathNodesByPath[path].empty())
+            {
+                TaxiPathNodeList const& nodeList = sTaxiPathNodesByPath[path];
+                uint32 bestNode = 0;
+                float bestDistSq = std::numeric_limits<float>::max();
+                for (uint32 i = 1; i < nodeList.size(); ++i)
+                {
+                    TaxiPathNodeEntry const* node = nodeList[i];
+                    if (!node || node->mapid != player->GetMapId())
+                        continue;
+                    float const dx = node->x - player->GetPositionX();
+                    float const dy = node->y - player->GetPositionY();
+                    float const dz = node->z - player->GetPositionZ();
+                    float const distSq = dx * dx + dy * dy + dz * dz;
+                    if (distSq < bestDistSq)
+                    {
+                        bestDistSq = distSq;
+                        bestNode = i;
+                    }
+                }
+                if (bestNode > 0 && bestNode < nodeList.size() - 1)
+                {
+                    if (player->IsInDisallowedMountForm())
+                        player->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
+                    if (player->IsMounted())
+                        player->RemoveAurasByType(SPELL_AURA_MOUNTED);
+                    player->SetCanTeleport(true);
+                    player->GetSession()->SendDoFlight(mountDisplayId, path, bestNode);
+                    if (player->IsInFlight())
+                    {
+                        LOG_INFO("module", "mod-guild-adventure: resumed interrupted taxi flight for {} on path {} from closest node {}",
+                            player->GetName(), path, bestNode);
+                        return;
+                    }
+                }
+            }
+        }
+
+        player->CleanupAfterTaxiFlight();
+        TaxiNodesEntry const* src = savedSourceNode ? sTaxiNodesStore.LookupEntry(savedSourceNode) : nullptr;
+        TaxiNodesEntry const* dst = savedDestNode ? sTaxiNodesStore.LookupEntry(savedDestNode) : nullptr;
+        TaxiNodesEntry const* landing = nullptr;
+        if (src && src->map_id == player->GetMapId() && dst && dst->map_id == player->GetMapId())
+            landing = player->GetExactDistSq(dst->x, dst->y, dst->z) <= player->GetExactDistSq(src->x, src->y, src->z) ? dst : src;
+        else if (dst && dst->map_id == player->GetMapId())
+            landing = dst;
+        else if (src && src->map_id == player->GetMapId())
+            landing = src;
+        else
+            landing = dst ? dst : src;
+
+        if (landing)
+        {
+            LOG_WARN("module", "mod-guild-adventure: could not resume taxi flight for {}; landing safely at taxi node {} ({:.1f}, {:.1f}, {:.1f}) map {}",
+                player->GetName(), landing->ID, landing->x, landing->y, landing->z, landing->map_id);
+            if (landing->map_id == player->GetMapId())
+            {
+                player->SetFallInformation(0, landing->z);
+                player->NearTeleportTo(landing->x, landing->y, landing->z, player->GetOrientation());
+            }
+            else
+                player->TeleportTo(landing->map_id, landing->x, landing->y, landing->z, player->GetOrientation());
+        }
+    }
+
+    // Safety net for direct database logins whose saved taxi flight was cleared by AzerothCore's ContinueTaxiFlight()
+    // (startNode == 0 on a curved spline) or interrupted during an earlier shutdown: if an alive, non-flying player
+    // spawns > 15 yd above the highest solid/water surface on the entire vertical column, land them safely without
+    // fall damage instead of leaving them stranded in mid-air.
+    void LandIfStrandedInMidAir(Player* player)
+    {
+        if (!player || !player->IsInWorld() || !player->IsAlive() || player->IsBeingTeleported() || player->IsInFlight() ||
+            player->IsFlying() || player->GetTransport() || player->GetVehicle() || player->IsGameMaster())
+            return;
+        if (player->HasUnitMovementFlag(MOVEMENTFLAG_CAN_FLY | MOVEMENTFLAG_HOVER) ||
+            player->HasAuraType(SPELL_AURA_FEATHER_FALL))
+            return;
+
+        Map* map = player->GetMap();
+        if (!map || map->Instanceable())
+            return;
+
+        float const x = player->GetPositionX();
+        float const y = player->GetPositionY();
+        float const z = player->GetPositionZ();
+        float const highest = map->GetHeight(player->GetPhaseMask(), x, y, MAX_HEIGHT, true, MAX_HEIGHT);
+        float const water = map->GetWaterLevel(x, y);
+        float const surface = (water > INVALID_HEIGHT && (highest <= INVALID_HEIGHT || water > highest)) ? water : highest;
+
+        constexpr float StrandedMidAirYards = 15.0f;
+        if (surface > INVALID_HEIGHT && z > surface + StrandedMidAirYards)
+        {
+            float const safeZ = surface + 0.5f;
+            LOG_WARN("module", "mod-guild-adventure: {} logged in stranded {:.1f} yd in mid-air at map {} ({:.1f}, {:.1f}, {:.1f}) "
+                "above surface {:.1f}; placing safely on ground/water at z {:.1f}",
+                player->GetName(), z - surface, player->GetMapId(), x, y, z, surface, safeZ);
+            player->SetFallInformation(0, safeZ);
+            player->NearTeleportTo(x, y, safeZ, player->GetOrientation());
+        }
     }
 }
 
@@ -550,15 +668,50 @@ SwapRequestResult ControlSwapService::RequestWatch(WorldSession* owner, bool on)
     uint32 const account = owner->GetAccountId();
     ObjectGuid const guid = player->GetGUID();
 
-    // Taking the controls back is always possible and needs no checks.
+    // Taking the controls back: immediate on the ground; while on a flight path, stay in watch mode (keeping the
+    // control bar open) and hand controls back automatically as soon as the flight lands.
     if (!on)
     {
+        if (sGuildBotHolder.IsWatched(guid) && player->IsInFlight())
+        {
+            if (_takeOverOnLanding.insert(guid).second)
+            {
+                LOG_INFO("module", "mod-guild-adventure: account {} requested take-over of {} while on a flight path; "
+                    "taking over on landing", account, player->GetName());
+                Notify(owner, Acore::StringFormat("{} is on a flight path: you will take over automatically as soon as it lands.",
+                    player->GetName()));
+                SwapEvent event;
+                event.type = SwapEventType::WatchChanged;
+                event.ownerAccountId = account;
+                event.from = guid;
+                event.watching = true;
+                EmitNow(std::move(event));
+            }
+            return {};
+        }
+
+        _takeOverOnLanding.erase(guid);
         EndWatch(account, player);
         return {};
     }
 
     if (sGuildBotHolder.IsWatched(guid))
+    {
+        if (_takeOverOnLanding.erase(guid) > 0)
+        {
+            LOG_INFO("module", "mod-guild-adventure: account {} cancelled pending take-over on landing for {}", account,
+                player->GetName());
+            Notify(owner, Acore::StringFormat("Take-over cancelled: {} will stay in watch mode after landing.",
+                player->GetName()));
+            SwapEvent event;
+            event.type = SwapEventType::WatchChanged;
+            event.ownerAccountId = account;
+            event.from = guid;
+            event.watching = true;
+            EmitNow(std::move(event));
+        }
         return {};
+    }
 
     if (_shuttingDown)
         return Refuse(SwapRefusal::ShuttingDown, "the server is shutting down");
@@ -608,8 +761,33 @@ SwapRequestResult ControlSwapService::RequestWatch(WorldSession* owner, bool on)
     return {};
 }
 
+bool ControlSwapService::IsTakeOverPending(ObjectGuid guid) const
+{
+    return _takeOverOnLanding.count(guid) != 0;
+}
+
+void ControlSwapService::MarkClientWorldReady(uint32 ownerAccountId, ObjectGuid guid)
+{
+    std::lock_guard<std::mutex> lock(_clientReadyLock);
+    _clientWorldReady[ownerAccountId] = guid;
+}
+
+void ControlSwapService::ClearClientWorldReady(uint32 ownerAccountId)
+{
+    std::lock_guard<std::mutex> lock(_clientReadyLock);
+    _clientWorldReady.erase(ownerAccountId);
+}
+
+bool ControlSwapService::IsClientWorldReady(uint32 ownerAccountId, ObjectGuid guid) const
+{
+    std::lock_guard<std::mutex> lock(_clientReadyLock);
+    auto itr = _clientWorldReady.find(ownerAccountId);
+    return itr != _clientWorldReady.end() && itr->second == guid;
+}
+
 void ControlSwapService::EndWatchOf(ObjectGuid guid)
 {
+    _takeOverOnLanding.erase(guid);
     if (!sGuildBotHolder.IsWatched(guid))
         return;
     Player* player = ObjectAccessor::FindConnectedPlayer(guid);
@@ -620,6 +798,8 @@ void ControlSwapService::EndWatchOf(ObjectGuid guid)
 
 void ControlSwapService::EndWatch(uint32 ownerAccountId, Player* player)
 {
+    if (player)
+        _takeOverOnLanding.erase(player->GetGUID());
     if (!player || !sGuildBotHolder.StopWatch(player, true))
         return;
 
@@ -733,10 +913,37 @@ void ControlSwapService::Update()
             _swaps.erase(account);
     }
 
+    ProcessPendingTakeOvers();
     ProcessWatchOnLogin();
     UpdateArrivals();
     ProcessLeaderLogouts();
     FlushEvents();
+}
+
+void ControlSwapService::ProcessPendingTakeOvers()
+{
+    if (_takeOverOnLanding.empty())
+        return;
+
+    std::vector<ObjectGuid> pending(_takeOverOnLanding.begin(), _takeOverOnLanding.end());
+    for (ObjectGuid const& guid : pending)
+    {
+        Player* player = ObjectAccessor::FindConnectedPlayer(guid);
+        WorldSession* session = player ? player->GetSession() : nullptr;
+        if (!player || !session || session->IsHeadless() || !sGuildBotHolder.IsWatched(guid))
+        {
+            _takeOverOnLanding.erase(guid);
+            continue;
+        }
+        if (player->IsInFlight() || player->IsBeingTeleported() || !player->IsInWorld())
+            continue;
+
+        _takeOverOnLanding.erase(guid);
+        LOG_INFO("module", "mod-guild-adventure: {} landed; completing pending take-over for account {}",
+            player->GetName(), session->GetAccountId());
+        EndWatch(session->GetAccountId(), player);
+        Notify(session, Acore::StringFormat("{} landed — you control it now.", player->GetName()));
+    }
 }
 
 void ControlSwapService::QueueWatchOnLogin(uint32 ownerAccountId, ObjectGuid guid)
@@ -748,7 +955,8 @@ void ControlSwapService::QueueWatchOnLogin(uint32 ownerAccountId, ObjectGuid gui
 
 void ControlSwapService::ProcessWatchOnLogin()
 {
-    constexpr std::chrono::seconds WatchOnLoginTimeout{ 60 }; // the login or the attach did not end in the world in time
+    constexpr std::chrono::seconds WatchOnLoginTimeout{ 60 };      // the login or the attach did not end in the world in time
+    constexpr std::chrono::seconds WatchClientReadyFallback{ 6 };  // fallback if no CMSG_SET_ACTIVE_MOVER / CMSG_TIME_SYNC_RESP arrived
 
     for (auto itr = _watchOnLogin.begin(); itr != _watchOnLogin.end();)
     {
@@ -757,11 +965,12 @@ void ControlSwapService::ProcessWatchOnLogin()
         WorldSession* session = sWorldSessionMgr->FindSession(account);
         Player* player = session ? session->GetPlayer() : nullptr;
 
-        bool const ready = player && player->GetGUID() == pending.guid && player->IsInWorld() && !session->PlayerLoading() &&
+        bool const serverReady = player && player->GetGUID() == pending.guid && player->IsInWorld() && !session->PlayerLoading() &&
             !player->IsBeingTeleported() && _swaps.find(account) == _swaps.end();
-        if (!ready)
+        bool const clientReady = serverReady && (IsClientWorldReady(account, pending.guid) || Elapsed(pending.since) >= WatchClientReadyFallback);
+        if (!clientReady)
         {
-            // Still logging in or attaching; given up when the owner plays another character or after the timeout.
+            // Still logging in, attaching or finishing the loading screen; given up when the owner plays another character or after the timeout.
             bool const other = player && player->GetGUID() != pending.guid && player->IsInWorld();
             if (other || !session || Elapsed(pending.since) > WatchOnLoginTimeout)
             {
@@ -1106,10 +1315,31 @@ bool ControlSwapService::AdvanceAttaching(WorldSession* owner, Swap& swap)
 bool ControlSwapService::Attach(WorldSession* owner, Swap& swap)
 {
     Player* target = sGuildBotHolder.GetAIDrivenPlayer(swap.to);
+    bool const wasInFlight = target && target->IsInFlight();
+    std::string savedTaxi;
+    uint32 savedSourceNode = 0;
+    uint32 savedDestNode = 0;
+    if (wasInFlight && !target->m_taxi.empty())
+    {
+        savedTaxi = target->m_taxi.SaveTaxiDestinationsToString();
+        savedSourceNode = target->m_taxi.GetTaxiSource();
+        savedDestNode = target->m_taxi.GetPath().back();
+    }
+
     if (!target || !sGuildBotHolder.TakeFromAI(target, owner))
     {
         LOG_ERROR("module", "mod-guild-adventure: {} could not be taken from the AI for account {}", NameOf(swap.to), swap.ownerAccountId);
         return false;
+    }
+
+    if (wasInFlight && !savedTaxi.empty())
+    {
+        // Expire the headless bot's FlightPathMovementGenerator cleanly (its DoFinalize clears m_taxi), then restore
+        // m_taxi so HandlePlayerLoginToCharInWorld -> ContinueTaxiFlight() starts the flight cleanly on the client
+        // without SendDoFlight's MovementExpired(false) wiping m_taxi right before MoveTaxiFlight().
+        while (target->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
+            target->GetMotionMaster()->MovementExpired(false);
+        target->m_taxi.LoadTaxiDestinationsFromString(savedTaxi, target->GetTeamId(true));
     }
 
     // Per-character account data (UI layout, macros, key bindings of this character) replaces the cache of the
@@ -1121,6 +1351,8 @@ bool ControlSwapService::Attach(WorldSession* owner, Swap& swap)
             swap.ownerAccountId, settled);
     WatchArrival(swap.ownerAccountId, target, "relog");
     owner->HandlePlayerLoginToCharInWorld(target);
+    if (wasInFlight && !target->IsInFlight())
+        ResumeOrLandTaxiFlight(target, savedTaxi, savedSourceNode, savedDestNode);
 
     // The reconnect path assumes the client knew this character's guild already; the database login sends the
     // MOTD and the roster (Guild::SendLoginInfo, CharacterHandler.cpp:847-858). Send both, but not the "signed
@@ -1239,6 +1471,7 @@ bool ControlSwapService::StartReload(WorldSession* owner, Swap& swap)
     //    takes as its new active player. Its destination is never under the ground (docs/take-control.md §5.13).
     if (std::string const settled = GuildBotHolder::SettleForClient(to); !settled.empty())
         LOG_INFO("module", "mod-guild-adventure: {} before account {} takes it over: {}", to->GetName(), account, settled);
+    ClearClientWorldReady(account);
     WatchArrival(account, to, inWorld ? "switch" : "reload");
     if (!to->TeleportTo(to->GetMapId(), to->GetPositionX(), to->GetPositionY(), to->GetPositionZ(), to->GetOrientation(), 0, nullptr, true))
     {
@@ -1606,6 +1839,8 @@ bool ControlSwapService::OnLogoutDetach(WorldSession* session, Player* player)
 
     uint32 const account = session->GetAccountId();
     ObjectGuid const guid = player->GetGUID();
+    _takeOverOnLanding.erase(guid);
+    ClearClientWorldReady(account);
 
     // 1. The logout this service started itself (Path R step 2).
     if (auto itr = _swaps.find(account); itr != _swaps.end())
@@ -1709,6 +1944,7 @@ bool ControlSwapService::OnPlayerLoginPacket(WorldSession* session, WorldPacket 
     }
 
     uint32 const account = session->GetAccountId();
+    ClearClientWorldReady(account);
     auto swapItr = _swaps.find(account);
 
     // Whatever the client logs into now, it loads that character's per-character UI data (Path W bookkeeping).
@@ -1841,6 +2077,9 @@ void ControlSwapService::OnPlayerLogin(Player* player)
     if (!session || session->IsHeadless())
         return;
 
+    GuildBotHolder::ClearStaleRoot(player, true, true);
+    LandIfStrandedInMidAir(player);
+
     // The owner logged into a character from the database (e.g. the leader after D12): the guild bots that kept
     // playing answer to it again.
     sGuildBotHolder.SetMasterForOwner(session->GetAccountId(), player);
@@ -1851,6 +2090,8 @@ void ControlSwapService::OnPlayerBeforeLogout(Player* player)
     if (!player)
         return;
 
+    _takeOverOnLanding.erase(player->GetGUID());
+
     // No AI may keep a pointer to a player that leaves the world.
     sGuildBotHolder.ClearMaster(player);
 
@@ -1860,8 +2101,12 @@ void ControlSwapService::OnPlayerBeforeLogout(Player* player)
 
     // D12: when the owner's client character logs out, an AI-driven leader logs out as well.
     WorldSession* session = player->GetSession();
-    if (session && !session->IsHeadless() && !_shuttingDown)
-        QueueLeaderLogout(session->GetAccountId());
+    if (session && !session->IsHeadless())
+    {
+        ClearClientWorldReady(session->GetAccountId());
+        if (!_shuttingDown)
+            QueueLeaderLogout(session->GetAccountId());
+    }
 }
 
 void ControlSwapService::OnShutdown()
@@ -1873,6 +2118,11 @@ void ControlSwapService::OnShutdown()
     _pendingLeaderLogouts.clear();
     _leaderGiveWay.clear();
     _watchOnLogin.clear();
+    _takeOverOnLanding.clear();
+    {
+        std::lock_guard<std::mutex> lock(_clientReadyLock);
+        _clientWorldReady.clear();
+    }
     _lostWhilePlayed.clear();
     _pendingEvents.clear();
 }
@@ -2088,7 +2338,8 @@ std::string ControlSwapService::DescribeState(uint32 ownerAccountId) const
         WorldSession* session = sWorldSessionMgr->FindSession(ownerAccountId);
         Player* player = session ? session->GetPlayer() : nullptr;
         if (player && sGuildBotHolder.IsWatched(player->GetGUID()))
-            return Acore::StringFormat("no swap in progress; watch mode: the AI plays {}, you watch", player->GetName());
+            return Acore::StringFormat("no swap in progress; watch mode: the AI plays {}, you watch{}", player->GetName(),
+                IsTakeOverPending(player->GetGUID()) ? " (taking over on landing)" : "");
         return "no swap in progress";
     }
 

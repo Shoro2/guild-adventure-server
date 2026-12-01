@@ -218,6 +218,12 @@ Data.ORDERS = {
             .. "Autopilot again.",
         needsDungeon = true,
     },
+    DUNGEON_QUESTS = {
+        label = "Dungeon quests",
+        desc = "Complete open-world prequests and pick up available dungeon or raid quests for the chosen instance, "
+            .. "then continue with the next queued order (or Autopilot).",
+        needsDungeon = true,
+    },
     FARM = {
         label = "Farm item",
         desc = "Farm one item: the bot hunts groups of creatures that drop it and are far enough below its level, on "
@@ -229,7 +235,7 @@ Data.ORDERS = {
     VENDOR = { label = "Vendor", desc = "Sell junk, repair and restock." },
 }
 Data.ORDER_ORDER = { "AUTO", "IDLE", "FOLLOW", "LEVEL_ZONE", "GRIND", "QUEST", "GATHER", "CRAFT",
-    "DUNGEON", "FARM", "TRAIN", "VENDOR" }
+    "DUNGEON", "DUNGEON_QUESTS", "FARM", "TRAIN", "VENDOR" }
 
 function Data.OrderLabel(order)
     local o = Data.ORDERS[order]

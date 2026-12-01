@@ -165,10 +165,34 @@ local function RecommendedZone(bot, order)
 end
 
 -- The dungeons a bot can be sent into: those of its readiness list that are no raids, nearest to its level last.
-function UI.DungeonChoices(bot)
+-- When includeRaids is true (for DUNGEON_QUESTS), includes supported classic raids as well.
+function UI.DungeonChoices(bot, includeRaids)
     local list = {}
+    local seen = {}
     for _, entry in ipairs(State.BotReadiness(bot)) do
-        if not entry.d.raid and (entry.d.run == nil or entry.d.run) then
+        if (includeRaids or not entry.d.raid) and (entry.d.run == nil or entry.d.run) then
+            list[#list + 1] = entry
+            seen[entry.d.id] = true
+        end
+    end
+    if includeRaids then
+        local botLvl = (bot and bot.lvl) or 1
+        local extra = {}
+        for _, d in pairs(State.dungeons or {}) do
+            if not seen[d.id] and (d.run == nil or d.run) and botLvl + 5 >= (d.min or 1) then
+                extra[#extra + 1] = { d = d, pct = State.BotDungeonReadiness(bot, d.id) or 0 }
+            end
+        end
+        table.sort(extra, function(a, b)
+            if (a.d.raid and 1 or 0) ~= (b.d.raid and 1 or 0) then
+                return not a.d.raid
+            end
+            if (a.d.min or 0) ~= (b.d.min or 0) then
+                return (a.d.min or 0) < (b.d.min or 0)
+            end
+            return (a.d.id or 0) < (b.d.id or 0)
+        end)
+        for _, entry in ipairs(extra) do
             list[#list + 1] = entry
         end
     end
@@ -383,16 +407,20 @@ local function CreateOrders(parent)
             end
             return items
         end
-        -- A dungeon run: the dungeons in the bot's reach, with its readiness for each.
+        -- A dungeon run or dungeon quests order: the dungeons (and raids for DUNGEON_QUESTS) in the bot's reach.
         if Data.ORDERS[order] and Data.ORDERS[order].needsDungeon then
             local items = {}
             if level == 1 then
-                local list = UI.DungeonChoices(bot)
+                local list = UI.DungeonChoices(bot, order == "DUNGEON_QUESTS")
                 if #list == 0 then
                     items[#items + 1] = { text = "|cff808080No dungeon in its reach|r", isTitle = true }
                 end
                 for _, entry in ipairs(list) do
-                    items[#items + 1] = { text = UI.DungeonText(entry), value = entry.d.id }
+                    local label = UI.DungeonText(entry)
+                    if entry.d.raid then
+                        label = "|cffc080ff[Raid]|r " .. label
+                    end
+                    items[#items + 1] = { text = label, value = entry.d.id }
                 end
             end
             return items
@@ -735,7 +763,9 @@ local function CreateOrders(parent)
                 return
             end
             opts.zone = d.zone
-            opts.runs = d.runs or 1
+            if d.o == "DUNGEON" then
+                opts.runs = d.runs or 1
+            end
         elseif TargetKind(d.o) == "item" then
             if not d.zone then
                 UI.Notify("Pick an item first: search for it by name.", true)
@@ -788,7 +818,7 @@ local function RefreshOrders(f, bot)
         current = current .. ": " .. bot.ozn .. ((bot.ofn or 0) > 0 and
             string.format(" (%d of %d in the guild storage)", bot.ofs or 0, bot.ofn) or
             string.format(" (%d in the guild storage, no target)", bot.ofs or 0))
-    elseif bot.o == "DUNGEON" and bot.ozn and bot.ozn ~= "" then
+    elseif (bot.o == "DUNGEON" or bot.o == "DUNGEON_QUESTS") and bot.ozn and bot.ozn ~= "" then
         current = current .. ": " .. bot.ozn
     elseif bot.o == "LEVEL_ZONE" and bot.ozn and bot.ozn ~= "" then
         current = current .. " in " .. bot.ozn .. (bot.aa and " (auto-advance)" or "")
@@ -879,58 +909,70 @@ local function RefreshOrders(f, bot)
             f.askedDungeons = true
             Protocol.Get("dungeons")
         end
-        f.zoneLabel:SetText("Dungeon")
+        local isDungeonQuests = d.o == "DUNGEON_QUESTS"
+        f.zoneLabel:SetText(isDungeonQuests and "Dungeon / Raid" or "Dungeon")
         local chosen
-        for _, entry in ipairs(UI.DungeonChoices(bot)) do
+        for _, entry in ipairs(UI.DungeonChoices(bot, isDungeonQuests)) do
             if entry.d.id == d.zone then
                 chosen = entry
             end
         end
         if chosen then
             f.zoneDD:SetSelected(chosen.d.id, chosen.d.n or "?")
-            local members = bot.sqm or 0
-            local roles = UI.SquadRoles(bot)
-            local group = string.format("%d tank%s, %d healer%s, %d damage", roles.tank, roles.tank == 1 and "" or "s",
-                roles.heal, roles.heal == 1 and "" or "s", roles.dps)
-            if roles.tank == 0 or roles.heal == 0 then
-                group = group .. " |cffff8040(" .. (roles.tank == 0 and "no tank" or "")
-                    .. ((roles.tank == 0 and roles.heal == 0) and ", " or "") .. (roles.heal == 0 and "no healer" or "") .. ")|r"
-            end
-            -- How ready the tanks and healers are in their dungeon sets (a role the owner gave them), and a hint when
-            -- the tank does not lead: the group walks behind its leader.
-            local sets = ""
-            local function setOf(member, what)
-                local pct = State.BotRoleReadiness(member, chosen.d.id)
-                if pct then
-                    local color = pct >= 90 and "|cff40ff40" or (pct >= 50 and "|cffffd100" or "|cffff4040")
-                    sets = sets .. string.format(" %s %s: dungeon set %s%d%%|r.", what, member.n or "?", color, pct)
+            if isDungeonQuests then
+                f.zoneInfo:SetText(string.format("%s completes available open-world prequests and picks up %s quests "
+                    .. "(level %d-%d), then advances to the next queued order or Autopilot.",
+                    bot.n or "It", chosen.d.raid and "raid" or "dungeon", chosen.d.min or 0, chosen.d.max or 0))
+            else
+                local members = bot.sqm or 0
+                local roles = UI.SquadRoles(bot)
+                local group = string.format("%d tank%s, %d healer%s, %d damage", roles.tank, roles.tank == 1 and "" or "s",
+                    roles.heal, roles.heal == 1 and "" or "s", roles.dps)
+                if roles.tank == 0 or roles.heal == 0 then
+                    group = group .. " |cffff8040(" .. (roles.tank == 0 and "no tank" or "")
+                        .. ((roles.tank == 0 and roles.heal == 0) and ", " or "") .. (roles.heal == 0 and "no healer" or "") .. ")|r"
                 end
+                -- How ready the tanks and healers are in their dungeon sets (a role the owner gave them), and a hint when
+                -- the tank does not lead: the group walks behind its leader.
+                local sets = ""
+                local function setOf(member, what)
+                    local pct = State.BotRoleReadiness(member, chosen.d.id)
+                    if pct then
+                        local color = pct >= 90 and "|cff40ff40" or (pct >= 50 and "|cffffd100" or "|cffff4040")
+                        sets = sets .. string.format(" %s %s: dungeon set %s%d%%|r.", what, member.n or "?", color, pct)
+                    end
+                end
+                for _, member in ipairs(roles.tanks) do
+                    setOf(member, "Tank")
+                end
+                for _, member in ipairs(roles.heals) do
+                    setOf(member, "Healer")
+                end
+                if roles.tank > 0 and State.BotGroupRole(bot) ~= "tank" then
+                    sets = sets .. " |cffff8040The tank does not lead the squad: the group follows " .. (bot.n or "this bot") .. ".|r"
+                end
+                -- An order that is going: the runs it still has.
+                if bot.o == "DUNGEON" and bot.oz == chosen.d.id and (bot.druns or 0) > 0 then
+                    sets = sets .. string.format(" |cff9d9d9dThe order has %d run%s left (%d done).|r", bot.druns,
+                        bot.druns == 1 and "" or "s", bot.drund or 0)
+                end
+                f.zoneInfo:SetText(string.format("%s is %d%% ready (level %d-%d, gear level %d asked). It leads %s: %s.%s",
+                    bot.n or "It", chosen.pct, chosen.d.min or 0, chosen.d.max or 0, chosen.d.gl or 0,
+                    members > 0 and ("a squad of " .. (members + 1)) or "|cffff8040no squad, it would go alone|r", group, sets))
             end
-            for _, member in ipairs(roles.tanks) do
-                setOf(member, "Tank")
-            end
-            for _, member in ipairs(roles.heals) do
-                setOf(member, "Healer")
-            end
-            if roles.tank > 0 and State.BotGroupRole(bot) ~= "tank" then
-                sets = sets .. " |cffff8040The tank does not lead the squad: the group follows " .. (bot.n or "this bot") .. ".|r"
-            end
-            -- An order that is going: the runs it still has.
-            if bot.o == "DUNGEON" and bot.oz == chosen.d.id and (bot.druns or 0) > 0 then
-                sets = sets .. string.format(" |cff9d9d9dThe order has %d run%s left (%d done).|r", bot.druns,
-                    bot.druns == 1 and "" or "s", bot.drund or 0)
-            end
-            f.zoneInfo:SetText(string.format("%s is %d%% ready (level %d-%d, gear level %d asked). It leads %s: %s.%s",
-                bot.n or "It", chosen.pct, chosen.d.min or 0, chosen.d.max or 0, chosen.d.gl or 0,
-                members > 0 and ("a squad of " .. (members + 1)) or "|cffff8040no squad, it would go alone|r", group, sets))
         else
-            f.zoneDD:SetSelected(nil, "Choose a dungeon")
+            f.zoneDD:SetSelected(nil, isDungeonQuests and "Choose a dungeon or raid" or "Choose a dungeon")
             f.zoneInfo:SetText(bot.gl and "" or "|cff9d9d9dKnown while the bot is in the world.|r")
         end
         f.autoAdvance:Hide()
-        f.runsLabel:Show()
-        f.runsDD:Show()
-        f.runsDD:SetSelected(d.runs or 1, tostring(d.runs or 1))
+        if isDungeonQuests then
+            f.runsLabel:Hide()
+            f.runsDD:Hide()
+        else
+            f.runsLabel:Show()
+            f.runsDD:Show()
+            f.runsDD:SetSelected(d.runs or 1, tostring(d.runs or 1))
+        end
     elseif needsZone then
         f.runsLabel:Hide()
         f.runsDD:Hide()

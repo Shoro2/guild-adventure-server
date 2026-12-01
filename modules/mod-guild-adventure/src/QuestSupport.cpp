@@ -386,6 +386,16 @@ bool QuestSupport::MayTake(Player* player, Quest const* quest) const
     // Not what the planner has just dropped to keep the quest log open (unless now needed as a provider sub-quest).
     if (!isProvider && WasDropped(player->GetGUID(), quest->GetQuestId()))
         return false;
+    // Never accept a quest whose Unique fixed reward item the bot already owns (e.g. Argent Dawn Commission, Standard
+    // Issue Flare Gun): Player::CanRewardQuest(quest, choice, false) would refuse the turn-in with CANT_CARRY_MORE_OF_THIS.
+    if (!isProvider && OwnsUniqueQuestReward(player, quest))
+        return false;
+    // Repeatable Writs / reputation turn-ins are done at most once per bot in AUTO / quest mode: AzerothCore records
+    // first completion in m_RewardedQuests (IsQuestRewarded) even though GetQuestRewardStatus returns false for repeats.
+    if (!isProvider && quest->IsRepeatable() &&
+        (quest->IsDailyOrWeekly() || quest->IsMonthly() || quest->IsDFQuest() || quest->IsPVPQuest() ||
+         player->IsQuestRewarded(quest->GetQuestId())))
+        return false;
     // The last two slots of the quest log stay free. mod-playerbots' NewRpg empties a log with fewer than two free
     // slots the next time it looks at a quest giver (NewRpgBaseAction::OrganizeQuestLog): quests far below the bot and
     // quests of other zones go, finished ones included, and NewRpg takes quests in passing. (A shaman's finished quest
@@ -458,6 +468,38 @@ bool QuestSupport::CanOpenGameObjectLock(Player* player, uint32 goEntry)
 bool QuestSupport::IsDirectTurnInQuest(Quest const* quest)
 {
     return quest && (!quest->GetQuestMethod() || quest->IsAutoComplete());
+}
+
+bool QuestSupport::OwnsUniqueQuestReward(Player const* player, Quest const* quest)
+{
+    if (!player || !quest)
+        return false;
+    for (uint8 i = 0; i < QUEST_REWARDS_COUNT; ++i)
+    {
+        uint32 const itemId = quest->RewardItemId[i];
+        uint32 const count = quest->RewardItemIdCount[i];
+        if (!itemId || !count)
+            continue;
+        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+        if (proto && proto->MaxCount > 0 && player->GetItemCount(itemId, true) + count > uint32(proto->MaxCount))
+            return true;
+    }
+    return false;
+}
+
+bool QuestSupport::CanRewardQuestFull(Player* player, Quest const* quest)
+{
+    if (!player || !quest)
+        return false;
+    if (OwnsUniqueQuestReward(player, quest))
+        return false;
+    uint32 const choices = quest->GetRewChoiceItemsCount();
+    if (choices == 0)
+        return player->CanRewardQuest(quest, 0, false);
+    for (uint32 i = 0; i < choices; ++i)
+        if (player->CanRewardQuest(quest, i, false))
+            return true;
+    return false;
 }
 
 bool QuestSupport::HasAllDirectTurnInItems(Player* player, Quest const* quest)

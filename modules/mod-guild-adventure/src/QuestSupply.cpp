@@ -19,6 +19,7 @@
 #include "OrderService.h"
 #include "BotSettings.h"
 #include "BotDriver.h"
+#include "CraftOrders.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
 #include "Item.h"
@@ -52,8 +53,89 @@ namespace
     // it up before the bot that needed it looked again.)
     constexpr uint32 QuestCraftAgainMs = 30 * MINUTE * IN_MILLISECONDS;
     constexpr uint32 CrafterRestMs = 5 * MINUTE * IN_MILLISECONDS;
+    constexpr uint32 AutoOrderGapMs = 30 * MINUTE * IN_MILLISECONDS;
+    constexpr uint32 MaxAutoQuestCraftCount = 20;
     std::unordered_map<uint64, uint32> questCraftAt;        // (needer << 32) | item -> getMSTime() of its last craft
     std::unordered_map<ObjectGuid, uint32> crafterRestUntil; // crafter -> getMSTime(): no craft for another bot before
+    std::unordered_map<uint64, uint32> autoOrderAt;         // (owner << 32) | item -> getMSTime() of last auto craft order
+
+    // Expensive endgame / raid-tier crafting mats that should never be auto-ordered for optional quests.
+    bool IsExpensiveEndgameMat(uint32 itemId)
+    {
+        switch (itemId)
+        {
+            case 12360: // Arcanite Bar
+            case 12363: // Arcane Crystal
+            case 18562: // Elementium Ore
+            case 17771: // Elementium Bar
+            case 14342: // Mooncloth
+            case 11371: // Dark Iron Bar
+            case 15407: // Cured Rugged Hide
+            case 16006: // Delicate Arcanite Converter
+            case 13468: // Black Lotus
+            case 14344: // Large Brilliant Shard
+            case 16203: // Greater Eternal Essence
+            case 20725: // Nexus Crystal
+            case 17010: // Fiery Core
+            case 17011: // Lava Core
+            case 17203: // Sulfuron Ingot
+            case 12662: // Demonic Rune
+            case 18512: // Larval Acid
+            case 12809: // Guardian Stone
+            case 12361: // Blue Sapphire
+            case 12364: // Huge Emerald
+            case 12799: // Large Opal
+            case 12800: // Azerothian Diamond
+            case 12753: // Skin of Shadow
+            case 7076:  // Essence of Earth
+            case 7078:  // Essence of Fire
+            case 7080:  // Essence of Water
+            case 7082:  // Essence of Air
+            case 12803: // Living Essence
+            case 12808: // Essence of Undeath
+            case 15410: // Scale of Onyxia
+            case 11382: // Blood of the Mountain
+            case 12811: // Righteous Orb
+                return true;
+            default:
+                break;
+        }
+        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+        return proto && (proto->Quality >= ITEM_QUALITY_RARE || proto->ItemLevel >= 65);
+    }
+
+    bool IsExpensiveEndgameQuestCraft(Quest const* quest, uint32 itemId, std::vector<uint32> const& recipes)
+    {
+        if (!quest)
+            return true;
+        uint32 const qType = quest->GetType();
+        if (qType == QUEST_TYPE_RAID || qType == QUEST_TYPE_RAID_10 || qType == QUEST_TYPE_RAID_25 ||
+            quest->GetZoneOrSort() == -QUEST_SORT_EPIC)
+            return true;
+        if (IsExpensiveEndgameMat(itemId))
+            return true;
+        // Require at least one recipe whose reagents do not consume expensive endgame / raid materials.
+        bool anyAffordable = false;
+        for (uint32 spellId : recipes)
+        {
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+            if (!info)
+                continue;
+            bool costly = false;
+            for (uint8 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+                if (info->Reagent[r] > 0 && info->ReagentCount[r] && IsExpensiveEndgameMat(uint32(info->Reagent[r])))
+                {
+                    costly = true;
+                    break;
+                }
+            if (!costly)
+            {
+                anyAffordable = true;
+                break;
+            }
+        }
+        return !anyAffordable;
+    }
 
     // The recipe can be cast where the crafter stands: its anvil, forge or fire in reach, its tools in the bags.
     bool CanCraftHere(Player* crafter, SpellInfo const* info)
@@ -232,6 +314,38 @@ void OrderService::SupplyQuestItems(AdventureGuild& guild, GuildBot& bot, Player
                             crafterRestUntil[crafter->GetGUID()] = now + CrafterRestMs;
                         started = true;
                         break;
+                    }
+                }
+            }
+            // (4) Could not craft in place (e.g. needs a forge/anvil or reagents are not yet in storage): queue an
+            // automatic Guild Craft Order if a guild member knows an affordable recipe, so crafters make it on their
+            // next town trip or in profession mode (reusing CraftOrders + ResolveSupply). Skip repeatable quests
+            // (e.g. Argent Dawn Craftsman's Writs) so they do not become infinite guild crafting sinks.
+            if (!started && GetSettings().professionsCraftOrders && !quest->IsRepeatable() &&
+                !sCraftOrders.HasOpen(owner, itemId) && !IsExpensiveEndgameQuestCraft(quest, itemId, recipes))
+            {
+                uint64 const orderKey = (uint64(owner) << 32) | itemId;
+                auto lastOrder = autoOrderAt.find(orderKey);
+                if (lastOrder == autoOrderAt.end() || getMSTimeDiff(lastOrder->second, now) >= AutoOrderGapMs)
+                {
+                    bool guildKnowsRecipe = false;
+                    for (Player* crafter : crafters)
+                    {
+                        for (uint32 spellId : recipes)
+                            if (crafter->HasSpell(spellId))
+                            {
+                                guildKnowsRecipe = true;
+                                break;
+                            }
+                        if (guildKnowsRecipe)
+                            break;
+                    }
+                    if (guildKnowsRecipe)
+                    {
+                        autoOrderAt[orderKey] = now;
+                        if (sCraftOrders.AddAutoQuestOrder(guild, itemId, std::min(missing, MaxAutoQuestCraftCount)))
+                            LOG_INFO(ActivityLog, "activity: {} requested {} x {} via guild craft order for quest {} \"{}\"",
+                                bot.name, std::min(missing, MaxAutoQuestCraftCount), proto->Name1, questId, quest->GetTitle());
                     }
                 }
             }

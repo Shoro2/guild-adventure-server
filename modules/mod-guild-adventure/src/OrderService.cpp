@@ -96,15 +96,16 @@ using namespace GuildAdventure;
 
 namespace
 {
-    // A quest whose zone is the area of a dungeon or raid (QuestSortID): its targets live inside.
+    // A quest whose objectives live inside a dungeon or raid (rather than an open-world prequest chain step).
     bool IsDungeonQuest(Quest const* quest)
     {
-        int32 const sort = quest ? quest->GetZoneOrSort() : 0;
-        if (sort <= 0)
+        if (!quest)
             return false;
-        AreaTableEntry const* area = sAreaTableStore.LookupEntry(uint32(sort));
-        MapEntry const* map = area ? sMapStore.LookupEntry(area->mapid) : nullptr;
-        return map && map->Instanceable();
+        if (sWorldIndex.IsDungeonInstanceQuest(quest->GetQuestId()))
+            return true;
+        uint32 const type = quest->GetType();
+        return type == QUEST_TYPE_DUNGEON || type == QUEST_TYPE_RAID || type == QUEST_TYPE_HEROIC ||
+            type == QUEST_TYPE_RAID_10 || type == QUEST_TYPE_RAID_25;
     }
 
     constexpr uint32 TickMs = 1000;
@@ -2352,6 +2353,10 @@ namespace
             QuestStatus const status = player->GetQuestStatus(questId);
             if (status == QUEST_STATUS_COMPLETE)
             {
+                // Skip turn-in if the bot already owns a Unique fixed reward item (CareForStaleQuests abandons
+                // repeatable / direct-turn-in quests that can never be rewarded).
+                if (QuestSupport::OwnsUniqueQuestReward(player, quest))
+                    continue;
                 // A completed quest whose turn-in failed twice stays in the log (the owner can turn it in when playing the bot).
                 auto turnInBlock = bot.questBlocks.find(questId);
                 if (turnInBlock != bot.questBlocks.end() && turnInBlock->second.blocked)
@@ -2385,8 +2390,10 @@ namespace
                 continue;
 
             // Quests the bot out-levelled (grey) are not worked any more; NewRpg drops them when the log fills up.
-            // Keep working a grey or repeatable quest when it is needed as a provider sub-quest or teaches an unlearned class spell.
-            if (!isNeededProvider && !isClassSpell && !NewRpgHelpers::IsQuestWorthDoing(player, quest))
+            // Keep working a grey or repeatable quest when it is needed as a provider sub-quest, teaches an unlearned
+            // class spell, or is an active open-world prequest under DUNGEON_QUESTS.
+            bool const isDungeonOrder = bot.order.type == OrderType::DungeonQuests && bot.order.zoneId != 0;
+            if (!isNeededProvider && !isClassSpell && !isDungeonOrder && !NewRpgHelpers::IsQuestWorthDoing(player, quest))
                 continue;
 
             auto block = bot.questBlocks.find(questId);
@@ -3014,6 +3021,38 @@ namespace
                     addInteraction(QUEST_OBJECTIVES_COUNT + i, *plan, progress.ItemCount[i], need);
                     continue;
                 }
+                // A locked quest chest whose key item drops from creatures, OR a quest UseItem spell whose reagent
+                // (e.g. Fetid Skull for Mystic Crystal in "Marauders of Darrowshire") drops from creatures: farm the
+                // missing key / reagent first, then perform the interaction.
+                if (InteractionPlan const* plan = QuestInteraction::Resolve(player, quest, QUEST_OBJECTIVES_COUNT + i))
+                {
+                    if (plan->kind == InteractionKind::UseObject && plan->itemId && !player->HasItemCount(plan->itemId, 1))
+                    {
+                        std::vector<SpawnPoint> const keySources = FilterItemSourcesForPlayer(player, plan->itemId, questId);
+                        if (!keySources.empty() && addObjective(QUEST_OBJECTIVES_COUNT + i, keySources, progress.ItemCount[i], need, plan->itemId))
+                            continue;
+                    }
+                    else if (plan->kind == InteractionKind::UseItem && plan->spellId && player->HasItemCount(plan->itemId, 1))
+                    {
+                        if (SpellInfo const* sInfo = sSpellMgr->GetSpellInfo(plan->spellId))
+                        {
+                            bool farmedReagent = false;
+                            for (uint8 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+                                if (sInfo->Reagent[r] > 0 && sInfo->ReagentCount[r] &&
+                                    !player->HasItemCount(uint32(sInfo->Reagent[r]), sInfo->ReagentCount[r]))
+                                {
+                                    std::vector<SpawnPoint> const reagSources = FilterItemSourcesForPlayer(player, uint32(sInfo->Reagent[r]), questId);
+                                    if (!reagSources.empty() && addObjective(QUEST_OBJECTIVES_COUNT + i, reagSources, progress.ItemCount[i], need, uint32(sInfo->Reagent[r])))
+                                    {
+                                        farmedReagent = true;
+                                        break;
+                                    }
+                                }
+                            if (farmedReagent)
+                                continue;
+                        }
+                    }
+                }
                 std::vector<SpawnPoint> const itemSources = FilterItemSourcesForPlayer(player, item, questId);
                 if (!itemSources.empty() && addObjective(QUEST_OBJECTIVES_COUNT + i, itemSources, progress.ItemCount[i], need))
                     continue;
@@ -3355,7 +3394,17 @@ namespace
             uint32 const questId = player->GetQuestSlotQuestId(slot);
             Quest const* quest = questId ? sObjectMgr->GetQuestTemplate(questId) : nullptr;
             if (!quest || withTask.count(questId) || questId == rt.task.questId ||
-                sWorldIndex.QuestTeachesUnlearnedSpell(player, questId))
+                sWorldIndex.QuestTeachesUnlearnedSpell(player, questId) ||
+                IsDungeonQuest(quest) ||
+                (bot.order.type == OrderType::DungeonQuests && bot.order.zoneId &&
+                 [&]()
+                 {
+                     DungeonPlan const* p = sDungeons.GetPlan(bot.order.zoneId);
+                     if (!p)
+                         return false;
+                     auto const& dq = sWorldIndex.GetDungeonQuests(p->mapId);
+                     return std::binary_search(dq.begin(), dq.end(), questId);
+                 }()))
                 continue;
             QuestStatus const status = player->GetQuestStatus(questId);
             if (status == QUEST_STATUS_COMPLETE)
@@ -4105,6 +4154,8 @@ void OrderService::StepFast(ObjectGuid guid, BotRuntime& rt)
                 // is stale and would otherwise block cast-time spells and crafting with SPELL_FAILED_MOVING.
                 if (standing->IsAlive())
                     GuildBotHolder::ClearStaleMovingFlags(standing);
+                if (GuildBotHolder::ClearStaleRoot(standing, sGuildBotHolder.IsWatched(standing->GetGUID())))
+                    LOG_INFO("module", "mod-guild-adventure: cleared stale root on {} during step", standing->GetName());
 
                 // Keep swimming flags and active splines synchronized for server-driven characters (they do not send
                 // client water packets):
@@ -4861,10 +4912,12 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
             PauseStuck(rt);
             // (The task's own line comes back when the task goes on: after a walk around a pack the status read
             // "Keeping away from creatures it cannot take together" for as long as the task ran, 268 s in one case.)
-            if (rt.whyBeforeAside.empty() && rt.why.rfind("Keeping away", 0) != 0 && rt.why.rfind("Getting out of a camp", 0) != 0)
+            if (rt.whyBeforeAside.empty() && rt.why.rfind("Keeping away", 0) != 0 && rt.why.rfind("Getting out of a camp", 0) != 0 &&
+                rt.why.rfind("Steering around", 0) != 0)
                 rt.whyBeforeAside = rt.why;
-            rt.why = rt.escape.leaving ? "Getting out of a camp it cannot take" : (rt.escape.pack ? "Keeping away from creatures it cannot "
-                "take together" : "Keeping away from a creature far above its level");
+            rt.why = rt.escape.travel ? "Steering around a creature on its way" :
+                (rt.escape.leaving ? "Getting out of a camp it cannot take" : (rt.escape.pack ? "Keeping away from creatures it cannot "
+                "take together" : "Keeping away from a creature far above its level"));
             return;
         case Escape::Result::GotAway:
             // Not straight back into it: the place is set aside. The task ends and NewRpg forgets where it was going
@@ -4961,18 +5014,40 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
             // hearthstone.)
             bool const walkingPack = pack && rt.packWalked;
             rt.packWalked = false;
+            bool roamerExhausted = false;
             if ((!pack || walkingPack) && !stood && rt.task.kind != TaskKind::None && !player->GetTransport() &&
                 !sRoadMap.IsNearTransportNode(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), 250.0f))
             {
                 std::string who;
-                Escape::RoamerNear(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetLevel(), &who);
-                if (who.empty())
-                    if (Creature const* seen = ObjectAccessor::GetCreature(*player, rt.threatSeen))
-                        who = Acore::StringFormat("{} (level {})", seen->GetName(), uint32(seen->GetLevel()));
+                float roamerX = 0.0f, roamerY = 0.0f;
+                bool const hasRoamerPos = Escape::RoamerNear(player->GetMapId(), player->GetPositionX(), player->GetPositionY(),
+                    player->GetLevel(), &who, nullptr, &roamerX, &roamerY);
+                Creature const* seen = ObjectAccessor::GetCreature(*player, rt.threatSeen);
+                if (who.empty() && seen)
+                    who = Acore::StringFormat("{} (level {})", seen->GetName(), uint32(seen->GetLevel()));
                 if (PauseForRoamer(player, rt, who))
                 {
                     BotDriver::Rest(player);
                     break;
+                }
+                // Cross-task or per-task wait limit reached: stop waiting in place, mark the roamer's area to route
+                // around it, drop a blocked flight master if the roamer sits on it, and postpone the blocked target.
+                roamerExhausted = true;
+                float avoidX = hasRoamerPos ? roamerX : (seen ? seen->GetPositionX() : 0.0f);
+                float avoidY = hasRoamerPos ? roamerY : (seen ? seen->GetPositionY() : 0.0f);
+                if (hasRoamerPos || seen)
+                {
+                    constexpr uint32 RoamerAvoidMs = 5 * MINUTE * IN_MILLISECONDS;
+                    rt.AddAvoidArea(player->GetMapId(), avoidX, avoidY, player->GetLevel(), RoamerAvoidMs, false, 75.0f);
+                    if (rt.task.hasFlightVia &&
+                        Dist2d(rt.task.flightVia.x, rt.task.flightVia.y, avoidX, avoidY) <= 90.0f)
+                    {
+                        rt.task.hasFlightVia = false;
+                        rt.task.noFlight = true;
+                    }
+                    LOG_INFO(ActivityLog, "activity: {} stops waiting for {} after repeated blocks: avoiding ({:.0f}, {:.0f}) for 5 min "
+                        "to find a way around or switch objectives", bot.name,
+                        who.empty() ? std::string("a creature far above its level") : who, avoidX, avoidY);
                 }
             }
             // A voyage's walk to its dock, on land and away from the dock, too: it was let walk on, and a level-54 priest's
@@ -5024,8 +5099,8 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
                             bot.name, ToString(task.kind), task.targetName.empty() ? "-" : task.targetName, uint32(player->GetLevel()) + 1,
                             GuardedAsideMs / (MINUTE * IN_MILLISECONDS), player->GetDistance2d(task.spot.x, task.spot.y));
                     }
-                    // (A creature that keeps to its place and whose reach the way leads into: at once, it will not leave.)
-                    else if (stood || ++kept.count >= packTries || task.kind == TaskKind::Grind || task.gatherRound)
+                    // (A creature that keeps to its place or has exhausted the roamer wait budget: postpone at once.)
+                    else if (stood || roamerExhausted || ++kept.count >= packTries || task.kind == TaskKind::Grind || task.gatherRound)
                     {
                         waitMs = 0;
                         // A walk to a place to gather at that a pack ended counts with the refused ones: the next place of
@@ -6014,6 +6089,9 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
         case OrderType::Dungeon:
             RunDungeon(guild, bot, player, rt);
             break;
+        case OrderType::DungeonQuests:
+            RunDungeonQuests(guild, bot, player, rt);
+            break;
         case OrderType::Farm:
             RunFarm(guild, bot, player, rt);
             break;
@@ -6804,6 +6882,10 @@ void OrderService::RunAdventure(AdventureGuild& guild, GuildBot& bot, Player* pl
     // (Not for the leader of a quest partner squad: the quest it was formed for comes first, QuestPartners.h.)
     if (!(rt.squad.partnerQuest && rt.squad.leads) && PlanErrand(guild, bot, player, rt, zone->zoneId, player->GetZoneId() != zone->zoneId))
         return;
+    // Capital-city quest sweep: if standing in a capital (e.g. right after an errand) or when a same-region capital
+    // has eligible quests waiting off cooldown, pick them up so city & cross-zone chains stay connected.
+    if (!(rt.squad.partnerQuest && rt.squad.leads) && PlanCityPickup(guild, bot, player, rt, zone->zoneId))
+        return;
 
     // On its way to its zone with its inn in that zone and far from here: the hearthstone is the way, as it is a
     // player's way back from an errand in a city or across the sea. (With instant flights what a travel costs is the
@@ -7039,10 +7121,49 @@ void OrderService::RunAdventure(AdventureGuild& guild, GuildBot& bot, Player* pl
     // No quest work in the zone right now: the hand-ins that wait outside it come before grinding.
     if (PlanErrand(guild, bot, player, rt, zone->zoneId, true, true))
         return;
-    // At the level cap grinding earns no experience: a bot that has no quest left waits at the inn (until professions,
-    // dungeons and raids give a capped bot something to do) and looks at the zones again every few minutes.
+    // At the level cap grinding earns no experience: before falling back to professions, grinding or waiting at the inn,
+    // check whether another zone still has eligible quests for an AUTO bot (e.g. when the current zone ran dry or its
+    // remaining quest was temporarily set aside while other zones still hold work).
     if (IsAtLevelCap(player))
     {
+        if (PlanRetreat(bot, player, rt))
+            return;
+        if (bot.order.type == OrderType::Auto)
+        {
+            if (rt.gateRecheck)
+            {
+                rt.gateRecheck = false;
+                rt.unreachableZones[zone->zoneId] = now + ZoneRestMs;
+            }
+            if (!(rt.emptyZone == zone->zoneId && now < rt.emptyZoneUntil))
+            {
+                rt.emptyZone = zone->zoneId;
+                rt.emptyZoneUntil = now + EmptyZoneMs;
+                rt.emptyZoneDeaths = false;
+            }
+            uint32 const nextZone = ChooseZone(guild, bot, player, zone->zoneId);
+            ZoneTemplate const* nextTpl = nextZone && nextZone != zone->zoneId ? sGuildAdventureMgr.GetZone(nextZone) : nullptr;
+            if (nextTpl)
+            {
+                bool const nextSea = sWorldIndex.CountTravelLegs(GetRegion(player),
+                    GetZoneRegion(nextTpl->continent, nextZone, guild.team), guild.team, level) != 0;
+                uint32 const nextQuests = CountEligibleQuests(player, nextZone, nextSea);
+                if (nextQuests > 0)
+                {
+                    rt.targetZone = nextZone;
+                    rt.zoneChosenAt = now;
+                    rt.idleHolds = 0;
+                    rt.noZoneSince = 0;
+                    LOG_INFO(ActivityLog, "activity: {} is level {} (the level cap) and has no quest left in {}: moves on to {} ({} quest{} there)",
+                        bot.name, uint32(level), zone->name, nextTpl->name, nextQuests, nextQuests == 1 ? "" : "s");
+                    return;
+                }
+            }
+            // Before falling back to professions/grinding at the level cap, also check same-region capital cities
+            // for any remaining eligible quests/breadcrumbs.
+            if (PlanCityPickup(guild, bot, player, rt, zone->zoneId, true))
+                return;
+        }
         // The guild's ammunition first when an engineer could make what runs low (the owner, 2026-11-22: [quote left out]): at the cap its professions are mostly done
         // and it comes to a hub seldom, so the profession mode makes it (WorkOnProfessions) and hands back to the
         // autopilot when there is nothing left.
@@ -7610,6 +7731,7 @@ uint32 OrderService::ChooseZone(AdventureGuild const& guild, GuildBot const& bot
         float cost = 0.0f;
         bool early = false;      // the bot is in the first levels of the zone's range: most of what lives there is above it
         bool toppingOut = false; // the bot is already at zone.maxLevel (not worth crossing the sea when a zone with headroom exists)
+        bool outleveled = false; // level > zone.maxLevel while still levelling: in-range zones come first
         bool sea = false;        // a ship or zeppelin lies between the bot and the zone
         uint32 deaths = 0;      // guild characters of the bot's level - 1 and above that died there in the last hours
         bool hot = false;       // ... HotZoneDeaths of them or more: the zone comes after the others
@@ -7750,8 +7872,27 @@ uint32 OrderService::ChooseZone(AdventureGuild const& guild, GuildBot const& bot
             continue;
         auto activeItr = activeYellowGreenByZone.find(zone.zoneId);
         uint32 const activeYG = activeItr != activeYellowGreenByZone.end() ? uint32(activeItr->second.size()) : 0;
-        if (level < zone.minLevel || (level > zone.maxLevel && activeYG == 0))
+        if (level < zone.minLevel)
             continue;
+        // Zones whose nominal max_level is below the bot's level stay open whenever they still offer non-grey quests
+        // (e.g. lv 52-58 zones at level cap 60, or lv 55+ quests sitting inside lower-level zones). Quick-filter first
+        // so empty out-levelled zones cost no route queries and never enter the empty-zone/grind fallback.
+        bool const beyondZoneMax = level > zone.maxLevel;
+        if (beyondZoneMax && activeYG == 0)
+        {
+            auto seaActItr = seaActiveYellowGreenByZone.find(zone.zoneId);
+            bool hasAny = seaActItr != seaActiveYellowGreenByZone.end() && !seaActItr->second.empty();
+            if (!hasAny)
+                for (uint32 qid : sWorldIndex.GetZoneQuests(zone.zoneId))
+                    if (Quest const* q = sObjectMgr->GetQuestTemplate(qid))
+                        if (!rtRef.IsDangerous(qid, level) && IsQuestPickable(bot, player, q))
+                        {
+                            hasAny = true;
+                            break;
+                        }
+            if (!hasAny)
+                continue;
+        }
         int32 const legs = sWorldIndex.CountTravelLegs(region, GetZoneRegion(zone.continent, zone.zoneId, guild.team), guild.team, level);
         if (legs < 0)
             continue;
@@ -7781,11 +7922,15 @@ uint32 OrderService::ChooseZone(AdventureGuild const& guild, GuildBot const& bot
                 continue;
             }
         }
-        candidate.quests = candidate.sea && crossedLately ? 0 : CountEligibleQuests(player, zone.zoneId, candidate.sea);
+        bool const blockSeaRecent = crossedLately && !IsAtLevelCap(player);
+        candidate.quests = candidate.sea && blockSeaRecent ? 0 : CountEligibleQuests(player, zone.zoneId, candidate.sea);
         if (!candidate.sea && candidate.activeYellowGreen > candidate.quests)
             candidate.quests = candidate.activeYellowGreen;
-        if (candidate.sea && !crossedLately && candidate.seaActiveYellowGreen > candidate.quests)
+        if (candidate.sea && !blockSeaRecent && candidate.seaActiveYellowGreen > candidate.quests)
             candidate.quests = candidate.seaActiveYellowGreen;
+        // Never keep an out-levelled zone that has no actionable quests as a grind/fallback candidate.
+        if (beyondZoneMax && candidate.quests == 0 && candidate.activeYellowGreen == 0 && candidate.seaActiveYellowGreen == 0)
+            continue;
         float distance = (legs == 0 && hub->mapId == player->GetMapId()) ? Dist2d(player, hub->x, hub->y) : 0.0f;
         // Fresh low-level Alliance characters on Eastern Kingdoms (before knowing flight paths) can ride the Deeprun Tram
         // across the Searing Gorge / Burning Steppes divide.
@@ -7804,6 +7949,7 @@ uint32 OrderService::ChooseZone(AdventureGuild const& guild, GuildBot const& bot
         candidate.cost = distance + float(legs) * VoyageLegCost;
         candidate.early = level < zone.minLevel + ZoneComfortLevels;
         candidate.toppingOut = !IsAtLevelCap(player) && level >= zone.maxLevel;
+        candidate.outleveled = !IsAtLevelCap(player) && beyondZoneMax;
         candidate.deaths = CountGuildDeaths(guild.ownerAccount, zone.zoneId, level > 1 ? uint8(level - 1) : level);
         candidate.hot = candidate.deaths >= HotZoneDeaths;
         // The zone the bot stands in and has just set aside itself (nothing in it it could safely get to, two deaths)
@@ -7912,23 +8058,29 @@ uint32 OrderService::ChooseZone(AdventureGuild const& guild, GuildBot const& bot
     // quests (MinQuestsToCross), when no zone on this side has enough, and prefer zones with level headroom
     // (!toppingOut) over zones already at maxLevel (e.g. Darkshore 10-20 before Azuremyst Isle 1-10 at level 10).
     if (!best)
-        for (bool sea : { false, true })
+        for (bool outleveled : { false, true })
         {
-            for (bool toppingOut : { false, true })
+            for (bool sea : { false, true })
             {
-                if (!sea && toppingOut)
-                    break;
-                for (bool early : { false, true })
+                for (bool toppingOut : { false, true })
                 {
-                    for (Candidate const& candidate : candidates)
+                    if (!sea && toppingOut)
+                        break;
+                    for (bool early : { false, true })
                     {
-                        // (A zone that keeps killing the guild comes after the others, like one the bot has just grown into.)
-                        if (candidate.sea != sea || (sea && candidate.toppingOut != toppingOut) ||
-                            (candidate.early || candidate.hot) != early ||
-                            candidate.quests < (sea ? MinQuestsToCross : MinQuestsToMove))
-                            continue;
-                        if (!best || score(candidate) < score(*best))
-                            best = &candidate;
+                        for (Candidate const& candidate : candidates)
+                        {
+                            // (A zone that keeps killing the guild comes after the others, like one the bot has just grown into.)
+                            if (candidate.outleveled != outleveled || candidate.sea != sea ||
+                                (sea && candidate.toppingOut != toppingOut) ||
+                                (candidate.early || candidate.hot) != early ||
+                                candidate.quests < (sea ? MinQuestsToCross : MinQuestsToMove))
+                                continue;
+                            if (!best || score(candidate) < score(*best))
+                                best = &candidate;
+                        }
+                        if (best)
+                            break;
                     }
                     if (best)
                         break;
@@ -8114,15 +8266,26 @@ bool OrderService::IsQuestPickable(GuildBot const& bot, Player* player, Quest co
     if (block != bot.questBlocks.end() && block->second.blocked)
         return false;
 
-    if (player->GetQuestStatus(questId) != QUEST_STATUS_NONE || player->GetQuestRewardStatus(questId))
+    if (player->GetQuestStatus(questId) != QUEST_STATUS_NONE || player->GetQuestRewardStatus(questId) ||
+        player->IsQuestRewarded(questId))
         return false;
     if (sQuestSupport.WasDropped(player->GetGUID(), questId))
+        return false;
+    // Skip quests whose Unique fixed reward item the bot already owns, and direct turn-in / auto-complete quests
+    // (QuestMethod == 0, e.g. Argent Dawn Commission) that cannot currently be rewarded in full.
+    if (QuestSupport::OwnsUniqueQuestReward(player, quest))
+        return false;
+    if (QuestSupport::IsDirectTurnInQuest(quest) && !QuestSupport::CanRewardQuestFull(player, quest))
         return false;
 
     // The same rules NewRpg applies when it talks to the giver, so the bot never walks to a giver that will not hand
     // the quest out to it. Unlearned spell-teaching class quests stay pickable even if grey.
     bool const isClassSpell = sWorldIndex.QuestTeachesUnlearnedSpell(player, questId);
     if ((!isClassSpell && !NewRpgHelpers::IsQuestWorthDoing(player, quest)) || !NewRpgHelpers::IsQuestCapableDoing(player, quest))
+        return false;
+    // Open-world elite/group quests require QuestPartners (or a clearly green elite >= +5 levels that may be soloed).
+    if (sQuestPartners.IsGroupQuest(questId) && !sQuestPartners.IsEnabled(player) &&
+        !QuestPartnerService::IsSoloableGreenElite(quest, player->GetLevel()))
         return false;
 
     return player->CanTakeQuest(quest, false) && player->CanAddQuest(quest, false);
@@ -8662,7 +8825,8 @@ bool OrderService::PlanQuests(GuildBot const& bot, Player* player, BotRuntime& r
                 continue;
             // Not a quest whose work lies behind creatures the walk rules refuse (the zone pick counts it out as well): a
             // level-51 test character took five quests in the Blasted Lands whose creatures it would not have got to.
-            if (zoneId && !QuestWorkReachable(player, rt, zoneId, quest))
+            // Elite/group quests skip this solo-walk precheck because they will be tackled with QuestPartners.
+            if (zoneId && !sQuestPartners.IsGroupQuest(questId) && !QuestWorkReachable(player, rt, zoneId, quest))
                 continue;
 
             std::optional<SpawnPoint> giver = NearestSpawn(sWorldIndex.GetQuestStarters(questId), player, 0, true, reach, rt);
@@ -8682,6 +8846,7 @@ bool OrderService::PlanQuests(GuildBot const& bot, Player* player, BotRuntime& r
             candidate.bucket = (candidate.distance <= NearbyPickupRadius && colorRank <= 2) ? -1 : 2;
             candidate.questId = questId;
             candidate.task.kind = TaskKind::Pickup;
+            candidate.task.directAccept = sQuestPartners.IsGroupQuest(questId);
             candidate.task.questId = questId;
             candidate.task.hasSpot = true;
             candidate.task.spot = *giver;
@@ -9755,11 +9920,12 @@ bool OrderService::LiftOutOfGround(Player* player, BotRuntime& rt, std::string c
 {
     // Two characters fought Blighted Surges at the shore of Lake Mereldar, one of which spawns 3 yd under the lake's
     // sloping floor, ended 3 to 4 yd inside the ground and were rescued to a road 200 yd away, rounds 183 and 184. A bot
-    // that a few yards of terrain cover, with no floor under it, is put on the terrain right above it: where it was meant
-    // to stand. Once in two minutes; a bot deeper down, or one whose terrain above has no floor of its own, goes on to
-    // the rest of the ways out.
+    // that clipped under a cave/mine WMO floor (e.g. Drywhisker Gorge, Westfall/Duskwood mines) or a few yards of
+    // terrain with no floor under it is lifted cleanly back onto the walkable floor right above it. Once in two minutes;
+    // a bot deeper down, or with no walkable floor directly above, goes on to the rest of the ways out.
     constexpr uint32 AgainMs = 2 * MINUTE * IN_MILLISECONDS;
-    constexpr float MaxDepth = 8.0f;
+    constexpr float MaxTerrainDepth = 8.0f;
+    constexpr float MaxCaveFloorLift = 18.0f;
     uint32 const now = std::max<uint32>(getMSTime(), 1);
     if ((rt.liftedAt && getMSTimeDiff(rt.liftedAt, now) < AgainMs) || !player->IsAlive() || player->GetTransport() ||
         player->GetVehicle() || player->IsInFlight() || player->GetMap()->Instanceable())
@@ -9769,21 +9935,43 @@ bool OrderService::LiftOutOfGround(Player* player, BotRuntime& rt, std::string c
     float const x = player->GetPositionX();
     float const y = player->GetPositionY();
     float const z = player->GetPositionZ();
-    float const terrain = map->GetGridHeight(x, y);
-    if (terrain <= INVALID_HEIGHT || terrain - z < 1.0f || terrain - z > MaxDepth ||
-        map->GetHeight(phase, x, y, z + 2.0f, true, 100.0f) > INVALID_HEIGHT)
+    if (map->GetHeight(phase, x, y, z + 2.0f, true, 100.0f) > INVALID_HEIGHT)
         return false;
-    // The terrain's own surface there, and not a roof over it (a rock or a building on the terrain).
-    float const ground = map->GetHeight(phase, x, y, terrain + 1.0f, true, 3.0f);
-    if (ground <= INVALID_HEIGHT || std::fabs(ground - terrain) > 1.5f)
+
+    float liftZ = INVALID_HEIGHT;
+    char const* floorKind = "ground";
+    // (1) Cave / WMO / building floor directly above the bot: probe upward for the lowest walkable floor with navmesh.
+    for (float const probeOffset : { 4.0f, 7.0f, 11.0f, 15.0f, MaxCaveFloorLift + 0.5f })
+    {
+        float const cand = map->GetHeight(phase, x, y, z + probeOffset, true, probeOffset);
+        if (cand > z + 1.0f && cand <= z + MaxCaveFloorLift && GroundGuard::HasGroundAt(player, x, y, cand))
+        {
+            liftZ = cand;
+            floorKind = "floor";
+            break;
+        }
+    }
+    // (2) Fallback to open-world terrain surface directly above (e.g. shallow terrain/lake-shore clip).
+    if (liftZ <= INVALID_HEIGHT)
+    {
+        float const terrain = map->GetGridHeight(x, y);
+        if (terrain > INVALID_HEIGHT && terrain - z >= 1.0f && terrain - z <= MaxTerrainDepth)
+        {
+            float const ground = map->GetHeight(phase, x, y, terrain + 1.0f, true, 3.0f);
+            if (ground > INVALID_HEIGHT && std::fabs(ground - terrain) <= 1.5f)
+                liftZ = ground;
+        }
+    }
+    if (liftZ <= INVALID_HEIGHT)
         return false;
+
     rt.liftedAt = now;
     // (With the last walk the ground check let through: how it got there.)
     std::string const passed = sGroundGuard.DescribeLastPassed(player->GetGUID());
-    LOG_INFO(ActivityLog, "activity: {} stands {:.1f} yd inside the ground at ({:.0f}, {:.0f}, {:.0f}) map {}: it is put on the ground "
-        "right above it ({:.0f}); {}{}{}", player->GetName(), terrain - z, x, y, z, player->GetMapId(), ground, why,
+    LOG_INFO(ActivityLog, "activity: {} stands {:.1f} yd under the {} at ({:.0f}, {:.0f}, {:.0f}) map {}: it is put on the {} "
+        "right above it ({:.0f}); {}{}{}", player->GetName(), liftZ - z, floorKind, x, y, z, player->GetMapId(), floorKind, liftZ, why,
         passed.empty() ? "" : "; last walk the ground check let through ", passed);
-    player->NearTeleportTo(x, y, ground + 0.5f, player->GetOrientation());
+    player->NearTeleportTo(x, y, liftZ + 0.5f, player->GetOrientation());
     rt.strandSince = now;
     return true;
 }
@@ -10064,7 +10252,7 @@ bool OrderService::SetAsideOtherLevel(AdventureGuild const& guild, GuildBot cons
     uint32 mapId, float x, float y)
 {
     constexpr float TowardsYards = 80.0f;    // the refused step leads this near to the target
-    constexpr float OtherLevelYards = 8.0f;  // the target stands this much above or below the bot
+    constexpr float OtherLevelYards = 6.0f;  // the target stands this much above or below the bot (e.g. second-floor inns)
     constexpr float RoadNodeYards = 300.0f;  // a node of the road map this near to the target is asked for a way there
     constexpr uint32 LastingMs = 2 * HOUR * IN_MILLISECONDS;
     BotTask& task = rt.task;
@@ -10621,7 +10809,10 @@ void OrderService::RunProfessions(AdventureGuild& guild, GuildBot& bot, Player* 
             // "rpg idle", until the rescue put them on a road.)
             constexpr uint32 NodeWaitMs = 15 * IN_MILLISECONDS;
             if (!rt.task.nearSince)
+            {
                 rt.task.nearSince = now;
+                rt.stuckSince = 0;
+            }
             if (getMSTimeDiff(rt.task.nearSince, now) < NodeWaitMs &&
                 Professions::FindNode(player, GetSettings().professionsGatherDetour > 0.0f ? GetSettings().professionsGatherDetour : 30.0f,
                     true, rt.catchUp.skill))
@@ -10815,8 +11006,9 @@ void OrderService::RunProfessions(AdventureGuild& guild, GuildBot& bot, Player* 
         if (looks && sProfessions.CraftForSkill(bot, player, ProfessionModeBatch, text, &need, 0, nullptr, SKILL_MINING))
         {
             LOG_INFO(ActivityLog, "activity: {} smelts for its Mining ({}): {}", bot.name, catchUpSmelt ? "catching up" : "profession mode", text);
-            // (The next look as soon as the casts are done, while it stands at the forge: the other ore, the next batch.)
-            rt.nextSmeltLook = 0;
+            // (Check again shortly after the casts finish while at the forge, with a short floor so an unexpected cast
+            // failure cannot spin every second.)
+            rt.nextSmeltLook = now + 5 * IN_MILLISECONDS;
             BotDriver::Rest(player);
             rt.why = "Profession mode: smelting ore of the guild storage: " + text;
             rt.professionIdleSince = 0;
@@ -11148,6 +11340,7 @@ bool OrderService::PlanGatherRound(GuildBot const& bot, Player* player, BotRunti
         float distance = 0.0f;
         NodeSpawn const* node = nullptr;
     };
+    bool const skipIndoor = sBotSettings.IsOn(player, Setting::ProfessionsSkipIndoorNodes);
     std::vector<Candidate> candidates;
     for (NodeSpawn const& node : sProfessions.GetNodeSpawns(player->GetMapId()))
     {
@@ -11162,6 +11355,8 @@ bool OrderService::PlanGatherRound(GuildBot const& bot, Player* player, BotRunti
         // to where the map can tell, which is around the bot. (On the live server two miners walked to 106 places in
         // twenty minutes and found a node at twenty of them.)
         if (IsSpawnDown(player, node.spawn))
+            continue;
+        if (skipIndoor && Professions::IsNodeIndoors(player->GetMap(), player->GetPhaseMask(), node.spawn.x, node.spawn.y, node.spawn.z))
             continue;
         // (A node far above or below is in a cave or on a ridge: three times its height counts as way.)
         float const distance = Dist2d(player, node.spawn) + 3.0f * std::fabs(node.spawn.z - player->GetPositionZ());
@@ -12447,14 +12642,14 @@ bool OrderService::QuestDetour(AdventureGuild& /*guild*/, GuildBot const& bot, P
             if (player->GetQuestStatus(questId) != QUEST_STATUS_COMPLETE)
                 continue;
             Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
-            if (!quest)
+            if (!quest || QuestSupport::OwnsUniqueQuestReward(player, quest))
                 continue;
             bool const classSpell = sWorldIndex.QuestTeachesUnlearnedSpell(player, questId);
             bool const provider = QuestSupport::IsNeededAsProviderSubQuest(player, questId);
-            // Valid turn-in: gives XP and is not grey (unless it teaches an unlearned class spell or is a needed provider).
+            // Valid turn-in: non-grey (unless it teaches an unlearned class spell or is a needed provider).
             // Do not skip because of bot.questBlocks: if the live ender (e.g. a patrolling NPC whose static spawn timed
             // out earlier) is right here, handing in the completed quest clears it cleanly.
-            if (!classSpell && !provider && (quest->XPValue(level) == 0 || QuestColorRank(player, quest) >= 4))
+            if (!classSpell && !provider && QuestColorRank(player, quest) >= 4)
                 continue;
             if (std::find(turnIns.begin(), turnIns.end(), questId) == turnIns.end())
                 turnIns.push_back(questId);
@@ -12480,8 +12675,8 @@ bool OrderService::QuestDetour(AdventureGuild& /*guild*/, GuildBot const& bot, P
                 continue;
             if (!IsQuestPickable(bot, player, quest))
                 continue;
-            // Valid pickup: gives XP (unless unlearned class spell) and is autonomously doable (not red, partner-allowed).
-            if (!classSpell && (quest->XPValue(level) == 0 || QuestColorRank(player, quest) > 2))
+            // Valid pickup: autonomously doable (not red, partner-allowed; zero-XP breadcrumbs/profession quests allowed).
+            if (!classSpell && QuestColorRank(player, quest) > 2)
                 continue;
             if (!sQuestPartners.AllowsPickup(bot, player, questId, dist))
                 continue;
@@ -13174,19 +13369,20 @@ void OrderService::SnapToNavmesh(Player* player, uint32 mapId, float& x, float& 
 
 bool OrderService::StandsOnNavmesh(Player* player) const
 {
-    constexpr float StepYards = 3.0f;
+    // Verify actual 3D/vertical proximity to the navmesh surface (not just that Detour found any polygon within its
+    // 50-yd vertical search box): a bot that clipped 3-15 yd below a cave floor otherwise snaps up to the cave floor
+    // navmesh overhead and falsely reads as standing on walkable ground.
     float const x = player->GetPositionX();
     float const y = player->GetPositionY();
     float const z = player->GetPositionZ();
-    for (int i = 0; i < 4; ++i)
-    {
-        float const px = x + std::cos(float(i) * float(M_PI) / 2.0f) * StepYards;
-        float const py = y + std::sin(float(i) * float(M_PI) / 2.0f) * StepYards;
-        PathReport const step = ProbePath(player, x, y, z, px, py, z);
-        if (step.valid && !(step.type & (PATHFIND_NOT_USING_PATH | PATHFIND_FARFROMPOLY_START | PATHFIND_NOPATH)))
-            return true;
-    }
-    return false;
+    PathGenerator probe(player);
+    if (!probe.CalculatePath(x, y, z, x, y, z, false))
+        return false;
+    if (probe.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_FARFROMPOLY))
+        return false;
+    G3D::Vector3 const& surface = probe.GetActualEndPosition();
+    float const dx = surface.x - x, dy = surface.y - y, dz = surface.z - z;
+    return std::fabs(dz) <= 2.5f && dx * dx + dy * dy + dz * dz <= 3.0f * 3.0f;
 }
 
 bool OrderService::IsOffNavmesh(Player* player) const
@@ -13252,10 +13448,11 @@ bool OrderService::CheckStranded(GuildBot const& /*bot*/, Player* player, BotRun
     // Not moved this far in this time, with a task that walks: stranded.
     constexpr float StrandedDistance = 15.0f;
     constexpr uint32 StrandedMs = 5 * MINUTE * IN_MILLISECONDS;
-    // Under the ground: no floor this far below the feet and the surface this far above the head, for this long.
+    // Under the ground: no floor below the feet and terrain or a cave floor above the head, for this long.
     constexpr float UnderFloorSearch = 15.0f;
-    constexpr float UnderSurface = 10.0f;
-    constexpr uint32 UnderGroundMs = 10 * IN_MILLISECONDS;
+    constexpr float UnderSurface = 2.5f;
+    constexpr float UnderCaveFloorSearch = 18.0f;
+    constexpr uint32 UnderGroundMs = 8 * IN_MILLISECONDS;
     constexpr uint32 UnderGroundCheckMs = 3 * IN_MILLISECONDS;
     // Standing this long with a task that walks: is the bot off the navmesh?
     constexpr uint32 OffMeshMs = 30 * IN_MILLISECONDS;
@@ -13290,19 +13487,23 @@ bool OrderService::CheckStranded(GuildBot const& /*bot*/, Player* player, BotRun
     {
         rt.nextUnderGroundCheck = now + UnderGroundCheckMs;
         bool under = false;
-        if (!player->IsFalling() && !IsSwimming(player) && !player->IsFlying())
+        if (!player->IsFalling() && !IsSwimming(player) && !player->IsFlying() && !player->GetTransport())
         {
             Map const* map = player->GetMap();
+            uint32 const phase = player->GetPhaseMask();
+            float const px = player->GetPositionX();
+            float const py = player->GetPositionY();
             float const z = player->GetPositionZ();
-            float const floor = map->GetHeight(player->GetPhaseMask(), player->GetPositionX(), player->GetPositionY(), z + 2.0f, true,
-                UnderFloorSearch);
-            float const surface = map->GetHeight(player->GetPhaseMask(), player->GetPositionX(), player->GetPositionY(), MAX_HEIGHT, true,
-                MAX_HEIGHT);
-            under = (floor <= INVALID_HEIGHT || floor < z - UnderFloorSearch) && surface > INVALID_HEIGHT && surface - z > UnderSurface;
+            float const floor = map->GetHeight(phase, px, py, z + 2.0f, true, UnderFloorSearch);
+            float const surface = map->GetHeight(phase, px, py, MAX_HEIGHT, true, MAX_HEIGHT);
+            float const caveAbove = map->GetHeight(phase, px, py, z + UnderCaveFloorSearch, true, UnderCaveFloorSearch);
+            bool const noFloorBelow = (floor <= INVALID_HEIGHT || floor < z - UnderFloorSearch);
+            bool const roofAbove = (surface > INVALID_HEIGHT && surface - z > UnderSurface) ||
+                (caveAbove > INVALID_HEIGHT && caveAbove - z >= 1.5f);
+            under = noFloorBelow && roofAbove;
             // (Not on the path finder's ground: a gully of the Eastern Plaguelands, a vein and a Diseased Flayer in it,
-            // 32 yd below the terrain, has a navmesh and no floor of the collision data; a warrior that rested there
-            // after its escape was "rescued" from it 16 seconds later, round 150. A bot inside rock or under the world
-            // has no polygon under its feet.)
+            // 32 yd below the terrain, has a navmesh at the bot's feet and no floor of the collision data; StandsOnNavmesh
+            // checks true 3D/Z proximity so a cave floor overhead no longer masks an under-floor clip.)
             if (under && StandsOnNavmesh(player))
                 under = false;
         }
@@ -14199,7 +14400,10 @@ bool OrderService::StepNpcTask(Player* player, BotRuntime& rt, bool& done)
     if (!task.nearSince && (task.kind == TaskKind::TurnIn || task.kind == TaskKind::Pickup))
         if (WorldObject* live = FindInSight(player, task.spot);
             live && player->GetDistance(live) <= 50.0f && std::fabs(player->GetPositionZ() - live->GetPositionZ()) <= 12.0f)
+        {
             task.nearSince = now;
+            rt.stuckSince = 0;
+        }
 
     bool const openWalk = task.openWay && player->GetExactDist(task.spot.x, task.spot.y, task.spot.z) > 8.0f;
     if ((distance > NearDistance || openWalk) && !task.nearSince)
@@ -14237,11 +14441,15 @@ bool OrderService::StepNpcTask(Player* player, BotRuntime& rt, bool& done)
     }
 
     if (!task.nearSince)
+    {
         task.nearSince = now;
+        rt.stuckSince = 0;
+    }
     if (now - task.nearSince > NpcTimeoutMs)
     {
-        // Never in sight (dead, respawning, on patrol elsewhere): like an NPC the bot cannot get to, no failure.
-        task.unreachable = !task.seenTarget;
+        // Never reached on the same floor (dead, respawning, on patrol, behind a wall or on an unreachable upper
+        // floor): treat as unreachable instead of writing a permanent not_offered / cannot_turn_in quest block.
+        task.unreachable = !task.reachedTarget;
         return false;
     }
 
@@ -14299,6 +14507,10 @@ bool OrderService::StepNpcTask(Player* player, BotRuntime& rt, bool& done)
     constexpr uint32 FloorApproachMs = 90 * IN_MILLISECONDS;
     bool const otherFloor = std::fabs(player->GetPositionZ() - target->GetPositionZ()) > FloorHeight;
     bool const apart = player->GetDistance(target) > DirectApproachDistance;
+    if (!otherFloor && (BotDriver::HasReachedVisitTarget(player, target->GetGUID()) ||
+        player->GetDistance(target) <= INTERACTION_DISTANCE + 2.0f ||
+        (target->IsGameObject() && target->ToGameObject()->IsAtInteractDistance(player))))
+        task.reachedTarget = true;
     // A patrolling NPC (e.g. Moon Priestess Amara) moves too fast for NewRpg's static visit: intercept with MoveFollow.
     if (Creature* patrol = target->ToCreature(); patrol && patrol->isMoving() && !otherFloor && apart &&
         (task.kind == TaskKind::TurnIn || task.kind == TaskKind::Pickup))
@@ -14563,7 +14775,11 @@ bool OrderService::FindFlight(Player* player, BotRuntime const& rt, uint32 destM
     for (int attempt = 0; attempt < 3 && !master; ++attempt)
     {
         ServicePoint const* candidate = NearestService(ServiceType::FlightMaster, player, rt, 0,
-            [&](ServicePoint const& service) { return !tried.count(service.spawn.spawnId); });
+            [&](ServicePoint const& service)
+            {
+                return !tried.count(service.spawn.spawnId) &&
+                    !rt.IsInAvoidedArea(service.spawn.mapId, service.spawn.x, service.spawn.y, player->GetLevel());
+            });
         if (!candidate)
             break;
         tried.insert(candidate->spawn.spawnId);
@@ -15305,17 +15521,37 @@ bool OrderService::ReachableFromLanding(Player* player, BotRuntime const& rt, Tr
     return false;
 }
 
+namespace
+{
+    // Cross-task roamer wait cap per bot: prevents a lingering or stuck roamer (such as Stitches fighting Darkshire
+    // guards) from trapping a bot forever by restarting the same travel/objective task with roamerWaited = 0.
+    struct RoamerWaitBudget
+    {
+        uint32 windowStart = 0;
+        uint32 totalWaitedMs = 0;
+    };
+    std::unordered_map<ObjectGuid, RoamerWaitBudget> sRoamerWaitBudget;
+    constexpr uint32 RoamerBudgetWindowMs = 5 * MINUTE * IN_MILLISECONDS;
+    constexpr uint32 RoamerBudgetMaxMs = 90 * IN_MILLISECONDS;
+}
+
 bool OrderService::PauseForRoamer(Player* player, BotRuntime& rt, std::string const& who)
 {
-    // At most a minute per task (was four): after that the task goes on, and the look-out steps aside when the
-    // creature really comes (the owner, 2026-11-14: bots must not wait at random). Only elites and creatures four or more
-    // levels above the bot are waited for (Escape::StrengthOf).
+    // At most a minute per task and 90 s across tasks within 5 minutes: after that the bot stops waiting in place,
+    // adds a temporary avoid area around the roamer so routing/flight selection can go around it, or switches targets.
+    // Only elites and creatures four or more levels above the bot are waited for (Escape::StrengthOf).
     constexpr uint32 RoamerWaitMs = 20 * IN_MILLISECONDS;
     constexpr uint32 RoamerWaitMaxMs = 1 * MINUTE * IN_MILLISECONDS;
     BotTask& task = rt.task;
-    if (task.roamerWaited >= RoamerWaitMaxMs)
-        return false;
     uint32 const now = getMSTime();
+    RoamerWaitBudget& budget = sRoamerWaitBudget[player->GetGUID()];
+    if (!budget.windowStart || getMSTimeDiff(budget.windowStart, now) > RoamerBudgetWindowMs)
+    {
+        budget.windowStart = now ? now : 1;
+        budget.totalWaitedMs = 0;
+    }
+    if (task.roamerWaited >= RoamerWaitMaxMs || budget.totalWaitedMs >= RoamerBudgetMaxMs)
+        return false;
     if (!who.empty())
         task.roamerName = who;
     // (One line per wait, not per look.)
@@ -15324,9 +15560,10 @@ bool OrderService::PauseForRoamer(Player* player, BotRuntime& rt, std::string co
             player->GetName(), ToString(task.kind), task.kind == TaskKind::Voyage || task.kind == TaskKind::Travel ? "to" : "at",
             task.targetName.empty() ? "-" : task.targetName,
             task.roamerName.empty() ? std::string("a creature far above its level") : task.roamerName,
-            task.roamerWaited / IN_MILLISECONDS);
+            budget.totalWaitedMs / IN_MILLISECONDS);
     task.roamerWaitUntil = now + RoamerWaitMs;
     task.roamerWaited += RoamerWaitMs;
+    budget.totalWaitedMs += RoamerWaitMs;
     rt.why = Acore::StringFormat("Waiting for {} to pass", task.roamerName.empty() ? std::string("a creature far above its level") :
         task.roamerName);
     return true;
@@ -15380,6 +15617,7 @@ bool OrderService::StepRoamerWait(Player* player, BotRuntime& rt)
     bool onLeg = false;
     // (A creature that stays about the place, a town's guard or a short round, is not waited for: Escape::StaysAround.)
     bool stays = false;
+    float roamerX = 0.0f, roamerY = 0.0f;
     uint32 const mapId = player->GetMapId();
     uint8 const level = player->GetLevel();
     float fromX = player->GetPositionX(), fromY = player->GetPositionY();
@@ -15397,7 +15635,7 @@ bool OrderService::StepRoamerWait(Player* player, BotRuntime& rt)
             fromY = point.y;
             if (chunk < RoamerChunkYards && i + 1 < task.route.points.size())
                 continue;
-            onLeg = Escape::RoamerOnLeg(mapId, chunkX, chunkY, point.x, point.y, level, &who, &stays);
+            onLeg = Escape::RoamerOnLeg(mapId, chunkX, chunkY, point.x, point.y, level, &who, &stays, &roamerX, &roamerY);
             chunkX = point.x;
             chunkY = point.y;
             chunk = 0.0f;
@@ -15414,7 +15652,7 @@ bool OrderService::StepRoamerWait(Player* player, BotRuntime& rt)
             known = true;
         }
         if (known)
-            onLeg = Escape::RoamerOnLeg(mapId, fromX, fromY, toX, toY, level, &who, &stays);
+            onLeg = Escape::RoamerOnLeg(mapId, fromX, fromY, toX, toY, level, &who, &stays, &roamerX, &roamerY);
     }
     if (onLeg && !stays && PauseForRoamer(player, rt, who))
     {
@@ -15422,6 +15660,30 @@ bool OrderService::StepRoamerWait(Player* player, BotRuntime& rt)
             BotDriver::Rest(player);
         PauseStuck(rt);
         return true;
+    }
+    if (onLeg && (stays || waiting))
+    {
+        // The roamer is lingering/staying or the wait budget ran out: mark its area to route around it (and drop
+        // a flight-master detour if the roamer is sitting on that flight master) instead of walking straight into it.
+        if (!rt.IsInAvoidedArea(mapId, roamerX, roamerY, level))
+        {
+            constexpr uint32 RoamerAvoidMs = 5 * MINUTE * IN_MILLISECONDS;
+            rt.AddAvoidArea(mapId, roamerX, roamerY, level, RoamerAvoidMs, false, 75.0f);
+            if (task.hasFlightVia && Dist2d(task.flightVia.x, task.flightVia.y, roamerX, roamerY) <= 90.0f)
+            {
+                task.hasFlightVia = false;
+                task.noFlight = true;
+            }
+            if (task.route.found)
+            {
+                task.route = RoadRoute();
+                task.routePlanned = false;
+                task.nextRoutePlan = 0;
+            }
+            LOG_INFO(ActivityLog, "activity: {} stops waiting for {} ({}): avoiding ({:.0f}, {:.0f}) for 5 min and replanning its way",
+                player->GetName(), who.empty() ? std::string("a creature far above its level") : who,
+                stays ? "lingering in place" : "wait budget reached", roamerX, roamerY);
+        }
     }
     if (waiting)
     {
@@ -15484,6 +15746,14 @@ bool OrderService::StartJourney(GuildBot const& bot, Player* player, BotRuntime&
     journey.journey = true;
     journey.hasSpot = true;
     journey.spot = task.spot;
+    LocalPortal portal;
+    if (sWorldIndex.FindLocalPortalInto(task.spot.mapId, task.spot.x, task.spot.y, task.spot.z, 60.0f, 12.0f, portal) &&
+        (Dist2d(player, portal.targetX, portal.targetY) > 60.0f || std::fabs(player->GetPositionZ() - portal.targetZ) > 12.0f))
+    {
+        journey.spot.x = portal.x;
+        journey.spot.y = portal.y;
+        journey.spot.z = portal.z;
+    }
     journey.questId = task.questId;
     journey.targetName = task.targetName;
     LOG_INFO(ActivityLog, "activity: {} goes to {} ({}{}) by flight: the way on foot from here is {}, the flight from {} lands "
@@ -16033,7 +16303,7 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                 ClearTask(rt, 0, "parent quest no longer open");
                 return false;
             }
-            bool const pickable = quest && (task.providerSubQuest ?
+            bool const pickable = quest && ((task.providerSubQuest || task.directAccept) ?
                 (player->CanTakeQuest(quest, false) && player->CanAddQuest(quest, false)) :
                 IsQuestPickable(bot, player, quest));
             if (!pickable)
@@ -16041,9 +16311,10 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                 ClearTask(rt, 0, "no longer pickable");
                 return false;
             }
-            // Provider sub-quests (especially repeatable, grey, or GameObject-started ones) are accepted directly once
-            // face to face with the giver; if immediately complete and the same giver is also an ender, turn in right away.
-            if (task.providerSubQuest && task.nearSince)
+            // Provider sub-quests, dungeon/raid quests, and direct-accept pickups are accepted directly once face to
+            // face with the giver so NewRpg's solo/non-dungeon pickup filters cannot block them; if immediately
+            // complete and the same giver is also an ender, turn in right away.
+            if ((task.providerSubQuest || task.directAccept) && task.nearSince)
                 if (WorldObject* giver = FindInSight(player, task.spot))
                 {
                     bool const inReach = player->GetDistance(giver) <= (giver->IsGameObject() ? 6.5f : INTERACTION_DISTANCE) ||
@@ -16055,7 +16326,8 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                         bool handedIn = false;
                         if (giver->hasInvolvedQuest(task.questId) && player->GetQuestStatus(task.questId) == QUEST_STATUS_COMPLETE)
                             handedIn = HandInAt(player, quest, giver);
-                        LOG_INFO(ActivityLog, "activity: {} accepted provider sub-quest {} \"{}\" at {}{}", bot.name,
+                        LOG_INFO(ActivityLog, "activity: {} accepted {}quest {} \"{}\" at {}{}", bot.name,
+                            task.providerSubQuest ? "provider sub-" : "",
                             task.questId, QuestTitle(task.questId), task.targetName,
                             handedIn ? " (immediately turned in)" : "");
                         ClearTask(rt, 0, handedIn ? "turned in" : "quest in the log");
@@ -16300,6 +16572,7 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                 {
                     task.nearSince = now;
                     task.busyAt = now;
+                    rt.stuckSince = 0;
                 }
                 if (player->IsInCombat() || rt.rest.active)
                     task.busyAt = now;
@@ -16474,6 +16747,80 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                 {
                     ClearTask(rt, 0, "objective done");
                     return false;
+                }
+            }
+
+            // Summoned friendly gossip-credit creatures (e.g. Darrowshire Spirit 11064 spawned on ghoul/flayer death in
+            // "Defenders of Darrowshire" 5211): greet any live selectable spirit in sight once so it grants kill credit.
+            if (quest && task.objective >= 0 && task.objective < QUEST_OBJECTIVES_COUNT &&
+                quest->RequiredNpcOrGo[task.objective] > 0 && !player->IsInCombat() && !rt.rest.active &&
+                player->IsAlive() && !player->GetVictim())
+            {
+                uint32 const creditEntry = uint32(quest->RequiredNpcOrGo[task.objective]);
+                if (!QuestInteraction::CanKill(player, creditEntry))
+                {
+                    static std::unordered_map<uint64, uint32> sGreetedSpiritUntil;
+                    auto greetKey = [](ObjectGuid botGuid, ObjectGuid spiritGuid) -> uint64
+                    {
+                        return (uint64(botGuid.GetCounter()) << 32) | uint64(spiritGuid.GetCounter());
+                    };
+                    if (sGreetedSpiritUntil.size() > 512)
+                        for (auto it = sGreetedSpiritUntil.begin(); it != sGreetedSpiritUntil.end(); )
+                            it = now >= it->second ? sGreetedSpiritUntil.erase(it) : std::next(it);
+
+                    std::list<Creature*> spirits;
+                    player->GetCreatureListWithEntryInGrid(spirits, creditEntry, SightDistance);
+                    Creature* nearestSpirit = nullptr;
+                    float bestDist = SightDistance + 1.0f;
+                    for (Creature* spirit : spirits)
+                    {
+                        if (!spirit || !spirit->IsAlive() || !spirit->IsInWorld() || !spirit->HasNpcFlag(UNIT_NPC_FLAG_GOSSIP) ||
+                            spirit->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE) || !player->CanSeeOrDetect(spirit))
+                            continue;
+                        auto gIt = sGreetedSpiritUntil.find(greetKey(player->GetGUID(), spirit->GetGUID()));
+                        if (gIt != sGreetedSpiritUntil.end() && now < gIt->second)
+                            continue;
+                        float const d = player->GetDistance(spirit);
+                        if (d < bestDist)
+                        {
+                            bestDist = d;
+                            nearestSpirit = spirit;
+                        }
+                    }
+                    if (nearestSpirit)
+                    {
+                        if (bestDist > INTERACTION_DISTANCE)
+                        {
+                            WalkTo(player, rt, nearestSpirit->GetMapId(), nearestSpirit->GetPositionX(),
+                                nearestSpirit->GetPositionY(), nearestSpirit->GetPositionZ());
+                            rt.why = Acore::StringFormat("Speaking with {} for \"{}\"", nearestSpirit->GetName(), QuestTitle(task.questId));
+                            task.busyAt = now;
+                            return true;
+                        }
+                        if (player->IsMounted())
+                        {
+                            player->Dismount();
+                            player->RemoveAurasByType(SPELL_AURA_MOUNTED);
+                        }
+                        if (player->isMoving())
+                            player->StopMoving();
+                        player->SetFacingToObject(nearestSpirit);
+                        QuestEventPlan helloPlan;
+                        helloPlan.kind = QuestEventKind::Talk;
+                        helloPlan.entry = creditEntry;
+                        helloPlan.hello = true;
+                        std::string detail;
+                        sQuestEvents.Talk(player, nearestSpirit, helloPlan, detail);
+                        sGreetedSpiritUntil[greetKey(player->GetGUID(), nearestSpirit->GetGUID())] = now + 15 * IN_MILLISECONDS;
+                        LOG_INFO(ActivityLog, "activity: {} greets {} for quest {} \"{}\"", bot.name, nearestSpirit->GetName(),
+                            task.questId, QuestTitle(task.questId));
+                        task.busyAt = now;
+                        rt.why = Acore::StringFormat("Questing in {}: \"{}\"", ZoneName(player->GetZoneId()), QuestTitle(task.questId));
+                        if (!task.approach && (BotDriver::GetRpgState(player) != RpgState::DoQuest ||
+                            BotDriver::GetRpgQuest(player) != task.questId))
+                            BotDriver::DoQuest(player, quest, task.objective, task.hasSpot, task.spot.x, task.spot.y, task.spot.z);
+                        return true;
+                    }
                 }
             }
 
@@ -16771,7 +17118,7 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                 bool const stood = rt.strandSince && getMSTimeDiff(rt.strandSince, now) >= NoWalkMs &&
                     getMSTimeDiff(task.startedAt, now) >= NoWalkMs;
                 if (distance > SightDistance && !task.tookOver && (stood || otherLevel) && player->IsAlive() && !player->IsInCombat() &&
-                    !player->IsNonMeleeSpellCast(false))
+                    !player->IsNonMeleeSpellCast(false) && !player->IsRooted() && !player->IsImmobilizedState())
                 {
                     if (otherLevel && !stood)
                         LOG_INFO(ActivityLog, "activity: {} has the spot of quest {} \"{}\" {:.0f} yd away and {:.0f} yd {}, where no path "
@@ -16791,7 +17138,10 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                     return true;
                 }
                 if (distance <= SightDistance)
+                {
                     task.nearSince = now;
+                    rt.stuckSince = 0;
+                }
                 else if (UpdateStuck(player, rt, task.spot.x, task.spot.y))
                 {
                     LOG_INFO("module", "mod-guild-adventure: {} cannot get to the spot of quest {} \"{}\" ({:.0f} yd left)", bot.name,
@@ -17025,6 +17375,30 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                     task.emptySince = now;
                 else if (now - task.emptySince >= (IsSpawnDown(player, task.spot) ? ObjectiveDownMs : ObjectiveEmptyMs))
                 {
+                    // If this creature spawn is alive on the map but has patrolled away from its home spawn (e.g.
+                    // Ursius of the Shardtooth, Brumeran, Crimson Courier), follow its live position instead of
+                    // avoiding the spawn and failing the quest for no_progress.
+                    if (!task.spot.gameObject && task.spot.spawnId)
+                    {
+                        auto const bounds = player->GetMap()->GetCreatureBySpawnIdStore().equal_range(task.spot.spawnId);
+                        if (bounds.first != bounds.second)
+                        {
+                            Creature* live = bounds.first->second;
+                            if (live && live->IsAlive() && live->GetDistance2d(task.spot.x, task.spot.y) > ObjectiveEmptyReach * 0.5f)
+                            {
+                                task.spot.x = live->GetPositionX();
+                                task.spot.y = live->GetPositionY();
+                                task.spot.z = live->GetPositionZ();
+                                task.emptySince = 0;
+                                task.approach = false;
+                                task.routePlanned = false;
+                                task.lastAssert = 0;
+                                LOG_INFO(ActivityLog, "activity: {} tracks patrolling {} to ({:.0f}, {:.0f}) for quest {} \"{}\"",
+                                    bot.name, live->GetName(), task.spot.x, task.spot.y, task.questId, QuestTitle(task.questId));
+                                return true;
+                            }
+                        }
+                    }
                     uint32 const questId = task.questId;
                     rt.Avoid(task.spot, ObjectiveRespawnMs, true, IsSpawnDown(player, task.spot));
                     if (++rt.emptySpawns[questId] >= ObjectiveEmptySpawns)
@@ -17154,7 +17528,10 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
             if (!task.nearSince)
             {
                 if (distance <= SightDistance)
+                {
                     task.nearSince = now;
+                    rt.stuckSince = 0;
+                }
                 else
                 {
                     if (UpdateStuck(player, rt, task.spot.x, task.spot.y))
@@ -17405,6 +17782,7 @@ bool OrderService::StepVoyage(AdventureGuild& guild, GuildBot& bot, Player* play
         task.voyage = phase;
         task.phaseSince = now;
         task.lastAssert = 0;
+        rt.stuckSince = 0;
     };
 
     // The way to the dock, portal or teleporter is judged like a travel's (a level-22 character on its way to the ship
@@ -17859,6 +18237,7 @@ bool OrderService::StepDeeprunTram(AdventureGuild& guild, GuildBot& bot, Player*
             task.tramStage = 1;
             task.tramEnteredAt = now;
             task.lastAssert = now;
+            rt.stuckSince = 0;
             player->TeleportTo(369, inStartX, inStartY, inStartZ, 3.12f);
             LOG_INFO(ActivityLog, "activity: {} enters the Deeprun Tram heading to {}", bot.name, link.toName);
             rt.why = Acore::StringFormat("Travelling to {}: entering the Deeprun Tram", link.toName);
@@ -17897,6 +18276,7 @@ bool OrderService::StepDeeprunTram(AdventureGuild& guild, GuildBot& bot, Player*
     // Stages 1..4: inside Map 369 (Deeprun Tram instance).
     if (player->GetMapId() == 369)
     {
+        rt.stuckSince = 0;
         if (!task.tramEnteredAt)
             task.tramEnteredAt = now;
         if (getMSTimeDiff(task.tramEnteredAt, now) > 3 * MINUTE * IN_MILLISECONDS)
@@ -18082,9 +18462,31 @@ void OrderService::CareForStaleQuests(AdventureGuild& guild, GuildBot& bot, Play
             continue;
         }
 
-        // (A quest without a level of its own scales with the character and is never grey; unlearned spell-teaching class quests stay too.)
+        // Direct turn-in / repeatable quests whose Unique fixed reward item the bot already owns (e.g. Argent Dawn
+        // Commission, Standard Issue Flare Gun) cannot be rewarded until that item is gone; abandon cleanly instead
+        // of looping cannot_turn_in at the NPC.
+        if ((QuestSupport::IsDirectTurnInQuest(quest) || quest->IsRepeatable()) &&
+            QuestSupport::OwnsUniqueQuestReward(player, quest))
+        {
+            LOG_INFO(ActivityLog, "activity: {} abandons quest {} \"{}\": already owns its unique reward item",
+                bot.name, questId, QuestTitle(questId));
+            BotDriver::AbandonQuest(player, questId);
+            continue;
+        }
+        // Repeatable Writs / reputation turn-ins are only done once in AUTO / quest mode.
+        if (quest->IsRepeatable() && player->IsQuestRewarded(questId))
+        {
+            LOG_INFO(ActivityLog, "activity: {} abandons quest {} \"{}\": repeatable quest already completed once",
+                bot.name, questId, QuestTitle(questId));
+            BotDriver::AbandonQuest(player, questId);
+            continue;
+        }
+
+        // (A quest without a level of its own scales with the character and is never grey; unlearned spell-teaching
+        // class quests, dungeon/raid quests, and active DUNGEON_QUESTS chains stay too.)
         if (!abandonGrey || quest->GetQuestLevel() <= 0 || uint32(quest->GetQuestLevel()) > greyLevel ||
-            sWorldIndex.QuestTeachesUnlearnedSpell(player, questId))
+            sWorldIndex.QuestTeachesUnlearnedSpell(player, questId) || IsDungeonQuest(quest) ||
+            bot.order.type == OrderType::DungeonQuests)
             continue;
         bool const complete = status == QUEST_STATUS_COMPLETE;
         if (!complete && status != QUEST_STATUS_INCOMPLETE)
@@ -18162,6 +18564,10 @@ void OrderService::OnOrderChanged(AdventureGuild& guild, GuildBot& bot)
     rt.errandQuest = 0;
     rt.errandStuck = 0;
     rt.errandSkip.clear();
+    rt.cityPickupZone = 0;
+    rt.cityPickupQuest = 0;
+    rt.cityPickupTravelStarts = 0;
+    rt.dungeonQuestSkip.clear();
     rt.why.clear();
     rt.whyBeforeDeath.clear();
     rt.nextGroupCheck = 0;
@@ -18379,7 +18785,7 @@ std::vector<std::string> OrderService::Describe(ObjectGuid guid) const
         !bot->order.zoneId ? std::string() :
         bot->order.type == OrderType::Farm ? Acore::StringFormat(" {} ({})", sObjectMgr->GetItemTemplate(bot->order.zoneId) ?
             sObjectMgr->GetItemTemplate(bot->order.zoneId)->Name1 : std::string("?"), bot->order.zoneId) :
-        bot->order.type != OrderType::Dungeon ? " " + ZoneName(bot->order.zoneId) :
+        (bot->order.type != OrderType::Dungeon && bot->order.type != OrderType::DungeonQuests) ? " " + ZoneName(bot->order.zoneId) :
             " " + (sDungeons.GetPlan(bot->order.zoneId) ? sDungeons.GetPlan(bot->order.zoneId)->name : std::string("?")),
         !player ? "not AI-driven" :
         sGuildBotHolder.IsWatched(guid) ? "AI-driven in watch mode (its owner's client watches)" : "AI-driven"));
@@ -18676,7 +19082,7 @@ bool OrderService::AdvanceOrderQueue(AdventureGuild& guild, GuildBot& bot, char 
         ItemTemplate const* item = sObjectMgr->GetItemTemplate(bot.order.zoneId);
         detail = item ? (" (" + item->Name1 + ")") : "";
     }
-    else if (bot.order.type == OrderType::Dungeon && bot.order.zoneId)
+    else if ((bot.order.type == OrderType::Dungeon || bot.order.type == OrderType::DungeonQuests) && bot.order.zoneId)
     {
         DungeonPlan const* plan = sDungeons.GetPlan(bot.order.zoneId);
         detail = plan ? (" (" + plan->name + ")") : "";
@@ -18690,6 +19096,13 @@ bool OrderService::AdvanceOrderQueue(AdventureGuild& guild, GuildBot& bot, char 
     PushBot(guild, bot.guid, false);
     PushOrderQueue(guild, bot.guid);
     return true;
+}
+
+namespace
+{
+    // Dynamic Attention items (stuck, farm_stalled, durability, gear) dismissed via INBOX_CLEAR:
+    // ownerAccount -> (item.id -> dismissed message). Auto-pruned once the alert resolves or changes.
+    std::unordered_map<uint32, std::unordered_map<std::string, std::string>> sDismissedAttention;
 }
 
 std::vector<OrderService::AttentionItem> OrderService::CollectAttention(AdventureGuild const& guild) const
@@ -18710,7 +19123,11 @@ std::vector<OrderService::AttentionItem> OrderService::CollectAttention(Adventur
         if (player && rt && bot.order.type != OrderType::Idle && !rt->rest.active && !player->IsInCombat())
         {
             bool const oscillating = rt->osc.breaksInTask >= 2;
-            bool const stalled = rt->stuckSince != 0 && rt->task.kind != TaskKind::None && rt->task.kind != TaskKind::Hold &&
+            bool const nonWalkingVoyage = rt->task.kind == TaskKind::Voyage &&
+                (rt->task.voyage != VoyagePhase::ToDock || (rt->task.link.tram && (rt->task.tramStage >= 1 || player->GetMapId() == 369)));
+            bool const watchStuck = player->IsAlive() && !player->IsInFlight() && !player->GetTransport() &&
+                !rt->task.liftAt && !rt->task.roamerWaitUntil && !rt->task.nearSince && !nonWalkingVoyage;
+            bool const stalled = watchStuck && rt->stuckSince != 0 && rt->task.kind != TaskKind::None && rt->task.kind != TaskKind::Hold &&
                 getMSTimeDiff(rt->stuckSince, now) >= 120 * IN_MILLISECONDS;
             if (oscillating || stalled)
             {
@@ -18812,6 +19229,29 @@ std::vector<OrderService::AttentionItem> OrderService::CollectAttention(Adventur
     if (guild.leaderPlanned)
         inspectBot(guild.leaderPlan);
 
+    // Filter out dynamic alerts previously dismissed by the owner (while unchanged), pruning resolved ones.
+    if (auto dIt = sDismissedAttention.find(guild.ownerAccount); dIt != sDismissedAttention.end() && !dIt->second.empty())
+    {
+        std::unordered_set<std::string> stillActive;
+        std::vector<AttentionItem> visible;
+        visible.reserve(items.size());
+        for (AttentionItem& item : items)
+        {
+            auto mIt = dIt->second.find(item.id);
+            if (mIt != dIt->second.end() && mIt->second == item.message)
+            {
+                stillActive.insert(item.id);
+                continue;
+            }
+            visible.push_back(std::move(item));
+        }
+        for (auto it = dIt->second.begin(); it != dIt->second.end(); )
+            it = stillActive.count(it->first) ? std::next(it) : dIt->second.erase(it);
+        if (dIt->second.empty())
+            sDismissedAttention.erase(dIt);
+        items = std::move(visible);
+    }
+
     std::sort(items.begin(), items.end(), [](AttentionItem const& a, AttentionItem const& b)
     {
         if (a.severity != b.severity)
@@ -18828,6 +19268,36 @@ std::vector<OrderService::AttentionItem> OrderService::CollectAttention(Adventur
 bool OrderService::ActOnAttention(AdventureGuild& guild, ObjectGuid botGuid, std::string const& action,
     uint32 refId, std::string& outMessage)
 {
+    if (action == "dismiss_all")
+    {
+        // 1. Clear all persisted quest blocks across the guild.
+        auto clearBotBlocks = [](GuildBot& b)
+        {
+            if (b.questBlocks.empty())
+                return;
+            b.questBlocks.clear();
+            CharacterDatabase.Execute("DELETE FROM ga_bot_quest_block WHERE bot_guid = {}", b.guid.GetCounter());
+        };
+        for (auto& [guid, b] : guild.bots)
+            clearBotBlocks(b);
+        if (guild.leaderPlanned)
+            clearBotBlocks(guild.leaderPlan);
+
+        // 2. Dismiss any remaining dynamic alerts (stuck, farm_stalled, durability, gear) until they resolve or change.
+        std::vector<AttentionItem> const remaining = CollectAttention(guild);
+        if (!remaining.empty())
+        {
+            auto& dismissed = sDismissedAttention[guild.ownerAccount];
+            for (AttentionItem const& item : remaining)
+                dismissed[item.id] = item.message;
+        }
+
+        outMessage = "Dismissed all attention items.";
+        LOG_INFO(ActivityLog, "activity: owner {} dismissed all guild attention items", guild.ownerAccount);
+        PushInbox(guild);
+        return true;
+    }
+
     GuildBot* bot = guild.FindPlanned(botGuid);
     if (!bot)
     {

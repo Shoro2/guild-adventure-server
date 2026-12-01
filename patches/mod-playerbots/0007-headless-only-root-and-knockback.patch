@@ -1,0 +1,29 @@
+diff --git a/src/Bot/PlayerbotAI.cpp b/src/Bot/PlayerbotAI.cpp
+index 3aabfccb..0e325a82 100644
+--- a/src/Bot/PlayerbotAI.cpp
++++ b/src/Bot/PlayerbotAI.cpp
+@@ -1387,6 +1387,13 @@ void PlayerbotAI::HandleBotOutgoingPacket(WorldPacket const& packet)
+         case SMSG_FORCE_MOVE_ROOT:      // CMSG_FORCE_MOVE_ROOT_ACK
+         case SMSG_FORCE_MOVE_UNROOT:    // CMSG_FORCE_MOVE_UNROOT_ACK
+         {
++            // Only headless bots lack a real client to process force-root packets and reply with ACKs.
++            // Mutating m_movementInfo here on a real client (watch mode or placeholder AI) makes the
++            // core's HandleMoveRootAck discard the client's ACK and can leave client/server root flags
++            // out of sync.
++            if (!bot->GetSession() || !bot->GetSession()->IsHeadless())
++                return;
++
+             // Quick fix for CMSG_FORCE_MOVE_ROOT_ACK and CMSG_FORCE_MOVE_UNROOT_ACK:
+             // this should resolve issues with MOVEMENTFLAG_ROOT being permanently set
+             // when rooted during lost client control (charm + root effects)
+@@ -1405,6 +1412,10 @@ void PlayerbotAI::HandleBotOutgoingPacket(WorldPacket const& packet)
+         }
+         case SMSG_MOVE_KNOCK_BACK:      // CMSG_MOVE_KNOCK_BACK_ACK
+         {
++            // Real clients simulate SMSG_MOVE_KNOCK_BACK locally and send CMSG_MOVE_KNOCK_BACK_ACK.
++            if (!bot->GetSession() || !bot->GetSession()->IsHeadless())
++                return;
++
+             WorldPacket p(packet);
+             p.rpos(0);
+ 

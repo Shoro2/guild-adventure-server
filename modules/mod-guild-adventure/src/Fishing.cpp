@@ -838,7 +838,10 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
 
     // At the water: stand, the pole in hand, face the water, cast; take the catch when the bobber splashes.
     if (!task.nearSince)
+    {
         task.nearSince = now;
+        rt.stuckSince = 0;
+    }
     PauseStuck(rt);
     if (BotDriver::GetRpgState(player) != RpgState::Rest)
         BotDriver::Rest(player);

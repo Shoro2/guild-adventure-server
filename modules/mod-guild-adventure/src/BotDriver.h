@@ -155,6 +155,11 @@ namespace GuildAdventure
         // playerbots mounts a bot for long walks. A bot that leads a follower on foot must not ride ahead of it: the
         // "mount" strategy is taken out while it does, and the bot gets off its mount.
         void SetMountAllowed(Player* bot, bool allowed);
+        // Proactively summons the bot's best ground mount before/during an outdoor walk (>= 45 yd) instead of waiting
+        // for mod-playerbots' low-priority timer. Checks the next 20 yd along the route first and skips mounting if
+        // the bot would enter an indoor/cave area, deep water, or a hostile creature's aggro radius within 20 yd.
+        // Returns true if a mount cast was started on this call.
+        bool TryMountForTravel(Player* bot, float nextX, float nextY, float nextZ, float totalDist);
         // playerbots' loot strategy has a target within `range` of the bot that it can loot (a chest, a pumpkin, a
         // corpse). It gets the bot off its mount for that; SetMountAllowed(false) keeps the bot off it meanwhile.
         [[nodiscard]] bool HasLootTarget(Player* bot, float range, std::string* name = nullptr, WorldObject** found = nullptr);

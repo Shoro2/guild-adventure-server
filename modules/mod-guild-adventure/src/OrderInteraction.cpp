@@ -217,11 +217,12 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
         // The creature an item brings walks up first (Zelfrax comes along a path from the water): a minute for it. It is
         // attacked once it is there: a Stonemaul Spirit stands and talks and attacks nobody, and Retadin stood beside it
         // until the owner took over and hit it ("Spirits of Stonemaul Hold", 2026-11-14).
-        if (have == task.lastHave && getMSTimeDiff(task.actedAt, now) < (plan.bringsCreature ? MINUTE * IN_MILLISECONDS : InteractResultMs))
+        bool const waitBrought = plan.bringsCreature && task.lastActOk;
+        if (have == task.lastHave && getMSTimeDiff(task.actedAt, now) < (waitBrought ? MINUTE * IN_MILLISECONDS : InteractResultMs))
         {
             uint32 const broughtEntry = plan.brought ? plan.brought : (task.objective >= 0 && task.objective < QUEST_OBJECTIVES_COUNT &&
                 quest->RequiredNpcOrGo[task.objective] > 0) ? uint32(quest->RequiredNpcOrGo[task.objective]) : 0;
-            if (plan.bringsCreature && !player->IsInCombat() && broughtEntry)
+            if (waitBrought && !player->IsInCombat() && broughtEntry)
             {
                 Creature* brought = player->FindNearestCreature(broughtEntry, SightDistance, true);
                 if (brought && player->IsValidAttackTarget(brought))
@@ -343,6 +344,7 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             return true;
         }
         task.nearSince = now;
+        rt.stuckSince = 0;
         task.lastAssert = 0;
         BotDriver::Rest(player);
         if (plan.kind == InteractionKind::CastSpells)
@@ -625,7 +627,7 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
         for (GameObject* object : objects)
         {
             float const distance = player->GetDistance(object);
-            if (object->isSpawned() && distance < best)
+            if (object->isSpawned() && !object->GetRespawnTime() && object->getLootState() != GO_JUST_DEACTIVATED && distance < best)
             {
                 best = distance;
                 anchor = object;
@@ -852,8 +854,12 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             // spells that want it as their target after all.
             WorldObject* useOn = plan.target != InteractionTarget::None ? target : (task.acts % 2 == 1 ? anchor : nullptr);
             uint32 const result = QuestInteraction::UseItem(player, plan.itemId, plan.spellId, useOn);
-            if (result == SPELL_CAST_OK)
+            task.lastActOk = (result == SPELL_CAST_OK);
+            if (task.lastActOk)
                 task.anyActOk = true;
+            else if ((result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_REQUIRES_SPELL_FOCUS) && anchor &&
+                player->GetDistance(anchor) > 1.5f)
+                player->GetMotionMaster()->MovePoint(0, anchor->GetPositionX(), anchor->GetPositionY(), anchor->GetPositionZ());
             // The use started a channel (the Ooze Channel): the AI waits from the first moment (see the cast check above).
             bool const channels = player->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr;
             if (channels)
@@ -881,7 +887,8 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             }
             uint32 const spellId = task.spells[task.spellIndex++];
             SpellCastResult const result = player->CastSpell(target->ToUnit(), spellId, false);
-            if (result == SPELL_CAST_OK)
+            task.lastActOk = (result == SPELL_CAST_OK);
+            if (task.lastActOk)
                 task.anyActOk = true;
             done = Acore::StringFormat("cast {} (result {})", spellId, uint32(result));
             break;
@@ -921,6 +928,7 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             }
             std::string const how = QuestInteraction::UseGameObject(player, object);
             uint32 const taken = object->GetGoType() == GAMEOBJECT_TYPE_CHEST ? QuestInteraction::TakeObjectLoot(player, object, needed) : 0;
+            task.lastActOk = true;
             task.anyActOk = true;
             done = Acore::StringFormat("used object, looted {} ({})", taken, how);
             task.usedTargets.push_back(object->GetGUID());

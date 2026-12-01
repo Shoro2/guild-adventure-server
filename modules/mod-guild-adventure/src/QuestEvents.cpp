@@ -537,16 +537,23 @@ void QuestEvents::Load()
             std::string const kind = fields[1].Get<std::string>();
             QuestEventPlan plan;
             plan.kind = kind == "stay" ? QuestEventKind::Stay : kind == "lead" ? QuestEventKind::Lead :
-                kind == "enter" ? QuestEventKind::Enter : kind == "clear" ? QuestEventKind::Clear : QuestEventKind::None;
+                kind == "enter" ? QuestEventKind::Enter : kind == "clear" ? QuestEventKind::Clear :
+                kind == "talk_go" ? QuestEventKind::Talk : QuestEventKind::None;
             plan.entry = fields[2].Get<uint32>();
             plan.endEntry = fields[3].Get<uint32>();
+            if (kind == "talk_go")
+            {
+                plan.gameObject = true;
+                plan.hello = true;
+            }
             // A place to clear stands for the objective that asks for its creature.
             if (Quest const* quest = plan.kind == QuestEventKind::Clear ? sObjectMgr->GetQuestTemplate(questId) : nullptr)
                 for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
                     if (quest->RequiredNpcOrGo[i] == int32(plan.entry))
                         plan.objective = i;
             bool const known = plan.kind == QuestEventKind::None ? true : // "leave it alone" needs nobody to stand anywhere
-                plan.kind == QuestEventKind::Enter ? sObjectMgr->GetAreaTrigger(plan.entry) != nullptr : spawnedCreatures.count(plan.entry) != 0;
+                plan.kind == QuestEventKind::Enter ? sObjectMgr->GetAreaTrigger(plan.entry) != nullptr :
+                plan.gameObject ? spawnedObjects.count(plan.entry) != 0 : spawnedCreatures.count(plan.entry) != 0;
             if (!sObjectMgr->GetQuestTemplate(questId) || !known ||
                 (plan.kind == QuestEventKind::Lead && !spawnedCreatures.count(plan.endEntry)))
             {

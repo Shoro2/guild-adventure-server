@@ -393,7 +393,8 @@ namespace
                 // platform 33 yd above a hall of priests and Sons within 30 yd flat, and the raid tried to clear them for
                 // ten minutes before every pull, 2026-11-22.)
                 (_boss->IsWithinDist(creature, _range, false) &&
-                    (std::fabs(creature->GetPositionZ() - _boss->GetPositionZ()) <= 15.0f || _boss->IsWithinLOSInMap(creature))) ||
+                    (std::fabs(creature->GetPositionZ() - _boss->GetPositionZ()) <= 10.0f ||
+                        (std::fabs(creature->GetPositionZ() - _boss->GetPositionZ()) <= 14.0f && _boss->IsWithinLOSInMap(creature)))) ||
                 // (Its call for help as the core makes it: in three dimensions and in its sight; Odo's 40 yd taken flat
                 // held 24 creatures of the courtyard below and the tank walked at the floor for minutes.)
                 (_callRange > _range && _boss->IsWithinDist(creature, _callRange, true) && _boss->IsWithinLOSInMap(creature)) ||
@@ -6148,6 +6149,16 @@ bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Pl
             rt.why = Acore::StringFormat("In {}: going for {}", plan.name, engaged->GetName());
             return true;
         }
+        if (engaged && engaged->IsAlive() && !engaged->IsInCombat() && getMSTimeDiff(run.wayBlockerAt, now) >= EngageMs)
+        {
+            // Tried for 20 s to walk into this blocker without entering combat (e.g. behind a closed gate/railing or
+            // unreachable): refuse it for a minute so StepDungeonWay does not loop on it every 21 s.
+            constexpr uint32 RefusedMs = MINUTE * IN_MILLISECONDS;
+            auto [entry, added] = run.wayRefused.try_emplace(engaged->GetGUID(), now + RefusedMs, now);
+            entry->second.first = now + RefusedMs;
+            LOG_INFO(ActivityLog, "activity: {} did not reach {} (level {}) on its way in {} in 20 s: left for a minute",
+                leader->GetName(), engaged->GetName(), uint32(engaged->GetLevel()), plan.name);
+        }
         if (run.walkInWalking)
         {
             run.walkInWalking = false;
@@ -6686,9 +6697,9 @@ bool OrderService::GoForWalkIn(Player* leader, BotRuntime& rt, Creature* target)
         }
     }
     bool const inSight = leader->IsWithinLOSInMap(target);
-    bool const closeBy = inSight && leader->IsWithinDistInMap(target, 8.0f);
     bool const decided = run.wayBlocker == target->GetGUID();
     bool const aiStands = inSight && decided && !leader->isMoving() && getMSTimeDiff(run.wayBlockerAt, getMSTime()) >= 3 * IN_MILLISECONDS;
+    bool const closeBy = inSight && leader->IsWithinDistInMap(target, aiStands ? 4.0f : 8.0f);
     if (!leader->IsInCombat() && !closeBy && (!inSight || aiStands || run.walkInWalking) &&
         WalkDungeonWay(leader, target->GetPositionX(), target->GetPositionY(), target->GetPositionZ()))
     {
@@ -11709,6 +11720,19 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                 RoomCreatureCheck roomCheck(player, creature, RoomYards, bossEntries, CallYards, WideYards, WideType, &joiners);
                 Acore::CreatureListSearcher<RoomCreatureCheck> roomSearcher(creature, room, roomCheck);
                 Cell::VisitObjects(creature, roomSearcher, std::max({ RoomYards, CallYards, WideYards, joinYards }));
+                // In multi-floor dungeons (e.g. Shadowfang Keep: Odo's balcony above the stables/courtyard), a mob 25 yd
+                // straight 2D away on another floor can be 140+ yd away down winding stairs. Exclude creatures whose
+                // navmesh walk from a normal 30-yd boss room is far longer than the room itself.
+                if (RoomYards <= 35.0f && WideYards == 0.0f && joinYards == 0.0f)
+                {
+                    room.remove_if([&](Creature const* other)
+                    {
+                        float bossWay = 0.0f;
+                        return sDungeonNav.FindWay(creature->GetMapId(), creature->GetPositionX(), creature->GetPositionY(),
+                            creature->GetPositionZ(), other->GetPositionX(), other->GetPositionY(), other->GetPositionZ(),
+                            nullptr, &bossWay, player->GetMap()) && bossWay > 75.0f;
+                    });
+                }
                 // (At most ten minutes per boss, twenty for a room as big as Mograine's (27 creatures took the group
                 // about half a minute each), thirty for the Viewing Room's 32 students: a creature on a ledge or behind
                 // a wall would hold the group for good.)
@@ -11991,10 +12015,13 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                             // Shadowmage in Twilight Lord Kelris's room lay on the raised floor 5 yd above the walkway the
                             // group came along; the tank got up there in a fight, a warlock stood below it for over five
                             // minutes with no way up, and the run waited for it, Blackfathom Deeps, 2026-11-25.)
+                            float toLen = 0.0f, backLen = 0.0f;
                             if (!sDungeonNav.FindWay(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
-                                    x, y, z, nullptr, nullptr, player->GetMap()) ||
+                                    x, y, z, nullptr, &toLen, player->GetMap()) ||
                                 !sDungeonNav.FindWay(player->GetMapId(), x, y, z, player->GetPositionX(), player->GetPositionY(),
-                                    player->GetPositionZ(), nullptr, nullptr, player->GetMap()))
+                                    player->GetPositionZ(), nullptr, &backLen, player->GetMap()) ||
+                                toLen > 85.0f || backLen > 85.0f ||
+                                (RoomYards <= 35.0f && std::fabs(z - creature->GetPositionZ()) > 10.0f))
                                 return false;
                             for (Creature const* other : otherBosses)
                                 if (other->GetExactDist2d(x, y) < (other->IsHostileTo(player) ? std::max(45.0f, other->GetAggroRange(player) + 15.0f) : 30.0f))

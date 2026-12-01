@@ -220,9 +220,57 @@ end
 -- Window
 -------------------------------------------------------------------------------
 
+local HEADER_PAD = 16  -- header artwork extends above the top edge
+local TAB_PAD = 36     -- bottom tab buttons hang below the bottom edge
+local SIDE_PAD = 12
+
 local function SavePosition(frame)
     local point, _, relativePoint, x, y = frame:GetPoint()
     GA.db.ui.point = { point, relativePoint, x, y }
+end
+
+local function ScreenMaxSize(frame)
+    local scale = (frame and frame:GetScale()) or (GA.db and GA.db.ui and GA.db.ui.scale) or 1
+    if scale <= 0 then
+        scale = 1
+    end
+    local sw = (UIParent:GetWidth() or 1024) / scale
+    local sh = (UIParent:GetHeight() or 768) / scale
+    local maxW = math.max(UI.MIN_WIDTH, math.min(UI.MAX_WIDTH, math.floor(sw - SIDE_PAD * 2)))
+    local maxH = math.max(UI.MIN_HEIGHT, math.min(UI.MAX_HEIGHT, math.floor(sh - HEADER_PAD - TAB_PAD)))
+    return maxW, maxH, sw, sh
+end
+
+local function ClampWindow(frame, save)
+    if not frame then
+        return
+    end
+    local maxW, maxH, sw, sh = ScreenMaxSize(frame)
+    frame:SetMinResize(UI.MIN_WIDTH, UI.MIN_HEIGHT)
+    frame:SetMaxResize(maxW, maxH)
+    local w = math.max(UI.MIN_WIDTH, math.min(maxW, frame:GetWidth() or 780))
+    local h = math.max(UI.MIN_HEIGHT, math.min(maxH, frame:GetHeight() or 520))
+    frame:SetWidth(w)
+    frame:SetHeight(h)
+    local left, top = frame:GetLeft(), frame:GetTop()
+    if left and top then
+        local maxLeft = math.max(SIDE_PAD, sw - SIDE_PAD - w)
+        local newLeft = math.max(SIDE_PAD, math.min(maxLeft, left))
+        local maxTop = sh - HEADER_PAD
+        local minTop = math.min(maxTop, TAB_PAD + h)
+        local newTop = math.max(minTop, math.min(maxTop, top))
+        if math.abs(newLeft - left) > 0.5 or math.abs(newTop - top) > 0.5 then
+            frame:ClearAllPoints()
+            frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", newLeft, newTop)
+        end
+    end
+    if save and GA.db and GA.db.ui then
+        GA.db.ui.width = math.floor(w + 0.5)
+        GA.db.ui.height = math.floor(h + 0.5)
+        if left and top then
+            SavePosition(frame)
+        end
+    end
 end
 
 local function CreateMain()
@@ -240,23 +288,24 @@ local function CreateMain()
     main:SetFrameStrata("HIGH")
     main:SetToplevel(true)
     main:SetClampedToScreen(true)
+    main:SetClampRectInsets(0, 0, HEADER_PAD, -TAB_PAD)
     main:SetBackdrop(W.BACKDROP_DIALOG)
     W.DarkenBackground(main, 0.55)
     main:EnableMouse(true)
     main:SetMovable(true)
     main:SetResizable(true)
-    main:SetMinResize(UI.MIN_WIDTH, UI.MIN_HEIGHT)
-    main:SetMaxResize(UI.MAX_WIDTH, UI.MAX_HEIGHT)
+    ClampWindow(main, true)
     main:RegisterForDrag("LeftButton")
     main:SetScript("OnDragStart", function(self)
         self:StartMoving()
     end)
     main:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
-        SavePosition(self)
+        ClampWindow(self, true)
     end)
-    main:SetScript("OnShow", function()
+    main:SetScript("OnShow", function(self)
         PlaySound("igCharacterInfoOpen")
+        ClampWindow(self, true)
         if State.mode == "live" and (State.connection == "failed" or State.connection == "idle") then
             GA.Protocol.Connect(false)
         end
@@ -301,13 +350,16 @@ local function CreateMain()
     grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
     grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
     grip:SetScript("OnMouseDown", function()
+        local maxW, maxH, sw, sh = ScreenMaxSize(main)
+        local left, top = main:GetLeft(), main:GetTop()
+        local dragMaxW = left and math.max(UI.MIN_WIDTH, math.min(maxW, math.floor(sw - SIDE_PAD - left))) or maxW
+        local dragMaxH = top and math.max(UI.MIN_HEIGHT, math.min(maxH, math.floor(top - TAB_PAD))) or maxH
+        main:SetMaxResize(dragMaxW, dragMaxH)
         main:StartSizing("BOTTOMRIGHT")
     end)
     grip:SetScript("OnMouseUp", function()
         main:StopMovingOrSizing()
-        GA.db.ui.width = math.floor(main:GetWidth() + 0.5)
-        GA.db.ui.height = math.floor(main:GetHeight() + 0.5)
-        SavePosition(main)
+        ClampWindow(main, true)
         UI.RequestRefresh()
     end)
 
@@ -389,6 +441,23 @@ function UI.ApplyScale(scale)
     GA.db.ui.scale = scale
     if main then
         main:SetScale(scale)
+        ClampWindow(main, true)
+    end
+end
+
+function UI.ResetWindow()
+    GA.db.ui.scale = 1
+    GA.db.ui.width = 780
+    GA.db.ui.height = 520
+    GA.db.ui.point = nil
+    if main then
+        main:SetScale(1)
+        main:SetWidth(780)
+        main:SetHeight(520)
+        main:ClearAllPoints()
+        main:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
+        ClampWindow(main, true)
+        UI.RequestRefresh()
     end
 end
 
@@ -493,5 +562,11 @@ end
 GA.On("ERROR", function(code, msg, reason, r)
     if not r then
         UI.Notify(GA.Protocol.ErrorText(code, msg, reason), true)
+    end
+end)
+
+GA.On("DISPLAY_SIZE_CHANGED", function()
+    if main then
+        ClampWindow(main, true)
     end
 end)

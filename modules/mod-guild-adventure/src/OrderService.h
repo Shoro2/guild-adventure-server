@@ -121,6 +121,7 @@ namespace GuildAdventure
         uint32 deaths = 0;             // deaths during this task
         bool unreachable = false;      // the NPC task ended before the bot got to the NPC
         bool providerSubQuest = false; // Pickup / TurnIn / Objective for a provider sub-quest of an active logged quest
+        bool directAccept = false;     // Pickup: accept directly at giver once in reach (dungeon/raid/group/prequest)
         bool directTurnIn = false;     // TurnIn: QuestMethod == 0 / IsAutoComplete direct turn-in sub-quest (never in quest log)
         bool virtualQuest = false;     // Objective: farming items for a direct-turn-in sub-quest not in player's quest log
         uint32 parentQuestId = 0;      // logged root quest that needs this provider sub-quest (0: none)
@@ -128,6 +129,7 @@ namespace GuildAdventure
         bool repair = false;           // Vendor: the trip is (also) for a repair
         bool sell = false;             // Vendor: the trip is (also) to sell loot for bag space
         bool seenTarget = false;       // NPC task: the NPC was in sight at least once (else it was not there)
+        bool reachedTarget = false;    // NPC task: the bot actually reached interaction distance on the NPC's floor
         uint32 directSince = 0;        // NPC task: getMSTime() since the planner walks the bot to the NPC itself
         bool anyDock = false;          // Voyage: the bot was found on board without a voyage; it goes ashore at the next dock
         bool shoreLeave = false;       // Voyage: ... and that is what this voyage is (it stays so when the stop is known)
@@ -408,6 +410,7 @@ namespace GuildAdventure
         uint8 misses = 0;              // acts in a row without progress
         uint8 acts = 0;
         bool anyActOk = false;         // Interact: at least one act succeeded (SPELL_CAST_OK / UseObject / progress)
+        bool lastActOk = false;        // Interact: the most recent act succeeded (SPELL_CAST_OK / UseObject)
         uint8 spellIndex = 0;          // CastSpells: the next of `spells` to try on the current target
         std::vector<uint32> spells;
         ObjectGuid actTarget;          // the creature or game object acted on last
@@ -493,6 +496,17 @@ namespace GuildAdventure
         std::string errandName;        // "<NPC> in <zone>" for why lines
         uint32 nextErrandCheck = 0;    // getMSTime()
         uint8 errandStuck = 0;         // stuck travels and deaths on the way of this errand
+        // Capital-city quest pickup sweeps (OrderErrands.cpp): visit a same-region capital to pick up city & breadcrumb quests.
+        uint32 cityPickupZone = 0;
+        uint32 cityPickupQuest = 0;
+        SpawnPoint cityPickupSpot;
+        std::string cityPickupName;
+        uint8 cityPickupTravelStarts = 0;
+        uint32 cityPickupTravelAt = 0;
+        float cityPickupTravelLeft = 0.0f;
+        std::unordered_map<uint32, uint32> cityPickupCooldown; // cityZoneId -> getMSTime() when next visit is allowed
+        // Dungeon quests order (OrderErrands.cpp): quests temporarily skipped during the current DUNGEON_QUESTS order.
+        std::unordered_map<uint32, uint32> dungeonQuestSkip;   // questId -> getMSTime() until retry
         // Stranded: where and since when the bot has not moved although its task wants it to walk.
         float strandX = 0.0f, strandY = 0.0f;
         uint32 strandSince = 0;        // getMSTime()
@@ -1175,6 +1189,7 @@ namespace GuildAdventure
             bool waiting = false;      // clear of a roamer that is still on its way near by: it stands until that has moved on
             uint8 reruns = 0;          // ... and how often it had to run again while it waited
             bool detour = false;       // ... by walking around it (to legX / legY / legZ), the task goes on afterwards
+            bool travel = false;       // ... a small detour around a hostile creature on the way while traveling
             bool standing = false;     // ... one strong creature that keeps to its place (no round): the task goes on afterwards
             float legZ = 0.0f;
             uint32 clearSince = 0;     // getMSTime(): out of combat since then, but not yet clear of the place
@@ -1905,6 +1920,8 @@ public:
     // Whether the bot may get the order DUNGEON for that dungeon (Readiness.h id); `error` says why not.
     bool CheckDungeonOrder(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, uint32 dungeonId,
         std::string& error) const;
+    // Whether the guild may give the order DUNGEON_QUESTS for that dungeon or raid (Readiness.h id).
+    bool CheckDungeonQuestsOrder(GuildAdventure::AdventureGuild const& guild, uint32 dungeonId, std::string& error) const;
     // The dungeon run window (docs/orders.md "The dungeon run window"): the guild leader picks a dungeon, the bots of the
     // group and the number of runs. The bots become the squad of one of them (`lead`, else the first tank, else the
     // first) for the run and get back what they were afterwards. `runs`: 1 to GuildAdventure.Dungeons.MaxRuns, or
@@ -2251,6 +2268,10 @@ private:
     // left); else only a batch of them.
     bool PlanErrand(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player,
         GuildAdventure::BotRuntime& rt, uint32 zoneId, bool all, bool distant = false);
+    // Capital-city quest pickup sweeps (OrderErrands.cpp): sweep eligible quests when already inside a capital city,
+    // or travel to a same-region capital when enough pickable quests wait there and the quest log has ample room.
+    bool PlanCityPickup(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player,
+        GuildAdventure::BotRuntime& rt, uint32 zoneId, bool atCapEmpty = false);
     // The hand-in of a completed quest as an errand: its cheapest ender and what the trip costs (yards of walking, with
     // flights and legs counted in). Nothing when the turn-in is zone work or the bot should not or cannot go there;
     // `whyNot` then says which.
@@ -2454,6 +2475,8 @@ private:
     bool StepFarmLoot(Player* player, GuildAdventure::BotRuntime& rt, uint32 farmItem = 0, bool skinHunt = false);
     // Dungeon runs (OrderDungeons.cpp, docs/orders.md "Dungeon runs").
     void RunDungeon(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt);
+    // Dungeon/raid prequests and pickups (OrderErrands.cpp): order DUNGEON_QUESTS.
+    void RunDungeonQuests(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt);
     // How a dungeon group fights (docs/orders.md "How a dungeon group fights"), every tick of its leader inside the
     // dungeon: the others hold back while the tank pulls and takes the creatures; everybody turns to a creature
     // that runs away. And the tank's careful pull of a group ahead (true: one began).

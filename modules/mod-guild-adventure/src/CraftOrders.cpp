@@ -367,6 +367,23 @@ bool CraftOrders::Add(AdventureGuild const& guild, uint32 item, uint32 count, st
     return AddInternal(guild, item, count, true, code, text);
 }
 
+bool CraftOrders::AddAutoQuestOrder(AdventureGuild& guild, uint32 item, uint32 count)
+{
+    if (!GetSettings().professionsCraftOrders || !item || !count)
+        return false;
+    uint32 const owner = guild.ownerAccount;
+    if (HasOpen(owner, item))
+        return false;
+    if (auto itr = _dismissedCraft.find(owner); itr != _dismissedCraft.end() && itr->second.count(item))
+        return false;
+    std::string code, text;
+    if (!AddInternal(guild, item, count, false, code, text))
+        return false;
+    LOG_INFO(ActivityLog, "activity: auto-queued guild craft order for quest item: {}", text);
+    ResolveSupply(guild);
+    return true;
+}
+
 bool CraftOrders::AddInternal(AdventureGuild const& guild, uint32 item, uint32 count, bool userInitiated,
     std::string& code, std::string& text)
 {

@@ -256,7 +256,8 @@ All intents accept an optional `r` (int). Defaults apply to keys that are missin
 | `AUCTION_RULE_DEL` | `e` int · `rp` int | the same (`reason` `NOT_FOUND`) |
 | `AUCTION_CAT_SET` | `cat` str a storage category (`cloth`, `leather`, `metal`, `herb`, `meat`, `elemental`, `enchanting`, `gems`, `trade`, `recipes`, `consumables`, `weapons`, `armor`, `bags`, `darkmoon`, `other`) · `keep` int per kind · `stack` int (0 = up to 20) · `on` bool | the auction blocks (§7.14), `ACK`; or `ERROR AUCTION_REFUSED` with `reason` = `CATEGORY` \| `INVALID` \| `LIMIT` |
 | `AUCTION_CAT_DEL` | `cat` str | the same (`reason` `NOT_FOUND`) |
-| `PERK_BUY` | `id` int a perk (§7.15) | `STATE` (the points), the `PERKS` block, an `EVENT` `PERK`, `ACK`; or `ERROR` `UNKNOWN_PERK` \| `NOT_AVAILABLE` (needs core patch CP-8) \| `MAX_RANK` \| `NO_POINTS` |
+| `PERK_BUY` | `id` int a perk (§7.15) · optional `gold` bool | `STATE` (the points), the `PERKS` block, an `EVENT` `PERK`, `ACK`; or `ERROR` `UNKNOWN_PERK` \| `NOT_AVAILABLE` (needs core patch CP-8) \| `MAX_RANK` \| `NO_POINTS` \| `NOT_ENOUGH_GOLD` |
+| `PERK_RESET` | — | clears all unlocked perks (keeping GM-granted bonus points), refunds spent guild points and any gold spent on perks to the guild bank, then `STATE`, `PERKS`, an `EVENT` `PERK`, `ACK`; or `ERROR` `NOTHING_TO_RESET` |
 | `SPEC_SET` | `g` int guild bot · `t` int talent template: `0` = the default of its class, `1` = manual (the server spends no points), else a template id of §7.16 | the bot's `BOT` delta (`spt`, `spec`, `role`, later `tal`), `ACK`; or `ERROR SPEC_INVALID` (no such template, a template of another class). The bot's talents are reset for free and learned again by the template, at once when it is in the world and out of combat, else at its next login (docs/specs.md) |
 | `SPEC_SAVE` | `n` str name (1-40 characters) · `p` int purpose (0 leveling, 1 dungeon and raid, 2 raid, 3 PvP) | the `SPECS` block, `ACK`; or `ERROR SPEC_INVALID` (no talents, bad name, 40 templates already). Saves the talents of the character the client plays as a template of the guild for that character's class |
 | `SQUAD_SET` | `g` int guild bot · `l` int the guild bot it follows as a squad member, `0` = out of its squad | the `BOT` deltas of the bot, its new and its old leader (`sq`, `sqs`, `sqm`), `ACK`; or `ERROR SQUAD_INVALID` (`msg`: the leader follows someone, the bot leads a squad itself, the squad is full, too many levels apart, squads switched off). Applied at once (docs/orders.md "Squads") |
@@ -940,6 +941,7 @@ target and the flags only for a spell or item, no enemy target between fights) a
 | `GATHER` | `zone`, `skill` | later |
 | `CRAFT` | — (profession mode: the bot works on the professions of its plan, docs/orders.md "Profession mode"; the addon shows it as "Professions") | accepted since 2026-11-12 |
 | `DUNGEON` | `zone` = the dungeon's id (§7.20) | accepted since 2026-11-13 |
+| `DUNGEON_QUESTS` | `zone` = the dungeon or raid id (§7.20); completes open-world prequests and picks up available dungeon/raid quests, then advances the order queue or returns to `AUTO` | accepted since 2026-11-30 |
 | `FARM` | `zone` = the item to farm, `n` = a target stock (§7.23, docs/orders.md "Farm orders"; the addon shows it as "Farm item") | accepted since 2026-11-13 |
 | `TRAIN` | — | later |
 | `VENDOR` | — | later |
@@ -1051,6 +1053,7 @@ SETVALS_END
 | `UNKNOWN_PERK` | `PERK_BUY` for an id the server does not know |
 | `MAX_RANK` | the perk is at its highest rank |
 | `NO_POINTS` | the guild has fewer guild points than the next rank costs |
+| `NOTHING_TO_RESET` | `PERK_RESET` when no guild perks are unlocked |
 | `BUSY` | another swap is in progress |
 | `INTERNAL` | server-side failure; details in the server log |
 
@@ -1202,8 +1205,23 @@ message. The addon tests check against them; the module's tests should too.
 ## 11b. Order queue, guild attention inbox and daily zone bounties
 
 - **Per-bot order queue:** `BOT` adds `oq` (queued step count, 0-5) and `otm` (optional active-step timeout in minutes, 0 = none). `GET^what=orderqueue^g=<guid>` returns block `ORDER_QUEUE` (`ORDER_QUEUE_BEGIN^g=<guid>^n=<count>`, records `OQUEUE^pos=<1..5>^o=<token>^zone=<id>^zn=<name>^n=<farmTarget>^tm=<timeoutMin>`, `ORDER_QUEUE_END`). Client intents: `ORDER_QUEUE_ADD` (`g, o, zone, n, tm`), `ORDER_QUEUE_DEL` (`g, pos`), `ORDER_QUEUE_CLEAR` (`g`), `ORDER_QUEUE_SKIP` (`g`).
-- **Guild attention inbox:** sent during `SendSync`, on `GET^what=inbox`, and pushed on delta ticks whenever the set changes. Block `INBOX` (`INBOX_BEGIN^n=<count>`, records `INBOX^id=<key>^g=<guid>^bn=<botName>^k=<stuck|quest_block|farm_stalled|durability|gear>^sev=<1|2>^msg=<text>^ref=<id>^act=<csv actions>`, `INBOX_END`). Client intent: `INBOX_ACT` (`g, act=<unstuck|retry_quest|abandon_quest|next_order>, ref=<id>`).
+- **Guild attention inbox:** sent during `SendSync`, on `GET^what=inbox`, and pushed on delta ticks whenever the set changes. Block `INBOX` (`INBOX_BEGIN^n=<count>`, records `INBOX^id=<key>^g=<guid>^bn=<botName>^k=<stuck|quest_block|farm_stalled|durability|gear>^sev=<1|2>^msg=<text>^ref=<id>^act=<csv actions>`, `INBOX_END`). Client intents: `INBOX_ACT` (`g, act=<unstuck|retry_quest|abandon_quest|next_order>, ref=<id>`), `INBOX_CLEAR` (clears persisted quest blocks and dismisses current inbox alerts), and `EVENTS_CLEAR` (clears the guild event feed and `ga_event_log` rows for this owner).
 - **Daily zone bounties:** 3 guild contracts per UTC day (`kill` or `quest` targets in faction-allowed zones). Sent during `SendSync`, on `GET^what=bounties`, and pushed on progress milestones/completion. Block `BOUNTIES` (`BOUNTIES_BEGIN^day=<utcDay>^next=<unixReset>^rr=<bool canReroll>^n=<count>`, records `BOUNTY^sl=<1..3>^k=<kill|quest>^z=<zoneId>^zn=<zoneName>^lv=<minLevel>^p=<progress>^t=<target>^rp=<renown>^gold=<copper>^done=<bool>`, `BOUNTIES_END`). Client intent: `BOUNTY_REROLL` (rerolls open contracts once per UTC day). Event type `BOUNTY` announces completion.
+
+---
+
+## 11c. In-game bug reports
+
+The addon renders a persistent `"Report a Bug"` button at the top of the screen beside the control bar (`/ga bug`, key binding `GUILDADVENTURE_BUGREPORT`, hideable and with optional automatic screenshot in Settings -> Addon).
+
+1. **Snapshot freeze (`BUG_SNAPSHOT`):** sent as soon as the player clicks `"Report a Bug"` (or Refresh) with optional client context (`tg` targeted guild-member guid, `tn`/`tguid` target name/guid, `mn`/`mguid` mouseover name/guid, `tab` active UI tab). The server freezes an in-memory snapshot (reporter + authoritative target unit + `BotTelemetry` blackboxes for the primary bot and squad/dungeon peers + `OrderService` plan/perf + guild summary/settings + `PathProbe`), scans available log dates off the world thread, and replies with:
+   - `BUG_SNAP`: `id` (snapshot id), `at` (unix epoch), `bot`/`bn` (auto-selected guild character), `tn`/`te`/`tg` (server-resolved target), `d`/`dn` (active dungeon run), `local` (true when session is loopback), `days` (comma-separated available `YYYY-MM-DD` log dates).
+   - Block `BUG_INCIDENTS` (`BUG_INCIDENTS_BEGIN^n=<count>`, records `BUG_INC^id=^t=^g=^bn=^k=^tag=^zn=^sum=`, `BUG_INCIDENTS_END`): up to 40 recent `ga_bot_incident` rows for the past-date incident picker.
+   - `ACK^r=<r>` (or `ERROR^code=BUG_DISABLED`).
+2. **Submit (`BUG_REPORT`):** `sid` (snapshot id, 0 = fresh), `cat` (category: `bot`, `npc`, `item`, `quest`, `guild`, `dungeon`, `ui`, `control`, `perf`, `other`), `sub` (subcategory), `when` (`now` | `past`), `day` (`YYYY-MM-DD` for `past`), `slot` (`all` | `morning` | `afternoon` | `evening` | `night` | `HH:MM`), `inc` (optional `ga_bot_incident.id`), `bot`, `q` (quest id), `it` (item entry), `d` (dungeon id), `freq` (`once` | `sometimes` | `always`), `tags` (csv), `desc` (required), `exp` (optional expected behavior), `shot` (optional screenshot note), `incshot` (bool: whether to include the automatic screenshot), `delshot` (bool: delete the automatic screenshot when unchecked), `shotAt` (unix epoch when the auto-screenshot was taken), plus client telemetry (`cb` build/locale, `ui`, `addons`, `tinfo`, `errs` captured Lua errors, `msgs` recent UI/system messages).
+   - The server validates rate limits (`GuildAdventure.BugReport.CooldownSeconds`) and sends `ACK^r=<r>` immediately (or `ERROR^code=BUG_REFUSED`).
+   - A background worker thread slices the server logs (last `GuildAdventure.BugReport.RecentMinutes` minutes for `now`, or the chosen date/time window for `past`), redacts OS user home paths and secrets, on localhost with `GuildAdventure.BugReport.ScreenshotsDir` either packs the matching `WoWScrnShot_*` file as `screenshot.<ext>` (when `incshot=1`) or deletes it (when `incshot=0` & `delshot=1`), writes a single compressed `.zip` (`SUMMARY.md`, `report.json`, optional `screenshot.<ext>`, `logs/*.log`) into `GuildAdventure.BugReport.Dir` (default `<LogsDir>/../bugreports`), prunes old archives beyond `GuildAdventure.BugReport.MaxFiles`, and pushes `BUG_SAVED` (`ok`, `id`, `file`, `path`, `kb`, `logs`, `local`, `shotInc`, `shotDel`, `err`).
+3. **Discard screenshot (`BUG_DISCARD_SHOT`):** `shotAt` (unix epoch). Sent if the player unchecked `"Include screenshot"` and closed the dialog without submitting; deletes the matching local auto-screenshot when `GuildAdventure.BugReport.ScreenshotsDir` is configured on localhost, replies `ACK^r=<r>`.
 
 ---
 

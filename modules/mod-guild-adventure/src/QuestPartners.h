@@ -36,6 +36,7 @@
 #include <vector>
 
 class Player;
+class Quest;
 
 namespace GuildAdventure
 {
@@ -52,6 +53,12 @@ public:
     [[nodiscard]] bool IsEnabled(Player const* player) const;
     // An elite or group quest by its data.
     [[nodiscard]] bool IsGroupQuest(uint32 questId) const;
+    // True for a clearly green open-world elite/group quest (player level >= questLevel + 5, suggested <= 3) that a
+    // bot may attempt solo unless guild deaths or RiskModel later mark it too hard.
+    [[nodiscard]] static bool IsSoloableGreenElite(Quest const* quest, uint8 level);
+    // Smart minimum squad size for a hard quest: max(2, SuggestedPlayers) capped at maxSquadSize, relaxed to 2 when
+    // the leader outlevels a 3+ player quest by at least 3 levels.
+    [[nodiscard]] static uint32 MinPartnersFor(Quest const* quest, uint8 level, uint32 maxSquadSize);
     // Why the quest is hard for a guild character of `level` ("" = it is not): "an elite or group quest",
     // "2 deaths of the guild on it", "too much for Magefrost at level 14".
     [[nodiscard]] std::string WhyHard(uint32 ownerAccount, uint32 questId, uint8 level) const;

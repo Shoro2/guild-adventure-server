@@ -25,7 +25,7 @@ Protocol.SCHEMA = {
         feat = "list", orders = "list", dk = "bool", ach = "int", achp = "int", achr = "int", gp = "int", gps = "int", gpg = "int", gpgold = "int",
         stk = "int", sti = "int", ms = "int", msa = "int", msp = "int", msr = "int",
     },
-    CONTROL_STATE = { leader = "int", ln = "str", g = "int", cn = "str", busy = "bool", path = "str", watch = "bool" },
+    CONTROL_STATE = { leader = "int", ln = "str", g = "int", cn = "str", busy = "bool", path = "str", watch = "bool", wend = "bool" },
     CONTROL_PENDING = { g = "int", cn = "str" },
     BOT = {
         g = "int", n = "str", race = "int", class = "int", gender = "int", slot = "int",
@@ -172,7 +172,18 @@ Protocol.SCHEMA = {
     INBOX = { id = "str", g = "int", bn = "str", k = "str", sev = "int", msg = "str", ref = "int", act = "list" },
     BOUNTIES_BEGIN = { day = "int", next = "int", rr = "bool", n = "int" },
     BOUNTY = { sl = "int", k = "str", z = "int", zn = "str", lv = "int", p = "int", t = "int", rp = "int", gold = "int", done = "bool" },
+    -- In-game bug reporter (docs/protocol.md "Bug reports")
+    BUG_SNAP = { id = "int", at = "int", bot = "int", bn = "str", tn = "str", te = "int", tg = "int", d = "int", dn = "str", local_ = "bool", days = "list" },
+    BUG_INCIDENTS_BEGIN = { n = "int" },
+    BUG_INC = { id = "int", t = "int", g = "int", bn = "str", k = "str", tag = "str", zn = "str", sum = "str" },
+    BUG_SAVED = { ok = "bool", id = "str", file = "str", path = "str", kb = "int", logs = "int", local_ = "bool", shotInc = "bool", shotDel = "bool", err = "str" },
 }
+
+-- `local` is a Lua reserved keyword, so register its schema key via bracket syntax.
+Protocol.SCHEMA.BUG_SNAP["local"] = "bool"
+Protocol.SCHEMA.BUG_SNAP.local_ = nil
+Protocol.SCHEMA.BUG_SAVED["local"] = "bool"
+Protocol.SCHEMA.BUG_SAVED.local_ = nil
 
 -- The guild leader's record carries every field of a bot's record (LEADER^ldr): the keys LEADER does not type take
 -- BOT's types (sk, dr, fp ... arrived as strings and broke the roster after a /reload).
@@ -224,6 +235,7 @@ local RECORD_BLOCK = {
     OQUEUE = "ORDER_QUEUE",
     INBOX = "INBOX",
     BOUNTY = "BOUNTIES",
+    BUG_INC = "BUG_INCIDENTS",
 }
 
 local openBlocks = {}
@@ -493,6 +505,9 @@ local BLOCK_COMMIT = {
     BOUNTIES = function(block)
         State.ReplaceBounties(block.meta, block.items)
     end,
+    BUG_INCIDENTS = function(block)
+        State.SetBugIncidents(block.items)
+    end,
 }
 
 local HANDLERS = {}
@@ -615,6 +630,14 @@ HANDLERS.SETVAL = function(f)
     State.SetSettingValues(f.g or 0, f.v)
 end
 
+HANDLERS.BUG_SNAP = function(f)
+    State.SetBugSnapshot(f)
+end
+
+HANDLERS.BUG_SAVED = function(f)
+    State.SetBugSaved(f)
+end
+
 -- OnMessage(encoded): one complete logical message from the server.
 function Protocol.OnMessage(encoded)
     local op, raw = Codec.Decode(encoded)
@@ -695,9 +718,30 @@ function Protocol.ActInbox(g, action, ref, cb)
     return Protocol.Request("INBOX_ACT", { g = g, act = action, ref = ref or 0 }, cb)
 end
 
+function Protocol.ClearInbox(cb)
+    return Protocol.Request("INBOX_CLEAR", {}, cb)
+end
+
+function Protocol.ClearEvents(cb)
+    return Protocol.Request("EVENTS_CLEAR", {}, cb)
+end
+
 -- Daily zone bounties (P2.3): reroll open daily contracts (once per day).
 function Protocol.RerollBounties(cb)
     return Protocol.Request("BOUNTY_REROLL", {}, cb)
+end
+
+-- In-game bug reporter: freeze server snapshot + fetch log dates & recent incidents, then submit report.
+function Protocol.BugSnapshot(fields, cb)
+    return Protocol.Request("BUG_SNAPSHOT", fields or {}, cb)
+end
+
+function Protocol.SubmitBugReport(fields, cb)
+    return Protocol.Request("BUG_REPORT", fields or {}, cb)
+end
+
+function Protocol.DiscardBugScreenshot(shotAt, cb)
+    return Protocol.Request("BUG_DISCARD_SHOT", { shotAt = shotAt or 0 }, cb)
 end
 
 function Protocol.SetBotState(g, state, cb)
@@ -742,6 +786,11 @@ end
 -- Guild perks (docs/protocol.md §7.15): the next rank of perk `id`, paid with guild points.
 function Protocol.BuyPerk(id, cb, withGold)
     return Protocol.Request("PERK_BUY", { id = id, gold = withGold and true or nil }, cb)
+end
+
+-- Resets all unlocked guild perks and refunds their spent guild points (and any gold spent on perks).
+function Protocol.ResetPerks(cb)
+    return Protocol.Request("PERK_RESET", {}, cb)
 end
 
 -- Craft orders of the guild (docs/protocol.md §7.21): "make n x item"; a bot that knows a recipe makes it on its next
@@ -1144,6 +1193,8 @@ local ERROR_TEXT = {
     MAX_RANK = "That perk is at its highest rank.",
     UNKNOWN_PERK = "Unknown perk.",
     SETTING_INVALID = "The setting was refused.",
+    BUG_DISABLED = "In-game bug reports are disabled on this server.",
+    BUG_REFUSED = "The bug report was refused.",
     BUSY = "A control swap is already in progress.",
     INTERNAL = "Server error.",
     TIMEOUT = "No answer from the server.",

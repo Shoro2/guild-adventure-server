@@ -810,6 +810,17 @@ namespace
         float const dy = end.y - y;
         if (dx * dx + dy * dy > 5.0f * 5.0f)
             return false;
+        // Reject endpoints with no solid floor beneath them while terrain/cave geometry sits overhead (prevents cave
+        // rest walk-aways such as Drywhisker Gorge from clipping under the floor).
+        if (!from && !player->GetMap()->IsInWater(player->GetPhaseMask(), end.x, end.y, end.z, player->GetCollisionHeight()))
+        {
+            Map const* map = player->GetMap();
+            uint32 const phase = player->GetPhaseMask();
+            float const floor = map->GetHeight(phase, end.x, end.y, end.z + 2.0f, true, 12.0f);
+            float const surface = map->GetHeight(phase, end.x, end.y, MAX_HEIGHT, true, MAX_HEIGHT);
+            if (floor <= INVALID_HEIGHT && surface > INVALID_HEIGHT && surface > end.z + 2.0f)
+                return false;
+        }
         if (pass)
         {
             constexpr float ReachMargin = 8.0f;
@@ -1048,10 +1059,14 @@ namespace
         float y = 0.0f;
         float vx = 0.0f;       // yards per second while it walked
         float vy = 0.0f;
+        float anchorX = 0.0f;  // place it has stayed near (detects stuck/guard-fighting roamers like Stitches in Darkshire)
+        float anchorY = 0.0f;
+        uint32 anchorSince = 0;
         uint32 seenAt = 0;
         std::string name;
-        bool swimOnly = false; // it cannot leave the water: no matter for a point on dry land
-        bool stays = false;    // it walks about the place and does not pass (StaysAround): nothing to wait for
+        bool swimOnly = false;  // it cannot leave the water: no matter for a point on dry land
+        bool stays = false;     // it walks about the place and does not pass (StaysAround): nothing to wait for
+        bool lingering = false; // stayed within LingeringYards of anchor for >= LingeringMs
     };
     std::unordered_map<ObjectGuid, RoamerSight> roamerSights;
     constexpr uint32 RoamerMemoryMs = 90 * IN_MILLISECONDS;
@@ -1060,14 +1075,19 @@ namespace
     constexpr float RoamerAheadSeconds = 45.0f;
     constexpr float RoamerAheadMaxYards = 250.0f;
     constexpr float RoamerFromHomeYards = 40.0f;
+    constexpr float RoamerLingeringYards = 30.0f;
+    constexpr uint32 RoamerLingeringMs = 90 * IN_MILLISECONDS;
 
     // A strong creature on a round that does not pass but stays where it is: a guard (it walks its town or camp), one
-    // in a town of the other side, and one whose whole waypoint round lies within PatrolStaysYards of the bot. Waiting
-    // for it to move on is waiting for nothing (Owldudu waited 75 seconds beside Stonard for a level-65 Stonard Grunt
-    // on its round there, its task ended, and the rescue took it for a bot that had not moved for five minutes).
+    // in a town of the other side, one that has lingered in the same spot for too long (e.g. Stitches fighting Darkshire
+    // guards), and one whose whole waypoint round lies within PatrolStaysYards of the bot. Waiting for it to move on is
+    // waiting for nothing (Owldudu waited 75 seconds beside Stonard for a level-65 Stonard Grunt on its round there, its
+    // task ended, and the rescue took it for a bot that had not moved for five minutes).
     constexpr float PatrolStaysYards = 150.0f;
     bool StaysAround(Player* player, Creature* creature)
     {
+        if (auto itr = roamerSights.find(creature->GetGUID()); itr != roamerSights.end() && itr->second.lingering)
+            return true;
         if (creature->IsGuard() ||
             sRoadMap.InHostileTown(creature->GetMapId(), creature->GetPositionX(), creature->GetPositionY(), player->GetTeamId()))
             return true;
@@ -1130,10 +1150,18 @@ namespace
         sight.worth = StrengthOf(creature);
         sight.x = creature->GetPositionX();
         sight.y = creature->GetPositionY();
+        if (!sight.anchorSince || std::hypot(sight.x - sight.anchorX, sight.y - sight.anchorY) > RoamerLingeringYards)
+        {
+            sight.anchorX = sight.x;
+            sight.anchorY = sight.y;
+            sight.anchorSince = now ? now : 1;
+            sight.lingering = false;
+        }
+        else if (getMSTimeDiff(sight.anchorSince, now) >= RoamerLingeringMs)
+            sight.lingering = true;
         sight.seenAt = now;
         sight.swimOnly = !creature->CanWalk() && creature->CanSwim();
-        if (seenBy)
-            sight.stays = StaysAround(seenBy, creature);
+        sight.stays = sight.lingering || (seenBy && StaysAround(seenBy, creature));
         if (sight.name.empty())
             sight.name = Acore::StringFormat("{} (level {})", creature->GetName(), uint32(creature->GetLevel()));
     }
@@ -2422,6 +2450,275 @@ namespace
             escape.foes = uint8(std::min<std::size_t>(pack.size(), 255));
             escape.foeEntry = nearest->GetEntry();
             escape.foeLevel = nearest->GetLevel();
+            player->GetMotionMaster()->Clear();
+            player->GetMotionMaster()->MovePoint(0, wx, wy, wz, FORCED_MOVEMENT_RUN);
+            return true;
+        }
+        return false;
+    }
+
+    // Per-bot throttle for travel mob avoidance detours so a bot does not oscillate between detours
+    // while still weaving smoothly around scattered hostiles on long rides.
+    struct TravelDetourState
+    {
+        uint32 lastEndedAt = 0;
+        uint32 windowStart = 0;
+        uint8 count = 0;
+    };
+    std::unordered_map<ObjectGuid, TravelDetourState> sTravelDetourState;
+
+    // Finds a hostile creature directly in the bot's travel path that would aggro and interrupt the journey
+    // (mounted by default via Travel.AvoidMobsMounted, optionally on foot via Travel.AvoidMobsOnFoot).
+    Creature* FindTravelMobAhead(Player* player, BotRuntime const& rt, std::vector<Creature*>& cluster,
+        float& destX, float& destY)
+    {
+        cluster.clear();
+        if (!player->isMoving() || player->movespline->Finalized() || player->GetMap()->IsDungeon() ||
+            player->GetTransport() || rt.pull.active || player->GetVictim())
+            return nullptr;
+        BotTask const& task = rt.task;
+        if (task.kind == TaskKind::Escort || task.kind == TaskKind::Hold || task.kind == TaskKind::Voyage)
+            return nullptr;
+        G3D::Vector3 const destination = player->movespline->FinalDestination();
+        float const destDist = player->GetExactDist2d(destination.x, destination.y);
+        if (destDist < 16.0f)
+            return nullptr;
+        if (rt.gatherNode && destDist < 30.0f)
+            return nullptr;
+        bool const hasSpot = task.hasSpot && task.spot.mapId == player->GetMapId();
+        bool const fightsThere = hasSpot &&
+            (task.kind == TaskKind::Objective || task.kind == TaskKind::Grind ||
+                task.kind == TaskKind::Interact || task.kind == TaskKind::Event);
+        if (fightsThere && player->GetExactDist2d(task.spot.x, task.spot.y) <= 25.0f)
+            return nullptr;
+
+        bool const rides = player->IsMounted();
+        float const aheadYards = rides ? 42.0f : 32.0f;
+        float const beyondYards = rides ? 14.0f : 0.0f;
+        std::vector<std::pair<float, float>> const way = WayAhead(player, aheadYards, beyondYards);
+        if (way.size() < 2)
+            return nullptr;
+
+        constexpr float OwnCampYards = 30.0f;
+        constexpr float OwnTargetYards = 60.0f;
+        constexpr float ApproachYards = 2.5f;
+        float const margin = rides ? 4.0f : 3.0f;
+
+        std::vector<Creature*> const hostiles = LiveHostiles(player, aheadYards + 14.0f, 100);
+        Creature* nearest = nullptr;
+        float nearestDist = std::numeric_limits<float>::max();
+        for (Creature* creature : hostiles)
+        {
+            if (creature->IsInCombat() || creature->IsCritter() || creature->GetReactState() == REACT_PASSIVE)
+                continue;
+            if (fightsThere && creature->GetExactDist(task.spot.x, task.spot.y, task.spot.z) <= OwnCampYards)
+                continue;
+            if (hasSpot && (task.kind == TaskKind::Objective || task.kind == TaskKind::Grind) &&
+                task.spot.entry && creature->GetEntry() == task.spot.entry &&
+                creature->GetExactDist2d(task.spot.x, task.spot.y) <= OwnTargetYards)
+                continue;
+            float const aggro = creature->GetAggroRange(player);
+            if (hasSpot && creature->GetExactDist2d(task.spot.x, task.spot.y) <= aggro + 4.0f)
+                continue;
+            float const distNow = creature->GetExactDist2d(player);
+            float const onWay = WayDistanceAlong(creature, way);
+            if (onWay + ApproachYards > distNow)
+                continue;
+            if (onWay > aggro + margin)
+                continue;
+            if (distNow < nearestDist)
+            {
+                nearestDist = distNow;
+                nearest = creature;
+            }
+        }
+        if (!nearest)
+            return nullptr;
+
+        // Include immediate neighbors so the small curve clears all of them rather than steering into a side mob.
+        constexpr std::size_t MaxCluster = 6;
+        cluster.push_back(nearest);
+        float const linkRadius = nearest->GetAggroRange(player) + 12.0f;
+        for (Creature* creature : hostiles)
+        {
+            if (cluster.size() >= MaxCluster)
+                break;
+            if (creature == nearest || creature->IsInCombat() || creature->IsCritter() ||
+                creature->GetReactState() == REACT_PASSIVE)
+                continue;
+            if (creature->GetExactDist2d(nearest) <= linkRadius)
+                cluster.push_back(creature);
+        }
+
+        destX = destination.x;
+        destY = destination.y;
+        return nearest;
+    }
+
+    // Attempts a small forward bypass around `cluster` without dismounting or aborting the current travel task.
+    // Returns false if no short, safe detour exists (the caller simply continues its path untouched).
+    bool StartTravelMobDetour(Player* player, BotRuntime& rt, std::vector<Creature*> const& cluster,
+        Creature const* nearest, float destX, float destY)
+    {
+        if (cluster.empty() || !nearest)
+            return false;
+
+        uint32 const now = getMSTime();
+        TravelDetourState& state = sTravelDetourState[player->GetGUID()];
+        constexpr uint32 CooldownMs = 1200;
+        constexpr uint32 WindowMs = 90 * IN_MILLISECONDS;
+        constexpr uint8 MaxInWindow = 12;
+        if (state.lastEndedAt && getMSTimeDiff(state.lastEndedAt, now) < CooldownMs)
+            return false;
+        if (!state.windowStart || getMSTimeDiff(state.windowStart, now) > WindowMs)
+        {
+            state.windowStart = now;
+            state.count = 0;
+        }
+        if (state.count >= MaxInWindow)
+            return false;
+
+        float cx = 0.0f;
+        float cy = 0.0f;
+        for (Creature const* creature : cluster)
+        {
+            cx += creature->GetPositionX();
+            cy += creature->GetPositionY();
+        }
+        cx /= float(cluster.size());
+        cy /= float(cluster.size());
+
+        bool const rides = player->IsMounted();
+        float radius = 0.0f;
+        for (Creature const* creature : cluster)
+            radius = std::max(radius, std::hypot(creature->GetPositionX() - cx, creature->GetPositionY() - cy) + creature->GetAggroRange(player));
+        radius += (rides ? 6.0f : 5.0f);
+        // Only perform small detours around isolated creatures or tiny clusters; dense areas are left to normal routing.
+        constexpr float MaxSmallClusterRadius = 38.0f;
+        if (radius > MaxSmallClusterRadius)
+            return false;
+
+        float const px = player->GetPositionX();
+        float const py = player->GetPositionY();
+        float ux = destX - px;
+        float uy = destY - py;
+        float const directDist = std::hypot(ux, uy);
+        if (directDist < 1.0f)
+            return false;
+        ux /= directDist;
+        uy /= directDist;
+        float const nx = -uy;
+        float const ny = ux;
+
+        std::pair<float, float> points[2];
+        float const toCenter = std::hypot(cx - px, cy - py);
+        if (toCenter > radius + 1.5f)
+        {
+            constexpr float OutsideRadians = 0.10f;
+            constexpr float BeyondYards = 8.0f;
+            float const base = std::atan2(cy - py, cx - px);
+            float const alpha = std::asin(radius / toCenter) + OutsideRadians;
+            float const reach = std::sqrt(toCenter * toCenter - radius * radius) + BeyondYards;
+            for (std::size_t i = 0; i < 2; ++i)
+            {
+                float const angle = base + (i == 0 ? alpha : -alpha);
+                points[i] = { px + std::cos(angle) * reach, py + std::sin(angle) * reach };
+            }
+        }
+        else
+        {
+            float const side = (cx - px) * nx + (cy - py) * ny > 0.0f ? -1.0f : 1.0f;
+            points[0] = { cx + nx * side * radius + ux * 6.0f, cy + ny * side * radius + uy * 6.0f };
+            points[1] = { cx - nx * side * radius + ux * 6.0f, cy - ny * side * radius + uy * 6.0f };
+        }
+
+        auto totalVia = [&](std::pair<float, float> const& point)
+        {
+            return std::hypot(point.first - px, point.second - py) + std::hypot(destX - point.first, destY - point.second);
+        };
+        if (totalVia(points[1]) < totalVia(points[0]))
+            std::swap(points[0], points[1]);
+
+        auto sideOf = [&](std::pair<float, float> const& point) -> int8
+        {
+            return ((point.first - px) * nx + (point.second - py) * ny) >= 0.0f ? int8(1) : int8(-1);
+        };
+        if (rt.osc.detourSide != 0 && rt.osc.detourSideUntil && now < rt.osc.detourSideUntil)
+            if (sideOf(points[0]) != rt.osc.detourSide && sideOf(points[1]) == rt.osc.detourSide)
+                std::swap(points[0], points[1]);
+
+        constexpr float MinLegYards = 6.0f;
+        constexpr float MaxLegYards = 55.0f;
+        constexpr float MaxDetourOverheadYards = 35.0f;
+        std::vector<Creature*> const around = LiveHostiles(player, 75.0f, 100);
+
+        for (std::pair<float, float> const& point : points)
+        {
+            float wx = point.first;
+            float wy = point.second;
+            float wz = player->GetPositionZ();
+            player->UpdateAllowedPositionZ(wx, wy, wz);
+            float const legDist = player->GetDistance2d(wx, wy);
+            if (legDist < MinLegYards || legDist > MaxLegYards)
+                continue;
+            // Must make forward progress and stay a small detour relative to the direct leg.
+            if ((wx - px) * ux + (wy - py) * uy < 2.0f)
+                continue;
+            if (totalVia(point) - directDist > MaxDetourOverheadYards)
+                continue;
+
+            bool blocked = false;
+            for (Creature const* creature : around)
+            {
+                if (creature->IsInCombat() || creature->IsCritter() || creature->GetReactState() == REACT_PASSIVE)
+                    continue;
+                float const safeRange = creature->GetAggroRange(player) + 2.0f;
+                if (creature->GetExactDist2d(wx, wy) <= safeRange)
+                {
+                    blocked = true;
+                    break;
+                }
+                float const segDist = SegmentDistance(creature, px, py, wx, wy);
+                if (segDist <= safeRange)
+                {
+                    float const startDist = creature->GetExactDist2d(px, py);
+                    bool const alreadyCloseCluster = startDist <= safeRange &&
+                        std::find(cluster.begin(), cluster.end(), creature) != cluster.end();
+                    if (!alreadyCloseCluster || segDist < startDist - 0.5f)
+                    {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if (blocked || Escape::WaterAt(player, wx, wy, wz) || !CanWalkTo(player, wx, wy, wz, legDist))
+                continue;
+            constexpr float DetourRoadYards = 30.0f;
+            if (Risk::OnStrongRoad(player, rt, player->GetMapId(), wx, wy, wz, DetourRoadYards) ||
+                Risk::OnStrongRoad(player, rt, player->GetMapId(), (px + wx) / 2.0f, (py + wy) / 2.0f, wz, DetourRoadYards))
+                continue;
+
+            BotRuntime::Escape& escape = rt.escape;
+            escape = BotRuntime::Escape();
+            escape.active = true;
+            escape.aside = true;
+            escape.pack = false;
+            escape.detour = true;
+            escape.travel = true;
+            escape.startedAt = now;
+            rt.osc.detourSide = sideOf(point);
+            rt.osc.detourSideUntil = now + 7 * IN_MILLISECONDS;
+            escape.mapId = player->GetMapId();
+            escape.fromX = cx;
+            escape.fromY = cy;
+            escape.legX = wx;
+            escape.legY = wy;
+            escape.legZ = wz;
+            escape.healthStart = uint8(player->GetHealthPct());
+            escape.foes = uint8(std::min<std::size_t>(cluster.size(), 255));
+            escape.foeEntry = nearest->GetEntry();
+            escape.foeLevel = nearest->GetLevel();
+            ++state.count;
             player->GetMotionMaster()->Clear();
             player->GetMotionMaster()->MovePoint(0, wx, wy, wz, FORCED_MOVEMENT_RUN);
             return true;
@@ -5029,7 +5326,7 @@ bool Escape::TooWetToRest(Player const* player, float x, float y, float z)
     return WaterDepth(player, x, y, z) > RestWaterYards;
 }
 
-bool Escape::RoamerNear(uint32 mapId, float x, float y, uint8 level, std::string* who, bool* stays)
+bool Escape::RoamerNear(uint32 mapId, float x, float y, uint8 level, std::string* who, bool* stays, float* atX, float* atY)
 {
     uint32 const now = getMSTime();
     bool found = false;
@@ -5041,6 +5338,20 @@ bool Escape::RoamerNear(uint32 mapId, float x, float y, uint8 level, std::string
             itr = roamerSights.erase(itr);
             continue;
         }
+        // Clear immediately when a seen roamer has died or despawned on its loaded grid (e.g. Stitches killed by
+        // Darkshire guards) so bots do not keep waiting for the rest of RoamerMemoryMs.
+        if (Map* map = sMapMgr->FindBaseNonInstanceMap(sight.mapId))
+        {
+            if (map->IsGridLoaded(sight.x, sight.y))
+            {
+                Creature const* live = map->GetCreature(itr->first);
+                if (!live || !live->IsAlive())
+                {
+                    itr = roamerSights.erase(itr);
+                    continue;
+                }
+            }
+        }
         // (One that only swims is no matter for a point on dry land: the sharks off Theramore closed the pier.)
         if (!found && sight.mapId == mapId && sight.worth >= uint32(level) + ThreatLevels && InRoamerZone(sight, x, y, now) &&
             (!sight.swimOnly || WaterPoint(mapId, x, y)))
@@ -5050,13 +5361,18 @@ bool Escape::RoamerNear(uint32 mapId, float x, float y, uint8 level, std::string
                 *who = sight.name;
             if (stays)
                 *stays = sight.stays;
+            if (atX)
+                *atX = sight.x;
+            if (atY)
+                *atY = sight.y;
         }
         ++itr;
     }
     return found;
 }
 
-bool Escape::RoamerOnLeg(uint32 mapId, float fromX, float fromY, float toX, float toY, uint8 level, std::string* who, bool* stays)
+bool Escape::RoamerOnLeg(uint32 mapId, float fromX, float fromY, float toX, float toY, uint8 level, std::string* who, bool* stays,
+    float* atX, float* atY)
 {
     if (roamerSights.empty())
         return false;
@@ -5068,7 +5384,7 @@ bool Escape::RoamerOnLeg(uint32 mapId, float fromX, float fromY, float toX, floa
     for (float along = 0.0f; along <= std::min(length, LegYards) + 0.01f; along += StepYards)
     {
         float const share = length > 0.1f ? along / length : 0.0f;
-        if (RoamerNear(mapId, fromX + dx * share, fromY + dy * share, level, who, stays))
+        if (RoamerNear(mapId, fromX + dx * share, fromY + dy * share, level, who, stays, atX, atY))
             return true;
     }
     return false;
@@ -5334,17 +5650,25 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
         }
         if (escape.detour && !player->IsInCombat())
         {
-            constexpr uint32 DetourMaxMs = 20 * IN_MILLISECONDS;
+            uint32 const detourMaxMs = escape.travel ? (10 * IN_MILLISECONDS) : (20 * IN_MILLISECONDS);
             float const dx = player->GetPositionX() - escape.legX;
             float const dy = player->GetPositionY() - escape.legY;
             bool const there = dx * dx + dy * dy < 6.0f * 6.0f;
-            if (there || now >= escape.startedAt + DetourMaxMs || !CanRun(player, true))
+            if (there || now >= escape.startedAt + detourMaxMs || !CanRun(player, true))
             {
                 uint32 const foes = escape.foes;
                 bool const standing = escape.standing;
+                bool const travel = escape.travel;
                 uint32 const seconds = getMSTimeDiff(escape.startedAt, now) / IN_MILLISECONDS;
                 rt.escape = BotRuntime::Escape();
                 BotDriver::PauseAI(player, 0);
+                if (travel)
+                {
+                    sTravelDetourState[player->GetGUID()].lastEndedAt = now;
+                    LOG_INFO(ActivityLog, "activity: {} {} {} {} on its way after {} s", rt.name,
+                        there ? "steered around" : "finished steering past", foes, foes == 1 ? "creature" : "creatures", seconds);
+                    return Result::WentAround;
+                }
                 LOG_INFO(ActivityLog, "activity: {} {} {} creatures on its way after {} s", rt.name,
                     there ? "went around" : "did not get around", foes, seconds);
                 // (Not around one that keeps to its place: the task ends and its target counts, no wait for it to pass.)
@@ -5484,21 +5808,30 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
             // ends, the next one leads back onto the road, and the roamer is there (four bots kept away from
             // Stitches fifteen times in a quarter of an hour, "clear of it after 0-10 s" each time; two of them died).
             // The bot stands where it got to until the roamer has moved on, or has stopped walking and fighting.
+            // If the roamer is tied up fighting NPC guards (e.g. Stitches in Darkshire) beyond ClearYards, cap the
+            // wait shorter so the bot does not stand around forever.
             else if (Creature* seen = ObjectAccessor::GetCreature(*player, rt.threatSeen); seen && seen->IsAlive() &&
                 seen->IsHostileTo(player) && (seen->isMoving() || seen->IsInCombat()) && seen->GetExactDist(player) <= RoamerWaitYards &&
-                now < escape.startedAt + RoamerWaitMs && CanRun(player, true) && !StaysAround(player, seen) && !escape.walkAway)
+                CanRun(player, true) && !StaysAround(player, seen) && !escape.walkAway)
             {
-                if (!escape.waiting)
+                bool const busyWithNpc = seen->IsInCombat() && seen->GetVictim() &&
+                    seen->GetVictim()->GetTypeId() == TYPEID_UNIT && !seen->GetVictim()->IsPet() &&
+                    seen->GetExactDist(player) > ClearYards;
+                uint32 const waitLimit = busyWithNpc ? (20 * IN_MILLISECONDS) : RoamerWaitMs;
+                if (now < escape.startedAt + waitLimit)
                 {
-                    escape.waiting = true;
-                    player->StopMoving();
-                    player->GetMotionMaster()->Clear();
-                    LOG_INFO(ActivityLog, "activity: {} waits {:.0f} yd from {} (level {}) until it has moved on", rt.name,
-                        seen->GetExactDist(player), seen->GetName(), uint32(seen->GetLevel()));
+                    if (!escape.waiting)
+                    {
+                        escape.waiting = true;
+                        player->StopMoving();
+                        player->GetMotionMaster()->Clear();
+                        LOG_INFO(ActivityLog, "activity: {} waits {:.0f} yd from {} (level {}) until it has moved on", rt.name,
+                            seen->GetExactDist(player), seen->GetName(), uint32(seen->GetLevel()));
+                    }
+                    NoteRoamer(seen, player);
+                    BotDriver::PauseAI(player, PauseMs);
+                    return Result::Aside;
                 }
-                NoteRoamer(seen, player);
-                BotDriver::PauseAI(player, PauseMs);
-                return Result::Aside;
             }
         }
         // Clear of the pack is not out of the camp: with creatures on every side the next task would start in the
@@ -5567,12 +5900,16 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
             if (!pack && !escape.camp)
                 if (Creature* seen = ObjectAccessor::GetCreature(*player, rt.threatSeen); seen && seen->IsAlive() && StaysAround(player, seen))
                 {
+                    auto sightItr = roamerSights.find(seen->GetGUID());
+                    bool const lingered = sightItr != roamerSights.end() && sightItr->second.lingering;
                     rt.asideStood = true;
                     rt.AddAvoidArea(seen->GetMapId(), seen->GetPositionX(), seen->GetPositionY(), player->GetLevel(), AsideAvoidMs, false);
                     LOG_INFO(ActivityLog, "activity: {} does not wait for {} (level {}) to move on: it stays about the place ({}); the bot "
-                        "turns to other work", rt.name, seen->GetName(), uint32(seen->GetLevel()), seen->IsGuard() ? "a guard" :
+                        "turns to other work", rt.name, seen->GetName(), uint32(seen->GetLevel()),
+                        lingered ? "lingered in the same place" :
+                        (seen->IsGuard() ? "a guard" :
                         (sRoadMap.InHostileTown(seen->GetMapId(), seen->GetPositionX(), seen->GetPositionY(), player->GetTeamId()) ?
-                            "in a town of the other side" : "its round is short or lies around the bot"));
+                            "in a town of the other side" : "its round is short or lies around the bot")));
                 }
             return pack ? Result::ClearOfPack : Result::Clear;
         }
@@ -5842,14 +6179,16 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
     // past it. Stitches killed two members of one squad "during no task" within three seconds while their leader
     // waited for them. The packs on the way stay the leader's matter, and a character that follows its owner's.)
     bool const memberLooksOut = followsMaster && rt.squad.following;
-    if (settings.escapeEnable && settings.escapeStepAside && (!followsMaster || memberLooksOut) && player->IsAlive() &&
+    bool const stepAside = settings.escapeEnable && settings.escapeStepAside;
+    bool const rides = player->IsMounted();
+    bool const avoidMobs = (rides ? settings.travelAvoidMobsMounted : settings.travelAvoidMobsOnFoot) && !memberLooksOut;
+    if ((stepAside || avoidMobs) && (!followsMaster || memberLooksOut) && player->IsAlive() &&
         now >= rt.nextThreatWatch && CanRun(player, true))
     {
         // (A rider looks every second and twice as far: at mount speed towards a patrol that comes its way the
         // 35 yards of a walker are gone between two looks; a level-30 warlock rode into Stitches without a look.)
-        bool const rides = player->IsMounted();
         rt.nextThreatWatch = now + (rides ? WatchMs / 2 : WatchMs);
-        Creature* threat = FindThreat(player, rides ? WatchYards * 1.8f : WatchYards);
+        Creature* threat = stepAside ? FindThreat(player, rides ? WatchYards * 1.8f : WatchYards) : nullptr;
         // A roamer the bot is not getting nearer to is let be: it walks away, or the bot has passed it. A squad on a
         // road in Westfall kept away from Vultros (a level-26 rare on patrol there) 67 times in a row: each run ended
         // "it is still near, goes on" and the next look two seconds later began the next. Near its reach it counts
@@ -5897,11 +6236,11 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
         std::vector<Creature*> pack;
         float destX = 0.0f;
         float destY = 0.0f;
-        if (!threat && !player->IsInCombat() && !memberLooksOut)
+        if (stepAside && !threat && !player->IsInCombat() && !memberLooksOut)
             threat = FindPackAhead(player, rt, packAhead, &pack, &destX, &destY);
         // ... or creatures on their round come at it where it stands.
         bool packComing = false;
-        if (!threat && !player->IsInCombat())
+        if (stepAside && !threat && !player->IsInCombat())
         {
             threat = FindPackComing(player, rt, packAhead, &pack);
             packComing = threat != nullptr;
@@ -5910,10 +6249,27 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
         // 45 yards: around its edge, or away, while the bot is still outside (a warrior walked to its quest objects
         // through the Mosshide camp of the Wetlands, five on it; a shaman on a travel three minutes later, three).
         bool campAhead = false;
-        if (!threat && !player->IsInCombat() && !memberLooksOut)
+        if (stepAside && !threat && !player->IsInCombat() && !memberLooksOut)
         {
             threat = FindCampAhead(player, rt, packAhead, pack, destX, destY);
             campAhead = threat != nullptr;
+        }
+        // Travel mob avoidance (Travel.AvoidMobsMounted / Travel.AvoidMobsOnFoot): steer around single hostile
+        // creatures lying directly on the bot's path with a small detour so travel is not interrupted by pulls.
+        if (!threat && avoidMobs && !player->IsInCombat() && !memberLooksOut)
+        {
+            std::vector<Creature*> travelCluster;
+            float travelDestX = 0.0f;
+            float travelDestY = 0.0f;
+            if (Creature* blocking = FindTravelMobAhead(player, rt, travelCluster, travelDestX, travelDestY);
+                blocking && StartTravelMobDetour(player, rt, travelCluster, blocking, travelDestX, travelDestY))
+            {
+                BotDriver::PauseAI(player, PauseMs);
+                LOG_INFO(ActivityLog, "activity: {} steers around {} (level {}{}) on its way, {:.0f} yd away{}", rt.name,
+                    blocking->GetName(), uint32(blocking->GetLevel()), RankName(blocking), player->GetDistance(blocking),
+                    rides ? " (mounted)" : " (on foot)");
+                return Result::Aside;
+            }
         }
         // A pack on the way: around it, as a player would go, and on with the task. (Ending the task there made the
         // planner start it again, towards the same pack.) Three walks around within a minute and a half and it is

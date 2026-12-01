@@ -47,9 +47,10 @@ namespace
         { OrderType::Quest,     "QUEST",      false, true  },
         { OrderType::Gather,    "GATHER",     false, true  },
         { OrderType::Craft,     "CRAFT",      true,  false },   // the profession mode (docs/orders.md "Profession mode")
-        { OrderType::Dungeon,   "DUNGEON",    true,  false },   // a dungeon run (docs/orders.md "Dungeon runs"): its
-                                                               // "zone" is the dungeon's id, checked by the planner
-        { OrderType::Train,     "TRAIN",      false, false },
+        { OrderType::Dungeon,       "DUNGEON",        true,  false }, // a dungeon run (docs/orders.md "Dungeon runs"): its
+                                                                      // "zone" is the dungeon's id, checked by the planner
+        { OrderType::DungeonQuests, "DUNGEON_QUESTS", true,  false }, // open-world prequests + pickups for a dungeon/raid
+        { OrderType::Train,         "TRAIN",          false, false },
         { OrderType::Vendor,    "VENDOR",     false, false },
         { OrderType::Farm,      "FARM",       true,  false },   // a farm order (docs/orders.md "Farm orders"): its "zone"
                                                                // is the item, checked by Farming::CheckItem

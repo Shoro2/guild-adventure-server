@@ -170,6 +170,31 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
             deep > 0.0f && deep > UnderTheGround(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ()) - 0.25f)
             underFloor = deep;
     }
+    // Even on PATHFIND_NORMAL, broken cave/mine navmesh seams (e.g. Drywhisker Gorge, Westfall/Duskwood mines) can
+    // step off a solid cave floor into void beneath the WMO floor. Refuse stepping from solid ground down into void
+    // while terrain or a cave floor lies overhead.
+    if (!swimming && !underFloor && usesPath && path.GetPathType() == PATHFIND_NORMAL && path.GetPath().size() >= 2)
+    {
+        G3D::Vector3 const& end = path.GetPath().back();
+        if (end.z < player->GetPositionZ() - 1.0f &&
+            !player->GetMap()->IsInWater(player->GetPhaseMask(), end.x, end.y, end.z, player->GetCollisionHeight()))
+        {
+            Map const* map = player->GetMap();
+            uint32 const phase = player->GetPhaseMask();
+            float const startFloor = map->GetHeight(phase, player->GetPositionX(), player->GetPositionY(),
+                player->GetPositionZ() + 2.0f, true, 12.0f);
+            float const endFloor = map->GetHeight(phase, end.x, end.y, end.z + 2.0f, true, 100.0f);
+            if (startFloor > INVALID_HEIGHT && endFloor <= INVALID_HEIGHT)
+            {
+                float const above = map->GetHeight(phase, end.x, end.y, end.z + 20.0f, true, 19.0f);
+                float const top = map->GetHeight(phase, end.x, end.y, MAX_HEIGHT, true, MAX_HEIGHT);
+                if (above > end.z + 1.5f)
+                    underFloor = above - end.z;
+                else if (top > end.z + 1.5f)
+                    underFloor = top - end.z;
+            }
+        }
+    }
     // A short step up onto a place without navmesh is looked at too: a chase climbed the face of the rock beside Light's
     // Hope in steps of 3 yd and less toward the plaguebat on its top, round 154.
     // (Steps of half a yard up count: a chase moves in small ones.)
@@ -638,6 +663,8 @@ bool GroundGuard::WouldCancel(Player* player, float x, float y, float z) const
     bool const climbsAir = !usesPath && ((z - player->GetPositionZ() >= 3.0f && report.offGround - report.throughSolid >= 5.0f) ||
         EndsOffTheNavmesh(player, x, y, z));
     if (IsSwimming(player) && UnderTheFloor(player, x, y, z) > 0.0f)
+        return true;
+    if (!IsSwimming(player) && !usesPath && UnderTheGround(player, x, y, z) > 0.0f)
         return true;
     if (!usesPath && !IsSwimming(player) && player->GetExactDist(x, y, z) >= MinDistance && ThroughWall(player, x, y, z))
         return true;

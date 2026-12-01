@@ -58,3 +58,17 @@ void GadvProtocol::OnPerkBuy(uint32 accountId, AdventureGuild& guild, Message co
     // The STATE (points) and PERKS pushes went out in Buy; the ACK comes after the record pushes (protocol §4).
     Ack(accountId, r);
 }
+
+void GadvProtocol::OnPerkReset(uint32 accountId, AdventureGuild& guild, Message const& message)
+{
+    std::optional<int64> const r = message.GetInt("r");
+    std::string code;
+    std::string text;
+    if (!sPerkService.ResetPerks(guild, code, text))
+    {
+        Error(accountId, r, code, text);
+        return;
+    }
+    // The STATE (points) and PERKS pushes went out in ResetPerks; the ACK comes after the record pushes (protocol §4).
+    Ack(accountId, r);
+}

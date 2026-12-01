@@ -1,14 +1,14 @@
 # The window
 
 Everything you manage is in one window. Open and close it with `/ga`, the minimap button or a key binding. It can be
-moved, resized and scaled (Settings, Addon). Features your guild has not unlocked yet are greyed out and say what
-unlocks them.
+moved, resized (clamped to the screen so the bottom tabs and resize grip stay reachable) and scaled (Settings, Addon).
+Features your guild has not unlocked yet are greyed out and say what unlocks them.
 
 ## Tabs
 
 | Tab | What you do there |
 |---|---|
-| **Overview** | Your guild at a glance: renown and its bar, bot slots, offline window, guild bank, the next unlocks, the latest events, the **Attention** inbox (bots that are stuck, have blocked quests, stalled farms, low durability or under-levelled gear, with quick action buttons) and **Daily bounties** (three daily zone contracts with **Send bot** and **Reroll**). The **leader panel** gives your own character an order (see [Orders](orders.md#your-leader)) |
+| **Overview** | Your guild at a glance: renown and its bar, bot slots, offline window, guild bank, the next unlocks, the latest events (with a **Clear** button), the **Attention** inbox (bots that are stuck, have blocked quests, stalled farms, low durability or under-levelled gear, with quick action buttons and a **Clear** button) and **Daily bounties** (three daily zone contracts with **Send bot** and **Reroll**). The **leader panel** gives your own character an order (see [Orders](orders.md#your-leader)) |
 | **Roster** | All bots in a sortable, searchable table: name, level, gear level (iLvl), dungeon role, the two primary professions with their skill, zone, order, state and experience. **Play** takes a bot over. Free slots and the next slot step are listed at the end. Click a row for the bot's details |
 | **Recruitment** | Recruit a bot into a free slot ([Getting started](getting-started.md#your-first-bots)) |
 | **Progression** | The renown track and every unlock with what it needs; **Buy** for unlocks that cost gold ([Progression](progression.md)) |
@@ -68,6 +68,24 @@ While you play a bot, a bar at the top of the screen shows "Playing: *bot*" and 
 - **Details**: a window with what the bot does now and next (its task, its quests with their progress and what they
   wait for, its squad, its upkeep). It refreshes every few seconds while it is open.
 
+## Reporting a bug
+
+A small **Report a Bug** button sits permanently at the top of your screen beside the control bar (you can drag it,
+hide it under **Settings → Addon**, or open the dialog anytime with `/ga bug` or a key binding).
+
+- Clicking **Report a Bug** immediately freezes a live snapshot of your character, bots, target and active dungeon run,
+  and (unless disabled in **Settings → Addon**) takes an automatic screenshot before the dialog opens.
+- Pick a **Category** and **Subcategory**, choose **Happening right now** (attaches the frozen live snapshot and the
+  last 10 minutes of server logs) or **In the past** (pick a date, optional time window and optional recorded bot
+  incident), write a short description (plus optional expected behavior, frequency and tags) and choose whether to
+  **Include screenshot** at the bottom of the form (checked by default when auto-screenshot is enabled; unchecking it
+  omits and deletes the newly captured screenshot on save or close, and turning off auto-screenshot in Settings skips
+  taking one altogether).
+- Click **Save Bug Report**: the server bundles everything — a readable `SUMMARY.md`, full telemetry (`report.json`),
+  sliced server logs and (when included on a local install) the screenshot — into one compressed `.zip` file in your
+  `bugreports/` folder (with personal paths stripped) and shows the copyable file path so you can send it straight to
+  the developer.
+
 ## While you were away
 
 After you log in, a window lists what your guild did while you were offline: levels, quests, deaths, zone changes,
@@ -80,11 +98,12 @@ renown and unlocks. The **Overview** tab opens it again.
 | `/ga` | Open or close the window |
 | `/ga roster`, `/ga overview`, `/ga recruit`, `/ga progression`, `/ga settings` | Open that tab |
 | `/ga watch [on\|off]` | Watch mode on, off, or toggled |
+| `/ga bug` | Open the in-game bug reporter |
 | `/ga reconnect` | Ask the server again when the window says it has no connection |
 | `/ga mock on` / `/ga mock off` | A demo with a simulated server, to look around without one |
 
 Key bindings (Key Bindings, section "Guild Adventure"): open the window, open the roster, return to your leader, watch
-mode.
+mode, open the bug reporter.
 
 Chat commands that start with `.ga` are for the server's game masters; they are listed in the technical
 documentation.

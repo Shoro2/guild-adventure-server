@@ -33,6 +33,7 @@
 #include "CharacterCache.h"
 #include "BotSettings.h"
 #include "BotTelemetry.h"
+#include "BugReportService.h"
 #include "Chat.h"
 #include "CommandScript.h"
 #include "ControlSwapService.h"
@@ -155,8 +156,8 @@ namespace
         }
         if (!type || !IsOrderImplemented(*type))
         {
-            handler->SendErrorMessage(isLeader ? "Orders: AUTO, IDLE, FOLLOW, LEVEL_ZONE <zone id>, CRAFT, FARM <item id> [<target stock>], HOLD "
-                "(the leader's default)." : "Orders: AUTO, IDLE, FOLLOW, LEVEL_ZONE <zone id>, CRAFT, DUNGEON <dungeon id>, FARM <item id> "
+            handler->SendErrorMessage(isLeader ? "Orders: AUTO, IDLE, FOLLOW, LEVEL_ZONE <zone id>, CRAFT, DUNGEON_QUESTS <dungeon id>, FARM <item id> [<target stock>], HOLD "
+                "(the leader's default)." : "Orders: AUTO, IDLE, FOLLOW, LEVEL_ZONE <zone id>, CRAFT, DUNGEON <dungeon id>, DUNGEON_QUESTS <dungeon id>, FARM <item id> "
                 "[<target stock>].", false);
             return false;
         }
@@ -166,6 +167,17 @@ namespace
         order.type = *type;
         order.zoneId = 0;
         order.farmTarget = 0;
+        if (*type == OrderType::DungeonQuests)
+        {
+            std::string error;
+            if (!zoneId || !sOrderService.CheckDungeonQuestsOrder(guild, *zoneId, error))
+            {
+                handler->SendErrorMessage(Acore::StringFormat("No dungeon quests order: {}.", zoneId ? error :
+                    std::string("name the dungeon or raid id (.ga admin dungeon lists them)")), false);
+                return false;
+            }
+            order.zoneId = *zoneId;
+        }
         if (OrderNeedsZone(*type))
         {
             ZoneTemplate const* zone = zoneId ? sGuildAdventureMgr.GetZone(*zoneId) : nullptr;
@@ -258,6 +270,7 @@ public:
             { "selfcast", HandleAdminSelfCast, SEC_ADMINISTRATOR, Console::Yes },
             { "attack",  HandleAdminAttack,  SEC_ADMINISTRATOR, Console::Yes },
             { "hub",     HandleAdminHub,     SEC_ADMINISTRATOR, Console::Yes },
+            { "bugreport", HandleAdminBugReport, SEC_ADMINISTRATOR, Console::Yes },
             { "dungeon", HandleAdminDungeon, SEC_ADMINISTRATOR, Console::Yes },
             { "farm",    HandleAdminFarm,    SEC_ADMINISTRATOR, Console::Yes },
             { "gfarm",   HandleAdminGuildFarm, SEC_ADMINISTRATOR, Console::Yes },
@@ -1391,6 +1404,29 @@ public:
                 uint32(b.minLevel), b.progress, b.target, b.renownReward,
                 GuildBudget::MoneyText(b.copperReward), b.completed ? "DONE" : "open");
         }
+        return true;
+    }
+
+    static bool HandleAdminBugReport(ChatHandler* handler, PlayerIdentifier leader, std::string category,
+        Optional<std::string> subcategory, Optional<Tail> description)
+    {
+        AdventureGuild* guild = GuildOfLeader(handler, leader);
+        if (!guild)
+            return false;
+        Player* player = ObjectAccessor::FindConnectedPlayer(leader.GetGUID());
+        BugReportSubmission sub;
+        sub.category = std::move(category);
+        sub.subcategory = subcategory.value_or("other");
+        sub.timing = "now";
+        sub.description = description ? std::string(*description) : std::string("Admin test bug report");
+        BugReportSavedResult const res = sBugReportService.CreateReportSync(guild->ownerAccount, player, *guild, sub);
+        if (!res.ok)
+        {
+            handler->SendErrorMessage(Acore::StringFormat("Bug report failed: {}", res.error), false);
+            return false;
+        }
+        handler->PSendSysMessage("Bug report saved: {} ({} KB, {} log lines) -> {}",
+            res.reportId, res.sizeKb, res.logLines, res.fullPath);
         return true;
     }
 

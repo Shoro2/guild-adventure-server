@@ -1,0 +1,288 @@
+diff --git a/src/Ai/Base/Actions/EquipAction.cpp b/src/Ai/Base/Actions/EquipAction.cpp
+index e5d0cd2f..4d917872 100644
+--- a/src/Ai/Base/Actions/EquipAction.cpp
++++ b/src/Ai/Base/Actions/EquipAction.cpp
+@@ -92,13 +92,27 @@ void EquipAction::EquipItem(Item* item)
+             uint16 src = ((bagIndex << 8) | slot);
+             uint16 dst = ((INVENTORY_SLOT_BAG_0 << 8) | newBagSlot);
+             bot->SwapItem(src, dst);
+-            equippedBag = true;
++            equippedBag = item->GetBagSlot() == INVENTORY_SLOT_BAG_0 &&
++                          item->GetSlot() >= INVENTORY_SLOT_BAG_START &&
++                          item->GetSlot() < INVENTORY_SLOT_BAG_END;
++            if (!equippedBag)
++                return;
+         }
+     }
+ 
+     // If we didn't equip as a bag, try to equip as gear
+     if (!equippedBag)
+     {
++        // Only weapon/off-hand/ranged/relic slots can be swapped during combat; skip armor/jewelry/trinkets
++        // in combat so loot pushes never attempt doomed equips or send phantom whispers.
++        bool const canSwapInCombat = (invType == INVTYPE_WEAPON || invType == INVTYPE_2HWEAPON ||
++                                      invType == INVTYPE_WEAPONMAINHAND || invType == INVTYPE_WEAPONOFFHAND ||
++                                      invType == INVTYPE_SHIELD || invType == INVTYPE_HOLDABLE ||
++                                      invType == INVTYPE_RANGED || invType == INVTYPE_RANGEDRIGHT ||
++                                      invType == INVTYPE_THROWN || invType == INVTYPE_RELIC);
++        if (bot->IsInCombat() && !canSwapInCombat)
++            return;
++
+         // Ranged weapons aren't handled by the rest of the weapon equip logic
+         // Handle them early here to avoid issues.
+         if (invType == INVTYPE_RANGED || invType == INVTYPE_THROWN || invType == INVTYPE_RANGEDRIGHT)
+@@ -111,9 +125,12 @@ void EquipAction::EquipItem(Item* item)
+             nicePacket.Read();
+             bot->GetSession()->HandleAutoEquipItemSlotOpcode(nicePacket);
+ 
+-            std::ostringstream out;
+-            out << "Equipping " << chat->FormatItem(itemProto) << " in ranged slot";
+-            botAI->TellMaster(out);
++            if (item->IsEquipped())
++            {
++                std::ostringstream out;
++                out << "Equipping " << chat->FormatItem(itemProto) << " in ranged slot";
++                botAI->TellMaster(out);
++            }
+             return;
+         }
+ 
+@@ -152,6 +169,8 @@ void EquipAction::EquipItem(Item* item)
+             StatsWeightCalculator calculator(bot);
+             calculator.SetItemSetBonus(false);
+             calculator.SetOverflowPenalty(false);
++            if (sRandomPlayerbotMgr.IsSpecPvp(bot->GetGUID().GetCounter(), bot->getClass()))
++                calculator.SetPvpSpec(true);
+ 
+             // Calculate item scores once and store them
+             float newItemScore = calculator.CalculateItem(itemId, item->GetItemRandomPropertyId());
+@@ -192,8 +211,12 @@ void EquipAction::EquipItem(Item* item)
+             }
+ 
+             // Priority 1: Replace main hand if the new weapon is strictly better
+-            // and if conditions allow (e.g. no conflicting 2H logic)
+-            bool betterThanMH = (newItemScore > mainHandScore);
++            // and if conditions allow (e.g. no conflicting 2H logic).
++            // A non-Titan-Grip 2H weapon replaces both hands (and StatsWeightCalculator halves 2H scores), so compare
++            // 2 * newItemScore against mainHandScore + offHandScore when an off-hand is worn.
++            bool betterThanMH = (isTwoHander && !canTitanGrip && offHandItem)
++                ? (newItemScore * 2.0f > mainHandScore + offHandScore)
++                : (newItemScore > mainHandScore);
+             // If a one-handed weapon is better, we can still use it instead of a two-handed weapon
+             bool mhConditionOK = (invType != INVTYPE_2HWEAPON ||
+                       (isTwoHander && !canTitanGrip) ||
+@@ -211,8 +234,12 @@ void EquipAction::EquipItem(Item* item)
+                     bot->GetSession()->HandleAutoEquipItemSlotOpcode(nicePacket);
+                 }
+ 
+-                // Try moving old main hand weapon to offhand if beneficial
+-                if (mainHandItem && mainHandCanGoOff && (!offHandItem || mainHandScore > offHandScore))
++                if (!item->IsEquipped())
++                    return;
++
++                // Try moving old main hand weapon to offhand only if the bot can dual-wield alongside the new main hand
++                bool const newMHAllowsOffhand = canDualWield && (!isTwoHander || (canTitanGrip && isValidTGWeapon));
++                if (newMHAllowsOffhand && mainHandItem && mainHandCanGoOff && (!offHandItem || mainHandScore > offHandScore))
+                 {
+                     ItemTemplate const* oldMHProto = mainHandItem->GetTemplate();
+ 
+@@ -223,9 +250,12 @@ void EquipAction::EquipItem(Item* item)
+                     nicePacket.Read();
+                     bot->GetSession()->HandleAutoEquipItemSlotOpcode(nicePacket);
+ 
+-                    std::ostringstream moveMsg;
+-                    moveMsg << "Main hand upgrade found. Moving " << chat->FormatItem(oldMHProto) << " to offhand";
+-                    botAI->TellMaster(moveMsg);
++                    if (mainHandItem->IsEquipped())
++                    {
++                        std::ostringstream moveMsg;
++                        moveMsg << "Main hand upgrade found. Moving " << chat->FormatItem(oldMHProto) << " to offhand";
++                        botAI->TellMaster(moveMsg);
++                    }
+                 }
+ 
+                 std::ostringstream out;
+@@ -234,8 +264,9 @@ void EquipAction::EquipItem(Item* item)
+                 return;
+             }
+ 
+-            // Priority 2: If not better than main hand, check if better than offhand
+-            else if (canGoOff && newItemScore > offHandScore)
++            // Priority 2: If not better than main hand, check if better than offhand (only when current MH permits OH)
++            else if (canDualWield && (!have2HWeaponEquipped || (canTitanGrip && isValidTGWeapon)) &&
++                     canGoOff && newItemScore > offHandScore)
+             {
+                 // Equip in offhand
+                 WorldPacket eqPacket(CMSG_AUTOEQUIP_ITEM_SLOT, 2);
+@@ -245,9 +276,12 @@ void EquipAction::EquipItem(Item* item)
+                 nicePacket.Read();
+                 bot->GetSession()->HandleAutoEquipItemSlotOpcode(nicePacket);
+ 
+-                std::ostringstream out;
+-                out << "Equipping " << chat->FormatItem(itemProto) << " in offhand";
+-                botAI->TellMaster(out);
++                if (item->IsEquipped())
++                {
++                    std::ostringstream out;
++                    out << "Equipping " << chat->FormatItem(itemProto) << " in offhand";
++                    botAI->TellMaster(out);
++                }
+                 return;
+             }
+             else
+@@ -257,6 +291,10 @@ void EquipAction::EquipItem(Item* item)
+             }
+         }
+ 
++        // Never attempt to equip a shield, holdable, or off-hand item while a non-Titan-Grip 2H weapon is equipped
++        if (dstSlot == EQUIPMENT_SLOT_OFFHAND && have2HWeaponEquipped && !canTitanGrip)
++            return;
++
+         // If not a special dual-wield/TG scenario or no improvement found, fall back to original logic
+         if (dstSlot == EQUIPMENT_SLOT_FINGER1 ||
+             dstSlot == EQUIPMENT_SLOT_TRINKET1 ||
+@@ -277,6 +315,8 @@ void EquipAction::EquipItem(Item* item)
+                     StatsWeightCalculator calc(bot);
+                     calc.SetItemSetBonus(false);
+                     calc.SetOverflowPenalty(false);
++                    if (sRandomPlayerbotMgr.IsSpecPvp(bot->GetGUID().GetCounter(), bot->getClass()))
++                        calc.SetPvpSpec(true);
+ 
+                     // Calculate new item score with random properties
+                     int32 newItemRandomProp = item->GetItemRandomPropertyId();
+@@ -323,6 +363,9 @@ void EquipAction::EquipItem(Item* item)
+             nicePacket.Read();
+             bot->GetSession()->HandleAutoEquipItemSlotOpcode(nicePacket);
+         }
++
++        if (!item->IsEquipped())
++            return;
+     }
+ 
+     std::ostringstream out;
+diff --git a/src/Ai/Base/Value/ItemUsageValue.cpp b/src/Ai/Base/Value/ItemUsageValue.cpp
+index fc5679a..8163cd9 100644
+--- a/src/Ai/Base/Value/ItemUsageValue.cpp
++++ b/src/Ai/Base/Value/ItemUsageValue.cpp
+@@ -242,6 +242,11 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto,
+     if (itemProto->InventoryType == INVTYPE_NON_EQUIP)
+         return ITEM_USAGE_NONE;
+ 
++    // Profession tools (e.g. Brann's Trusty Pick, Gouging Pick, Finkle's Skinner, Philosopher's Stone) and
++    // quest-starting items stay in the bags and must never be auto-equipped as combat gear upgrades.
++    if (IsItemNeededForSkill(itemProto) || IsStartQuestItemUsefulFor(bot, itemProto))
++        return ITEM_USAGE_NONE;
++
+     Item* pItem = Item::CreateItem(itemProto->ItemId, 1, bot);
+     if (!pItem)
+         return ITEM_USAGE_NONE;
+@@ -260,18 +265,10 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto,
+ 
+     if (needToCheckUnique)
+     {
+-        // Count the total number of the item (equipped + in bags)
+-        uint32 totalItemCount = bot->GetItemCount(itemProto->ItemId, true);
+-
+-        // Count the number of the item in bags only
+-        uint32 bagItemCount = bot->GetItemCount(itemProto->ItemId, false);
+-
+-        // Determine if the unique item is already equipped
+-        bool isEquipped = (totalItemCount > bagItemCount);
+-
+-        if (isEquipped)
+-            return ITEM_USAGE_NONE;  // Item is already equipped
+-        // If not equipped, continue processing
++        // GetItemCount(id, true/false) toggles bank inclusion rather than equipped slots; check equipped items
++        // directly so a unique-equipped ring, trinket, or weapon already worn is never rated for the second slot.
++        if (bot->HasItemOrGemWithIdEquipped(itemProto->ItemId, 1))
++            return ITEM_USAGE_NONE;
+     }
+ 
+     if (itemProto->Class == ITEM_CLASS_QUIVER && bot->getClass() != CLASS_HUNTER)
+@@ -309,9 +306,23 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto,
+     if (itemScore)
+         shouldEquip = true;
+ 
++    // CanEquipArmor checks armor material proficiency (Cloth/Leather/Mail/Plate/Shield) and rejects every
++    // ITEM_SUBCLASS_ARMOR_MISC piece (rings, necks, trinkets, holdables, relics); skip it for those slots so
++    // existingShouldEquip stays true and EquipUpgradeThreshold is enforced.
++    auto isArmorMaterialChecked = [](ItemTemplate const* p)
++    {
++        return p->Class == ITEM_CLASS_ARMOR &&
++               p->SubClass != ITEM_SUBCLASS_ARMOR_MISC &&
++               p->InventoryType != INVTYPE_NECK &&
++               p->InventoryType != INVTYPE_FINGER &&
++               p->InventoryType != INVTYPE_TRINKET &&
++               p->InventoryType != INVTYPE_HOLDABLE &&
++               p->InventoryType != INVTYPE_RELIC;
++    };
++
+     if (itemProto->Class == ITEM_CLASS_WEAPON && !sRandomItemMgr.CanEquipWeapon(itemProto, bot->getClass()))
+         shouldEquip = false;
+-    if (itemProto->Class == ITEM_CLASS_ARMOR &&
++    if (isArmorMaterialChecked(itemProto) &&
+         !sRandomItemMgr.CanEquipArmor(itemProto, bot->getClass(), bot->GetLevel()))
+         shouldEquip = false;
+ 
+@@ -353,8 +364,9 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto,
+         // OR
+         // - The bot can Titan Grip and it is a valid TG weapon
+         // Then we can consider the offhand slot as well.
++        // Only INVTYPE_WEAPON (not INVTYPE_WEAPONMAINHAND or non-TG 2H) can also occupy the off-hand slot.
+         if (bot->CanDualWield() &&
+-            ((itemProto->InventoryType != INVTYPE_2HWEAPON && !have2HWeapon) ||
++            ((itemProto->InventoryType == INVTYPE_WEAPON && !have2HWeapon) ||
+              (bot->CanTitanGrip() && isValidTGWeapon)))
+         {
+             possibleSlots = 2;
+@@ -377,11 +389,21 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto,
+ 
+         ItemTemplate const* oldItemProto = oldItem->GetTemplate();
+         float oldScore = calculator.CalculateItem(oldItemProto->ItemId, oldItem->GetInt32Value(ITEM_FIELD_RANDOM_PROPERTIES_ID));
++        float compareItemScore = itemScore;
++        if (i == 0 && itemProto->InventoryType == INVTYPE_2HWEAPON && !bot->CanTitanGrip())
++        {
++            if (Item* offItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND))
++            {
++                ItemTemplate const* offProto = offItem->GetTemplate();
++                oldScore += calculator.CalculateItem(offProto->ItemId, offItem->GetInt32Value(ITEM_FIELD_RANDOM_PROPERTIES_ID));
++                compareItemScore = itemScore * 2.0f;
++            }
++        }
+         if (oldItem)
+         {
+             // uint32 oldStatWeight = sRandomItemMgr.GetLiveStatWeight(bot, oldItemProto->ItemId);
+-            if (itemScore || oldScore)
+-                shouldEquipInSlot = itemScore > oldScore * sPlayerbotAIConfig.EquipUpgradeThreshold;
++            if (compareItemScore || oldScore)
++                shouldEquipInSlot = compareItemScore > oldScore * sPlayerbotAIConfig.EquipUpgradeThreshold;
+         }
+ 
+         // Bigger quiver
+@@ -397,7 +419,7 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto,
+         if (oldItemProto->Class == ITEM_CLASS_WEAPON && !sRandomItemMgr.CanEquipWeapon(oldItemProto, bot->getClass()))
+             existingShouldEquip = false;
+ 
+-        if (oldItemProto->Class == ITEM_CLASS_ARMOR &&
++        if (isArmorMaterialChecked(oldItemProto) &&
+             !sRandomItemMgr.CanEquipArmor(oldItemProto, bot->getClass(), bot->GetLevel()))
+             existingShouldEquip = false;
+ 
+@@ -406,7 +428,7 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto,
+ 
+         // Compare items based on item level, quality or itemId.
+         bool isBetter = false;
+-        if (itemScore > oldScore)
++        if (compareItemScore > oldScore)
+             isBetter = true;
+         // else if (newItemPower == oldScore && itemProto->Quality > oldItemProto->Quality)
+         //     isBetter = true;
+@@ -682,6 +704,8 @@ bool ItemUsageValue::IsItemNeededForSkill(ItemTemplate const* proto)
+             return botAI->HasSkill(SKILL_COOKING);
+         case 6256:  // Fishing Rod
+             return botAI->HasSkill(SKILL_FISHING);
++        case 9149:  // Philosopher's Stone
++            return botAI->HasSkill(SKILL_ALCHEMY);
+     }
+ 
+     return false;

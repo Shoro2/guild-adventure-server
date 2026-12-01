@@ -49,7 +49,7 @@ using GuildAdventure::Gadv::Message;
 
 namespace
 {
-    constexpr char const* ModuleVersion = "0.2.0";
+    constexpr char const* ModuleVersion = "0.2.1";
     constexpr uint32 PartialTimeoutMs = 15 * IN_MILLISECONDS;
     constexpr std::size_t MaxPartials = 4;
     constexpr uint32 DeltaIntervalMs = 2000;
@@ -109,6 +109,11 @@ namespace
                 ItemTemplate const* item = sObjectMgr->GetItemTemplate(bot.order.zoneId);
                 return "Farming " + (item ? item->Name1 : std::to_string(bot.order.zoneId));
             }
+            case OrderType::DungeonQuests:
+            {
+                DungeonPlan const* plan = sDungeons.GetPlan(bot.order.zoneId);
+                return "Dungeon quests for " + (plan ? plan->name : std::to_string(bot.order.zoneId));
+            }
             default:
                 return ToToken(bot.order.type);
         }
@@ -131,6 +136,11 @@ namespace
                 ItemTemplate const* item = sObjectMgr->GetItemTemplate(order.zoneId);
                 return "Farm " + (item ? item->Name1 : std::to_string(order.zoneId)) +
                     (order.farmTarget ? Acore::StringFormat(" (up to {} in the guild storage)", order.farmTarget) : std::string());
+            }
+            case OrderType::DungeonQuests:
+            {
+                DungeonPlan const* plan = sDungeons.GetPlan(order.zoneId);
+                return "Dungeon quests for " + (plan ? plan->name : std::to_string(order.zoneId));
             }
             default:
                 return ToToken(order.type);
@@ -418,6 +428,8 @@ void GadvProtocol::HandleMessage(uint32 accountId, Player* player, Message const
         OnAuctionCategoryDelete(accountId, message);
     else if (op == "PERK_BUY")
         OnPerkBuy(accountId, *guild, message);
+    else if (op == "PERK_RESET")
+        OnPerkReset(accountId, *guild, message);
     else if (op == "CRAFT_ORDER_ADD")
         OnCraftOrderAdd(accountId, *guild, message);
     else if (op == "CRAFT_ORDER_DEL")
@@ -446,8 +458,18 @@ void GadvProtocol::HandleMessage(uint32 accountId, Player* player, Message const
         OnOrderQueueSkip(accountId, *guild, message);
     else if (op == "INBOX_ACT")
         OnInboxAct(accountId, *guild, message);
+    else if (op == "INBOX_CLEAR")
+        OnInboxClear(accountId, *guild, message);
+    else if (op == "EVENTS_CLEAR")
+        OnEventsClear(accountId, *guild, message);
     else if (op == "BOUNTY_REROLL")
         OnBountyReroll(accountId, *guild, message);
+    else if (op == "BUG_SNAPSHOT")
+        OnBugSnapshot(accountId, player, *guild, message);
+    else if (op == "BUG_REPORT")
+        OnBugReport(accountId, player, *guild, message);
+    else if (op == "BUG_DISCARD_SHOT")
+        OnBugDiscardShot(accountId, player, *guild, message);
     // Unknown opcodes are ignored (docs/protocol.md section 4).
 }
 
@@ -492,6 +514,7 @@ void GadvProtocol::OnHello(uint32 accountId, Player* player, AdventureGuild* gui
 
     link.connected = true;
     link.helloSettingsVersion = message.GetInt("sv").value_or(0);
+    sControlSwapService.MarkClientWorldReady(accountId, player->GetGUID());
     SendSync(accountId, player, *guild, message.GetInt("zv").value_or(0));
 }
 
@@ -701,6 +724,18 @@ void GadvProtocol::OnOrderSet(uint32 accountId, AdventureGuild& guild, Message c
             !sOrderService.CheckDungeonReady(guild, *bot, uint32(*dungeonId), why))
         {
             Error(accountId, r, "DUNGEON_INVALID", why.empty() ? "Pick a dungeon." : "No dungeon run: " + why + ".");
+            return;
+        }
+        order.zoneId = uint32(*dungeonId);
+    }
+    // Dungeon/raid prequests & quest pickup order: zone = the dungeon or raid id (Readiness.h).
+    if (*type == OrderType::DungeonQuests)
+    {
+        std::optional<int64> const dungeonId = message.GetInt("zone");
+        std::string why;
+        if (!dungeonId || *dungeonId <= 0 || !sOrderService.CheckDungeonQuestsOrder(guild, uint32(*dungeonId), why))
+        {
+            Error(accountId, r, "DUNGEON_INVALID", why.empty() ? "Pick a dungeon or raid." : "No dungeon quests order: " + why + ".");
             return;
         }
         order.zoneId = uint32(*dungeonId);
@@ -1053,6 +1088,7 @@ void GadvProtocol::OnControlWatch(uint32 accountId, Player* player, AdventureGui
     // docs/protocol.md section 9 "Watch mode": the WatchChanged event pushes CONTROL_STATE (watch) and the BOT record
     // first, then the ACK follows. A request for the state the character already has is acknowledged with the same record.
     bool const was = sGuildBotHolder.IsWatched(player->GetGUID());
+    bool const wasEnding = sControlSwapService.IsTakeOverPending(player->GetGUID());
     SwapRequestResult const result = sControlSwapService.RequestWatch(player->GetSession(), *on);
     if (!result)
     {
@@ -1060,7 +1096,7 @@ void GadvProtocol::OnControlWatch(uint32 accountId, Player* player, AdventureGui
         return;
     }
 
-    if (was == *on)
+    if (was == *on && wasEnding == sControlSwapService.IsTakeOverPending(player->GetGUID()))
         Send(accountId, BuildControlState(guild, player, sControlSwapService.GetSwapPhase(accountId).has_value()));
     Ack(accountId, r);
 }
@@ -1153,12 +1189,14 @@ void GadvProtocol::OnOrderQueueAdd(uint32 accountId, AdventureGuild& guild, Mess
         step.zoneId = uint32(*item);
         step.farmTarget = target ? uint32(*target) : 0u;
     }
-    else if (*type == OrderType::Dungeon)
+    else if (*type == OrderType::Dungeon || *type == OrderType::DungeonQuests)
     {
         std::optional<int64> const dungeonId = message.GetInt("zone");
-        if (!dungeonId || *dungeonId <= 0 || !sDungeons.GetPlan(uint32(*dungeonId)))
+        std::string why;
+        if (!dungeonId || *dungeonId <= 0 || !sDungeons.GetPlan(uint32(*dungeonId)) ||
+            (*type == OrderType::DungeonQuests && !sOrderService.CheckDungeonQuestsOrder(guild, uint32(*dungeonId), why)))
         {
-            Error(accountId, r, "DUNGEON_INVALID", "Pick a supported dungeon.");
+            Error(accountId, r, "DUNGEON_INVALID", why.empty() ? "Pick a supported dungeon or raid." : why + ".");
             return;
         }
         step.zoneId = uint32(*dungeonId);
@@ -1269,6 +1307,23 @@ void GadvProtocol::OnInboxAct(uint32 accountId, AdventureGuild& guild, Message c
         Error(accountId, r, "BAD_REQUEST", outMsg);
         return;
     }
+    Ack(accountId, r);
+}
+
+void GadvProtocol::OnInboxClear(uint32 accountId, AdventureGuild& guild, Message const& message)
+{
+    std::optional<int64> const r = RequestId(message);
+    std::string outMsg;
+    sOrderService.ActOnAttention(guild, ObjectGuid::Empty, "dismiss_all", 0, outMsg);
+    Ack(accountId, r);
+}
+
+void GadvProtocol::OnEventsClear(uint32 accountId, AdventureGuild& guild, Message const& message)
+{
+    std::optional<int64> const r = RequestId(message);
+    guild.recentEvents.clear();
+    CharacterDatabase.Execute("DELETE FROM ga_event_log WHERE owner_account = {}", guild.ownerAccount);
+    SendEvents(accountId, guild);
     Ack(accountId, r);
 }
 
@@ -1592,7 +1647,7 @@ void GadvProtocol::SendOrderQueue(uint32 accountId, GuildBot const& bot)
             if (ItemTemplate const* item = sObjectMgr->GetItemTemplate(step.zoneId))
                 targetName = item->Name1;
         }
-        else if (step.type == OrderType::Dungeon && step.zoneId)
+        else if ((step.type == OrderType::Dungeon || step.type == OrderType::DungeonQuests) && step.zoneId)
         {
             if (DungeonPlan const* plan = sDungeons.GetPlan(step.zoneId))
                 targetName = plan->name;
@@ -1840,7 +1895,7 @@ Message GadvProtocol::BuildState(AdventureGuild const& guild) const
         // (The profession mode and the dungeon run were accepted by ORDER_SET but not listed here, so the addon showed
         // them greyed out.)
         for (OrderType type : { OrderType::Auto, OrderType::Idle, OrderType::Follow, OrderType::LevelZone, OrderType::Craft,
-                 OrderType::Dungeon, OrderType::Farm })
+                 OrderType::Dungeon, OrderType::DungeonQuests, OrderType::Farm })
             if (IsOrderImplemented(type))
             {
                 if (!orders.empty())
@@ -1892,7 +1947,8 @@ Message GadvProtocol::BuildControlState(AdventureGuild const& guild, Player* cur
         .Set("g", current ? current->GetGUID().GetCounter() : guild.leader.GetCounter())
         .Set("cn", current ? current->GetName() : leaderName)
         .Set("busy", busy)
-        .Set("watch", current && sGuildBotHolder.IsWatched(current->GetGUID()));
+        .Set("watch", current && sGuildBotHolder.IsWatched(current->GetGUID()))
+        .Set("wend", current && sControlSwapService.IsTakeOverPending(current->GetGUID()));
 }
 
 GadvProtocol::FieldMap GadvProtocol::BuildBotFields(AdventureGuild const& guild, GuildBot const& bot) const
@@ -1940,8 +1996,9 @@ GadvProtocol::FieldMap GadvProtocol::BuildBotFields(AdventureGuild const& guild,
 
     BotOrder const& order = bot.order;
     ZoneTemplate const* orderZone = order.zoneId ? sGuildAdventureMgr.GetZone(order.zoneId) : nullptr;
-    // (The "zone" of a dungeon order is the dungeon's id.)
-    DungeonPlan const* orderDungeon = order.type == OrderType::Dungeon ? sDungeons.GetPlan(order.zoneId) : nullptr;
+    // (The "zone" of a dungeon or dungeon-quests order is the dungeon's id.)
+    DungeonPlan const* orderDungeon = (order.type == OrderType::Dungeon || order.type == OrderType::DungeonQuests) ?
+        sDungeons.GetPlan(order.zoneId) : nullptr;
     // (... and that of a farm order the item.)
     ItemTemplate const* orderItem = order.type == OrderType::Farm ? sObjectMgr->GetItemTemplate(order.zoneId) : nullptr;
     record.Set("o", ToToken(order.type)).Set("oz", order.zoneId)
@@ -2059,8 +2116,12 @@ GadvProtocol::FieldMap GadvProtocol::BuildLeaderFields(AdventureGuild const& gui
     {
         BotOrder const& order = plan.order;
         ZoneTemplate const* orderZone = order.zoneId ? sGuildAdventureMgr.GetZone(order.zoneId) : nullptr;
+        DungeonPlan const* orderDungeon = (order.type == OrderType::Dungeon || order.type == OrderType::DungeonQuests) ?
+            sDungeons.GetPlan(order.zoneId) : nullptr;
+        ItemTemplate const* orderItem = order.type == OrderType::Farm ? sObjectMgr->GetItemTemplate(order.zoneId) : nullptr;
         record.Set("o", ToToken(order.type)).Set("oz", order.zoneId)
-            .Set("ozn", orderZone ? orderZone->name : GetAreaName(order.zoneId)).Set("lc", order.levelCap)
+            .Set("ozn", orderItem ? orderItem->Name1 : orderDungeon ? orderDungeon->name : orderZone ? orderZone->name : GetAreaName(order.zoneId))
+            .Set("lc", order.levelCap)
             .Set("cont", order.continent).Set("nd", order.noDungeons).Set("gcap", order.goldCap)
             .Set("why", OrderWhy(guild, plan, state));
     }

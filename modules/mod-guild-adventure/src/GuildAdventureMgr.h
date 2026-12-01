@@ -47,6 +47,7 @@ namespace GuildAdventure
         Gather,
         Craft,
         Dungeon,
+        DungeonQuests, // complete open-world prequests & pick up dungeon/raid quests for an instance (zoneId = dungeon id)
         Train,
         Vendor,
         Farm       // farm an item (docs/orders.md "Farm orders"): the order's zone id is the item

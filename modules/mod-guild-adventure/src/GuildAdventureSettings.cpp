@@ -97,6 +97,8 @@ void GuildAdventure::LoadSettings()
     settings.walksPostponeMinutes = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Walks.PostponeMinutes", 30), 1, 240);
     settings.walksPlaceCheck = sConfigMgr->GetOption<bool>("GuildAdventure.Walks.PlaceCheck", true);
     settings.travelHearthstone = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Travel.Hearthstone", 1), 2);
+    settings.travelAvoidMobsMounted = sConfigMgr->GetOption<bool>("GuildAdventure.Travel.AvoidMobsMounted", true);
+    settings.travelAvoidMobsOnFoot = sConfigMgr->GetOption<bool>("GuildAdventure.Travel.AvoidMobsOnFoot", false);
     settings.grindEnable = sConfigMgr->GetOption<bool>("GuildAdventure.Grind.Enable", true);
     settings.grindLevelsBelow = std::clamp(sConfigMgr->GetOption<int32>("GuildAdventure.Grind.LevelsBelow", 3), 0, 10);
     settings.grindLevelsAbove = std::clamp(sConfigMgr->GetOption<int32>("GuildAdventure.Grind.LevelsAbove", 0), 0, 5);
@@ -110,6 +112,8 @@ void GuildAdventure::LoadSettings()
     settings.questsAbandonGrey = sConfigMgr->GetOption<bool>("GuildAdventure.Quests.AbandonGrey", true);
     settings.professionsLearnInPlace = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.LearnInPlace", true);
     settings.professionsGatherDetour = std::clamp(sConfigMgr->GetOption<float>("GuildAdventure.Professions.GatherDetour", 40.0f), 0.0f, 100.0f);
+    settings.professionsSkipIndoorNodes = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.SkipIndoorNodes", false);
+    settings.professionsSkipGreyNodes = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.SkipGreyNodes", false);
     settings.professionsCatchUpGathering = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.CatchUpGathering", true);
     settings.professionsCatchUpMinGap = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Professions.CatchUpMinGap", 25), 300);
     settings.professionsFocusBehind = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Professions.FocusBehind", 50), 300);
@@ -268,6 +272,13 @@ void GuildAdventure::LoadSettings()
         LOG_INFO("module", "mod-guild-adventure: Vanilla balance curve active: lv1-{}=1.00 -> lv{} damage={:.2f}, heal={:.2f}",
             uint32(settings.balanceCurveStartLevel), uint32(settings.balanceCurveEndLevel),
             settings.balanceDamageMult, settings.balanceHealMult);
+
+    settings.bugReportEnable = sConfigMgr->GetOption<bool>("GuildAdventure.BugReport.Enable", true);
+    settings.bugReportDir = sConfigMgr->GetOption<std::string>("GuildAdventure.BugReport.Dir", "");
+    settings.bugReportScreenshotsDir = sConfigMgr->GetOption<std::string>("GuildAdventure.BugReport.ScreenshotsDir", "");
+    settings.bugReportMaxFiles = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.BugReport.MaxFiles", 50), 1000);
+    settings.bugReportRecentMinutes = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.BugReport.RecentMinutes", 10), 1, 120);
+    settings.bugReportCooldownSeconds = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.BugReport.CooldownSeconds", 5), 3600);
 
     // Account names: prefix + 5-digit owner id + 2-digit pool index must fit MAX_ACCOUNT_STR (16).
     if (settings.botAccountPrefix.empty() || settings.botAccountPrefix.size() > 9)

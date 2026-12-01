@@ -26,7 +26,9 @@ Good to know:
 
 While you play a bot you can let the AI play it on with its order and just watch: press **Watch** on the control bar
 (or `/ga watch`, or its key binding). The character stays yours on the screen; its movement keys are locked while the
-AI plays. **Take over** gives you the controls back at once.
+AI plays. **Take over** gives you the controls back at once — or, if the character is currently on a flight path, keeps
+the bar open with *"Taking over when the flight lands..."* (with a **Cancel** option) and hands back manual control as
+soon as the flight lands.
 
 Watch mode starts automatically when you log in and whenever you switch to a bot or to your leader, as long as your
 leader has an order other than **Hold position**. When your leader is on **Hold position**, you stay in manual control

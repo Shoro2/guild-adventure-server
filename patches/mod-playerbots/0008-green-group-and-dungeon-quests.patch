@@ -1,0 +1,134 @@
+From: Guild Adventure <guild-adventure@local>
+Subject: [PATCH] Use real WoW gray-level cutoff, allow elite/group quests, protect dungeon/class/profession quests
+
+1. NewRpgHelpers::IsQuestWorthDoing and CleanQuestLogAction::DropQuestType use
+   Acore::XP::GetGrayLevel(bot->GetLevel()) instead of Quests.LowLevelHideDiff
+   (default 4), unlocking green quests up to the real WoW gray boundary.
+2. NewRpgHelpers::IsQuestCapableDoing allows open-world QUEST_TYPE_ELITE quests
+   (up to 5 suggested players) so mod-guild-adventure's QuestPartners can team up
+   for them, while keeping dungeon/raid/heroic/PvP quests out of automatic NewRpg
+   pickup.
+3. NewRpgBaseAction::OrganizeQuestLog protects dungeon/raid quests and permanent
+   non-seasonal class/profession quests (zoneOrSort < 0) from automatic log cleanup.
+
+diff --git a/src/Ai/Base/Actions/DropQuestAction.cpp b/src/Ai/Base/Actions/DropQuestAction.cpp
+index 3658bbfa..07282869 100644
+--- a/src/Ai/Base/Actions/DropQuestAction.cpp
++++ b/src/Ai/Base/Actions/DropQuestAction.cpp
+@@ -7,6 +7,7 @@
+ #include "DropQuestAction.h"
+ #include "ChatHelper.h"
+ #include "Event.h"
++#include "Formulas.h"
+ #include "PlayerbotTextMgr.h"
+ #include "Playerbots.h"
+ 
+@@ -185,9 +186,9 @@ void CleanQuestLogAction::DropQuestType(uint8& numQuest, uint8 wantNum, bool isG
+         if (wantNum == 100)
+             numQuest++;
+ 
+-        int32 lowLevelDiff = sWorld->getIntConfig(CONFIG_QUEST_LOW_LEVEL_HIDE_DIFF);
+-        if (lowLevelDiff < 0 ||
+-            bot->GetLevel() <= bot->GetQuestLevel(quest) + uint32(lowLevelDiff))  // Quest is not gray
++        bool const isGrey = quest->GetQuestLevel() > 0 &&
++            bot->GetQuestLevel(quest) <= int32(Acore::XP::GetGrayLevel(bot->GetLevel()));
++        if (!isGrey)  // Quest is not gray
+         {
+             if (bot->GetLevel() + 5 > bot->GetQuestLevel(quest))  // Quest is not red
+             {
+diff --git a/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp b/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp
+index 0258bbb1..0d54ae36 100644
+--- a/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp
++++ b/src/Ai/World/Rpg/Action/NewRpgBaseAction.cpp
+@@ -545,10 +545,13 @@ bool NewRpgBaseAction::OrganizeQuestLog()
+             continue;
+ 
+         Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
++        uint32 const qType = quest ? quest->GetType() : 0;
++        bool const isInstanceQuest = qType == QUEST_TYPE_DUNGEON || qType == QUEST_TYPE_RAID ||
++            qType == QUEST_TYPE_HEROIC || qType == QUEST_TYPE_RAID_10 || qType == QUEST_TYPE_RAID_25;
+         bool const worthDoing = NewRpgHelpers::IsQuestWorthDoing(bot, quest);
+-        bool const capableDoing = NewRpgHelpers::IsQuestCapableDoing(bot, quest);
++        bool const capableDoing = isInstanceQuest || NewRpgHelpers::IsQuestCapableDoing(bot, quest);
+         bool const failed = bot->GetQuestStatus(questId) == QUEST_STATUS_FAILED;
+-        if (!worthDoing || !capableDoing || failed)
++        if ((!isInstanceQuest && !worthDoing) || !capableDoing || failed)
+         {
+             QuestDropReason const reason = !worthDoing    ? QuestDropReason::NotWorth
+                                            : !capableDoing ? QuestDropReason::NotCapable
+@@ -581,10 +584,15 @@ bool NewRpgBaseAction::OrganizeQuestLog()
+             continue;
+ 
+         Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
++        uint32 const qType = quest ? quest->GetType() : 0;
++        if (qType == QUEST_TYPE_DUNGEON || qType == QUEST_TYPE_RAID || qType == QUEST_TYPE_HEROIC ||
++            qType == QUEST_TYPE_RAID_10 || qType == QUEST_TYPE_RAID_25)
++            continue;
+         const int64_t botZoneId = this->bot->GetZoneId();
+ 
+         int32 const zoneOrSort = quest->GetZoneOrSort();
+-        if (zoneOrSort < 0 || (zoneOrSort > 0 && zoneOrSort != botZoneId))
++        // Keep permanent non-seasonal class/profession quests (zoneOrSort < 0); only drop holiday/other-zone quests.
++        if ((zoneOrSort < 0 && quest->IsSeasonal()) || (zoneOrSort > 0 && zoneOrSort != botZoneId))
+         {
+             QuestDropReason const reason = zoneOrSort < 0 ? QuestDropReason::ClassOrHoliday
+                                                           : QuestDropReason::OtherZone;
+diff --git a/src/Ai/World/Rpg/NewRpgHelpers.cpp b/src/Ai/World/Rpg/NewRpgHelpers.cpp
+index 53f4d1a3..a3f6f27a 100644
+--- a/src/Ai/World/Rpg/NewRpgHelpers.cpp
++++ b/src/Ai/World/Rpg/NewRpgHelpers.cpp
+@@ -7,6 +7,7 @@
+ #include "NewRpgHelpers.h"
+ #include "QuestLevelRules.h"
+ #include "Creature.h"
++#include "Formulas.h"
+ #include "GameObject.h"
+ #include "GossipDef.h"
+ #include "ObjectAccessor.h"
+@@ -136,13 +137,23 @@ bool HasQuestToAcceptOrReward(Player* bot, WorldObject* object)
+ 
+ bool IsQuestWorthDoing(Player* bot, Quest const* quest)
+ {
+-    bool isLowLevelQuest =
+-        bot->GetLevel() > (bot->GetQuestLevel(quest) + sWorld->getIntConfig(CONFIG_QUEST_LOW_LEVEL_HIDE_DIFF));
++    // Treat only genuinely grey quests (<= Acore::XP::GetGrayLevel) as out-levelled rather than
++    // CONFIG_QUEST_LOW_LEVEL_HIDE_DIFF (default 4, which hides green quests up to 4 levels before grey,
++    // cutting off lv 52-55 quests at level 60). Scaling quests (QuestLevel <= 0) are never grey.
++    bool isGreyQuest = quest->GetQuestLevel() > 0 &&
++        bot->GetQuestLevel(quest) <= int32(Acore::XP::GetGrayLevel(bot->GetLevel()));
+ 
+-    if (isLowLevelQuest)
++    if (isGreyQuest)
+         return false;
+ 
+     if (quest->IsRepeatable())
+-        return false;
++    {
++        // Allow non-daily/weekly/monthly/DF/PvP repeatable quests (e.g. Writs, reputation turn-ins)
++        // at most once per character in AUTO / quest mode (until Player::SetRewardedQuest marks
++        // m_RewardedQuests on first completion).
++        if (quest->IsDailyOrWeekly() || quest->IsMonthly() || quest->IsDFQuest() || quest->IsPVPQuest() ||
++            bot->IsQuestRewarded(quest->GetQuestId()))
++            return false;
++    }
+ 
+     if (quest->IsSeasonal())
+@@ -157,12 +168,14 @@ bool IsQuestCapableDoing(Player* bot, Quest const* quest)
+     if (highLevelQuest)
+         return false;
+ 
+-    // Elite quest and dungeon quest etc
+-    if (quest->GetType() != 0)
++    // Allow normal solo quests (0) and open-world elite/group quests (QUEST_TYPE_ELITE = 1, up to 5 suggested
++    // players; guild partner safety is enforced by mod-guild-adventure QuestPartners / CP-9). Keep dungeon, raid,
++    // heroic, and PvP quests out of automatic NewRpg pickup.
++    uint32 const qType = quest->GetType();
++    if (qType != 0 && qType != QUEST_TYPE_ELITE)
+         return false;
+ 
+-    // now we only capable of doing solo quests
+-    if (quest->GetSuggestedPlayers() >= 2)
++    if (quest->GetSuggestedPlayers() > 5)
+         return false;
+ 
+     return true;

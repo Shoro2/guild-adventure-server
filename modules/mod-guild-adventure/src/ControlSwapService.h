@@ -35,10 +35,12 @@
 #include "QueryCallback.h"
 #include <chrono>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -177,10 +179,15 @@ public:
     [[nodiscard]] std::string DescribeState(uint32 ownerAccountId) const;
 
     // Watch mode (docs/take-control.md §5.12; ".ga watch", GADV CONTROL_WATCH). on = true: the AI plays the owner's
-    // current character (a controlled guild bot) with its order, the client watches; on = false: the owner takes the
-    // controls back. Takes effect at once and emits WatchChanged; switching to the state the character already has is
-    // accepted and changes nothing. Turning it off is always possible.
+    // current character (a controlled guild bot) with its order, the client watches (also cancels a pending take-over
+    // queued while in flight); on = false: the owner takes the controls back (or queues take-over on landing when on
+    // a flight path). Emits WatchChanged at once.
     GuildAdventure::SwapRequestResult RequestWatch(WorldSession* owner, bool on);
+    // True when the owner asked to take over while on a flight path and watch mode will end automatically on landing.
+    [[nodiscard]] bool IsTakeOverPending(ObjectGuid guid) const;
+    // Records that the client finished its loading screen and is ticking in the world for 'guid' (thread-safe; called
+    // from CanPacketReceive on CMSG_SET_ACTIVE_MOVER / CMSG_TIME_SYNC_RESP and from GadvProtocol on HELLO).
+    void MarkClientWorldReady(uint32 ownerAccountId, ObjectGuid guid);
     // Which characters may be watched besides the basic checks: those the order planner plays (the roster bots, the
     // leader while it has an order); the policy answers None, NotGuildBot or NoOrder. Without a policy every controlled
     // guild character of a bot account may.
@@ -327,7 +334,10 @@ private:
     void ReleaseOfflineSession(uint32 ownerAccountId);
     void QueueLeaderLogout(uint32 ownerAccountId);
     void ProcessLeaderLogouts();
+    void ProcessPendingTakeOvers();
     void ProcessWatchOnLogin();
+    void ClearClientWorldReady(uint32 ownerAccountId);
+    [[nodiscard]] bool IsClientWorldReady(uint32 ownerAccountId, ObjectGuid guid) const;
     // A character the owner's client has just taken over (Path R attach, Paths W and S reload): where the client is
     // told it stands, then its position for a short while, so a client that falls under the world shows in the log.
     void WatchArrival(uint32 ownerAccountId, Player* player, char const* how);
@@ -351,6 +361,9 @@ private:
         Clock::time_point since = Clock::now();
     };
     std::unordered_map<uint32, PendingWatch> _watchOnLogin; // by owner account: watch mode to start after the login
+    std::unordered_set<ObjectGuid> _takeOverOnLanding;      // watched characters whose owner asked to take over mid-flight
+    mutable std::mutex _clientReadyLock;
+    std::unordered_map<uint32, ObjectGuid> _clientWorldReady; // owner account -> guid whose client left the loading screen
     std::unordered_map<ObjectGuid, Clock::time_point> _lostWhilePlayed; // played by hand when its connection closed
     struct Arrival
     {

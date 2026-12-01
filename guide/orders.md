@@ -14,6 +14,7 @@ in its header says what the order makes it do at the moment.
 | **Follow** | Follows the character you are playing and joins your party, like a companion |
 | **Professions** | The profession mode: works on the professions of its plan until they reach their targets, then goes back to the Autopilot ([Professions](professions.md#the-profession-mode)) |
 | **Dungeon** | Leads its squad into a dungeon and from boss to boss. The **Dungeons** tab does the same with more choices ([Dungeons and raids](dungeons-and-raids.md)) |
+| **Dungeon quests** | Collects open-world prequests and dungeon quests for a chosen instance before a run, then advances the order queue or returns to the Autopilot |
 | **Farm item** | Farms one item for the guild storage (see below) |
 
 Orders shown greyed out (Grind, Quest, Gather, Train, Vendor) are not available yet.
@@ -85,10 +86,12 @@ A squad is also the group of a dungeon run.
 
 ## Quest partners
 
-Elite quests, group quests and quests your guild's characters died on several times are hard for a bot alone. A bot
-keeps such a quest in its log and skips it until another bot of your guild has the same quest; then the two team up for
-it, meet, finish it together and part again. The bot setting **Squads.QuestPartners** switches this off for the guild
-or one bot.
+Elite quests, group quests (up to five suggested players) and quests your guild's characters died on several times are
+hard for a bot alone. A bot keeps such a quest in its log and skips it until enough guild bots in its level band have
+the same quest; then they team up for it, meet, finish it together and part again (green elites five or more levels
+below the bot can also be soloed). When a quest asks for an affordable crafted item a guild crafter can make, bots
+automatically queue a guild craft order for it. The bot setting **Squads.QuestPartners** switches quest teaming off for
+the guild or one bot.
 
 ## Your leader
 

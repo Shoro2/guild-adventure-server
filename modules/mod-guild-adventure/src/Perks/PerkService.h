@@ -131,6 +131,9 @@ public:
     uint64 GoldPerPoint() const;
     // Gives every point back and drops every rank and every GM grant (GM, tests).
     void Reset(GuildAdventure::AdventureGuild& guild);
+    // Player-triggered perk reset (PERK_RESET): drops every bought perk rank, keeps GM-granted bonus points,
+    // refunds spent guild points, and refunds gold-bought ranks back to the guild bank. Error: NOTHING_TO_RESET.
+    bool ResetPerks(GuildAdventure::AdventureGuild& guild, std::string& code, std::string& text);
     // GM: points on top of the achievements' (tests, rewards).
     void Grant(GuildAdventure::AdventureGuild& guild, uint32 points);
 

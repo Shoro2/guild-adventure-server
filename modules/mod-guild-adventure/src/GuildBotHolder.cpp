@@ -12,15 +12,18 @@
 #include "Map.h"
 #include "MoveSpline.h"
 #include "ObjectAccessor.h"
+#include "Opcodes.h"
 #include "Player.h"
 #include "PlayerbotAI.h"
 #include "PlayerbotAIConfig.h"
 #include "PlayerbotRepository.h"
 #include "Playerbots.h"
 #include "RandomPlayerbotMgr.h"
+#include "SpellAuraDefines.h"
 #include "StringFormat.h"
 #include "Timer.h"
 #include "World.h"
+#include "WorldPacket.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
 #include <memory>
@@ -212,8 +215,7 @@ void GuildBotHolder::ApplyLeaderPolicy(Player* player, Entry const& entry)
 
 void GuildBotHolder::Quiesce(Player* player, WorldSession* session)
 {
-    player->StopMoving();
-    player->GetMotionMaster()->Clear();
+    StopMovementIfSafe(player);
     player->InterruptNonMeleeSpells(false);
     if (ObjectGuid const loot = player->GetLootGUID())
         session->DoLootRelease(loot);
@@ -249,8 +251,14 @@ std::string GuildBotHolder::SettleForClient(Player* player)
     player->RemoveUnitMovementFlag(ClientOnlyFlags);
     player->m_movementInfo.fallTime = 0;
 
+    // Clear any orphaned root/logout-timer freeze before SendInitSelf so the client never receives MOVEMENTFLAG_ROOT
+    // in CREATE_OBJECT2 (HandlePlayerLoginToCharInWorld sends SMSG_FORCE_MOVE_UNROOT before SendInitSelf, which the
+    // client drops because the active player object does not exist yet).
+    if (ClearStaleRoot(player, false))
+        changes.push_back("stale root/logout freeze cleared");
+
     // Ships, flight paths, flying and hovering keep their height.
-    bool const keepHeight = player->GetTransport() || player->IsInFlight() || player->IsFlying() ||
+    bool const keepHeight = player->GetTransport() || player->IsInFlight() || !player->m_taxi.empty() || player->IsFlying() ||
         player->HasUnitMovementFlag(MOVEMENTFLAG_CAN_FLY | MOVEMENTFLAG_HOVER);
     Map* map = player->GetMap();
     if (!keepHeight && map)
@@ -346,10 +354,31 @@ bool GuildBotHolder::HandToAI(Player* player, WorldSession* from, uint32 ownerAc
     Entry& entry = itr->second;
     entry.masterGuid = (master && master != player) ? master->GetGUID() : ObjectGuid::Empty;
 
+    // A non-instant 20 s logout countdown (WorldSession::HandleLogoutRequestOpcode) sits the character, adds
+    // UNIT_STATE_LOGOUT_TIMER + MOVEMENTFLAG_ROOT via SetRooted(true, true, true), and sets UNIT_FLAG_STUNNED.
+    // On a stock logout the player leaves the world; here HandToAI keeps it alive on a headless bot session, so
+    // undo that logout freeze after MoveToSession/Adopt (when no live client owns the character and root flags
+    // clear in-place instead of waiting for a client ack that will never arrive).
+    bool const wasLoggingOut = player->HasUnitState(UNIT_STATE_LOGOUT_TIMER) || from->IsLoggingOut();
+
     // Still on the client session: its windows close there, and nothing the client started carries over.
     Quiesce(player, from);
     MoveToSession(player, from, entry.homeSession);
     Adopt(player, entry);
+
+    if (wasLoggingOut)
+    {
+        player->ClearUnitState(UNIT_STATE_LOGOUT_TIMER);
+        if (!player->IsImmobilizedState() && player->HasUnitMovementFlag(MOVEMENTFLAG_ROOT))
+        {
+            player->RemoveUnitMovementFlag(MOVEMENTFLAG_ROOT);
+            player->SendMovementFlagUpdate();
+        }
+        if (player->getStandState() == UNIT_STAND_STATE_SIT)
+            player->SetStandState(UNIT_STAND_STATE_STAND);
+        if (!player->HasUnitState(UNIT_STATE_STUNNED))
+            player->RemoveUnitFlag(UNIT_FLAG_STUNNED);
+    }
 
     LOG_INFO("module", "mod-guild-adventure: {} handed to the AI (owner account {}, master {})", player->GetName(),
         entry.ownerAccountId, master ? master->GetName() : "none");
@@ -371,8 +400,7 @@ bool GuildBotHolder::TakeFromAI(Player* player, WorldSession* to)
     if (PlayerbotAI* botAI = GET_PLAYERBOT_AI(player))
     {
         PlayerbotRepository::instance().Save(botAI);
-        player->StopMoving();
-        player->GetMotionMaster()->Clear();
+        StopMovementIfSafe(player);
         RemoveFromPlayerbotsMap(guid);
         delete botAI; // unregisters itself from PlayerbotsMgr
     }
@@ -449,6 +477,7 @@ bool GuildBotHolder::StartWatch(Player* player)
     // MSG_MOVE_STOP / MSG_MOVE_HEARTBEAT packets once enabled.
     StopMovementIfSafe(player);
     ClearStaleMovingFlags(player);
+    ClearStaleRoot(player, true, true);
 
     // A PlayerbotAI on the client session, as playerbots' own "self bot" (PlayerbotMgr::HandlePlayerbotCommand "self")
     // but without a master: never the character itself (playerbots would treat it as a person at the keyboard), and
@@ -476,7 +505,7 @@ bool GuildBotHolder::StartWatch(Player* player)
     entry.watchCrowdControlled = IsCrowdControlled(player);
     entry.watchFlying = player->IsInFlight();
     entry.watchLockedAt = getMSTime();
-    if (player->IsInWorld() && !entry.watchTeleporting && !entry.watchCrowdControlled)
+    if (player->IsInWorld() && !entry.watchTeleporting && !entry.watchCrowdControlled && !entry.watchFlying)
         SetClientMovement(player, false);
 
     LOG_INFO("module", "mod-guild-adventure: account {} watches {}, the AI plays it", session->GetAccountId(),
@@ -517,6 +546,7 @@ void GuildBotHolder::EndWatch(Player* player, Entry& entry, bool restoreClientCo
     // The AI's walk ends where the character stands; a spell it is casting and the fight it is in go on, the owner
     // plays on from here.
     StopMovementIfSafe(player);
+    ClearStaleRoot(player, restoreClientControl, restoreClientControl);
 
     // During a teleport the client unlocks its controls by itself; under a fear, confuse or charm effect the core does
     // when the effect ends.
@@ -651,6 +681,52 @@ bool GuildBotHolder::ClearStaleMovingFlags(Player* player)
     return true;
 }
 
+bool GuildBotHolder::ClearStaleRoot(Player* player, bool sendToClient, bool forceClientUnroot)
+{
+    if (!player)
+        return false;
+
+    bool changed = false;
+    if (player->HasUnitState(UNIT_STATE_LOGOUT_TIMER) && (!player->GetSession() || !player->GetSession()->IsLoggingOut()))
+    {
+        player->ClearUnitState(UNIT_STATE_LOGOUT_TIMER);
+        if (!player->HasUnitState(UNIT_STATE_STUNNED) && !player->HasAuraType(SPELL_AURA_MOD_STUN) &&
+            player->HasUnitFlag(UNIT_FLAG_STUNNED))
+            player->RemoveUnitFlag(UNIT_FLAG_STUNNED);
+        changed = true;
+    }
+
+    if (player->IsImmobilizedState() || player->HasAuraType(SPELL_AURA_MOD_ROOT) ||
+        player->HasAuraType(SPELL_AURA_MOD_STUN) || player->GetVehicle())
+        return changed;
+
+    constexpr uint32 RootFlags = MOVEMENTFLAG_ROOT | MOVEMENTFLAG_PENDING_ROOT;
+    bool const hadRootFlag = player->HasUnitMovementFlag(RootFlags);
+    if (hadRootFlag)
+    {
+        player->RemoveUnitMovementFlag(RootFlags);
+        changed = true;
+    }
+
+    bool const sendForceUnroot = sendToClient && player->IsInWorld() && !player->IsBeingTeleported() &&
+        (hadRootFlag || (forceClientUnroot && !player->IsInFlight()));
+    if (sendForceUnroot)
+    {
+        if (WorldSession* session = player->GetSession(); session && !session->IsHeadless())
+        {
+            uint32 const counter = session->GetOrderCounter();
+            WorldPacket data(SMSG_FORCE_MOVE_UNROOT, player->GetPackGUID().size() + 4);
+            data << player->GetPackGUID();
+            data << counter;
+            session->SendPacket(&data);
+            session->IncrementOrderCounter();
+        }
+        if (hadRootFlag)
+            player->SendMovementFlagUpdate();
+    }
+    return changed;
+}
+
 bool GuildBotHolder::IsWatched(ObjectGuid guid) const
 {
     auto itr = _entries.find(guid);
@@ -705,7 +781,7 @@ void GuildBotHolder::UpdateWatchLocks()
         entry.watchCrowdControlled = controlled;
         entry.watchFlying = flying;
 
-        if (resend && !teleporting && !controlled && player->IsInWorld())
+        if (resend && !teleporting && !controlled && !flying && player->IsInWorld())
         {
             SetClientMovement(player, false);
             entry.watchLockedAt = now;

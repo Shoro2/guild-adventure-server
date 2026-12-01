@@ -192,6 +192,12 @@ public:
     // (MoveSplineInit::Stop is a no-op once finalized, and watch mode drops client MSG_MOVE_STOP/HEARTBEAT packets
     // while client speed-change ACKs like CMSG_FORCE_RUN_SPEED_CHANGE_ACK can still overwrite m_movementInfo.flags).
     static bool ClearStaleMovingFlags(Player* player);
+    // Clears an orphaned MOVEMENTFLAG_ROOT / MOVEMENTFLAG_PENDING_ROOT (and stale UNIT_STATE_LOGOUT_TIMER /
+    // UNIT_FLAG_STUNNED when no logout countdown is active) if no root/stun immobilizer or vehicle holds the player.
+    // When sendToClient is true on a live client session, sends SMSG_FORCE_MOVE_UNROOT so the client unlocks local
+    // movement. When forceClientUnroot is also true (login / watch transitions), sends that idempotent unroot even
+    // when the server already cleared MOVEMENTFLAG_ROOT, healing client-only root desyncs.
+    static bool ClearStaleRoot(Player* player, bool sendToClient, bool forceClientUnroot = false);
 
     void Update(); // world thread, once per tick (WorldScript::OnUpdate)
 

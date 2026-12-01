@@ -217,7 +217,9 @@ public:
         if (!player)
             return false;
 
-        bool on = !sGuildBotHolder.IsWatched(player->GetGUID());
+        bool const was = sGuildBotHolder.IsWatched(player->GetGUID());
+        bool const wasEnding = sControlSwapService.IsTakeOverPending(player->GetGUID());
+        bool on = !was || wasEnding;
         if (state)
         {
             std::string text = *state;
@@ -233,7 +235,6 @@ public:
             }
         }
 
-        bool const was = sGuildBotHolder.IsWatched(player->GetGUID());
         GuildAdventure::SwapRequestResult const result = sControlSwapService.RequestWatch(session, on);
         if (!result)
         {
@@ -242,11 +243,16 @@ public:
             return false;
         }
 
-        if (on && was)
+        bool const pendingLanding = sControlSwapService.IsTakeOverPending(player->GetGUID());
+        if (on && was && wasEnding && !pendingLanding)
+            handler->PSendSysMessage("Pending take-over cancelled: watch mode continues after {} lands.", player->GetName());
+        else if (on && was)
             handler->PSendSysMessage("Watch mode is already on: the AI plays {}.", player->GetName());
         else if (on)
             handler->PSendSysMessage("Watch mode on: the AI plays {} with its order, you watch. .ga watch off gives you the "
                 "controls back.", player->GetName());
+        else if (pendingLanding)
+            handler->PSendSysMessage("{} is on a flight path: watch mode will turn off automatically on landing.", player->GetName());
         else if (was)
             handler->PSendSysMessage("Watch mode off: you control {} again.", player->GetName());
         else

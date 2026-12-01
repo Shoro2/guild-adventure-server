@@ -16,24 +16,31 @@
  */
 
 #include "OrderService.h"
+#include "BotDriver.h"
 #include "BotSettings.h"
 #include "Creature.h"
 #include "DBCStores.h"
+#include "Dungeons.h"
 #include "Formulas.h"
 #include "GameObject.h"
+#include "GameTime.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
+#include "GuildEvents.h"
 #include "Log.h"
 #include "ObjectMgr.h"
 #include "Perf.h"
 #include "Player.h"
 #include "QuestDef.h"
+#include "QuestSupport.h"
+#include "Readiness.h"
 #include "StringFormat.h"
 #include "Timer.h"
 #include "WorldIndex.h"
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <unordered_set>
 
 using namespace GuildAdventure;
 
@@ -142,6 +149,8 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
     Region const here = GetRegion(player);
     // A quest far below the bot (grey: its hand-in gives next to nothing), unless it teaches an unlearned class spell.
     Quest const* questTemplate = sObjectMgr->GetQuestTemplate(questId);
+    if (questTemplate && QuestSupport::OwnsUniqueQuestReward(player, questTemplate))
+        return no("already owns its unique reward item");
     bool const classSpell = sWorldIndex.QuestTeachesUnlearnedSpell(player, questId);
     bool const grey = !classSpell && questTemplate && uint32(player->GetQuestLevel(questTemplate)) <= Acore::XP::GetGrayLevel(level);
 
@@ -443,17 +452,34 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
         return false;
     }
 
+    constexpr float PortalRoomYards = 60.0f;
+    constexpr float PortalRoomHeight = 12.0f;
     BotTask task;
     task.hasSpot = true;
     task.spot = rt.errandSpot;
-    if (Dist2d(player, rt.errandSpot) > ErrandArriveDistance)
+    // An ender in a room only a local teleporter reaches (e.g. Jennea Cannon in Stormwind's Wizard's Sanctum): travel
+    // to the teleporter entrance first so RoadMap routes through the city instead of dead-ending outside a cliff wall
+    // at the underground room's height. Once within ErrandArriveDistance of the entrance, TurnIn hands off to
+    // ThroughLocalPortal.
+    SpawnPoint travelSpot = rt.errandSpot;
+    LocalPortal portal;
+    if (sWorldIndex.FindLocalPortalInto(rt.errandSpot.mapId, rt.errandSpot.x, rt.errandSpot.y, rt.errandSpot.z,
+            PortalRoomYards, PortalRoomHeight, portal) &&
+        (Dist2d(player->GetPositionX(), player->GetPositionY(), portal.targetX, portal.targetY) > PortalRoomYards ||
+            std::fabs(player->GetPositionZ() - portal.targetZ) > PortalRoomHeight))
+    {
+        travelSpot.x = portal.x;
+        travelSpot.y = portal.y;
+        travelSpot.z = portal.z;
+    }
+    if (Dist2d(player, travelSpot) > ErrandArriveDistance)
     {
         // Begun again and again without getting nearer (a pack or a fight on the way ended it each time; a level-22
         // priest began one such travel ten times in four minutes, six of them within one): the hand-in waits.
         constexpr uint8 RestartLimit = 3;
         constexpr uint32 RestartWindowMs = 10 * MINUTE * IN_MILLISECONDS;
         constexpr float RestartProgress = 150.0f;
-        float const left = Dist2d(player, rt.errandSpot);
+        float const left = Dist2d(player, travelSpot);
         if (!rt.errandTravelStarts || getMSTimeDiff(rt.errandTravelAt, now) > RestartWindowMs || left < rt.errandTravelLeft - RestartProgress)
         {
             rt.errandTravelStarts = 0;
@@ -466,6 +492,7 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
             DropErrand(bot, rt, "its travel was begun 4 times without getting nearer (a pack or a fight on the way each time)");
             return false;
         }
+        task.spot = travelSpot;
         task.kind = TaskKind::Travel;
         task.errand = true;
         task.questId = rt.errandQuest;
@@ -482,4 +509,575 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
     StartTask(player, rt, task);
     rt.why = Acore::StringFormat("Turning in \"{}\" at {}", title, rt.errandName);
     return true;
+}
+
+bool OrderService::PlanCityPickup(AdventureGuild& guild, GuildBot& bot, Player* player, BotRuntime& rt, uint32 zoneId, bool atCapEmpty)
+{
+    if (bot.order.type != OrderType::Auto || rt.squad.partnerQuest)
+        return false;
+
+    constexpr uint32 CityPickupCooldownMs = 45 * MINUTE * IN_MILLISECONDS;
+    constexpr float CitySweepRadius = 700.0f;
+    constexpr uint32 CityMinFreeSlots = 5; // keep headroom above MinFreeQuestSlots (3) so log care never drops them
+    constexpr uint32 CityMinQuestsToVisit = 2;
+
+    uint32 const now = getMSTime();
+    uint32 const curZone = player->GetZoneId();
+    TeamId const team = player->GetTeamId();
+    uint8 const level = player->GetLevel();
+
+    // (1) Already standing inside one of our capital cities (e.g. after an errand, training, crafting or arrival):
+    // sweep all nearby pickable quests & local turn-ins before leaving for the leveling zone.
+    if (curZone != zoneId && WorldIndex::IsCapitalQuestZone(curZone, team))
+    {
+        if (PlanQuests(bot, player, rt, curZone, CitySweepRadius, true))
+            return true;
+        if (rt.cityPickupZone == curZone)
+        {
+            rt.cityPickupZone = 0;
+            rt.cityPickupQuest = 0;
+            rt.cityPickupTravelStarts = 0;
+        }
+        rt.cityPickupCooldown[curZone] = now + CityPickupCooldownMs;
+        return false;
+    }
+
+    if (FreeQuestSlots(player) < CityMinFreeSlots)
+    {
+        rt.cityPickupZone = 0;
+        rt.cityPickupQuest = 0;
+        return false;
+    }
+
+    auto findCityQuests = [&](uint32 cityZone, uint32& targetZoneMatches, uint32& sampleQuest, SpawnPoint& sampleSpot) -> uint32
+    {
+        uint32 count = 0;
+        targetZoneMatches = 0;
+        sampleQuest = 0;
+        float bestDist = 0.0f;
+        for (uint32 qid : sWorldIndex.GetZoneQuests(cityZone))
+        {
+            Quest const* q = sObjectMgr->GetQuestTemplate(qid);
+            if (!q || rt.IsDangerous(qid, level) || sQuestSupport.IsLeftAlone(player, qid) || !IsQuestPickable(bot, player, q))
+                continue;
+            // Only visit for quests that are yellow/green/orange (never red).
+            if (q->GetQuestLevel() > 0 && player->GetQuestLevel(q) >= int32(level) + 5)
+                continue;
+            std::optional<SpawnPoint> giver;
+            for (SpawnPoint const& sp : sWorldIndex.GetQuestStarters(qid))
+            {
+                if (sp.mapId != player->GetMapId() || sWorldIndex.GetSpawnZone(sp) != cityZone)
+                    continue;
+                if (rt.IsAvoided(sp) || IsNpcBlocked(player, sp) || !CanTalkTo(sp, player))
+                    continue;
+                if (rt.IsInAvoidedArea(sp.mapId, sp.x, sp.y, level) || !IsPlaceUsable(player, rt, sp.mapId, sp.x, sp.y, sp.z))
+                    continue;
+                giver = sp;
+                break;
+            }
+            if (!giver)
+                continue;
+            ++count;
+            if (zoneId && sWorldIndex.GetQuestZone(qid) == zoneId)
+                ++targetZoneMatches;
+            float const d = Dist2d(player, *giver);
+            if (!sampleQuest || d < bestDist)
+            {
+                bestDist = d;
+                sampleQuest = qid;
+                sampleSpot = *giver;
+            }
+        }
+        return count;
+    };
+
+    // (2) Continue an active capital-city pickup trip if still valid.
+    if (rt.cityPickupZone)
+    {
+        uint32 targetMatches = 0, sampleQuest = 0;
+        SpawnPoint sampleSpot;
+        uint32 const avail = findCityQuests(rt.cityPickupZone, targetMatches, sampleQuest, sampleSpot);
+        if (avail == 0 || !sampleQuest)
+        {
+            rt.cityPickupCooldown[rt.cityPickupZone] = now + CityPickupCooldownMs;
+            rt.cityPickupZone = 0;
+            rt.cityPickupQuest = 0;
+            rt.cityPickupTravelStarts = 0;
+            return false;
+        }
+        rt.cityPickupQuest = sampleQuest;
+        rt.cityPickupSpot = sampleSpot;
+        rt.cityPickupName = Acore::StringFormat("{} in {}", SpawnName(sampleSpot), ZoneName(rt.cityPickupZone));
+    }
+    else
+    {
+        // Only start a fresh proactive capital trip when outside the leveling zone, at level-cap empty, or when a
+        // same-region capital holds a batch of quests (or a quest specifically for our target zone) off cooldown.
+        Region const here = GetRegion(player);
+        uint32 bestCity = 0, bestQuest = 0, bestCount = 0;
+        float bestCost = 0.0f;
+        SpawnPoint bestSpot;
+        for (uint32 cityZone : WorldIndex::CapitalQuestZones(team))
+        {
+            if (auto cd = rt.cityPickupCooldown.find(cityZone); cd != rt.cityPickupCooldown.end() && now < cd->second)
+                continue;
+            uint32 targetMatches = 0, sampleQuest = 0;
+            SpawnPoint sampleSpot;
+            uint32 const count = findCityQuests(cityZone, targetMatches, sampleQuest, sampleSpot);
+            uint32 const needed = (atCapEmpty || targetMatches > 0) ? 1u : CityMinQuestsToVisit;
+            if (count < needed || !sampleQuest)
+                continue;
+            if (sWorldIndex.GetSpawnRegion(sampleSpot) != here || sampleSpot.mapId != player->GetMapId())
+                continue;
+            float cost = Dist2d(player, sampleSpot);
+            if (cost > ErrandWalkDistance)
+            {
+                FlightPlan flight;
+                if (!FindFlight(player, rt, sampleSpot.mapId, sampleSpot.x, sampleSpot.y, sampleSpot.z, flight,
+                        sBotSettings.Get(player, Setting::WalksMaxLevelsAbove)))
+                    continue;
+                cost = flight.toMaster + flight.fromLanding + ErrandFlightCost;
+            }
+            if (!bestCity || cost < bestCost || (cost == bestCost && count > bestCount))
+            {
+                bestCity = cityZone;
+                bestQuest = sampleQuest;
+                bestCount = count;
+                bestCost = cost;
+                bestSpot = sampleSpot;
+            }
+        }
+        if (!bestCity)
+            return false;
+        rt.cityPickupZone = bestCity;
+        rt.cityPickupQuest = bestQuest;
+        rt.cityPickupSpot = bestSpot;
+        rt.cityPickupName = Acore::StringFormat("{} in {}", SpawnName(bestSpot), ZoneName(bestCity));
+        rt.cityPickupTravelStarts = 0;
+        LOG_INFO(ActivityLog, "activity: {} travels to {} to pick up {} available quest{} (about {:.0f} yd)",
+            bot.name, ZoneName(bestCity), bestCount, bestCount == 1 ? "" : "s", bestCost);
+    }
+
+    // Travel to the capital giver (reuses travel/flight machinery; once inside the city, branch (1) sweeps all quests).
+    constexpr uint8 RestartLimit = 3;
+    constexpr uint32 RestartWindowMs = 10 * MINUTE * IN_MILLISECONDS;
+    constexpr float RestartProgress = 150.0f;
+    float const left = Dist2d(player, rt.cityPickupSpot);
+    if (!rt.cityPickupTravelStarts || getMSTimeDiff(rt.cityPickupTravelAt, now) > RestartWindowMs || left < rt.cityPickupTravelLeft - RestartProgress)
+    {
+        rt.cityPickupTravelStarts = 0;
+        rt.cityPickupTravelAt = now;
+        rt.cityPickupTravelLeft = left;
+    }
+    if (++rt.cityPickupTravelStarts > RestartLimit)
+    {
+        rt.cityPickupTravelStarts = 0;
+        rt.cityPickupCooldown[rt.cityPickupZone] = now + CityPickupCooldownMs;
+        LOG_INFO(ActivityLog, "activity: {} puts off its quest pickup trip to {} for {} min (travel restarted 4 times without getting nearer)",
+            bot.name, ZoneName(rt.cityPickupZone), CityPickupCooldownMs / (MINUTE * IN_MILLISECONDS));
+        rt.cityPickupZone = 0;
+        rt.cityPickupQuest = 0;
+        return false;
+    }
+
+    BotTask task;
+    task.kind = TaskKind::Travel;
+    task.errand = true;
+    task.questId = rt.cityPickupQuest;
+    task.hasSpot = true;
+    task.spot = rt.cityPickupSpot;
+    task.targetName = rt.cityPickupName;
+    StartTask(player, rt, task);
+    rt.why = Acore::StringFormat("Travelling to {} to pick up quests", ZoneName(rt.cityPickupZone));
+    StepTask(guild, bot, player, rt);
+    return true;
+}
+
+bool OrderService::CheckDungeonQuestsOrder(AdventureGuild const& guild, uint32 dungeonId, std::string& error) const
+{
+    DungeonPlan const* plan = sDungeons.GetPlan(dungeonId);
+    DungeonInfo const* info = sReadiness.Find(dungeonId);
+    if (!plan || !info)
+    {
+        error = "that dungeon or raid is not known";
+        return false;
+    }
+    if (info->team < 2 && info->team != uint8(guild.team))
+    {
+        error = Acore::StringFormat("{} lies in the other side's capital", plan->name);
+        return false;
+    }
+    return true;
+}
+
+void OrderService::RunDungeonQuests(AdventureGuild& guild, GuildBot& bot, Player* player, BotRuntime& rt)
+{
+    if (rt.task.kind != TaskKind::None && StepTask(guild, bot, player, rt))
+        return;
+
+    uint32 const now = getMSTime();
+    if (now < rt.waitUntil)
+        return;
+
+    // A fresh script event or upkeep / poison top-up takes precedence before travelling to the next step.
+    CareForStaleQuests(guild, bot, player, rt);
+    if (PlanFreshEvent(bot, player, rt) || PlanUpkeep(bot, player, rt) || PlanPoisonStop(player, rt))
+        return;
+
+    auto finishOrder = [&](std::string const& summary)
+    {
+        LOG_INFO(ActivityLog, "activity: {} finished DUNGEON_QUESTS: {}", bot.name, summary);
+        RecordEvent(guild, "ORDER", bot.guid, Acore::StringFormat("{}: {}", bot.name, summary), player->GetLevel());
+        if (AdvanceOrderQueue(guild, bot, "dungeon quests finished"))
+            return;
+        bot.order.type = OrderType::Auto;
+        bot.order.zoneId = 0;
+        bot.order.setAt = uint32(GameTime::GetGameTime().count());
+        sGuildAdventureMgr.SaveOrder(bot);
+        OnOrderChanged(guild, bot);
+        PushBot(guild, bot.guid, false);
+    };
+
+    DungeonPlan const* plan = sDungeons.GetPlan(bot.order.zoneId);
+    if (!plan)
+    {
+        finishOrder("unknown dungeon or raid; returning to Autopilot.");
+        return;
+    }
+
+    std::vector<uint32> const& dqList = sWorldIndex.GetDungeonQuests(plan->mapId);
+    if (dqList.empty())
+    {
+        finishOrder(Acore::StringFormat("no open-world prequests or dungeon quests found for {}.", plan->name));
+        return;
+    }
+
+    Region const here = GetRegion(player);
+    TeamId const team = player->GetTeamId();
+    uint8 const level = player->GetLevel();
+    int32 const walkMargin = sBotSettings.Get(player, Setting::WalksMaxLevelsAbove);
+
+    constexpr float DirectTurnInYards = 2500.0f;
+    constexpr float DirectPickupYards = 1500.0f;
+    constexpr float DirectWorkYards = 2500.0f;
+    constexpr uint32 SkipMs = 10 * MINUTE * IN_MILLISECONDS;
+
+    auto isSkipped = [&](uint32 qid) -> bool
+    {
+        auto itr = rt.dungeonQuestSkip.find(qid);
+        return itr != rt.dungeonQuestSkip.end() && now < itr->second;
+    };
+
+    auto spotReachCost = [&](SpawnPoint const& spot, bool npcCheck) -> std::optional<float>
+    {
+        if (rt.IsAvoided(spot) || rt.IsInAvoidedArea(spot.mapId, spot.x, spot.y, level))
+            return std::nullopt;
+        if (npcCheck && (IsNpcBlocked(player, spot) || !CanTalkTo(spot, player)))
+            return std::nullopt;
+        if (npcCheck && !IsPlaceUsable(player, rt, spot.mapId, spot.x, spot.y, spot.z))
+            return std::nullopt;
+        if (ZoneTemplate const* z = sGuildAdventureMgr.GetZone(sWorldIndex.GetSpawnZone(spot)))
+            if (z->minLevel > level + ErrandLevelMargin + 2)
+                return std::nullopt;
+        Region const there = sWorldIndex.GetSpawnRegion(spot);
+        if (here == Region::None || there == Region::None)
+            return std::nullopt;
+        if (here == there)
+        {
+            if (spot.mapId != player->GetMapId())
+                return std::nullopt;
+            float const d = Dist2d(player, spot);
+            if (d <= ErrandWalkDistance)
+                return d;
+            FlightPlan flight;
+            if (FindFlight(player, rt, spot.mapId, spot.x, spot.y, spot.z, flight, walkMargin))
+                return flight.toMaster + flight.fromLanding + ErrandFlightCost;
+            // Allow longer on-foot travel on the same landmass if no flight is known yet.
+            return d + ErrandFlightCost * 2.0f;
+        }
+        int32 const legs = sWorldIndex.CountTravelLegs(here, there, team, level);
+        if (legs < 1 || legs > ErrandMaxLegs)
+            return std::nullopt;
+        if (!sWorldIndex.NextTravelLink(here, there, team, player->GetMapId(), player->GetPositionX(), player->GetPositionY(),
+                spot.mapId, spot.x, spot.y, level))
+            return std::nullopt;
+        return float(legs) * ErrandLegCost;
+    };
+
+    auto bestReachableSpot = [&](std::vector<SpawnPoint> const& spots, bool npcCheck, SpawnPoint& outSpot, float& outCost) -> bool
+    {
+        bool found = false;
+        for (SpawnPoint const& sp : spots)
+        {
+            std::optional<float> cost = spotReachCost(sp, npcCheck);
+            if (!cost)
+                continue;
+            if (!found || *cost < outCost)
+            {
+                found = true;
+                outSpot = sp;
+                outCost = *cost;
+            }
+        }
+        return found;
+    };
+
+    auto travelTo = [&](SpawnPoint const& spot, uint32 qid, std::string const& reasonText) -> bool
+    {
+        Region const there = sWorldIndex.GetSpawnRegion(spot);
+        if (here != there)
+        {
+            if (TravelLink const* link = sWorldIndex.NextTravelLink(here, there, team, player->GetMapId(),
+                    player->GetPositionX(), player->GetPositionY(), spot.mapId, spot.x, spot.y, level))
+            {
+                StartVoyage(player, rt, *link);
+                rt.why = Acore::StringFormat("{}: {} ({} -> {})", plan->name, reasonText, link->fromName, link->toName);
+                StepTask(guild, bot, player, rt);
+                return true;
+            }
+            return false;
+        }
+        SpawnPoint travelSpot = spot;
+        LocalPortal portal;
+        if (sWorldIndex.FindLocalPortalInto(spot.mapId, spot.x, spot.y, spot.z, 25.0f, 35.0f, portal) &&
+            (Dist2d(player->GetPositionX(), player->GetPositionY(), portal.targetX, portal.targetY) > 25.0f ||
+                std::fabs(player->GetPositionZ() - portal.targetZ) > 35.0f))
+        {
+            travelSpot.x = portal.x;
+            travelSpot.y = portal.y;
+            travelSpot.z = portal.z;
+        }
+        BotTask task;
+        task.kind = TaskKind::Travel;
+        task.errand = true;
+        task.questId = qid;
+        task.hasSpot = true;
+        task.spot = travelSpot;
+        task.targetName = Acore::StringFormat("{} in {}", SpawnName(spot), ZoneName(sWorldIndex.GetSpawnZone(spot)));
+        StartTask(player, rt, task);
+        rt.why = Acore::StringFormat("{}: {}", plan->name, reasonText);
+        StepTask(guild, bot, player, rt);
+        return true;
+    };
+
+    // (1) Turn in any completed quest of this dungeon/raid whose ender stands in the open world (unlocks chain follow-ups!).
+    {
+        uint32 bestQ = 0;
+        SpawnPoint bestSpot;
+        float bestCost = 0.0f;
+        for (uint32 qid : dqList)
+        {
+            if (isSkipped(qid) || player->GetQuestStatus(qid) != QUEST_STATUS_COMPLETE)
+                continue;
+            auto blk = bot.questBlocks.find(qid);
+            if (blk != bot.questBlocks.end() && blk->second.blocked)
+                continue;
+            SpawnPoint sp;
+            float cost = 0.0f;
+            if (!bestReachableSpot(sWorldIndex.GetQuestEnders(qid), true, sp, cost))
+                continue;
+            if (!bestQ || cost < bestCost)
+            {
+                bestQ = qid;
+                bestSpot = sp;
+                bestCost = cost;
+            }
+        }
+        if (bestQ)
+        {
+            Quest const* q = sObjectMgr->GetQuestTemplate(bestQ);
+            std::string const title = q ? q->GetTitle() : std::to_string(bestQ);
+            if (bestSpot.mapId == player->GetMapId() && sWorldIndex.GetSpawnRegion(bestSpot) == here &&
+                Dist2d(player, bestSpot) <= DirectTurnInYards)
+            {
+                BotTask task;
+                task.kind = TaskKind::TurnIn;
+                task.questId = bestQ;
+                task.hasSpot = true;
+                task.spot = bestSpot;
+                task.targetName = SpawnName(bestSpot);
+                StartTask(player, rt, task);
+                rt.why = Acore::StringFormat("{}: turning in \"{}\" at {}", plan->name, title, task.targetName);
+                return;
+            }
+            if (travelTo(bestSpot, bestQ, Acore::StringFormat("travelling to turn in \"{}\"", title)))
+                return;
+            rt.dungeonQuestSkip[bestQ] = now + SkipMs;
+        }
+    }
+
+    // (2) Work any incomplete open-world prequest of this dungeon/raid that is already in the quest log.
+    {
+        struct WorkChoice { uint32 qid; uint32 workZone; SpawnPoint spot; float cost; bool nearby; };
+        std::vector<WorkChoice> openWork;
+        for (uint32 qid : dqList)
+        {
+            if (isSkipped(qid) || sWorldIndex.IsDungeonInstanceQuest(qid) ||
+                player->GetQuestStatus(qid) != QUEST_STATUS_INCOMPLETE)
+                continue;
+            Quest const* q = sObjectMgr->GetQuestTemplate(qid);
+            if (!q || sQuestSupport.IsLeftAlone(player, qid) || rt.IsDangerous(qid, level))
+                continue;
+            auto blk = bot.questBlocks.find(qid);
+            if (blk != bot.questBlocks.end() && blk->second.blocked)
+                continue;
+
+            // Locate an open-world spot for this prequest's objectives (or its zone hub / ender).
+            std::vector<SpawnPoint> spots;
+            for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+            {
+                int32 const req = q->RequiredNpcOrGo[i];
+                if (!req || !q->RequiredNpcOrGoCount[i])
+                    continue;
+                auto const& s = req > 0 ? sWorldIndex.GetCreatureSpawns(uint32(req)) : sWorldIndex.GetGameObjectSpawns(uint32(-req));
+                spots.insert(spots.end(), s.begin(), s.end());
+            }
+            for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT && spots.empty(); ++i)
+            {
+                uint32 const item = q->RequiredItemId[i];
+                if (!item || !q->RequiredItemCount[i])
+                    continue;
+                auto s = sWorldIndex.GetItemSources(item);
+                spots.insert(spots.end(), s.begin(), s.end());
+                if (spots.empty())
+                {
+                    auto v = sWorldIndex.GetItemVendors(item);
+                    spots.insert(spots.end(), v.begin(), v.end());
+                }
+            }
+            uint32 workZone = sWorldIndex.GetQuestZone(qid);
+            if (spots.empty() && workZone)
+                if (ZoneHub const* hub = sWorldIndex.GetHub(workZone, team))
+                {
+                    SpawnPoint hp;
+                    hp.mapId = hub->mapId;
+                    hp.x = hub->x;
+                    hp.y = hub->y;
+                    hp.z = hub->z;
+                    spots.push_back(hp);
+                }
+            if (spots.empty())
+                spots = sWorldIndex.GetQuestEnders(qid);
+
+            SpawnPoint bestSpot;
+            float bestCost = 0.0f;
+            if (!bestReachableSpot(spots, false, bestSpot, bestCost))
+                continue;
+            if (!workZone)
+                workZone = sWorldIndex.GetSpawnZone(bestSpot);
+            bool const nearby = (workZone && player->GetZoneId() == workZone) ||
+                (bestSpot.mapId == player->GetMapId() && sWorldIndex.GetSpawnRegion(bestSpot) == here &&
+                 Dist2d(player, bestSpot) <= DirectWorkYards);
+            openWork.push_back({ qid, workZone ? workZone : player->GetZoneId(), bestSpot, bestCost, nearby });
+        }
+        std::sort(openWork.begin(), openWork.end(), [](WorkChoice const& a, WorkChoice const& b)
+        {
+            if (a.nearby != b.nearby)
+                return a.nearby;
+            return a.cost < b.cost;
+        });
+        for (WorkChoice const& wc : openWork)
+        {
+            if (wc.nearby)
+            {
+                rt.targetZone = wc.workZone;
+                rt.activeQuest = wc.qid;
+                rt.activeQuestNoSpawnSince = 0;
+                if (PlanQuests(bot, player, rt, wc.workZone) &&
+                    (rt.task.questId == wc.qid || rt.task.parentQuestId == wc.qid))
+                    return;
+                // PlanQuests didn't schedule this quest (e.g. needs partner, too high, guarded): skip for now.
+                if (rt.task.kind != TaskKind::None)
+                    ClearTask(rt, 0, "unrelated quest during dungeon prequest");
+                rt.activeQuest = 0;
+                rt.dungeonQuestSkip[wc.qid] = now + SkipMs;
+                continue;
+            }
+            Quest const* q = sObjectMgr->GetQuestTemplate(wc.qid);
+            std::string const title = q ? q->GetTitle() : std::to_string(wc.qid);
+            if (travelTo(wc.spot, wc.qid, Acore::StringFormat("travelling to work on \"{}\"", title)))
+                return;
+            rt.dungeonQuestSkip[wc.qid] = now + SkipMs;
+        }
+    }
+
+    // (3) Pick up available open-world prequests first, then available open-world-started dungeon/raid quests!
+    uint32 const freeSlots = FreeQuestSlots(player);
+    if (freeSlots >= 1)
+    {
+        uint32 bestQ = 0;
+        uint8 bestTier = 255; // 0 = open-world prequest, 1 = in-instance dungeon/raid quest
+        SpawnPoint bestSpot;
+        float bestCost = 0.0f;
+
+        for (uint32 qid : dqList)
+        {
+            if (isSkipped(qid) || player->GetQuestStatus(qid) != QUEST_STATUS_NONE || player->GetQuestRewardStatus(qid))
+                continue;
+            bool const instQ = sWorldIndex.IsDungeonInstanceQuest(qid);
+            // Keep at least 1 free quest slot for chain follow-ups when picking up final in-instance quests.
+            if (instQ && freeSlots < 2)
+                continue;
+            auto blk = bot.questBlocks.find(qid);
+            if (blk != bot.questBlocks.end() && blk->second.blocked)
+                continue;
+            if (sQuestSupport.WasDropped(player->GetGUID(), qid) || sQuestSupport.IsLeftAlone(player, qid) ||
+                rt.IsDangerous(qid, level))
+                continue;
+            Quest const* q = sObjectMgr->GetQuestTemplate(qid);
+            if (!q || !player->CanTakeQuest(q, false) || !player->CanAddQuest(q, false))
+                continue;
+            if (QuestSupport::OwnsUniqueQuestReward(player, q))
+                continue;
+            if (QuestSupport::IsDirectTurnInQuest(q) && !QuestSupport::CanRewardQuestFull(player, q))
+                continue;
+            // Skip red quests far above the bot's level.
+            if (q->GetQuestLevel() > 0 && player->GetQuestLevel(q) > int32(level) + 5)
+                continue;
+
+            SpawnPoint sp;
+            float cost = 0.0f;
+            if (!bestReachableSpot(sWorldIndex.GetQuestStarters(qid), true, sp, cost))
+                continue;
+            uint8 const tier = instQ ? 1 : 0;
+            if (!bestQ || tier < bestTier || (tier == bestTier && cost < bestCost))
+            {
+                bestQ = qid;
+                bestTier = tier;
+                bestSpot = sp;
+                bestCost = cost;
+            }
+        }
+
+        if (bestQ)
+        {
+            Quest const* q = sObjectMgr->GetQuestTemplate(bestQ);
+            std::string const title = q ? q->GetTitle() : std::to_string(bestQ);
+            if (bestSpot.mapId == player->GetMapId() && sWorldIndex.GetSpawnRegion(bestSpot) == here &&
+                Dist2d(player, bestSpot) <= DirectPickupYards)
+            {
+                BotTask task;
+                task.kind = TaskKind::Pickup;
+                task.directAccept = true;
+                task.questId = bestQ;
+                task.hasSpot = true;
+                task.spot = bestSpot;
+                task.targetName = SpawnName(bestSpot);
+                StartTask(player, rt, task);
+                rt.why = Acore::StringFormat("{}: picking up \"{}\" from {}", plan->name, title, task.targetName);
+                return;
+            }
+            if (travelTo(bestSpot, bestQ, Acore::StringFormat("travelling to pick up \"{}\"", title)))
+                return;
+            rt.dungeonQuestSkip[bestQ] = now + SkipMs;
+        }
+    }
+
+    // (4) Nothing left to turn in, work, or pick up for this dungeon/raid: advance queue or return to Autopilot.
+    uint32 readyInLog = 0;
+    for (uint32 qid : dqList)
+        if (sWorldIndex.IsDungeonInstanceQuest(qid) && player->GetQuestStatus(qid) == QUEST_STATUS_INCOMPLETE)
+            ++readyInLog;
+    finishOrder(Acore::StringFormat("finished dungeon quests for {} ({} {} quest{} ready in quest log).",
+        plan->name, readyInLog, plan->raid ? "raid" : "dungeon", readyInLog == 1 ? "" : "s"));
 }

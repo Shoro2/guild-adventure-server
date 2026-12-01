@@ -191,6 +191,7 @@ private:
     void OnAuctionCategorySet(uint32 accountId, Message const& message);
     void OnAuctionCategoryDelete(uint32 accountId, Message const& message);
     void OnPerkBuy(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnPerkReset(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnCraftOrderAdd(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnCraftOrderDelete(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     // Bot behaviour settings (GadvSettings.cpp)
@@ -209,7 +210,13 @@ private:
     void OnOrderQueueClear(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnOrderQueueSkip(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnInboxAct(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnInboxClear(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnEventsClear(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnBountyReroll(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    // In-game bug reporter (GadvBugReport.cpp)
+    void OnBugSnapshot(uint32 accountId, Player* player, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnBugReport(uint32 accountId, Player* player, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnBugDiscardShot(uint32 accountId, Player* player, GuildAdventure::AdventureGuild& guild, Message const& message);
 
     // Swaps (ControlSwapService listener)
     void OnSwapEvent(GuildAdventure::SwapEvent const& event);

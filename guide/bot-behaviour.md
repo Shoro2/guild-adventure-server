@@ -10,9 +10,11 @@ Your bots look after themselves. This page says what they do on their own and ho
   guild storage. Mages conjure their own. A bot without anything to drink goes to a vendor.
 - **Care in the open world:** they choose quest spots and grinding spots by what a fight there would cost them (preferring
   outer-edge spawns over crowded camp interiors), flank enemy camps along safe bearings, keep away from camps and strong
-  creatures (elites, rares, creatures four or more levels above them, groups they cannot take), navigate out of caves and
-  over city bridges without cutting through canals, and remember where they died. A bot that dies several times in a short
-  while plays it safe for a while.
+  creatures (elites, rares, creatures four or more levels above them, groups they cannot take), steer around creatures
+  standing along their travel path while mounted (with an optional setting for on-foot travel as well), mount promptly
+  for outdoor travel unless the next 20 yards enter a building, cave, deep water or hostile aggro range, navigate out of
+  caves and over city bridges without cutting through canals, and remember where they died. A bot that dies several
+  times in a short while plays it safe for a while.
 - **Pulls:** a creature that stands with others is pulled carefully, with a ranged spell or weapon to the bot's side,
   from the side away from its friends, peeling isolated outer guards first when approaching a camp.
 - **In a fight:** they interrupt spellcasts, hold back open-world AoE and Charge when unengaged bystanders or crowd-controlled

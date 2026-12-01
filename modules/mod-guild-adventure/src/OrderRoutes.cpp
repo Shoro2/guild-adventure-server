@@ -33,6 +33,9 @@
 #include "Player.h"
 #include "RiskModel.h"
 #include "RoadMap.h"
+#include "Spell.h"
+#include "SpellAuraDefines.h"
+#include "SpellInfo.h"
 #include "StringFormat.h"
 #include "Map.h"
 #include "GameObject.h"
@@ -1208,7 +1211,8 @@ bool OrderService::OwnStep(Player* player, BotTask& task, uint32 mapId, float x,
     float const stepYards = player->IsMounted() ? 80.0f : StepYards;
     float const earlyAdvance = player->IsMounted() ? 22.0f : 10.0f;
     uint32 const now = std::max<uint32>(getMSTime(), 1);
-    if (mapId != player->GetMapId() || !player->IsAlive() || player->IsInCombat() || player->IsNonMeleeSpellCast(false))
+    if (mapId != player->GetMapId() || !player->IsAlive() || player->IsInCombat() || player->IsNonMeleeSpellCast(false) ||
+        player->IsRooted() || player->IsImmobilizedState())
         return true;
     // mod-playerbots' AI is held while the planner walks: its own movements (a grind target it goes for, the reach of
     // a creature beside the way) took each step over a moment after it began. A tauren's own steps towards the tigers
@@ -1941,9 +1945,21 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
     // a random point near by, again and again. The owner's group in Scholomance, 2026-11-25 (23:53 to 00:02, [quote left out]): its tank walked 1611 yd in five minutes with 19 turns back and came 35 yd on,
     // then 1770 yd with 34, its walk to its place in Jandice Barov's room refused once and then handed to that walk, until
     // the room's ten minutes ran out.
+    // Note: StepDungeonWay shifts its intermediate waypoint (x, y, z) every AssertMs/refreshMs (5 s), which previously
+    // reset task.navBestAt before SurfaceStallMs (8 s) could fire while a tank paced back and forth on Shadowfang Keep's
+    // stairs (790 yd walked, 15 turns back). Track net 3D displacement from an anchor inside dungeons too so pacing in
+    // place on stairs reliably triggers the navmesh MoveSplinePath fallback after 7 s.
     constexpr uint32 SurfaceStallMs = 8 * IN_MILLISECONDS;
     constexpr float SurfaceStallGain = 3.0f;
+    struct DungeonProgress
+    {
+        uint32 mapId = 0;
+        float anchorX = 0.0f, anchorY = 0.0f, anchorZ = 0.0f;
+        uint32 anchorAt = 0;
+    };
+    static std::unordered_map<ObjectGuid, DungeonProgress> sDungeonProgress;
     bool stalled = false;
+    uint32 stallMs = 0;
     if (task.navActive && !task.navDrop)
     {
         float const toPoint = player->GetExactDist(task.navX, task.navY, task.navZ);
@@ -1955,24 +1971,53 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
             task.navBestDist = toPoint;
             task.navBestAt = now;
         }
-        else
-            stalled = getMSTimeDiff(task.navBestAt, now) >= SurfaceStallMs;
+        else if (uint32 const elapsed = getMSTimeDiff(task.navBestAt, now); elapsed >= SurfaceStallMs)
+        {
+            stalled = true;
+            stallMs = elapsed;
+        }
+
+        if (map->IsDungeon())
+        {
+            DungeonProgress& prog = sDungeonProgress[player->GetGUID()];
+            float const px = player->GetPositionX(), py = player->GetPositionY(), pz = player->GetPositionZ();
+            constexpr float DungeonNetMoveYards = 10.0f;
+            constexpr uint32 DungeonPaceStallMs = 7 * IN_MILLISECONDS;
+            if (prog.mapId != player->GetMapId() || !prog.anchorAt || player->IsInCombat() || rt.rest.active ||
+                std::hypot(px - prog.anchorX, py - prog.anchorY) + std::fabs(pz - prog.anchorZ) >= DungeonNetMoveYards)
+            {
+                prog.mapId = player->GetMapId();
+                prog.anchorX = px;
+                prog.anchorY = py;
+                prog.anchorZ = pz;
+                prog.anchorAt = now;
+            }
+            else if (uint32 const elapsed = getMSTimeDiff(prog.anchorAt, now); elapsed >= DungeonPaceStallMs)
+            {
+                stalled = true;
+                stallMs = std::max(stallMs, elapsed);
+            }
+        }
     }
+    else if (map->IsDungeon())
+        sDungeonProgress.erase(player->GetGUID());
+
     if (task.navActive && !task.navDrop && !player->IsInCombat() && !rt.rest.active &&
-        player->GetExactDist(task.navX, task.navY, task.navZ) > 12.0f &&
+        player->GetExactDist(task.navX, task.navY, task.navZ) > (map->IsDungeon() ? 8.0f : 12.0f) &&
         (stalled || ((std::fabs(task.navSplineX - task.navX) + std::fabs(task.navSplineY - task.navY) > 1.0f) &&
             (sGroundGuard.GetRefusals(player->GetGUID(), SurfaceRefusalWindowMs, false).count > 0 ||
              (task.navRefusedAt && getMSTimeDiff(task.navRefusedAt, now) <= SurfaceRefusalWindowMs)))))
     {
+        float const stepYards = map->IsDungeon() ? 2.5f : SurfaceStepYards;
         std::vector<NavPoint> surface;
         auto reachesPoint = [&]() { return surface.size() >= 2 && Dist2d(surface.back().x, surface.back().y, task.navX, task.navY) <= 3.0f; };
         sDungeonNav.SurfaceLine(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), task.navX,
-            task.navY, task.navZ, SurfaceStepYards, surface);
+            task.navY, task.navZ, stepYards, surface);
         // The straight line to the next point clips a corner (a door frame, the edge of a stair): it stops short there. Then
         // the navmesh's own corners to that point, the surface walked leg by leg (Palatwo stood an hour at the top of the
         // East Garrison's stair in Blackrock Depths, (597, -64, -52), its next point 77 yd on: the straight line from there
         // clipped the stair's side 4 yd out, the way bends round it; from 6 yd beside it the same line had gone through,
-        // 2026-11-26).
+        // 2026-11-26). On tight dungeon spiral stairs where a chord clips slightly, follow the navmesh funnel corners directly.
         if (!reachesPoint())
         {
             std::vector<NavPoint> corners;
@@ -1984,14 +2029,23 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
                 for (std::size_t i = 1; i < corners.size(); ++i)
                 {
                     std::vector<NavPoint> leg;
-                    if (!sDungeonNav.SurfaceLine(player->GetMapId(), corners[i - 1].x, corners[i - 1].y, corners[i - 1].z, corners[i].x,
-                            corners[i].y, corners[i].z, SurfaceStepYards, leg) ||
-                        Dist2d(leg.back().x, leg.back().y, corners[i].x, corners[i].y) > 1.5f)
+                    if (sDungeonNav.SurfaceLine(player->GetMapId(), corners[i - 1].x, corners[i - 1].y, corners[i - 1].z, corners[i].x,
+                            corners[i].y, corners[i].z, stepYards, leg) &&
+                        Dist2d(leg.back().x, leg.back().y, corners[i].x, corners[i].y) <= 1.5f)
+                    {
+                        surface.insert(surface.end(), leg.begin(), leg.end());
+                    }
+                    else if (map->IsDungeon() && !corners[i].drop)
+                    {
+                        if (surface.empty())
+                            surface.push_back(corners[i - 1]);
+                        surface.push_back(corners[i]);
+                    }
+                    else
                     {
                         surface.clear();
                         break;
                     }
-                    surface.insert(surface.end(), leg.begin(), leg.end());
                 }
             }
         }
@@ -2006,10 +2060,12 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
                 yards += (way[i] - way[i - 1]).length();
             LOG_INFO(ActivityLog, "activity: {} walks the navmesh's surface to ({:.0f}, {:.0f}, {:.0f}) in {}, {:.0f} yd: {}", player->GetName(),
                 task.navX, task.navY, task.navZ, map->GetMapName(), yards, stalled ? Acore::StringFormat("it got no nearer in {} s",
-                getMSTimeDiff(task.navBestAt, now) / IN_MILLISECONDS) : std::string("the path finder had no way there"));
+                stallMs / IN_MILLISECONDS) : std::string("the path finder had no way there"));
             task.navSplineX = task.navX;
             task.navSplineY = task.navY;
             task.navBestAt = now;
+            if (map->IsDungeon())
+                sDungeonProgress.erase(player->GetGUID());
             task.navSplineUntil = std::max<uint32>(now + uint32(yards / 3.0f * float(IN_MILLISECONDS)) + 5 * IN_MILLISECONDS, 1);
             BotDriver::Rest(player);
             BotDriver::PauseAI(player, 2 * IN_MILLISECONDS);
@@ -2266,6 +2322,10 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
 {
     uint32 const now = getMSTime();
     BotTask& task = rt.task;
+    // Never interrupt an active mount cast with a new GoTo/MovePoint assertion.
+    if (Spell const* curSpell = player->GetCurrentSpell(CURRENT_GENERIC_SPELL))
+        if (SpellInfo const* info = curSpell->GetSpellInfo(); info && info->HasAura(SPELL_AURA_MOUNTED))
+            return;
     // Calm hold after a fast oscillation break so competing movement writers stop cleanly before replanning.
     if (rt.osc.holdUntil && now < rt.osc.holdUntil)
     {
@@ -2382,7 +2442,8 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
     if (!task.ownSteps && mapId == player->GetMapId())
     {
         bool const busy = !player->IsAlive() || player->IsInCombat() || player->IsNonMeleeSpellCast(false) || player->IsInFlight() ||
-            player->GetTransport() || BotDriver::GetRpgState(player) == RpgState::TravelFlight || task.liftAt;
+            player->GetTransport() || player->IsRooted() || player->IsImmobilizedState() ||
+            BotDriver::GetRpgState(player) == RpgState::TravelFlight || task.liftAt;
         if (busy || !task.stallSince || now - task.stallSeen > 3 * IN_MILLISECONDS || Dist2d(player, task.stallX, task.stallY) > 3.0f)
         {
             task.stallSince = now ? now : 1;
@@ -3044,6 +3105,13 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
             if (auto bit = sDryBridgeWaypoints.find(player->GetGUID()); bit != sDryBridgeWaypoints.end())
                 bridgeReady = Dist2d(player, bit->second.first, bit->second.second) <= bridgeDist;
             bool const lost = BotDriver::GetRpgState(player) != RpgState::GoCamp && now - task.lastAssert >= AssertGapMs;
+            if (!player->IsMounted() && !rt.onFoot && !rt.lootWaits && !rt.rest.active && !rt.escape.active &&
+                direct >= 45.0f && mapId == player->GetMapId())
+            {
+                RoutePoint const& aheadPt = points[moveOn ? target : std::size_t(std::max<int32>(task.routeTarget, 0))];
+                if (BotDriver::TryMountForTravel(player, aheadPt.x, aheadPt.y, aheadPt.z, direct))
+                    return;
+            }
             if (moveOn || lost || bridgeReady || task.ownSteps)
             {
                 RoutePoint point = points[moveOn ? target : std::size_t(std::max<int32>(task.routeTarget, 0))];
@@ -3087,6 +3155,9 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
     }
 
     // Straight to the destination. Also when NewRpg still walks to a point of a route that was given up meanwhile.
+    if (!player->IsMounted() && !rt.onFoot && !rt.lootWaits && !rt.rest.active && !rt.escape.active &&
+        direct >= 45.0f && mapId == player->GetMapId() && BotDriver::TryMountForTravel(player, x, y, z, direct))
+        return;
     bool bridgeReady = false;
     if (auto bit = sDryBridgeWaypoints.find(player->GetGUID()); bit != sDryBridgeWaypoints.end())
         bridgeReady = Dist2d(player, bit->second.first, bit->second.second) <= (player->IsMounted() ? 32.0f : 18.0f);

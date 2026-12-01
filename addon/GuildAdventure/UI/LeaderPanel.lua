@@ -118,8 +118,15 @@ function UI.CreateLeaderPanel(parent)
     end)
     p.watch:SetPoint("TOPRIGHT", p, "TOPRIGHT", -10, -34)
     W.SetTooltip(p.watch, function()
+        if State.IsWatchEnding() then
+            return "Cancel take over"
+        end
         return State.IsWatching() and "Take over" or "Watch"
     end, function()
+        if State.IsWatchEnding() then
+            return { "You will take over your leader automatically as soon as the flight lands.",
+                "Click to cancel and stay in watch mode." }
+        end
         if State.IsWatching() then
             return { "The AI plays your leader with its order; you watch.", "Click to take the controls back." }
         end
@@ -155,7 +162,8 @@ function UI.RefreshLeaderPanel(p)
     p.why:SetText("|cffffd100Now:|r " .. (leader.why or ""))
 
     local playingLeader = State.control.g ~= nil and State.control.g == leader.g
-    p.watch:SetText(State.IsWatching() and playingLeader and "Take over" or "Watch")
+    local ending = State.IsWatchEnding() and playingLeader
+    p.watch:SetText(ending and "Cancel" or (State.IsWatching() and playingLeader and "Take over" or "Watch"))
     W.SetEnabled(p.watch, State.IsConnected() and playingLeader and not State.control.busy
         and (State.IsWatching() or (leader.o ~= nil and leader.o ~= "HOLD")))
 end

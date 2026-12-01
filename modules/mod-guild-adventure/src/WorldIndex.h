@@ -169,10 +169,21 @@ public:
     [[nodiscard]] std::vector<GuildAdventure::SpawnPoint> const& GetCreatureSpawns(uint32 entry) const;
     [[nodiscard]] std::vector<GuildAdventure::SpawnPoint> const& GetGameObjectSpawns(uint32 entry) const;
 
-    // Quests whose quest-log zone (QuestSortID) is the zone.
+    // Quests whose quest-log zone (QuestSortID) OR starter spawn zone is the zone (includes cross-zone starters,
+    // capital-city quests, and permanent non-spell class/profession quests indexed by starter zone).
     [[nodiscard]] std::vector<uint32> const& GetZoneQuests(uint32 zoneId) const;
     // The zone a quest belongs to (QuestSortID folded to its zone), 0 for class, profession and holiday quests.
     [[nodiscard]] uint32 GetQuestZone(uint32 questId) const;
+    // Capital / sanctuary hub zones that are not leveling zones in ga_zone_template but host quests & chains.
+    [[nodiscard]] static bool IsCapitalQuestZone(uint32 zoneId, TeamId team);
+    [[nodiscard]] static std::vector<uint32> const& CapitalQuestZones(TeamId team);
+    // Dungeon and raid quests associated with an instance mapId, together with their transitive open-world
+    // prerequisite chains (PrevQuestId / NextQuestInChain).
+    [[nodiscard]] std::vector<uint32> const& GetDungeonQuests(uint32 mapId) const;
+    // True when a quest's objectives or quest type live inside an instance (dungeon/raid) rather than the open world.
+    [[nodiscard]] bool IsDungeonInstanceQuest(uint32 questId) const { return _dungeonInstanceQuests.count(questId) != 0; }
+    // True when an open-world quest is a prerequisite step in a chain that leads into a dungeon or raid quest.
+    [[nodiscard]] bool IsDungeonPrequest(uint32 questId) const { return _dungeonPrequests.count(questId) != 0; }
     // Class quests (ZoneOrSort matching a player class) whose quest or follow-up chain teaches at least one active
     // spell via SPELL_EFFECT_LEARN_SPELL.
     [[nodiscard]] std::vector<uint32> const& GetClassSpellQuests(uint8 classId) const;
@@ -312,6 +323,8 @@ private:
     void IndexMobs();
     void IndexTransports();
     void ComputeHubs();
+    void IndexStarterZoneQuests();
+    void IndexDungeonQuests();
     // Region of every dock whose map is loaded by now (lazy: transports' maps exist once the server runs).
     void ResolveLinkRegions() const;
 
@@ -325,6 +338,9 @@ private:
     std::unordered_map<uint32, uint32> _questZone;
     std::unordered_map<uint8, std::vector<uint32>> _classSpellQuests;                      // class -> spell-teaching class quests (including chain prereqs)
     std::unordered_map<uint32, std::vector<uint32>> _questTaughtSpells;                    // quest -> active spells taught by quest or its chain
+    std::unordered_map<uint32, std::vector<uint32>> _dungeonQuests;                        // instance mapId -> dungeon/raid quests + open-world prereqs
+    std::unordered_set<uint32> _dungeonInstanceQuests;                                     // quests with in-instance objectives or dungeon/raid type
+    std::unordered_set<uint32> _dungeonPrequests;                                          // open-world prerequisite quests leading to dungeon/raid quests
     std::unordered_map<uint32, std::vector<std::pair<uint32, bool>>> _itemSources;         // item -> (entry, is GO)
     std::unordered_map<uint64, float> _itemSourceChance;                                   // (item, entry, is GO) -> percent
     std::unordered_map<uint32, std::vector<std::pair<uint32, bool>>> _itemVendors;         // item -> (vendor entry, false)

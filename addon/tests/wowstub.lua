@@ -763,6 +763,18 @@ function UnitLevel(unit) if unit == "player" then return Stub.player.level end e
 function UnitIsDeadOrGhost() return nil end
 function GetGuildInfo() return nil end
 function GetRealZoneText() return Stub.player.zone end
+function GetSubZoneText() return "" end
+function GetBuildInfo() return "3.3.5", "12340", "Jun 24 2010", 30300 end
+function GetLocale() return "enUS" end
+function GetFramerate() return 60 end
+function GetNetStats() return 0, 0, 12 end
+function GetNumAddOns() return 1 end
+function GetAddOnInfo(i) if i == 1 then return "GuildAdventure", "Guild Adventure", "", 1 end end
+function GetNumQuestLogEntries() return 0 end
+function UnitHealth() return 100 end
+function UnitHealthMax() return 100 end
+Stub.screenshots = 0
+function Screenshot() Stub.screenshots = Stub.screenshots + 1 end
 function GetCursorPosition() return 0, 0 end
 function InCombatLockdown() return nil end
 

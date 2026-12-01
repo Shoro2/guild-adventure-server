@@ -89,6 +89,8 @@ public:
 
     // "Make count x item" for the guild. False with a code (CRAFT_ORDER_INVALID, CRAFT_ORDER_LIMIT) and a text.
     bool Add(GuildAdventure::AdventureGuild const& guild, uint32 item, uint32 count, std::string& code, std::string& text);
+    // Automatic non-user-initiated craft order for a missing quest item (respects dismissed items and open orders).
+    bool AddAutoQuestOrder(GuildAdventure::AdventureGuild& guild, uint32 item, uint32 count);
     bool Remove(GuildAdventure::AdventureGuild const& guild, uint32 id, std::string& text);
     // The guild has an order of the item that is not made yet.
     [[nodiscard]] bool HasOpen(uint32 owner, uint32 item) const;

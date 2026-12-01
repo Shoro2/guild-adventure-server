@@ -262,18 +262,36 @@ local function Create(parent)
     end
     f.SetFeedMode = SetFeedMode
 
-    f.modeEvents = W.Button(feed, "Events", 66, 20, function() SetFeedMode("events") end)
+    f.modeEvents = W.Button(feed, "Events", 54, 20, function() SetFeedMode("events") end)
     f.modeEvents:SetPoint("TOPLEFT", feed, "TOPLEFT", 8, -6)
-    f.modeInbox = W.Button(feed, "Attention (0)", 102, 20, function() SetFeedMode("inbox") end)
-    f.modeInbox:SetPoint("LEFT", f.modeEvents, "RIGHT", 4, 0)
-    f.modeBounties = W.Button(feed, "Bounties (0/3)", 106, 20, function() SetFeedMode("bounties") end)
-    f.modeBounties:SetPoint("LEFT", f.modeInbox, "RIGHT", 4, 0)
-    f.bountyReroll = W.Button(feed, "Reroll", 54, 20, function()
+    f.modeInbox = W.Button(feed, "Attention (0)", 92, 20, function() SetFeedMode("inbox") end)
+    f.modeInbox:SetPoint("LEFT", f.modeEvents, "RIGHT", 3, 0)
+    f.modeBounties = W.Button(feed, "Bounties (0/3)", 92, 20, function() SetFeedMode("bounties") end)
+    f.modeBounties:SetPoint("LEFT", f.modeInbox, "RIGHT", 3, 0)
+    f.eventsClear = W.Button(feed, "Clear", 50, 20, function()
+        Protocol.ClearEvents(UI.RequestCallback("Event log cleared.", function()
+            UI.RequestRefresh()
+        end))
+    end)
+    f.eventsClear:SetPoint("TOPRIGHT", feed, "TOPRIGHT", -6, -6)
+    W.SetTooltip(f.eventsClear, "Clear events", { "Clears the guild event feed." })
+    f.inboxClear = W.Button(feed, "Dismiss", 58, 20, function()
+        Protocol.ClearInbox(UI.RequestCallback("Attention list cleared.", function()
+            UI.RequestRefresh()
+        end))
+    end)
+    f.inboxClear:SetPoint("TOPRIGHT", feed, "TOPRIGHT", -6, -6)
+    W.SetTooltip(f.inboxClear, "Dismiss all", {
+        "Clears all blocked quest notices and dismisses",
+        "current alerts in the Attention list.",
+    })
+    f.inboxClear:Hide()
+    f.bountyReroll = W.Button(feed, "Reroll", 50, 20, function()
         Protocol.RerollBounties(UI.RequestCallback("Daily bounties rerolled.", function()
             UI.RequestRefresh()
         end))
     end)
-    f.bountyReroll:SetPoint("TOPRIGHT", feed, "TOPRIGHT", -8, -6)
+    f.bountyReroll:SetPoint("TOPRIGHT", feed, "TOPRIGHT", -6, -6)
     f.bountyReroll:Hide()
 
     f.events = W.ScrollList(feed, { rowHeight = 18, createRow = CreateEventRow, updateRow = UpdateEventRow })
@@ -381,8 +399,10 @@ local function Refresh(f)
 
     f.events:Hide()
     f.noEvents:Hide()
+    f.eventsClear:Hide()
     f.inboxList:Hide()
     f.noInbox:Hide()
+    f.inboxClear:Hide()
     f.bountyList:Hide()
     f.noBounties:Hide()
     f.bountyReroll:Hide()
@@ -390,6 +410,8 @@ local function Refresh(f)
     if f.feedMode == "inbox" then
         f.inboxList:Show()
         f.inboxList:SetItems(State.inbox)
+        f.inboxClear:Show()
+        W.SetEnabled(f.inboxClear, State.IsConnected() and inboxCount > 0)
         if inboxCount == 0 then
             f.noInbox:Show()
         end
@@ -404,6 +426,8 @@ local function Refresh(f)
     else
         f.events:Show()
         f.events:SetItems(State.events)
+        f.eventsClear:Show()
+        W.SetEnabled(f.eventsClear, State.IsConnected() and #State.events > 0)
         if #State.events == 0 then
             f.noEvents:Show()
         end

@@ -28,6 +28,7 @@
 #include "LootMgr.h"
 #include "Spell.h"
 #include "Log.h"
+#include "Map.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "ScriptMgr.h"
@@ -2768,12 +2769,40 @@ bool Professions::ShouldSkipGreyNodes(ObjectGuid guid)
     return sSkipGreyNodes.count(guid.GetRawValue()) != 0;
 }
 
+bool Professions::IsNodeIndoors(Map* map, uint32 phaseMask, float x, float y, float z)
+{
+    if (!map || !map->IsGridLoaded(x, y))
+        return false;
+    PositionFullTerrainStatus status;
+    map->GetFullTerrainStatusForPosition(phaseMask, x, y, z + 1.0f, DEFAULT_COLLISION_HEIGHT, status);
+    if (!status.outdoors)
+        return true;
+    float const gridZ = map->GetGridHeight(x, y);
+    return gridZ > INVALID_HEIGHT && z < gridZ - 4.0f;
+}
+
+bool Professions::IsNodeIndoors(GameObject const* go)
+{
+    if (!go)
+        return false;
+    if (!go->IsOutdoors())
+        return true;
+    Map const* map = go->GetMap();
+    if (!map || !map->IsGridLoaded(go->GetPositionX(), go->GetPositionY()))
+        return false;
+    float const gridZ = map->GetGridHeight(go->GetPositionX(), go->GetPositionY());
+    return gridZ > INVALID_HEIGHT && go->GetPositionZ() < gridZ - 4.0f;
+}
+
 GameObject* Professions::FindNode(Player* player, float range, bool skipGrey, uint32 onlySkill)
 {
     bool const mining = (!onlySkill || onlySkill == SKILL_MINING) && player->HasSkill(SKILL_MINING);
     bool const herbs = (!onlySkill || onlySkill == SKILL_HERBALISM) && player->HasSkill(SKILL_HERBALISM);
     if (!mining && !herbs)
         return nullptr;
+
+    bool const effectiveSkipGrey = skipGrey || sBotSettings.IsOn(player, Setting::ProfessionsSkipGreyNodes);
+    bool const skipIndoor = sBotSettings.IsOn(player, Setting::ProfessionsSkipIndoorNodes);
 
     // (The core's search by entry finds nothing for entry 0: a check of its own.)
     std::list<GameObject*> objects;
@@ -2787,6 +2816,8 @@ GameObject* Professions::FindNode(Player* player, float range, bool skipGrey, ui
     {
         if (go->GetGoType() != GAMEOBJECT_TYPE_CHEST || go->getLootState() != GO_READY || !go->isSpawned() ||
             !sProfessions.IsNode(go->GetEntry()))
+            continue;
+        if (skipIndoor && IsNodeIndoors(go))
             continue;
         LockEntry const* lock = sLockStore.LookupEntry(go->GetGOInfo()->GetLockId());
         if (!lock)
@@ -2808,7 +2839,7 @@ GameObject* Professions::FindNode(Player* player, float range, bool skipGrey, ui
             uint32 const required = lock->Skill[i];
             if (required > value)
                 continue;
-            if (skipGrey && value >= required + 100)
+            if (effectiveSkipGrey && value >= required + 100)
                 continue;
             opens = true;
             gap = value - required;

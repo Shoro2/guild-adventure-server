@@ -13,6 +13,7 @@
 
 #include "Chat.h"
 #include "BotTelemetry.h"
+#include "BugReportService.h"
 #include "ClassAbilities.h"
 #include "ControlSwapService.h"
 #include "DebugHttpServer.h"
@@ -481,6 +482,7 @@ public:
         sOfflineService.Update(diff);
         sOrderService.Update(diff);
         sDebugHttpServer.ProcessWorldQueue();
+        sBugReportService.Update();
 
         // The event log is trimmed at startup and a few times a day (GuildAdventure.EventLog.KeepDays).
         _pruneTimer += diff;
@@ -494,6 +496,7 @@ public:
 
     void OnShutdown() override
     {
+        sBugReportService.Shutdown();
         sDebugHttpServer.Stop();
     }
 

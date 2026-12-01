@@ -29,6 +29,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 using namespace GuildAdventure;
 
@@ -129,15 +130,48 @@ namespace
         return itr != _keyObjects.end() ? itr->second : NoEntries;
     }
 
+    // The creature a creature's death summons (SMART_ACTION_SUMMON_CREATURE, or a cast of a spell with
+    // SPELL_EFFECT_SUMMON), 0 if none.
+    uint32 DeathSummon(SmartScriptHolder const& holder)
+    {
+        switch (holder.GetActionType())
+        {
+            case SMART_ACTION_SUMMON_CREATURE:
+                return holder.action.raw.param1;
+            case SMART_ACTION_CAST:
+            case SMART_ACTION_SELF_CAST:
+            case SMART_ACTION_INVOKER_CAST:
+                if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(holder.action.raw.param1))
+                    for (SpellEffectInfo const& effect : spell->Effects)
+                        if (effect.Effect == SPELL_EFFECT_SUMMON && effect.MiscValue > 0)
+                            return uint32(effect.MiscValue);
+                return 0;
+            default:
+                return 0;
+        }
+    }
+
     // Creatures whose kill gives another entry's credit: creature_template KillCredit1/2, and SmartAI scripts that give a
-    // kill credit when the creature dies (the event or the events linked to it). The crocolisks of "The Grimtotem Weapon"
-    // credit the Captured Totem (23811) with a spell on their death, the Risen Husks and Spirits of "What's Haunting Witch
-    // Hill?" the Restless Apparition (23861); neither credit creature stands anywhere to be killed.
+    // kill credit when the creature dies (the event or the events linked to it), or summon a friendly gossip creature
+    // whose Gossip Hello gives kill credit for itself (e.g. Darrowshire Spirit 11064 in "Defenders of Darrowshire").
     void LoadCreditSources()
     {
         if (_creditLoaded)
             return;
         _creditLoaded = true;
+        std::unordered_set<uint32> gossipHelloCredits;
+        for (auto const& [entry, info] : *sObjectMgr->GetCreatureTemplates())
+        {
+            if (!(info.npcflag & UNIT_NPC_FLAG_GOSSIP) || info.AIName != "SmartAI")
+                continue;
+            SmartAIEventList const script = sSmartScriptMgr->GetScript(int32(entry), SMART_SCRIPT_TYPE_CREATURE);
+            for (SmartScriptHolder const& holder : script)
+                if (holder.GetEventType() == SMART_EVENT_GOSSIP_HELLO && DeathCredit(holder) == entry)
+                {
+                    gossipHelloCredits.insert(entry);
+                    break;
+                }
+        }
         for (auto const& [entry, info] : *sObjectMgr->GetCreatureTemplates())
         {
             for (uint32 credit : info.KillCredit)
@@ -166,6 +200,9 @@ namespace
                     if (uint32 const credit = DeathCredit(*step))
                         if (credit != entry)
                             AddUnique(_creditSources[credit], entry);
+                    if (uint32 const summoned = DeathSummon(*step))
+                        if (summoned != entry && gossipHelloCredits.count(summoned))
+                            AddUnique(_creditSources[summoned], entry);
                     if (!step->link)
                         break;
                     SmartScriptHolder const* next = nullptr;
@@ -372,12 +409,15 @@ namespace
             for (uint32 entry : plan.walkObjects)
                 if (GameObjectTemplate const* info = sObjectMgr->GetGameObjectTemplate(entry))
                     reach = reach == 0.0f ? float(info->spellFocus.dist) : std::min(reach, float(info->spellFocus.dist));
-            plan.range = std::max(ObjectUseRange, reach - 3.0f);
+            // Small spell foci (e.g. School of Red Snapper, Stone of Outer Binding, Globe of Scrying: 2-5 yd) can
+            // also have tight spell-script checks (such as spell_q9452_cast_net's 3 yd check) that fail when clamped
+            // up to ObjectUseRange (4 yd). Keep a 3 yd buffer on large foci while stepping inside small ones.
+            plan.range = reach > 0.0f ? std::min(std::max(1.0f, reach - 0.5f), std::clamp(reach - 3.0f, 1.5f, 20.0f)) : ObjectUseRange;
         }
         else if (!conditions.nearObjects.empty())
         {
             plan.walkObjects = conditions.nearObjects;
-            plan.range = std::clamp(conditions.nearDistance - 3.0f, ObjectUseRange, 20.0f);
+            plan.range = std::clamp(conditions.nearDistance - 3.0f, 1.5f, 20.0f);
         }
     }
 
@@ -613,7 +653,9 @@ namespace
             // Weapon" summons the credit creature itself, and the credit comes from the crocolisks killed.
             bool bringsCreature = false;
             LoadCreditSources();
-            if (!related && itemId == quest->GetSrcItemId() && sWorldIndex.GetCreatureSpawns(entry).empty() && !NeedsUnitTarget(spell) &&
+            bool const isQuestProvidedOrDrop = itemId == quest->GetSrcItemId() ||
+                std::find(std::begin(quest->ItemDrop), std::end(quest->ItemDrop), itemId) != std::end(quest->ItemDrop);
+            if (!related && isQuestProvidedOrDrop && sWorldIndex.GetCreatureSpawns(entry).empty() && !NeedsUnitTarget(spell) &&
                 !_creditSources.count(entry))
             {
                 bool sendsOrSummons = HasEffect(spell, SPELL_EFFECT_SUMMON, int32(entry));
@@ -861,8 +903,29 @@ namespace
         std::vector<std::pair<uint32, uint32>> creators;
         for (uint32 sourceItem : QuestItems(quest))
             if (uint32 const spellId = UseSpellOf(sourceItem))
-                if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId); spell && CreatesItem(spell, itemId))
-                    creators.emplace_back(sourceItem, spellId);
+                if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId))
+                {
+                    if (CreatesItem(spell, itemId))
+                        creators.emplace_back(sourceItem, spellId);
+                    else if (sWorldIndex.GetItemSources(itemId).empty())
+                    {
+                        // Scripted dummy/transform quest items whose spell consumes one of the quest's ItemDrop
+                        // reagents to produce the required item (e.g. Mystic Crystal + Fetid Skull -> Resonating Skull
+                        // in "Marauders of Darrowshire").
+                        bool hasDummyOrScript = false;
+                        for (SpellEffectInfo const& eff : spell->Effects)
+                            if (eff.Effect == SPELL_EFFECT_DUMMY || eff.Effect == SPELL_EFFECT_SCRIPT_EFFECT)
+                                hasDummyOrScript = true;
+                        bool consumesDrop = false;
+                        for (uint8 r = 0; r < MAX_SPELL_REAGENTS && hasDummyOrScript; ++r)
+                            if (spell->Reagent[r] > 0 && spell->ReagentCount[r])
+                                for (uint32 dropItem : quest->ItemDrop)
+                                    if (dropItem == uint32(spell->Reagent[r]))
+                                        consumesDrop = true;
+                        if (consumesDrop)
+                            creators.emplace_back(sourceItem, spellId);
+                    }
+                }
         for (auto const& creator : CreatorsOf(itemId))
             if (std::find(creators.begin(), creators.end(), creator) == creators.end())
                 creators.push_back(creator);
@@ -959,16 +1022,63 @@ namespace
                         ItemName(itemId));
                     return plan;
                 }
+                // Or a quest goober's event_scripts summons the unspawned dropper ("Of Forgotten Memories": Loose Dirt
+                // Mound -> event 5759 -> Mercutio Filthgorger -> Taelan's Hammer).
+                LoadGooberSummons();
+                for (uint32 entry : droppers)
+                {
+                    auto const goobers = _gooberSummons.find(entry);
+                    if (goobers == _gooberSummons.end())
+                        continue;
+                    std::vector<uint32> matching;
+                    for (uint32 goEntry : goobers->second)
+                    {
+                        GameObjectTemplate const* goInfo = sObjectMgr->GetGameObjectTemplate(goEntry);
+                        if (!goInfo || sWorldIndex.GetGameObjectSpawns(goEntry).empty())
+                            continue;
+                        if (goInfo->goober.questId && goInfo->goober.questId != quest->GetQuestId())
+                            continue;
+                        matching.push_back(goEntry);
+                    }
+                    if (!matching.empty())
+                    {
+                        InteractionPlan plan;
+                        plan.kind = InteractionKind::UseObject;
+                        plan.target = InteractionTarget::GameObject;
+                        plan.targetEntries = std::move(matching);
+                        plan.range = ObjectUseRange;
+                        plan.bringsCreature = true;
+                        plan.brought = entry;
+                        plan.describe = Acore::StringFormat("use {} and fight {} for {}", ObjectName(plan.targetEntries.front()),
+                            CreatureName(entry), ItemName(itemId));
+                        return plan;
+                    }
+                }
             }
 
         // Only game objects hold the item: open them (the planner loots the quest item itself; NewRpg stands next to a
-        // chest with an "open" lock without opening it).
+        // chest with an "open" lock without opening it). Also handle key-locked quest chests whose LOCK_KEY_ITEM is one
+        // of the quest's own items (e.g. Jaron's Pick opening Highborne Relic Fragments in "Troubled Spirits of Kel'Theril").
         // A creature that drops it too does not hand the item to killing alone: the planner picks the nearest source, and
         // the 67 Hyacinth Mushrooms beside a few Grells were objects NewRpg stood next to without opening them. The
         // objects are opened when they are at least as many as the creatures that drop it.
         std::vector<SpawnPoint> const sources = sWorldIndex.GetItemSources(itemId);
         if (sources.empty())
             return std::nullopt;
+        std::vector<uint32> const qItems = QuestItems(quest);
+        auto keyItemForChest = [&](GameObjectTemplate const* info) -> uint32
+        {
+            if (!info || info->type != GAMEOBJECT_TYPE_CHEST || !info->chest.lockId)
+                return 0;
+            LockEntry const* lock = sLockStore.LookupEntry(info->chest.lockId);
+            if (!lock)
+                return 0;
+            for (uint8 k = 0; k < MAX_LOCK_CASE; ++k)
+                if (lock->Type[k] == LOCK_KEY_ITEM && lock->Index[k] &&
+                    std::find(qItems.begin(), qItems.end(), lock->Index[k]) != qItems.end())
+                    return lock->Index[k];
+            return 0;
+        };
         InteractionPlan plan;
         plan.kind = InteractionKind::UseObject;
         plan.target = InteractionTarget::GameObject;
@@ -982,14 +1092,22 @@ namespace
                 continue;
             }
             GameObjectTemplate const* info = sObjectMgr->GetGameObjectTemplate(source.entry);
-            if (!info || !OpensWithoutSkill(info))
-                continue; // a profession's node or a locked box: not for the planner
+            if (!info)
+                continue;
+            bool const openable = OpensWithoutSkill(info);
+            uint32 const keyItem = openable ? 0 : keyItemForChest(info);
+            if (!openable && !keyItem)
+                continue; // a profession's node or an unrelated locked box: not for the planner
+            if (keyItem && !plan.itemId)
+                plan.itemId = keyItem;
             ++objects;
             AddUnique(plan.targetEntries, source.entry);
         }
         if (!objects || creatures > objects)
             return std::nullopt;
-        plan.describe = Acore::StringFormat("open {} for {}", ObjectName(plan.targetEntries.front()), ItemName(itemId));
+        plan.describe = plan.itemId ?
+            Acore::StringFormat("open {} with {} for {}", ObjectName(plan.targetEntries.front()), ItemName(plan.itemId), ItemName(itemId)) :
+            Acore::StringFormat("open {} for {}", ObjectName(plan.targetEntries.front()), ItemName(itemId));
         return plan;
     }
 
@@ -1112,6 +1230,7 @@ bool QuestInteraction::HasMeans(Player* player, InteractionPlan const& plan)
                 });
             return !HelpfulSpells(player).empty();
         case InteractionKind::UseObject:
+            return !plan.itemId || player->HasItemCount(plan.itemId, 1);
         case InteractionKind::Explore:
         case InteractionKind::Provoke:
             return true;
@@ -1219,6 +1338,20 @@ std::string QuestInteraction::UseGameObject(Player* player, GameObject* object)
     {
         for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
         {
+            if (lock->Type[i] == LOCK_KEY_ITEM && lock->Index[i])
+            {
+                if (Item* key = player->GetItemByEntry(lock->Index[i]))
+                {
+                    if (uint32 const keySpell = UseSpellOf(lock->Index[i]))
+                    {
+                        SpellCastResult const result = player->CastSpell(object, keySpell, true, key);
+                        return Acore::StringFormat("key item {} spell {} for lock {} (result {}), loot window {}",
+                            lock->Index[i], keySpell, lock->ID, uint32(result),
+                            player->GetLootGUID() == object->GetGUID() ? "yes" : "no");
+                    }
+                }
+                continue;
+            }
             if (lock->Type[i] != LOCK_KEY_SKILL)
                 continue;
             for (auto const& [spellId, spell] : player->GetSpellMap())

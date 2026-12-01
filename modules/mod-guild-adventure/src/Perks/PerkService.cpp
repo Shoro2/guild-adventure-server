@@ -385,6 +385,72 @@ void PerkService::Reset(AdventureGuild& guild)
     sGadvProtocol.PushPerks(guild);
 }
 
+bool PerkService::ResetPerks(AdventureGuild& guild, std::string& code, std::string& text)
+{
+    uint32 const owner = guild.ownerAccount;
+    auto ranksIt = _ranks.find(owner);
+    if (ranksIt == _ranks.end() || ranksIt->second.empty())
+    {
+        code = "NOTHING_TO_RESET";
+        text = "No guild perks are unlocked yet.";
+        return false;
+    }
+
+    uint32 totalCost = 0;
+    for (auto const& [perkId, rank] : ranksIt->second)
+        if (PerkTemplate const* perk = FindTemplate(perkId))
+            for (uint8 i = 0; i < rank && i < perk->costs.size(); ++i)
+                totalCost += perk->costs[i];
+
+    uint32 const spentPoints = GetSpent(owner);
+    uint32 const goldPoints = totalCost > spentPoints ? (totalCost - spentPoints) : 0;
+    uint64 const goldRefund = uint64(goldPoints) * GoldPerPoint();
+
+    _ranks.erase(owner);
+    _spent.erase(owner);
+    for (ObjectGuid member : Members(guild))
+        _regen.erase(member);
+    CharacterDatabase.Execute("DELETE FROM ga_guild_perk WHERE owner_account = {} AND perk_id > 0", owner);
+
+    bool goldDeposited = false;
+    if (goldRefund > 0)
+    {
+        goldDeposited = GuildBank::Deposit(owner, goldRefund, "refunded gold-bought guild perks");
+        if (!goldDeposited && goldRefund <= uint64(INT32_MAX))
+        {
+            if (Player* leader = ObjectAccessor::FindPlayer(guild.leader))
+            {
+                GuildBank::NoTax noTax;
+                leader->ModifyMoney(int32(goldRefund));
+                CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+                leader->SaveGoldToDB(trans);
+                CharacterDatabase.CommitTransaction(trans);
+                goldDeposited = true;
+            }
+        }
+    }
+
+    auto money = [](uint64 copper) { return GuildBudget::MoneyText(uint32(std::min<uint64>(copper, UINT32_MAX))); };
+    std::string summary;
+    if (spentPoints > 0 && goldDeposited)
+        summary = Acore::StringFormat("The guild's perks were reset: {} guild points and {} refunded.", spentPoints, money(goldRefund));
+    else if (goldDeposited)
+        summary = Acore::StringFormat("The guild's perks were reset: {} refunded.", money(goldRefund));
+    else
+        summary = Acore::StringFormat("The guild's perks were reset: {} guild points refunded.", spentPoints);
+
+    RecordEvent(guild, "PERK", ObjectGuid::Empty, summary);
+    LOG_INFO("module.ga.activity", "activity: adventure guild of account {} reset its guild perks ({} guild points{}, {} gold-points)",
+        owner, spentPoints, goldDeposited ? ", " + money(goldRefund) + " refunded" : std::string(), goldPoints);
+
+    _dirty = true;
+    RebuildSnapshot();
+    ApplyToGuild(guild);
+    PushGuildState(guild);
+    sGadvProtocol.PushPerks(guild);
+    return true;
+}
+
 void PerkService::Grant(AdventureGuild& guild, uint32 points)
 {
     uint32 const owner = guild.ownerAccount;

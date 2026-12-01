@@ -98,14 +98,25 @@ public:
             case MSG_MOVE_STOP_ASCEND:
             case CMSG_MOVE_CHNG_TRANSPORT:
             case MSG_MOVE_START_DESCEND:
+            case CMSG_MOVE_NOT_ACTIVE_MOVER:
                 // A watched character is moved by the AI (watch mode, docs/take-control.md §5.12): its client's own
-                // movement is not taken. The client gets its controls back after every teleport and taxi landing until
-                // the lock is sent again, and on a mount after an instant flight its own fall moved the leader 87 yd into
-                // the hill above Splintertree Post, where it stood five minutes, "falling, mounted", until a rescue
-                // (2026-11-25). The core takes no client movement while a spline runs; between two splines it did.
+                // movement is not taken (including CMSG_MOVE_NOT_ACTIVE_MOVER sent in reply to SMSG_CLIENT_CONTROL_UPDATE,
+                // which would otherwise overwrite server m_movementInfo with stale client flags). The client gets its
+                // controls back after every teleport and taxi landing until the lock is sent again, and on a mount after
+                // an instant flight its own fall moved the leader 87 yd into the hill above Splintertree Post, where it
+                // stood five minutes, "falling, mounted", until a rescue (2026-11-25). The core takes no client movement
+                // while a spline runs; between two splines it did.
                 if (Player* player = session->GetPlayer())
                     if (sGuildBotHolder.IsWatchedAnyThread(player->GetGUID()))
                         return false;
+                return true;
+            case CMSG_SET_ACTIVE_MOVER:
+            case CMSG_TIME_SYNC_RESP:
+                // First in-world client packets after the loading screen ends: lets watch-on-login wait until the client
+                // actually entered the world instead of locking controls and launching AI splines during the loading screen.
+                if (!session->IsHeadless())
+                    if (Player* player = session->GetPlayer(); player && player->IsInWorld())
+                        sControlSwapService.MarkClientWorldReady(session->GetAccountId(), player->GetGUID());
                 return true;
             case CMSG_GA_CLIENT_MESSAGE:
                 // The module owns this opcode (CP-5); returns true only while the module is disabled, and the

@@ -176,6 +176,9 @@ void WorldIndex::Build()
     _questZone.clear();
     _classSpellQuests.clear();
     _questTaughtSpells.clear();
+    _dungeonQuests.clear();
+    _dungeonInstanceQuests.clear();
+    _dungeonPrequests.clear();
     _itemSources.clear();
     _itemVendors.clear();
     _questContainers.clear();
@@ -197,6 +200,8 @@ void WorldIndex::Build()
     IndexMobs();
     IndexTransports();
     ComputeHubs();
+    IndexStarterZoneQuests();
+    IndexDungeonQuests();
 
     if (GetSettings().debug)
         for (TravelLink const& link : _links)
@@ -410,6 +415,366 @@ void WorldIndex::IndexQuests()
         std::sort(quests.begin(), quests.end());
 }
 
+bool WorldIndex::IsCapitalQuestZone(uint32 zoneId, TeamId team)
+{
+    std::vector<uint32> const& zones = CapitalQuestZones(team);
+    return std::find(zones.begin(), zones.end(), zoneId) != zones.end();
+}
+
+std::vector<uint32> const& WorldIndex::CapitalQuestZones(TeamId team)
+{
+    // Alliance: Stormwind (1519), Ironforge (1537), Darnassus (1657), The Exodar (3557), Moonglade (493).
+    // Horde: Orgrimmar (1637), Undercity (1497), Thunder Bluff (1638), Silvermoon City (3487), Moonglade (493).
+    static std::vector<uint32> const Alliance{ 1519, 1537, 1657, 3557, 493 };
+    static std::vector<uint32> const Horde{ 1637, 1497, 1638, 3487, 493 };
+    return team == TEAM_ALLIANCE ? Alliance : Horde;
+}
+
+void WorldIndex::IndexStarterZoneQuests()
+{
+    // Run AFTER ComputeHubs() so continent base maps are loaded for GetSpawnZone() and zone hubs stay anchored to each
+    // zone's own QuestSortID quests. Adds two big pools into _zoneQuests[starterZone]:
+    //   1. Cross-zone & capital-city open-world quests whose starter stands in another zone (e.g. EPL quests starting
+    //      in WPL, Hillsbrad/Duskwood chains starting in Stormwind/Ironforge).
+    //   2. Permanent ZoneOrSort < 0 quests (non-spell class quests, profession quests, epic/reputation quests) indexed by
+    //      where their quest giver stands; Player::CanTakeQuest still enforces class, skill, and reputation gates.
+    auto isPermanentNegativeSort = [](int32 sort) -> bool
+    {
+        switch (-sort)
+        {
+            case QUEST_SORT_WARLOCK:
+            case QUEST_SORT_WARRIOR:
+            case QUEST_SORT_SHAMAN:
+            case QUEST_SORT_PALADIN:
+            case QUEST_SORT_MAGE:
+            case QUEST_SORT_ROGUE:
+            case QUEST_SORT_HUNTER:
+            case QUEST_SORT_PRIEST:
+            case QUEST_SORT_DRUID:
+            case QUEST_SORT_DEATH_KNIGHT:
+            case QUEST_SORT_HERBALISM:
+            case QUEST_SORT_FISHING:
+            case QUEST_SORT_BLACKSMITHING:
+            case QUEST_SORT_ALCHEMY:
+            case QUEST_SORT_LEATHERWORKING:
+            case QUEST_SORT_ENGINEERING:
+            case QUEST_SORT_TAILORING:
+            case QUEST_SORT_COOKING:
+            case QUEST_SORT_FIRST_AID:
+            case QUEST_SORT_INSCRIPTION:
+            case QUEST_SORT_JEWELCRAFTING:
+            case QUEST_SORT_EPIC:
+            case QUEST_SORT_REPUTATION:
+                return true;
+            default:
+                return false;
+        }
+    };
+
+    auto isInstanceZone = [](int32 sort) -> bool
+    {
+        if (sort <= 0)
+            return false;
+        AreaTableEntry const* area = sAreaTableStore.LookupEntry(uint32(sort));
+        MapEntry const* map = area ? sMapStore.LookupEntry(area->mapid) : nullptr;
+        return map && map->Instanceable();
+    };
+
+    uint32 addedCrossZone = 0;
+    uint32 addedNegativeSort = 0;
+    for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+    {
+        if (quest->IsRepeatable() || quest->IsSeasonal() || quest->IsDailyOrWeekly() || quest->IsPVPQuest())
+            continue;
+        uint32 const qType = quest->GetType();
+        if (qType == QUEST_TYPE_DUNGEON || qType == QUEST_TYPE_RAID || qType == QUEST_TYPE_HEROIC ||
+            qType == QUEST_TYPE_RAID_10 || qType == QUEST_TYPE_RAID_25)
+            continue;
+
+        int32 const sort = quest->GetZoneOrSort();
+        if (sort == 0)
+            continue;
+        if (sort > 0 && isInstanceZone(sort))
+            continue;
+        if (sort < 0 && !isPermanentNegativeSort(sort))
+            continue;
+
+        uint32 const primaryZone = sort > 0 ? FoldToZone(uint32(sort)) : 0;
+        std::vector<SpawnPoint> const starters = GetQuestStarters(questId);
+        if (starters.empty())
+            continue;
+
+        std::unordered_set<uint32> starterZones;
+        for (SpawnPoint const& sp : starters)
+            if (uint32 const sz = GetSpawnZone(sp))
+                starterZones.insert(sz);
+
+        for (uint32 sz : starterZones)
+        {
+            if (sz == primaryZone)
+                continue;
+            auto& bucket = _zoneQuests[sz];
+            if (std::find(bucket.begin(), bucket.end(), questId) == bucket.end())
+            {
+                bucket.push_back(questId);
+                if (sort < 0)
+                    ++addedNegativeSort;
+                else
+                    ++addedCrossZone;
+            }
+        }
+    }
+
+    for (auto& [zone, quests] : _zoneQuests)
+        std::sort(quests.begin(), quests.end());
+
+    LOG_INFO("module", "mod-guild-adventure: world index: indexed {} cross-zone starter entries and {} class/profession starter entries",
+        addedCrossZone, addedNegativeSort);
+}
+
+std::vector<uint32> const& WorldIndex::GetDungeonQuests(uint32 mapId) const
+{
+    auto itr = _dungeonQuests.find(mapId);
+    return itr != _dungeonQuests.end() ? itr->second : EmptyIds;
+}
+
+void WorldIndex::IndexDungeonQuests()
+{
+    // Map every dungeon/raid instance mapId to its quests and their transitive open-world prerequisite chains.
+    // Four Classic dungeon QuestSortIDs live on open-world continent maps in AreaTable.dbc (Gnomeregan, Zul'Farrak,
+    // Uldaman, Razorfen Kraul); map them explicitly alongside AreaTable, spawns, and quest_poi.
+    auto dungeonMapFromSort = [](int32 sort) -> uint32
+    {
+        if (sort <= 0)
+            return 0;
+        switch (sort)
+        {
+            case 721:  return 90;  // Gnomeregan
+            case 1176: return 209; // Zul'Farrak
+            case 1517: return 70;  // Uldaman
+            case 1717: return 47;  // Razorfen Kraul
+            default:   break;
+        }
+        AreaTableEntry const* area = sAreaTableStore.LookupEntry(uint32(sort));
+        MapEntry const* map = area ? sMapStore.LookupEntry(area->mapid) : nullptr;
+        return (map && map->IsDungeon()) ? area->mapid : 0u;
+    };
+
+    auto isDungeonOrRaidType = [](uint32 qType) -> bool
+    {
+        return qType == QUEST_TYPE_DUNGEON || qType == QUEST_TYPE_RAID || qType == QUEST_TYPE_HEROIC ||
+            qType == QUEST_TYPE_RAID_10 || qType == QUEST_TYPE_RAID_25;
+    };
+
+    // Index creature & gameobject spawns inside instanceable dungeon/raid maps (not in _creatureSpawns/_goSpawns).
+    std::unordered_map<uint32, std::unordered_set<uint32>> instCreatureMaps;
+    for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+    {
+        MapEntry const* map = sMapStore.LookupEntry(data.mapid);
+        if (!map || !map->IsDungeon())
+            continue;
+        for (uint32 entry : { data.id, data.id2, data.id3 })
+            if (entry)
+                instCreatureMaps[entry].insert(data.mapid);
+    }
+    std::unordered_map<uint32, std::unordered_set<uint32>> instGoMaps;
+    for (auto const& [spawnId, data] : sObjectMgr->GetAllGOData())
+    {
+        if (!data.id)
+            continue;
+        MapEntry const* map = sMapStore.LookupEntry(data.mapid);
+        if (!map || !map->IsDungeon())
+            continue;
+        instGoMaps[data.id].insert(data.mapid);
+    }
+
+    // Read quest_poi maps on dungeon/raid maps (fast, single startup query).
+    std::unordered_map<uint32, std::unordered_set<uint32>> poiInstanceMaps;
+    if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT QuestID, MapID FROM quest_poi WHERE MapID NOT IN (0, 1, 530, 571)"))
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            uint32 const qid = fields[0].Get<uint32>();
+            uint32 const mapId = fields[1].Get<uint32>();
+            MapEntry const* map = sMapStore.LookupEntry(mapId);
+            if (map && map->IsDungeon())
+                poiInstanceMaps[qid].insert(mapId);
+        } while (result->NextRow());
+    }
+
+    // Build reverse NextQuestInChain / NextQuestId links so forward-only chains are walked backward cleanly too.
+    std::unordered_map<uint32, std::vector<uint32>> reversePrev;
+    for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+    {
+        if (uint32 const next = quest->GetNextQuestInChain(); next && next != questId)
+            reversePrev[next].push_back(questId);
+        if (int32 const next = quest->GetNextQuestId(); next > 0 && uint32(next) != questId)
+            reversePrev[uint32(next)].push_back(questId);
+    }
+
+    std::unordered_map<uint32, std::unordered_set<uint32>> mapQuests; // instance mapId -> set of questIds
+    auto isEligible = [](Quest const* quest) -> bool
+    {
+        return quest && !quest->IsRepeatable() && !quest->IsSeasonal() && !quest->IsDailyOrWeekly() && !quest->IsPVPQuest();
+    };
+
+    for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+    {
+        if (!isEligible(quest))
+            continue;
+
+        std::unordered_set<uint32> hitMaps;
+        if (uint32 const sortMap = dungeonMapFromSort(quest->GetZoneOrSort()))
+            hitMaps.insert(sortMap);
+
+        bool objInInstance = false;
+        bool objInOpenWorld = false;
+        for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+        {
+            int32 const req = quest->RequiredNpcOrGo[i];
+            if (!req || !quest->RequiredNpcOrGoCount[i])
+                continue;
+            if (req > 0)
+            {
+                if (auto itr = instCreatureMaps.find(uint32(req)); itr != instCreatureMaps.end())
+                {
+                    objInInstance = true;
+                    hitMaps.insert(itr->second.begin(), itr->second.end());
+                }
+                if (_creatureSpawns.count(uint32(req)))
+                    objInOpenWorld = true;
+            }
+            else
+            {
+                if (auto itr = instGoMaps.find(uint32(-req)); itr != instGoMaps.end())
+                {
+                    objInInstance = true;
+                    hitMaps.insert(itr->second.begin(), itr->second.end());
+                }
+                if (_goSpawns.count(uint32(-req)))
+                    objInOpenWorld = true;
+            }
+        }
+
+        // Check if required items drop only from instance creatures/GOs (e.g. A Taste of Flame -> Bael'Gar in BRD).
+        bool const qTypeInst = isDungeonOrRaidType(quest->GetType());
+        if (auto itr = poiInstanceMaps.find(questId); itr != poiInstanceMaps.end())
+        {
+            if (qTypeInst || !hitMaps.empty() || !objInOpenWorld)
+                hitMaps.insert(itr->second.begin(), itr->second.end());
+            if (!objInOpenWorld)
+                objInInstance = true;
+        }
+
+        // Check starters/enders inside instances for dungeon-tagged quests without POI or NPC objectives.
+        if (qTypeInst && hitMaps.empty())
+        {
+            auto checkRel = [&](std::unordered_map<uint32, std::vector<std::pair<uint32, bool>>> const& rel)
+            {
+                auto itr = rel.find(questId);
+                if (itr == rel.end())
+                    return;
+                for (auto const& [entry, isGo] : itr->second)
+                {
+                    auto const& m = isGo ? instGoMaps : instCreatureMaps;
+                    if (auto mit = m.find(entry); mit != m.end())
+                        hitMaps.insert(mit->second.begin(), mit->second.end());
+                }
+            };
+            checkRel(_questStarters);
+            checkRel(_questEnders);
+        }
+
+        if (hitMaps.empty() && !qTypeInst)
+            continue;
+
+        // Classify whether this quest itself requires entering an instance vs being a pure open-world step that happens
+        // to share a dungeon QuestSortID (e.g. "Hamuul Runetotem", "Delivery to Ridgewell").
+        bool hasAnyObjective = false;
+        for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+            if (quest->RequiredNpcOrGo[i] && quest->RequiredNpcOrGoCount[i])
+                hasAnyObjective = true;
+        for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+            if (quest->RequiredItemId[i] && quest->RequiredItemCount[i])
+                hasAnyObjective = true;
+
+        bool const isInstanceQuest = qTypeInst || objInInstance ||
+            (!hasAnyObjective && GetQuestEnders(questId).empty() && !hitMaps.empty());
+        if (isInstanceQuest)
+            _dungeonInstanceQuests.insert(questId);
+
+        for (uint32 mapId : hitMaps)
+            mapQuests[mapId].insert(questId);
+    }
+
+    // Walk prerequisite chains backward from every dungeon/raid quest to collect all open-world prequests.
+    constexpr uint32 MaxPreqDepth = 12;
+    uint32 addedPreqToZones = 0;
+    for (auto& [mapId, qset] : mapQuests)
+    {
+        std::deque<std::pair<uint32, uint32>> work;
+        std::unordered_set<uint32> visited(qset.begin(), qset.end());
+        for (uint32 qid : qset)
+            work.emplace_back(qid, 0u);
+
+        while (!work.empty())
+        {
+            auto [curId, depth] = work.front();
+            work.pop_front();
+            if (depth >= MaxPreqDepth)
+                continue;
+            Quest const* cur = sObjectMgr->GetQuestTemplate(curId);
+            if (!cur)
+                continue;
+
+            auto enqueuePrev = [&](uint32 prevId)
+            {
+                if (!prevId || !visited.insert(prevId).second)
+                    return;
+                Quest const* prev = sObjectMgr->GetQuestTemplate(prevId);
+                if (!isEligible(prev))
+                    return;
+                qset.insert(prevId);
+                if (!_dungeonInstanceQuests.count(prevId))
+                {
+                    _dungeonPrequests.insert(prevId);
+                    // Ensure open-world dungeon prequests are indexed in their starter zone so normal AUTO / LEVEL_ZONE
+                    // levelling also picks up open-world prequest chains naturally (without picking up in-instance quests).
+                    for (SpawnPoint const& sp : GetQuestStarters(prevId))
+                        if (uint32 const sz = GetSpawnZone(sp))
+                        {
+                            auto& bucket = _zoneQuests[sz];
+                            if (std::find(bucket.begin(), bucket.end(), prevId) == bucket.end())
+                            {
+                                bucket.push_back(prevId);
+                                ++addedPreqToZones;
+                            }
+                        }
+                }
+                work.emplace_back(prevId, depth + 1);
+            };
+
+            if (int32 const prev = cur->GetPrevQuestId(); prev > 0)
+                enqueuePrev(uint32(prev));
+            if (auto rev = reversePrev.find(curId); rev != reversePrev.end())
+                for (uint32 prevId : rev->second)
+                    enqueuePrev(prevId);
+        }
+
+        std::vector<uint32> list(qset.begin(), qset.end());
+        std::sort(list.begin(), list.end());
+        _dungeonQuests[mapId] = std::move(list);
+    }
+
+    if (addedPreqToZones)
+        for (auto& [zone, quests] : _zoneQuests)
+            std::sort(quests.begin(), quests.end());
+
+    LOG_INFO("module", "mod-guild-adventure: world index: indexed {} instance maps ({} instance quests, {} open-world prequests, {} added to starter zones)",
+        _dungeonQuests.size(), _dungeonInstanceQuests.size(), _dungeonPrequests.size(), addedPreqToZones);
+}
+
 void WorldIndex::IndexItemSources()
 {
     // Only items quests ask for. Loot rows flagged for the quest (QuestRequired = 1) count at any chance; ordinary loot
@@ -419,9 +784,24 @@ void WorldIndex::IndexItemSources()
 
     std::unordered_set<uint32> wanted;
     for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+    {
         for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
             if (quest->RequiredItemId[i])
                 wanted.insert(quest->RequiredItemId[i]);
+        // Also index ItemDrop items (e.g. Fetid Skull for "Marauders of Darrowshire", Frostsaber Provisions for
+        // "Shy-Rotam") and reagents of quest source-item spells so bots can farm intermediate items cleanly.
+        for (uint32 dropItem : quest->ItemDrop)
+            if (dropItem)
+                wanted.insert(dropItem);
+        if (uint32 const srcItem = quest->GetSrcItemId())
+            if (ItemTemplate const* srcProto = sObjectMgr->GetItemTemplate(srcItem))
+                for (_Spell const& sp : srcProto->Spells)
+                    if (sp.SpellId > 0 && sp.SpellTrigger == ITEM_SPELLTRIGGER_ON_USE)
+                        if (SpellInfo const* sInfo = sSpellMgr->GetSpellInfo(uint32(sp.SpellId)))
+                            for (uint8 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+                                if (sInfo->Reagent[r] > 0 && sInfo->ReagentCount[r])
+                                    wanted.insert(uint32(sInfo->Reagent[r]));
+    }
 
     // Items another quest hands out as a reward ("The Green Hills of Stranglethorn" asks for the four chapters).
     for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())

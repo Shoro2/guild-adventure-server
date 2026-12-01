@@ -153,6 +153,18 @@ local function Create(parent)
 
     f.title = W.Label(f, "Guild perks", "GameFontNormalLarge")
     f.title:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -8)
+    f.reset = W.Button(f, "Reset perks", 104, 22, function()
+        local spent = State.guild.gps or 0
+        local detail = spent > 0 and (spent .. " spent guild points will be refunded") or "all unlocked perks will be cleared"
+        UI.Confirm("Reset all guild perks? " .. detail .. " (any gold spent on perks is refunded to the guild bank).", function()
+            GA.Protocol.ResetPerks(UI.RequestCallback("Guild perks reset."))
+        end)
+    end)
+    f.reset:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -8)
+    W.SetTooltip(f.reset, "Reset guild perks", {
+        "Clears all unlocked guild perks and refunds the spent guild points.",
+        "Any perk ranks bought with gold are refunded to the guild bank.",
+    })
     f.points = W.Label(f, "", "GameFontHighlight")
     f.points:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -8)
     f.points:SetPoint("RIGHT", f, "RIGHT", -8, 0)
@@ -182,6 +194,14 @@ local function Refresh(f)
     f.points:SetText(string.format("|cff40ffc0%d guild points|r   |cff9d9d9d(%d earned from %d achievements and %d tiers%s, %d spent)|r",
         Points(), earned, g.ach or 0, g.ms or 0, granted, spent))
     f.list:SetItems(State.perks)
+    local anyOwned = false
+    for i = 1, #State.perks do
+        if (State.perks[i].rank or 0) > 0 then
+            anyOwned = true
+            break
+        end
+    end
+    W.SetEnabled(f.reset, State.IsConnected() and anyOwned)
     if #State.perks == 0 then
         f.empty:Show()
     else

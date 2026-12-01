@@ -738,6 +738,17 @@ GuildAdventure.Walks.PlaceCheck = 1
 GuildAdventure.Travel.Hearthstone = 1
 
 #
+#    GuildAdventure.Travel.AvoidMobsMounted
+#    GuildAdventure.Travel.AvoidMobsOnFoot
+#        Description: While traveling, steer around single hostile creatures on the bot's path with a small
+#                     detour so it does not pull them and interrupt its journey. Separate switches for riding
+#                     (mounted) and walking on foot. Bot settings, per guild and per character.
+#        Default:     1 (mounted) / 0 (on foot)
+
+GuildAdventure.Travel.AvoidMobsMounted = 1
+GuildAdventure.Travel.AvoidMobsOnFoot = 0
+
+#
 #    GuildAdventure.Grind.Enable
 #        Description: A bot whose zone has no quest work for it grinds until it has (it never grinds while there is).
 #                     0: it waits instead.
@@ -840,6 +851,24 @@ GuildAdventure.Professions.LearnInPlace = 1
 #        Default:     40
 
 GuildAdventure.Professions.GatherDetour = 40
+
+#
+#    GuildAdventure.Professions.SkipIndoorNodes
+#        Description: When enabled, bots ignore mining veins and herbs that are indoors or inside caves
+#                     (for gather detours, auto-loot gathering and profession gathering rounds).
+#                     Bot setting, per guild and per character.
+#        Default:     0 - (Disabled)
+
+GuildAdventure.Professions.SkipIndoorNodes = 0
+
+#
+#    GuildAdventure.Professions.SkipGreyNodes
+#        Description: When enabled, bots ignore mining veins and herbs that are grey for their current skill
+#                     (100 or more points below skill, giving no skill-up chance).
+#                     Bot setting, per guild and per character.
+#        Default:     0 - (Disabled)
+
+GuildAdventure.Professions.SkipGreyNodes = 0
 
 #
 #    GuildAdventure.Professions.CatchUpGathering
@@ -1954,3 +1983,26 @@ GuildAdventure.Balance.DamageMultiplier = 1.0
 GuildAdventure.Balance.HealMultiplier = 1.0
 GuildAdventure.Balance.CurveStartLevel = 15
 GuildAdventure.Balance.CurveEndLevel = 60
+
+#
+#    GuildAdventure.BugReport.Enable
+#    GuildAdventure.BugReport.Dir
+#    GuildAdventure.BugReport.ScreenshotsDir
+#    GuildAdventure.BugReport.MaxFiles
+#    GuildAdventure.BugReport.RecentMinutes
+#    GuildAdventure.BugReport.CooldownSeconds
+#        Description: In-game bug reporter ("Report a Bug" button in the addon). Collects live
+#                     client/server snapshots, BotTelemetry blackboxes, planner state, DB incidents
+#                     and sliced server logs into a single compressed .zip archive per report.
+#                     Dir = "" places archives in <LogsDir>/../bugreports (e.g. game/bugreports in
+#                     guild-adventure-local). ScreenshotsDir = "<WoWClient>/Screenshots" lets local
+#                     installs pack the automatic screenshot directly into the .zip (or delete it
+#                     when the player unchecks "Include screenshot"). MaxFiles = 0 keeps all archives.
+#        Default:     1, "", "", 50, 10, 5
+
+GuildAdventure.BugReport.Enable = 1
+GuildAdventure.BugReport.Dir = ""
+GuildAdventure.BugReport.ScreenshotsDir = ""
+GuildAdventure.BugReport.MaxFiles = 50
+GuildAdventure.BugReport.RecentMinutes = 10
+GuildAdventure.BugReport.CooldownSeconds = 5

@@ -143,10 +143,45 @@ void QuestPartnerService::Prune(HardMarks& marks) const
     std::erase_if(marks.tooHard, [oldest](Mark const& mark) { return mark.at < oldest; });
 }
 
+bool QuestPartnerService::IsSoloableGreenElite(Quest const* quest, uint8 level)
+{
+    if (!quest || quest->GetQuestLevel() <= 0)
+        return false;
+    switch (quest->GetType())
+    {
+        case QUEST_TYPE_DUNGEON:
+        case QUEST_TYPE_RAID:
+        case QUEST_TYPE_HEROIC:
+        case QUEST_TYPE_RAID_10:
+        case QUEST_TYPE_RAID_25:
+            return false;
+        default:
+            break;
+    }
+    if (quest->GetSuggestedPlayers() > 3)
+        return false;
+    return int32(level) >= quest->GetQuestLevel() + 5;
+}
+
+uint32 QuestPartnerService::MinPartnersFor(Quest const* quest, uint8 level, uint32 maxSquadSize)
+{
+    uint32 const cap = std::max<uint32>(2u, maxSquadSize);
+    uint32 need = quest && quest->GetSuggestedPlayers() > 2 ? std::min<uint32>(quest->GetSuggestedPlayers(), cap) : 2u;
+    if (need >= 3 && quest && quest->GetQuestLevel() > 0 && int32(level) >= quest->GetQuestLevel() + 3)
+        need = 2;
+    return need;
+}
+
 std::string QuestPartnerService::WhyHard(uint32 ownerAccount, uint32 questId, uint8 level) const
 {
     if (IsGroupQuest(questId))
-        return "an elite or group quest";
+    {
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        // Clearly green elite quests (>= +5 levels above the quest) may be attempted solo unless guild deaths or
+        // RiskModel ("too hard") mark them hard below.
+        if (!IsSoloableGreenElite(quest, level))
+            return "an elite or group quest";
+    }
 
     Settings const& settings = GetSettings();
     auto owner = _hard.find(ownerAccount);
@@ -180,7 +215,9 @@ bool QuestPartnerService::IsSkipped(GuildBot const& bot, Player* player, uint32 
     if (!guild || WhyHard(guild->ownerAccount, questId, player->GetLevel()).empty())
         return false;
     // Its partners stand beside it (a quest partner squad, or the owner's squad): it works the quest with them.
-    return sSquadService.CountTogether(player, TogetherYards) < 2;
+    Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+    uint32 const need = MinPartnersFor(quest, player->GetLevel(), GetSettings().squadsMaxSize);
+    return sSquadService.CountTogether(player, TogetherYards) < need;
 }
 
 bool QuestPartnerService::KeepsInsteadOfFailing(GuildBot const& bot, Player* player, uint32 questId, std::string const& reason)
@@ -207,18 +244,39 @@ bool QuestPartnerService::AllowsPickup(GuildBot const& bot, Player* player, uint
         return false;
 
     // Another guild character keeps it and could be its partner: the bot is at the giver anyway.
+    // For elite/group quests, also allow the first bot at the hub to pick it up and hold it safely in its log
+    // whenever enough eligible level-band guild partners exist to team up later (avoids a chicken-and-egg deadlock
+    // where nobody ever becomes the first holder).
     Settings const& settings = GetSettings();
+    Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+    bool const isGroup = IsGroupQuest(questId);
+    uint32 const minPartners = isGroup ? MinPartnersFor(quest, player->GetLevel(), settings.squadsMaxSize) : 2u;
+    uint32 potentialPeers = 0;
     for (auto const& [guid, other] : guild->bots)
     {
         if (guid == bot.guid || !PlaysOnItsOwn(other))
             continue;
         Player* holder = InWorld(guid);
-        if (!holder || holder->GetQuestStatus(questId) != QUEST_STATUS_INCOMPLETE || holder->GetMapId() != player->GetMapId() ||
-            holder->GetZoneId() != player->GetZoneId() ||
-            std::abs(int32(holder->GetLevel()) - int32(player->GetLevel())) > int32(settings.squadsMaxLevelGap) ||
-            !holder->IsWithinDistInMap(player, settings.squadsPartnerYards) || !IsEnabled(holder))
+        if (!holder || !IsEnabled(holder))
             continue;
-        return true;
+        if (std::abs(int32(holder->GetLevel()) - int32(player->GetLevel())) > int32(settings.squadsMaxLevelGap))
+            continue;
+        if (holder->GetQuestStatus(questId) == QUEST_STATUS_INCOMPLETE && holder->GetMapId() == player->GetMapId() &&
+            holder->GetZoneId() == player->GetZoneId() &&
+            holder->IsWithinDistInMap(player, settings.squadsPartnerYards))
+            return true;
+        if (isGroup && !holder->GetQuestRewardStatus(questId) &&
+            (holder->GetQuestStatus(questId) == QUEST_STATUS_INCOMPLETE || holder->CanTakeQuest(quest, false)))
+            ++potentialPeers;
+    }
+    if (isGroup && potentialPeers + 1 >= minPartners)
+    {
+        uint32 freeSlots = 0;
+        for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+            if (!player->GetQuestSlotQuestId(slot))
+                ++freeSlots;
+        if (freeSlots >= 6)
+            return true;
     }
     return false;
 }
@@ -561,10 +619,13 @@ void QuestPartnerService::Update(AdventureGuild& guild)
             // One partner is enough for such a quest (it was judged with one more character), and every member walks:
             // in the live rounds before 2026-11-13 19:54 four members walked 1260 to 1416 yards to one leader for one
             // quest, and walks to a partner took 11 % of all task time. Elite, group and death quests take the squad's
-            // size. Members come from the leader's zone and within PartnerYards (400) of it.
+            // size, requiring at least MinPartnersFor (smart minimum: max(2, SuggestedPlayers), relaxed to 2 when the
+            // leader is >= questLevel + 3). Members come from the leader's zone and within PartnerYards (400) of it.
+            Quest const* questTpl = sObjectMgr->GetQuestTemplate(questId);
             uint32 const maxSize = rank == 2 ? std::min<uint32>(2, settings.squadsMaxSize) : settings.squadsMaxSize;
-            uint32 size = 1;
-            for (std::size_t j = i + 1; j < list.size() && size < maxSize; ++j)
+            uint32 const minSize = rank == 0 ? MinPartnersFor(questTpl, leader->GetLevel(), maxSize) : 2u;
+            std::vector<Player*> eligibleMembers;
+            for (std::size_t j = i + 1; j < list.size() && eligibleMembers.size() + 1 < maxSize; ++j)
             {
                 Player* member = list[j];
                 if (taken.count(member->GetGUID()) || member->GetMapId() != leader->GetMapId() ||
@@ -572,6 +633,13 @@ void QuestPartnerService::Update(AdventureGuild& guild)
                     std::abs(int32(member->GetLevel()) - int32(leader->GetLevel())) > maxGap ||
                     !member->IsWithinDistInMap(leader, settings.squadsPartnerYards))
                     continue;
+                eligibleMembers.push_back(member);
+            }
+            if (eligibleMembers.size() + 1 < minSize)
+                continue;
+            uint32 size = 1;
+            for (Player* member : eligibleMembers)
+            {
                 std::string error;
                 if (!sSquadService.Set(guild, member->GetGUID(), leader->GetGUID(), error, false, questId))
                     continue;

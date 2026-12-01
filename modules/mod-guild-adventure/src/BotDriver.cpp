@@ -50,10 +50,12 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "OrderService.h"
+#include "PathGenerator.h"
 #include "Player.h"
 #include "PlayerbotAI.h"
 #include "PlayerbotFactory.h"
 #include "PlayerbotGuildMgr.h"
+#include "PlayerbotSpellRepository.h"
 #include "Playerbots.h"
 #include "QuestDef.h"
 #include "QuestPackets.h"
@@ -61,6 +63,7 @@
 #include "SpellAuraDefines.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "StatsWeightCalculator.h"
 #include "Timer.h"
 #include "Transport.h"
@@ -479,6 +482,202 @@ void BotDriver::SetMountAllowed(Player* bot, bool allowed)
         bot->Dismount();
         bot->RemoveAurasByType(SPELL_AURA_MOUNTED);
     }
+}
+
+bool BotDriver::TryMountForTravel(Player* bot, float nextX, float nextY, float nextZ, float totalDist)
+{
+    constexpr float MinTravelYards = 45.0f;
+    constexpr float LookaheadYards = 20.0f;
+    constexpr float SampleStepYards = 4.0f;
+    constexpr uint32 RetryBlockedMs = 3 * IN_MILLISECONDS;
+    constexpr uint32 RetryCastMs = 10 * IN_MILLISECONDS;
+    constexpr uint32 RetryNoMountMs = 30 * IN_MILLISECONDS;
+
+    if (!bot || !bot->IsAlive() || !bot->IsInWorld() || bot->IsMounted() || bot->IsInCombat() || bot->IsInFlight() ||
+        bot->GetTransport() || bot->GetVehicle() || bot->IsFalling() || bot->IsSitState() ||
+        bot->IsNonMeleeSpellCast(false) || bot->IsInWater() || bot->IsUnderWater())
+        return false;
+    if (totalDist < MinTravelYards)
+        return false;
+    if (bot->HasUnitState(UNIT_STATE_CASTING | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING | UNIT_STATE_ROOT))
+        return false;
+    Map* map = bot->FindMap();
+    if (!map || map->IsDungeon() || map->IsBattlegroundOrArena() || !bot->IsOutdoors())
+        return false;
+    if (bot->HasAuraType(SPELL_AURA_TRANSFORM) && bot->IsInDisallowedMountForm())
+        return false;
+
+    PlayerbotAI* ai = GetAI(bot);
+    if (!ai || !ai->HasStrategy("mount", BOT_STATE_NON_COMBAT))
+        return false;
+    if (HasModuleHold(bot->GetGUID()))
+        return false;
+
+    uint32 const ridingSkill = bot->GetPureSkillValue(SKILL_RIDING);
+    if (ridingSkill < 75)
+        return false;
+
+    static std::unordered_map<ObjectGuid, uint32> sNextMountTry;
+    uint32 const now = getMSTime();
+    if (auto it = sNextMountTry.find(bot->GetGUID()); it != sNextMountTry.end() && int32(it->second - now) > 0)
+        return false;
+
+    // Pick the fastest known ground mount the bot has Riding skill for.
+    uint32 bestSpell = 0;
+    SpellInfo const* bestInfo = nullptr;
+    int32 bestSpeed = -1;
+    for (auto const& [spellId, state] : bot->GetSpellMap())
+    {
+        if (!state || state->State == PLAYERSPELL_REMOVED || !state->Active)
+            continue;
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+        if (!info || info->IsPassive() || info->Effects[0].ApplyAuraName != SPELL_AURA_MOUNTED)
+            continue;
+        if (info->Effects[1].ApplyAuraName == SPELL_AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED ||
+            info->Effects[2].ApplyAuraName == SPELL_AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED ||
+            info->Id == 54729)
+            continue;
+        if (PlayerbotSpellRepository::Instance().GetRequiredRidingSkill(info) > ridingSkill)
+            continue;
+        int32 const speed = std::max(info->Effects[1].BasePoints, info->Effects[2].BasePoints);
+        if (speed > bestSpeed)
+        {
+            bestSpeed = speed;
+            bestSpell = spellId;
+            bestInfo = info;
+        }
+    }
+    if (!bestSpell || !bestInfo)
+    {
+        sNextMountTry[bot->GetGUID()] = now + RetryNoMountMs;
+        return false;
+    }
+
+    // Build sampled points along the next 20 yd of the route (use real navmesh path when available).
+    float const px = bot->GetPositionX();
+    float const py = bot->GetPositionY();
+    float const pz = bot->GetPositionZ();
+    std::vector<G3D::Vector3> ahead;
+    ahead.emplace_back(px, py, pz);
+
+    auto appendWalked = [&](auto const& pts, std::size_t startIdx)
+    {
+        float walked = 0.0f;
+        for (std::size_t i = startIdx; i < pts.size() && walked < LookaheadYards; ++i)
+        {
+            G3D::Vector3 const& prev = ahead.back();
+            G3D::Vector3 const& cur = pts[i];
+            float const seg = std::hypot(cur.x - prev.x, cur.y - prev.y);
+            if (seg < 0.25f)
+                continue;
+            float const take = std::min(seg, LookaheadYards - walked);
+            int const subSteps = std::max(1, int(std::ceil(take / SampleStepYards)));
+            for (int s = 1; s <= subSteps; ++s)
+            {
+                float const frac = (take * float(s) / float(subSteps)) / seg;
+                ahead.emplace_back(prev.x + (cur.x - prev.x) * frac,
+                    prev.y + (cur.y - prev.y) * frac,
+                    prev.z + (cur.z - prev.z) * frac);
+            }
+            walked += take;
+        }
+    };
+
+    PathGenerator path(bot);
+    if (path.CalculatePath(nextX, nextY, nextZ, false) &&
+        !(path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH)) && path.GetPath().size() >= 2)
+    {
+        appendWalked(path.GetPath(), 1);
+    }
+    else
+    {
+        float const dist = std::hypot(nextX - px, nextY - py);
+        if (dist >= 1.0f)
+        {
+            G3D::Vector3 const dst(nextX, nextY, nextZ);
+            std::vector<G3D::Vector3> straight = { dst };
+            appendWalked(straight, 0);
+        }
+    }
+
+    // (1) Check the next 20 yd for indoor/cave transitions or deep water that would immediately dismount the bot.
+    uint32 const phase = bot->GetPhaseMask();
+    float const colH = bot->GetCollisionHeight();
+    for (std::size_t i = 1; i < ahead.size(); ++i)
+    {
+        G3D::Vector3& pt = ahead[i];
+        float const gz = map->GetHeight(phase, pt.x, pt.y, pt.z + 3.0f, true, 8.0f);
+        if (gz > INVALID_HEIGHT)
+            pt.z = gz;
+        PositionFullTerrainStatus terrainStatus;
+        map->GetFullTerrainStatusForPosition(phase, pt.x, pt.y, pt.z + 1.0f, colH, terrainStatus);
+        float const gridZ = map->GetGridHeight(pt.x, pt.y);
+        bool const underCave = gridZ > INVALID_HEIGHT && pt.z < gridZ - 4.0f;
+        if (!terrainStatus.outdoors || underCave || map->IsInWater(phase, pt.x, pt.y, pt.z, colH))
+        {
+            sNextMountTry[bot->GetGUID()] = now + RetryBlockedMs;
+            return false;
+        }
+    }
+
+    // (2) Check the next 20 yd for hostile creatures standing on/blocking the path that would aggro & dismount.
+    if (ahead.size() >= 2)
+    {
+        std::list<Unit*> enemies;
+        Acore::AnyUnfriendlyUnitInObjectRangeCheck check(bot, bot, LookaheadYards + 25.0f);
+        Acore::UnitListSearcher<Acore::AnyUnfriendlyUnitInObjectRangeCheck> searcher(bot, enemies, check);
+        Cell::VisitObjects(bot, searcher, LookaheadYards + 25.0f);
+
+        for (Unit* unit : enemies)
+        {
+            Creature const* c = unit ? unit->ToCreature() : nullptr;
+            if (!c || !c->IsAlive() || c->IsPet() || c->IsTotem() || c->IsCritter() || c->IsCivilian() ||
+                c->IsInEvadeMode() || !bot->IsHostileTo(c) ||
+                c->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_IMMUNE_TO_PC))
+                continue;
+            float const threatRadius = std::max(10.0f, c->GetAggroRange(bot) + 3.0f);
+            float const cx = c->GetPositionX();
+            float const cy = c->GetPositionY();
+            float const cz = c->GetPositionZ();
+            for (std::size_t i = 1; i < ahead.size(); ++i)
+            {
+                G3D::Vector3 const& a = ahead[i - 1];
+                G3D::Vector3 const& b = ahead[i];
+                if (std::fabs(cz - 0.5f * (a.z + b.z)) > 12.0f)
+                    continue;
+                float const vx = b.x - a.x;
+                float const vy = b.y - a.y;
+                float const lenSq = vx * vx + vy * vy;
+                float const t = lenSq > 0.0001f ? std::clamp(((cx - a.x) * vx + (cy - a.y) * vy) / lenSq, 0.0f, 1.0f) : 0.0f;
+                float const d = std::hypot(cx - (a.x + vx * t), cy - (a.y + vy * t));
+                if (d <= threatRadius)
+                {
+                    sNextMountTry[bot->GetGUID()] = now + RetryBlockedMs;
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Clear shapeshift if needed (just like CheckMountStateAction::Mount), stop movement, and cast the mount spell.
+    if (bot->GetShapeshiftForm() != FORM_NONE)
+        bot->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
+    if (bot->isMoving())
+    {
+        bot->StopMoving();
+        bot->GetMotionMaster()->Clear();
+    }
+    if (!ai->CanCastSpell(bestSpell, bot))
+    {
+        sNextMountTry[bot->GetGUID()] = now + RetryBlockedMs;
+        return false;
+    }
+
+    ai->CastSpell(bestSpell, bot);
+    uint32 const castMs = std::clamp<uint32>(bestInfo->CalcCastTime(), 1500, 3500);
+    PauseAI(bot, castMs + 350);
+    sNextMountTry[bot->GetGUID()] = now + RetryCastMs;
+    return true;
 }
 
 bool BotDriver::HasLootTarget(Player* bot, float range, std::string* name, WorldObject** found)

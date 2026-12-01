@@ -446,7 +446,7 @@ Test("key bindings", function()
             body[#body + 1] = line
         end
     end
-    Equal(names, 4, "four bindings")
+    Equal(names, 5, "five bindings")
     Check(type(BINDING_HEADER_GUILDADVENTURE) == "string", "binding header label")
     for _, code in ipairs(body) do
         local chunk = assert(loadstring(code))
@@ -454,6 +454,7 @@ Test("key bindings", function()
         Check(ok, "binding code runs: " .. code .. " " .. tostring(err))
     end
     _G.GuildAdventureMainFrame:Hide()
+    GA.UI.CloseBugReport()
 end)
 
 -------------------------------------------------------------------------------
@@ -2692,6 +2693,102 @@ Test("guild farm orders: search sources, add/delete, elite group & dungeon run j
     GA.Protocol.DeleteFarmOrder(id2)
     Pump(0.5)
     Equal(#GA.State.farmOrders, 0, "guild farm orders removed")
+end)
+
+-------------------------------------------------------------------------------
+-- In-game bug reporter
+-------------------------------------------------------------------------------
+
+Test("bug reporter button, screenshot setting, acute and past reports", function()
+    GA.UI.CloseBugReport()
+    if not GA.MockServer.IsEnabled() then
+        GA.MockServer.Enable(true)
+        Pump(1.0)
+    end
+    local bugBtn = _G.GuildAdventureBugButton
+    Check(bugBtn ~= nil and bugBtn:IsShown(), "Report a Bug top button exists and is permanently visible")
+
+    -- Settings toggle hides and restores the top button
+    GA.UI.SetBugButtonShown(false)
+    Check(not bugBtn:IsShown(), "bug button hidden when disabled in settings")
+    GA.UI.SetBugButtonShown(true)
+    Check(bugBtn:IsShown(), "bug button restored")
+
+    -- Record a simulated Lua error to verify automatic capture
+    GA.UI.RecordBugLuaError("Interface\\AddOns\\GuildAdventure\\Test.lua:42: nil index")
+    Check(GA.UI.BugCapturedErrorCount() >= 1, "Lua error captured in background ring")
+
+    -- Clicking Report a Bug with auto-screenshot enabled triggers Screenshot() and opens after 0.15s delay
+    local shotsBefore = Stub.screenshots
+    GA.db.ui.bugAutoScreenshot = true
+    bugBtn:Click()
+    Equal(Stub.screenshots, shotsBefore + 1, "auto-screenshot triggered on click")
+    local dlg = _G.GuildAdventureBugReportFrame
+    Check(dlg ~= nil and not dlg:IsShown(), "dialog waits briefly so screenshot is unobstructed")
+    Pump(0.3)
+    Check(dlg:IsShown(), "dialog opens after screenshot delay")
+    Check(GA.State.bugReport.snapshot ~= nil and GA.State.bugReport.snapshot.id >= 1, "server snapshot frozen on click")
+    Check(#GA.State.bugReport.incidents >= 1, "recent DB incidents received for past picker")
+    Check(not dlg.submitBtn:IsEnabled(), "submit disabled until category, subcategory and description are set")
+
+    -- Select Bot Issue -> Pathing, fill description & optional fields, submit acute report
+    dlg.catButtons[1]:Click()
+    Equal(GA.UI.BugForm.cat, "bot", "selected Bot Issue category")
+    Check(dlg.subButtons[2]:IsShown(), "subcategory buttons shown")
+    dlg.subButtons[2]:Click()
+    Equal(GA.UI.BugForm.sub, "pathing", "selected Pathing subcategory")
+    dlg.descBox.edit:SetText("Bot oscillates on the Stormwind bridge.")
+    dlg.expEdit:SetText("Bot should walk straight across the bridge.")
+    dlg.freqButtons[3]:Click()
+    dlg.tagBoxes[1]:Click()
+    Pump(0.1)
+    Check(dlg.submitBtn:IsEnabled(), "submit enabled when form is complete")
+
+    dlg.submitBtn:Click()
+    Pump(1.2)
+    Check(GA.MockServer.lastBugReport ~= nil, "BUG_REPORT sent to server")
+    Equal(GA.MockServer.lastBugReport.cat, "bot", "category sent")
+    Equal(GA.MockServer.lastBugReport.sub, "pathing", "subcategory sent")
+    Equal(GA.MockServer.lastBugReport.when, "now", "acute timing sent")
+    Equal(GA.MockServer.lastBugReport.freq, "always", "optional frequency sent")
+    Equal(GA.MockServer.lastBugReport.tags, "stuck", "optional tag sent")
+    Check(string.find(GA.MockServer.lastBugReport.errs or "", "Test.lua:42", 1, true) ~= nil, "captured Lua error attached")
+    Check(string.find(GA.MockServer.lastBugReport.shot or "", "Auto-screenshot", 1, true) ~= nil, "screenshot note attached")
+    Check(dlg.resultGroup:IsShown(), "saved confirmation view shown")
+    Check(string.find(dlg.resPath:GetText() or "", "%.zip$") ~= nil, "copyable .zip file path displayed")
+
+    -- Report another bug in the past with auto-screenshot disabled
+    dlg.resCloseBtn:Click()
+    Check(not dlg:IsShown(), "dialog closed")
+    GA.db.ui.bugAutoScreenshot = false
+    shotsBefore = Stub.screenshots
+    GA.UI.OpenBugReport()
+    Equal(Stub.screenshots, shotsBefore, "no screenshot when auto-screenshot is disabled")
+    Check(dlg:IsShown(), "dialog opens immediately when auto-screenshot is off")
+    Pump(0.3)
+
+    dlg.catButtons[6]:Click() -- Dungeon / Raid
+    dlg.subButtons[1]:Click() -- Encounter / Boss
+    dlg.pastBtn:Click()
+    Equal(GA.UI.BugForm.when, "past", "switched to past timing")
+    Check(dlg.pastRow:IsShown(), "past date/window/incident row visible")
+    local days = Stub.OpenDropDown(dlg.dayDD)
+    Check(#days >= 2, "available log dates listed")
+    Stub.ClickItem(days[2])
+    local slots = Stub.OpenDropDown(dlg.slotDD)
+    Stub.ClickItem(slots[3]) -- afternoon
+    local incs = Stub.OpenDropDown(dlg.incDD)
+    Check(#incs >= 2, "past day incidents listed")
+    Stub.ClickItem(incs[2])
+    dlg.descBox.edit:SetText("Group wiped on boss yesterday.")
+    Pump(0.1)
+    dlg.submitBtn:Click()
+    Pump(1.2)
+    Equal(GA.MockServer.lastBugReport.when, "past", "past timing sent")
+    Equal(GA.MockServer.lastBugReport.slot, "afternoon", "time slot sent")
+    Equal(tonumber(GA.MockServer.lastBugReport.inc), 42, "selected historical incident id sent")
+    dlg.resCloseBtn:Click()
+    GA.db.ui.bugAutoScreenshot = true
 end)
 
 Test("textures used", function()

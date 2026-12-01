@@ -94,7 +94,11 @@ namespace
         LockEntry const* lock = sLockStore.LookupEntry(go->GetGOInfo()->GetLockId());
         if (!lock)
             return 0;
-        bool const skipGrey = sGuildBotHolder.IsAIPlayed(player->GetGUID()) && Professions::ShouldSkipGreyNodes(player->GetGUID());
+        bool const aiPlayed = sGuildBotHolder.IsAIPlayed(player->GetGUID());
+        if (aiPlayed && sBotSettings.IsOn(player, Setting::ProfessionsSkipIndoorNodes) && Professions::IsNodeIndoors(go))
+            return 0;
+        bool const skipGrey = aiPlayed && (Professions::ShouldSkipGreyNodes(player->GetGUID()) ||
+            sBotSettings.IsOn(player, Setting::ProfessionsSkipGreyNodes));
         for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
         {
             if (lock->Type[i] != LOCK_KEY_SKILL)

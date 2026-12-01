@@ -92,6 +92,10 @@ public:
     [[nodiscard]] static bool CanOpenGameObjectLock(Player* player, uint32 goEntry);
     // True for QuestMethod == 0 / IsAutoComplete direct turn-in quests that never enter player->getQuestStatusMap().
     [[nodiscard]] static bool IsDirectTurnInQuest(Quest const* quest);
+    // True when `player` already carries, equips, or banks at least MaxCount of a Unique fixed RewardItemId[] of `quest`.
+    [[nodiscard]] static bool OwnsUniqueQuestReward(Player const* player, Quest const* quest);
+    // Full 3-arg CanRewardQuest check across reward choices (checks Unique item limits and bag space, unlike the 2-arg overload).
+    [[nodiscard]] static bool CanRewardQuestFull(Player* player, Quest const* quest);
     // True when `player` carries all RequiredItemId[] counts (and required money, if negative) for a direct turn-in quest.
     [[nodiscard]] static bool HasAllDirectTurnInItems(Player* player, Quest const* quest);
     // True when `provQ` is a valid provider sub-quest (normal, repeatable, or direct turn-in) for `parentQuestId`.

@@ -181,8 +181,13 @@ Write-Conf (Join-Path $modConfigs 'playerbots.conf.dist') (Join-Path $modConfigs
     'Playerbots.RandomBotTalk'                    = '0'
 }
 
-# mod-guild-adventure: template defaults (orders through the guild from afar are gone from the module since 64f3dc7)
-Write-Conf (Join-Path $modConfigs 'mod_guild_adventure.conf.dist') (Join-Path $modConfigs 'mod_guild_adventure.conf') @{}
+# mod-guild-adventure: template defaults + client Screenshots dir for local bug-report screenshot packing/deletion
+$gaModConf = @{}
+if ($GA.Client)
+{
+    $gaModConf['GuildAdventure.BugReport.ScreenshotsDir'] = '"' + ((Join-Path $GA.Client 'Screenshots') -replace '\\', '/') + '"'
+}
+Write-Conf (Join-Path $modConfigs 'mod_guild_adventure.conf.dist') (Join-Path $modConfigs 'mod_guild_adventure.conf') $gaModConf
 
 # mod-ah-bot-plus (pins.json "modules"; docs\server-setup.md "Auction house bot"): a buyer only (the owner,
 # 2026-11-12: the bot buys what players and the guild list, it lists nothing itself). Its character

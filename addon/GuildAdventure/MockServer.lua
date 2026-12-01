@@ -13,7 +13,7 @@ local Codec, Transport, Data = GA.Codec, GA.Transport, GA.Data
 Mock.TICK = 4            -- seconds between simulation steps
 Mock.LATENCY = 0.1       -- simulated round trip
 Mock.ZONE_VERSION = 1
-Mock.SERVER_VERSION = "mock-0.2.0"
+Mock.SERVER_VERSION = "mock-0.2.1"
 Mock.LEADER_GUID = 1
 Mock.MAX_SLOTS = 39
 Mock.MAX_LEVEL = 80
@@ -339,7 +339,7 @@ local function StateFields()
     end
     local orders = {}
     if HasFeature("orders") then
-        orders = { "AUTO", "IDLE", "FOLLOW", "LEVEL_ZONE", "CRAFT", "DUNGEON", "FARM" }
+        orders = { "AUTO", "IDLE", "FOLLOW", "LEVEL_ZONE", "CRAFT", "DUNGEON", "DUNGEON_QUESTS", "FARM" }
     end
     local feat = {}
     for _, u in ipairs(Mock.UNLOCKS) do
@@ -361,6 +361,7 @@ local function ControlFields(busy)
         leader = Mock.LEADER_GUID, ln = S.leader.n, g = S.controlled, cn = ControlledName(),
         busy = busy and true or false, path = busy and "switch" or nil,
         watch = S.watching and true or false,
+        wend = false,
     }
 end
 
@@ -1700,9 +1701,9 @@ INTENTS.ORDER_SET = function(f)
     end
     -- A dungeon run (docs/orders.md "Dungeon runs"): zone = the dungeon's id.
     local dungeon
-    if order == "DUNGEON" then
+    if order == "DUNGEON" or order == "DUNGEON_QUESTS" then
         for _, d in ipairs(Mock.DUNGEONS) do
-            if d.id == Codec.Int(f.zone, 0) and not d.raid and d.run ~= false then
+            if d.id == Codec.Int(f.zone, 0) and (order == "DUNGEON_QUESTS" or not d.raid) and d.run ~= false then
                 dungeon = d
             end
         end
@@ -1735,6 +1736,9 @@ INTENTS.ORDER_SET = function(f)
         bot.oz, bot.ozn = dungeon.id, dungeon.n
         bot.druns, bot.drund = math.max(1, math.min(Codec.Int(f.runs, 1), 10)), 0
         note = "On the way to " .. dungeon.n
+    elseif order == "DUNGEON_QUESTS" then
+        bot.oz, bot.ozn = dungeon.id, dungeon.n
+        note = "Doing dungeon quests for " .. dungeon.n
     elseif order == "FARM" then
         bot.oz, bot.ozn = farmItem.item, farmItem.n
         -- The target stock (0 = none) and what the guild storage holds of the item.
@@ -2855,7 +2859,7 @@ INTENTS.ORDER_QUEUE_ADD = function(f)
         if zn == "" then
             return ReplyError(r, "FARM_INVALID", "No creature drops that item.")
         end
-    elseif order == "DUNGEON" then
+    elseif order == "DUNGEON" or order == "DUNGEON_QUESTS" then
         for _, d in ipairs(Mock.DUNGEONS) do
             if d.id == zoneId then
                 zn = d.n
@@ -2946,6 +2950,20 @@ INTENTS.INBOX_ACT = function(f)
     Ack(r)
 end
 
+INTENTS.INBOX_CLEAR = function(f)
+    local r = Codec.Int(f.r)
+    S.inbox = {}
+    SendInbox()
+    Ack(r)
+end
+
+INTENTS.EVENTS_CLEAR = function(f)
+    local r = Codec.Int(f.r)
+    S.events = {}
+    SendEvents()
+    Ack(r)
+end
+
 INTENTS.BOUNTY_REROLL = function(f)
     local r = Codec.Int(f.r)
     EnsureMockBounties()
@@ -2956,6 +2974,77 @@ INTENTS.BOUNTY_REROLL = function(f)
     S.bounties = BuildMockBounties(3)
     SendBounties()
     Ack(r)
+end
+
+INTENTS.BUG_SNAPSHOT = function(f)
+    local r = Codec.Int(f.r)
+    Mock.nextBugSnap = (Mock.nextBugSnap or 0) + 1
+    local today = date("%Y-%m-%d", time())
+    local yesterday = date("%Y-%m-%d", time() - 86400)
+    local botGuid = Codec.Int(f.tg, 0)
+    if botGuid == 0 then
+        botGuid = S.controlled or Mock.LEADER_GUID
+    end
+    local bot = S.bots[botGuid] or S.leader
+    local activeRun = S.dungeonRuns and S.dungeonRuns[1]
+    Reply("BUG_SNAP", {
+        id = Mock.nextBugSnap,
+        at = time(),
+        bot = botGuid,
+        bn = bot and bot.n or "",
+        tn = tostring(f.tn or ""),
+        te = 0,
+        tg = Codec.Int(f.tg, 0),
+        d = activeRun and activeRun.d or 0,
+        dn = activeRun and activeRun.dn or "",
+        ["local"] = true,
+        days = { today, yesterday },
+    })
+    Reply("BUG_INCIDENTS_BEGIN", { n = 1 })
+    Reply("BUG_INC", {
+        id = 42,
+        t = time() - 86400,
+        g = botGuid,
+        bn = bot and bot.n or "Aldric",
+        k = "death",
+        tag = "overpulled_pack_3plus",
+        zn = "Westfall",
+        sum = "Aldric died to Defias Pillager x3",
+    })
+    Reply("BUG_INCIDENTS_END", {})
+    Ack(r)
+end
+
+INTENTS.BUG_REPORT = function(f)
+    local r = Codec.Int(f.r)
+    local cat = tostring(f.cat or "")
+    local desc = tostring(f.desc or "")
+    if cat == "" or desc == "" then
+        return ReplyError(r, "BUG_REFUSED", "Category and description are required.")
+    end
+    Mock.lastBugReport = f
+    local sub = tostring(f.sub or "other")
+    local id = "GA-Bug-" .. date("%Y%m%d-%H%M%S", time()) .. "-" .. cat .. "-" .. sub
+    Ack(r)
+    local incShot = f.incshot == "1" or f.incshot == true
+    local delShot = f.delshot == "1" or f.delshot == true
+    Reply("BUG_SAVED", {
+        ok = true,
+        id = id,
+        file = id .. ".zip",
+        path = "game\\bugreports\\" .. id .. ".zip",
+        kb = 128,
+        logs = 312,
+        ["local"] = true,
+        shotInc = incShot,
+        shotDel = (not incShot) and delShot,
+        err = "",
+    })
+end
+
+INTENTS.BUG_DISCARD_SHOT = function(f)
+    Mock.lastDiscardedShotAt = Codec.Int(f.shotAt, 0)
+    Ack(Codec.Int(f.r))
 end
 
 function Mock.HandleMessage(encoded)

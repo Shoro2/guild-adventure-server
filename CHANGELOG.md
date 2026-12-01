@@ -2,6 +2,36 @@
 
 All notable changes to Guild Adventure are documented here.
 
+## v0.2.1 (2026-12-01)
+
+### In-game bug reporter and UI improvements
+- **In-game Bug Reporter (`Report a Bug` / `/ga bug`):** draggable button beside the control bar and key binding that freezes a live telemetry snapshot (character, squad/dungeon peers, target, orders, navmesh, gear, quest log), slices recent or past-day server logs and recorded bot incidents into one redacted `.zip` archive in `bugreports/`, and shows a copyable file path.
+- **Optional screenshot capture and packing:** added an **Include screenshot** checkbox at the bottom of the bug-report dialog (on by default when auto-screenshot is enabled in **Settings > Addon**). Checked reports pack the screenshot directly into the `.zip` (`GuildAdventure.BugReport.ScreenshotsDir`); unchecking omits and deletes the newly taken screenshot on submit or cancel; turning auto-screenshot off takes no screenshot at all.
+- **Guild perks reset:** added a **Reset perks** button on the **Perks** tab to refund spent guild perk points.
+- **Events & Attention clear buttons and safe window resize:** added right-aligned **Clear** buttons to both the Overview Events and Attention lists, and clamped main window resizing inside the screen so the bottom tabs and resize grip stay reachable.
+
+### Questing, dungeon quests and crafting
+- **Expanded 1–60 quest coverage and `DUNGEON_QUESTS` order (mod-playerbots patch 0008):** added the **Dungeon quests** order to gather open-world prequests and dungeon quests for an instance before a run (advancing the order queue or returning to Autopilot), enabled open-world group/elite quests (up to 5 players) via `QuestPartners`, protected dungeon/raid and permanent class/profession quests from log cleanup, and auto-queued affordable crafted quest items as Guild Craft Orders.
+- **Quest edge-case fixes:** repeatable writs and reputation turn-ins now run only once in Auto/Quest mode; bots check unique quest rewards before picking up quests, support death-summon gossip credits, step inside small `GAMEOBJECT_TYPE_SPELL_FOCUS` radii (2–5 yd, e.g. *Red Snapper - Very Tasty!*), route local-portal errands and flights (e.g. Stormwind Wizard's Sanctum) through teleporter entrances first, only block NPC quests once the bot actually reached the NPC's floor (`OtherLevelYards` 6 yd), and block unplayable scripted quests (*Plagued Lands* 2118, *Kodo Roundup* 5561, *The Battle of Darrowshire* 5721, *The Kessel Run* 9663).
+- **Gathering filters and crafting fixes:** added guild/bot settings to skip indoor/cave gathering nodes and skip grey nodes; `CraftService` now checks bag space (with a bag sweep fallback), drops Druid/Ghost Wolf shapeshift before each craft cast, skips repeatable craft orders, and avoids rapid 1 Hz smelting retries.
+
+### Travel, pathing, caves and dungeons
+- **Travel mob detour:** travelling bots now steer around hostile creatures on their path instead of pulling them (enabled by default while mounted; optional setting for on-foot travel as well).
+- **Proactive travel mounting with 20-yd lookahead:** bots promptly mount up for outdoor travel (`>= 45 yd`) unless the next 20 yards along the route enter a building/cave, deep water or hostile aggro range, and `WalkTo` no longer interrupts active mount casts.
+- **Cave and under-map floor prevention and recovery:** tightened `StandsOnNavmesh` 3D/Z proximity so overhead cave floors no longer mask under-floor clips, lifted stranded under-floor bots onto the walkable cave/WMO floor `1–18 yd` directly above before falling back to open-world terrain, lowered the under-floor threshold, and refused cave under-floor drops in `GroundGuard` and `FightEscape`.
+- **Roamer wait-loop breaker and cleanup:** lingering roamers (such as Stitches) no longer trap bots indefinitely — lingering detection switches objectives or routes around them, and dead or despawned roamers are cleared immediately once their grid is loaded.
+- **Dungeon stair pathing fixes:** fixed stair pacing loops in `ViaDungeonPath` (e.g. Shadowfang Keep), excluded cross-floor room mobs from way-blocker checks, and refused timed-out blockers.
+- **Guild Attention stuck false-positives:** cleared stale `stuckSince` timers on task arrival, transport phase transitions and Deeprun Tram crossings, and suppressed stalled alerts while bots are dead, flying, on a transport, waiting for a lift/roamer or actively working at their spot.
+
+### Watch mode, control swap, flights and auto-equip
+- **Flight path preservation and Take over on landing:** logout, shutdown and AI handoffs preserve active taxi flights and safely recover mid-air logins; clicking **Take over** while watching a flying character shows *"Taking over when the flight lands..."* (with **Cancel**) and hands back control automatically on landing.
+- **Watch-on-login sync, logout handoff and root desync fixes (mod-playerbots patch 0007):** delayed auto watch mode until exit from the loading screen, cleared 20-second logout countdown sit/root/stun flags on AI handoff, restricted synthetic root/unroot and knockback updates to headless bots, added periodic `ClearStaleRoot`, and skipped `OwnStep` splines while rooted.
+- **Weapon, off-hand and trinket auto-equip fixes (mod-playerbots patch 0006):** eliminated phantom equip whispers and swap loops (in combat, under 2H weapons, unique-equipped items and profession tools), compared 2H weapons against combined main-hand + off-hand value, and enforced `EquipUpgradeThreshold` on jewelry, trinkets and off-hands.
+
+### Installer (`guild-adventure-local`)
+- Automatically configures `GuildAdventure.BugReport.ScreenshotsDir` to `<Client>/Screenshots` so local bug reports pack screenshots straight into the `.zip` archive.
+- Preserves server defaults `InstantFlightPaths = 0`, `AllFlightPaths = 0` and `PreventAFKLogout = 2`.
+
 ## v0.2.0 (2026-11-30)
 
 ### Guild-wide farming, crafting supply and guild bank
