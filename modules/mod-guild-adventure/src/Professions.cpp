@@ -23,6 +23,7 @@
 #include "GuildAdventureMgr.h"
 #include "CraftOrders.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "Item.h"
 #include "Bag.h"
 #include "LootMgr.h"
@@ -193,7 +194,7 @@ namespace
         if (!enchant)
             return "none";
         SpellItemEnchantmentEntry const* entry = sSpellItemEnchantmentStore.LookupEntry(enchant);
-        return entry && entry->description[0] && *entry->description[0] ? std::string(entry->description[0]) : std::string("an enchantment");
+        return entry ? std::string(GuildAdventure::DbcText(entry->description, "an enchantment")) : std::string("an enchantment");
     }
 
     // Every scroll of an enchanting recipe (the recipe written on a vellum): the scroll's item and the recipe. Built once.
@@ -727,7 +728,7 @@ uint32 Professions::LearnPlanned(GuildBot const& bot, Player* player) const
         {
             SkillLineEntry const* line = sSkillLineStore.LookupEntry(skill);
             LOG_INFO(ActivityLog, "activity: {} learned {} thing{} of {} where it stands (profession plan; skill {} of {})", bot.name, here,
-                here == 1 ? "" : "s", line ? line->name[0] : "its profession", player->GetPureSkillValue(skill),
+                here == 1 ? "" : "s", line ? GuildAdventure::DbcText(line->name, "its profession") : "its profession", player->GetPureSkillValue(skill),
                 player->GetPureMaxSkillValue(skill));
         }
         learned += here;
@@ -1946,7 +1947,7 @@ std::string Professions::LearnCarriedRecipes(Player* player)
         player->DestroyItemCount(proto->ItemId, 1, true);
         player->learnSpell(teaches, false);
         SkillLineEntry const* line = sSkillLineStore.LookupEntry(proto->RequiredSkill);
-        learned += Acore::StringFormat("{}{} ({} {})", learned.empty() ? "" : ", ", proto->Name1, line ? line->name[0] : "skill",
+        learned += Acore::StringFormat("{}{} ({} {})", learned.empty() ? "" : ", ", proto->Name1, line ? GuildAdventure::DbcText(line->name, "skill") : "skill",
             player->GetPureSkillValue(proto->RequiredSkill));
     }
     return learned;
@@ -1989,7 +1990,7 @@ std::string Professions::BuyRecipesAt(Player* player, Creature* vendor)
         player->learnSpell(offer.teaches, false);
         ++count;
         SkillLineEntry const* line = sSkillLineStore.LookupEntry(offer.proto->RequiredSkill);
-        bought += Acore::StringFormat("{}{} ({} {}; {}, {})", bought.empty() ? "" : ", ", offer.proto->Name1, line ? line->name[0] : "skill",
+        bought += Acore::StringFormat("{}{} ({} {}; {}, {})", bought.empty() ? "" : ", ", offer.proto->Name1, line ? GuildAdventure::DbcText(line->name, "skill") : "skill",
             player->GetPureSkillValue(offer.proto->RequiredSkill), GuildBudget::MoneyText(offer.price),
             grant.fromGuild ? "the guild bank paid " + GuildBudget::MoneyText(grant.fromGuild) : std::string("from its own money"));
     }
@@ -2085,7 +2086,7 @@ uint32 Professions::LearnStoredRecipes(AdventureGuild const& guild) const
             --copies;
             member->learnSpell(teaches, false);
             LOG_INFO(ActivityLogName, "activity: {} took 1 x {} from the guild storage (a recipe it can learn) and learned it: {} ({} {}{})",
-                member->GetName(), proto->Name1, sSpellMgr->GetSpellInfo(teaches)->SpellName[0], line ? line->name[0] : "skill",
+                member->GetName(), proto->Name1, GuildAdventure::DbcText(sSpellMgr->GetSpellInfo(teaches)->SpellName), line ? GuildAdventure::DbcText(line->name, "skill") : "skill",
                 member->GetPureSkillValue(skill), able.size() > 1 ? Acore::StringFormat("; {} of the guild could have learned it", able.size()) :
                 std::string());
             ++learned;
@@ -2288,7 +2289,7 @@ bool Professions::EnchantForSkill(GuildBot const& bot, Player* player, uint32 ba
     job.skillBefore = value;
     _enchanting[player->GetGUID()] = job;
     SpellInfo const* info = sSpellMgr->GetSpellInfo(bestSpell);
-    text = Acore::StringFormat("{} x {} on its {}", job.left, info->SpellName[0], bestItem->GetTemplate()->Name1);
+    text = Acore::StringFormat("{} x {} on its {}", job.left, GuildAdventure::DbcText(info->SpellName), bestItem->GetTemplate()->Name1);
     return true;
 }
 
@@ -2492,7 +2493,7 @@ std::string Professions::DescribeEnchanting(ObjectGuid character) const
     if (itr->second.apply)
         return "Putting a scroll of the guild storage on its gear: " + itr->second.text;
     SpellInfo const* info = sSpellMgr->GetSpellInfo(itr->second.spell);
-    return Acore::StringFormat("Enchanting its own gear for skill: {} ({} of {})", info ? info->SpellName[0] : "an enchantment",
+    return Acore::StringFormat("Enchanting its own gear for skill: {} ({} of {})", info ? GuildAdventure::DbcText(info->SpellName, "an enchantment") : "an enchantment",
         itr->second.done, itr->second.done + itr->second.left);
 }
 
@@ -2574,7 +2575,7 @@ bool Professions::StepEnchanting(Player* player)
             return true;
         }
         why = "the cast failed";
-        LOG_INFO(ActivityLogName, "activity: {} cannot cast {} on {} (result {})", player->GetName(), info->SpellName[0],
+        LOG_INFO(ActivityLogName, "activity: {} cannot cast {} on {} (result {})", player->GetName(), GuildAdventure::DbcText(info->SpellName),
             job.vellum ? std::string("a vellum") : "its " + std::string(item->GetTemplate()->Name1), uint32(result));
     }
     uint32 const owner = sStorageService.GetOwnerOf(player);
@@ -2608,7 +2609,7 @@ bool Professions::StepEnchanting(Player* player)
     }
     else if (job.done)
         LOG_INFO(ActivityLogName, "activity: {} put {} on its own {} {} time{} for its profession: Enchanting {} -> {} (ended: {})",
-            player->GetName(), info ? info->SpellName[0] : "an enchantment", item ? item->GetTemplate()->Name1 : "gear", job.done,
+            player->GetName(), info ? GuildAdventure::DbcText(info->SpellName, "an enchantment") : "an enchantment", item ? item->GetTemplate()->Name1 : "gear", job.done,
             job.done == 1 ? "" : "s", job.skillBefore, player->GetPureSkillValue(SKILL_ENCHANTING), why);
     _enchanting.erase(itr);
     return false;

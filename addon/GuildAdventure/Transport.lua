@@ -236,13 +236,42 @@ local function DeliverChunk(chunk)
     end
 end
 
-local sendBudget = 0
+local sendBudget = Transport.SEND_RATE
+local lastBudgetAt = nil
 local expireTimer = 0
-sendFrame:SetScript("OnUpdate", function(self, elapsed)
-    sendBudget = math.min(Transport.SEND_RATE, sendBudget + elapsed * Transport.SEND_RATE)
+
+local function RefillBudget()
+    local now = GetTime()
+    if not lastBudgetAt then
+        lastBudgetAt = now
+        return
+    end
+    local dt = now - lastBudgetAt
+    if dt > 0 then
+        sendBudget = math.min(Transport.SEND_RATE, sendBudget + dt * Transport.SEND_RATE)
+        lastBudgetAt = now
+    elseif dt < 0 then
+        lastBudgetAt = now
+    end
+end
+
+local function DrainQueue()
+    RefillBudget()
     while sendBudget >= 1 and #queue > 0 do
         sendBudget = sendBudget - 1
         DeliverChunk(table.remove(queue, 1))
+    end
+end
+
+sendFrame:SetScript("OnUpdate", function(self, elapsed)
+    if Transport.backend == "live" then
+        DrainQueue()
+    else
+        sendBudget = math.min(Transport.SEND_RATE, sendBudget + elapsed * Transport.SEND_RATE)
+        while sendBudget >= 1 and #queue > 0 do
+            sendBudget = sendBudget - 1
+            DeliverChunk(table.remove(queue, 1))
+        end
     end
     expireTimer = expireTimer + elapsed
     if expireTimer > 1 then
@@ -265,8 +294,15 @@ function Transport.Send(encoded)
     for i = 1, #chunks do
         queue[#queue + 1] = chunks[i]
     end
-    if not sendFrame:IsShown() then
-        sendBudget = 1 -- the first chunk goes out on the next frame
+    -- Live mode sends immediately within the GetTime()-backed SEND_RATE budget so addon commands
+    -- do not stall when WoW's D3D9 OnUpdate loop pauses (e.g. monitor sleep / screen lock; F-83).
+    if Transport.backend == "live" then
+        DrainQueue()
+    end
+    if #queue > 0 and not sendFrame:IsShown() then
+        if Transport.backend ~= "live" then
+            sendBudget = 1 -- mock backend keeps next-frame async delivery
+        end
         sendFrame:Show()
     end
     return true
@@ -292,12 +328,17 @@ function Transport.OnAddonMessage(prefix, message, distribution, sender)
     elseif reassembler.count > 0 then
         sendFrame:Show() -- keep the expiry tick running while partials exist
     end
+    if Transport.backend == "live" and #queue > 0 then
+        DrainQueue()
+    end
 end
 
 function Transport.SetBackend(backend)
     Transport.backend = backend
     Transport.echoSeen = false
     queue = {}
+    sendBudget = (backend == "live") and Transport.SEND_RATE or 0
+    lastBudgetAt = nil
     reassembler:Reset()
 end
 

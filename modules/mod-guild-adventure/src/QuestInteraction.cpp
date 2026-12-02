@@ -4,6 +4,7 @@
 
 #include "QuestInteraction.h"
 #include "ConditionMgr.h"
+#include "GuildAdventureUtil.h"
 #include "Creature.h"
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
@@ -720,6 +721,8 @@ namespace
             else
                 WhereToStand(spell, conditions, plan);
             plan.bringsCreature = bringsCreature;
+            if (bringsCreature)
+                plan.brought = entry;
             if (plan.target == InteractionTarget::None && plan.walkObjects.empty() && !bringsCreature)
             {
                 // Nowhere named: use it next to the objective's creature (an area effect, a credit by proximity).
@@ -749,7 +752,8 @@ namespace
                 ObjectName(plan.targetEntries.front()) : (plan.walkObjects.empty() ? std::string("the spot") :
                 Acore::StringFormat("next to {}", ObjectName(plan.walkObjects.front()))),
                 plan.weakenBelow ? Acore::StringFormat(" below {}% health", uint32(plan.weakenBelow)) : std::string(),
-                bringsCreature ? Acore::StringFormat(" and fight {}", CreatureName(entry)) : std::string());
+                bringsCreature ? Acore::StringFormat(" and {} {}", QuestInteraction::CanKill(player, entry) ? "fight" : "defend",
+                    CreatureName(entry)) : std::string());
             return plan;
         }
 
@@ -788,7 +792,7 @@ namespace
                 }
             }
             SpellInfo const* first = sSpellMgr->GetSpellInfo(plan.castSpells.front());
-            plan.describe = Acore::StringFormat("cast {} at {}", first ? first->SpellName[0] : "a spell",
+            plan.describe = Acore::StringFormat("cast {} at {}", first ? GuildAdventure::DbcText(first->SpellName, "a spell") : "a spell",
                 CreatureName(plan.targetEntries.front()));
             return plan;
         }
@@ -819,7 +823,8 @@ namespace
                     plan.range = ObjectUseRange;
                     plan.bringsCreature = true;
                     plan.brought = entry;
-                    plan.describe = Acore::StringFormat("use {} and fight {}", ObjectName(plan.targetEntries.front()), CreatureName(entry));
+                    plan.describe = Acore::StringFormat("use {} and {} {}", ObjectName(plan.targetEntries.front()),
+                        QuestInteraction::CanKill(player, entry) ? "fight" : "defend", CreatureName(entry));
                     return plan;
                 }
             }

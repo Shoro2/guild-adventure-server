@@ -136,7 +136,7 @@ namespace
         { Setting::RiskMaxFightCostPercent, "Risk.MaxFightCostPercent", "danger", SettingType::Int, 10, 1000, 5, 100, "%", true, false, "",
             GA_FLOAT(riskMaxFightCost, 100),
             "Most a fight may cost",
-            "A quest or grind target waits while the fight it means would cost the bot more than this share of its health (from its own fights; squads count together). 100% = all of it." },
+            "A quest or grind target waits while the fight it means would cost the bot more than this share of its health (from its own fights; squads count together). Bots automatically tighten to 80% of this after a recent death or retreat at their level, and relax to 120% while fighting smoothly." },
         { Setting::RiskCautiousDeaths, "Risk.CautiousDeaths", "danger", SettingType::Int, 0, 20, 1, 1, "deaths", true, false, "",
             GA_INT(riskCautiousDeaths),
             "Play it safe after deaths",

@@ -22,6 +22,7 @@
 #include "MotionMaster.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "Item.h"
 #include "Log.h"
 #include "ObjectMgr.h"
@@ -30,6 +31,7 @@
 #include "Player.h"
 #include "ObjectAccessor.h"
 #include "PathGenerator.h"
+#include "RiskModel.h"
 #include "RoadMap.h"
 #include "Spell.h"
 #include "SpellAuraEffects.h"
@@ -544,6 +546,30 @@ void OrderService::TrackFight(Player* player, BotRuntime& rt)
     consider(victim);
     for (Unit const* attacker : player->getAttackers())
         consider(attacker);
+    // Melee combat stall guard: if a melee bot has dealt no damage for >= 6 s while a live hostile stands right in
+    // melee reach and the bot is neither casting, moving, controlled nor fleeing, ensure it targets, faces and swings
+    // at that attacker before the 15-s unhit/20-s losing circuit breaker aborts the fight.
+    constexpr uint32 MeleeNudgeAfterMs = 6 * IN_MILLISECONDS;
+    constexpr uint32 MeleeNudgeCooldownMs = 3 * IN_MILLISECONDS;
+    static std::unordered_map<ObjectGuid, uint32> sMeleeNudgeAt;
+    if (held && !foeHurt && !rt.escape.active && !player->IsInFlight() && !player->IsNonMeleeSpellCast(false) &&
+        !player->isMoving() && !player->HasUnitState(UNIT_STATE_CONTROLLED) && BotDriver::FightsInMelee(player) &&
+        !held->IsInEvadeMode() && player->IsWithinMeleeRange(held) && player->IsValidAttackTarget(held) &&
+        getMSTimeDiff(fight.foeLossAt, quietNow) >= MeleeNudgeAfterMs &&
+        (player->GetVictim() != held || !player->HasUnitState(UNIT_STATE_MELEE_ATTACKING) || !player->HasInArc(float(M_PI), held)))
+    {
+        uint32& lastNudge = sMeleeNudgeAt[player->GetGUID()];
+        if (!lastNudge || getMSTimeDiff(lastNudge, quietNow) >= MeleeNudgeCooldownMs)
+        {
+            lastNudge = quietNow ? quietNow : 1;
+            Creature* meleeTarget = const_cast<Creature*>(held);
+            BotDriver::Attack(player, meleeTarget, false);
+            if (!player->HasInArc(float(M_PI), meleeTarget))
+                player->SetFacingToObject(meleeTarget);
+            if (player->GetVictim() != meleeTarget || !player->HasUnitState(UNIT_STATE_MELEE_ATTACKING))
+                player->Attack(meleeTarget, true);
+        }
+    }
     bool groupFights = false;
     if (Group* group = player->GetGroup())
         for (GroupReference* ref = group->GetFirstMember(); ref && !groupFights; ref = ref->next())
@@ -573,11 +599,19 @@ void OrderService::TrackFight(Player* player, BotRuntime& rt)
                 target && !player->HasInArc(float(M_PI), target) ? ", not facing it" : "", BotDriver::AIState(player));
         }
         else if (!timedOut)
+        {
+            Unit const* target = victim ? victim : ObjectAccessor::GetUnit(*player, player->GetTarget());
             LOG_INFO(ActivityLog, "activity: {} has hurt none of its foes in {} s of fight{} and has lost {}% of its health meanwhile: it "
                 "cannot get at {} (level {}, {:.0f} yd away, last action \"{}\"): the module ends the fight and the bot leaves that "
-                "creature alone for {} min", rt.name, getMSTimeDiff(fight.startedAt, quietNow) / IN_MILLISECONDS,
+                "creature alone for {} min [its target {}; {}{}{}; AI {}]", rt.name, getMSTimeDiff(fight.startedAt, quietNow) / IN_MILLISECONDS,
                 fight.water ? " in the water" : "", uint32(fight.healthStart - health), held->GetName(), uint32(held->GetLevel()),
-                player->GetExactDist(held), BotDriver::LastAction(player), UndyingAsideMs / (MINUTE * IN_MILLISECONDS));
+                player->GetExactDist(held), BotDriver::LastAction(player), UndyingAsideMs / (MINUTE * IN_MILLISECONDS),
+                target ? Acore::StringFormat("{} at {:.0f}% health, {:.0f} yd{}", target->GetName(), target->GetHealthPct(),
+                    player->GetExactDist(target), target == static_cast<Unit const*>(held) ? " (the same)" : "") : std::string("none"),
+                player->HasUnitState(UNIT_STATE_MELEE_ATTACKING) ? "swinging" : "not swinging",
+                target && player->IsWithinMeleeRange(target) ? ", in melee reach" : ", out of melee reach",
+                target && !player->HasInArc(float(M_PI), target) ? ", not facing it" : "", BotDriver::AIState(player));
+        }
         else
             LOG_INFO(ActivityLog, "activity: {} has been in a fight for {} s in which its foes have lost nothing for {} s: {} (level {}) "
             "{} (health {}%, last action \"{}\"): the module ends the fight and the bot leaves that creature alone for {} min",
@@ -695,7 +729,7 @@ void OrderService::TrackFight(Player* player, BotRuntime& rt)
             spell = player->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL);
         LOG_INFO(ActivityLog, "activity: {} fight trace {} s: health {}%, mana {}%, {}, {}{}; {}", rt.name,
             getMSTimeDiff(fight.startedAt, getMSTime()) / IN_MILLISECONDS, uint32(health), uint32(ManaPercent(player)),
-            spell ? Acore::StringFormat("casts {}", spell->GetSpellInfo()->SpellName[0]) : std::string("casts nothing"),
+            spell ? Acore::StringFormat("casts {}", GuildAdventure::DbcText(spell->GetSpellInfo()->SpellName)) : std::string("casts nothing"),
             player->isMoving() ? "moving" : "standing",
             pet ? Acore::StringFormat(", pet at {:.0f}%", pet->IsAlive() ? pet->GetHealthPct() : 0.0f) : std::string(),
             nearest ? Acore::StringFormat("{} at {:.0f}% health, {:.0f} yd away, on {}{}", nearest->GetName(), nearest->GetHealthPct(),
@@ -765,7 +799,7 @@ void OrderService::StepSelfHeal(Player* player, BotRuntime& rt)
                 if (player->CastSpell(player, emergency, false) != SPELL_CAST_OK)
                     continue;
                 SpellInfo const* info = sSpellMgr->GetSpellInfo(emergency);
-                LOG_INFO(ActivityLog, "activity: {} casts {} at {}% health", rt.name, info ? info->SpellName[0] : "its emergency spell", uint32(at));
+                LOG_INFO(ActivityLog, "activity: {} casts {} at {}% health", rt.name, info ? GuildAdventure::DbcText(info->SpellName, "its emergency spell") : "its emergency spell", uint32(at));
                 rt.nextSelfHeal = now + (first == 633 ? GlobalCooldownMs : 300);
                 if (first == 633 && rt.fight.active && rt.fight.selfHeals < 255)
                     ++rt.fight.selfHeals;
@@ -900,7 +934,7 @@ void OrderService::StepSelfBuff(Player* player, BotRuntime& rt)
         return;
     SpellInfo const* info = sSpellMgr->GetSpellInfo(spell);
     LOG_INFO(ActivityLog, "activity: {} puts on {} (mod-playerbots does not at its level)", player->GetName(),
-        info && info->SpellName[0] ? info->SpellName[0] : "its armour");
+        info ? GuildAdventure::DbcText(info->SpellName, "its armour") : "its armour");
     BotDriver::PauseAI(player, 300);
 }
 
@@ -1177,6 +1211,28 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                         EndRest(player, rt, "its squad fights");
                     return false;
                 }
+    // Likewise no rest while an active quest ward (escort, Stay/Lead event, or friendly summoned quest ward such as the
+    // Infused Crystal of "Powering our Defenses") is under attack within reach and the bot has health to defend it.
+    if (!player->IsInCombat() && HealthPercent(player) >= 30)
+    {
+        uint32 wardEntry = 0;
+        if (rt.task.kind == TaskKind::Escort)
+            wardEntry = rt.task.escortEntry;
+        else if (rt.task.kind == TaskKind::Event &&
+            (rt.task.event.kind == QuestEventKind::Stay || rt.task.event.kind == QuestEventKind::Lead))
+            wardEntry = rt.task.event.entry;
+        else if (rt.task.kind == TaskKind::Interact && rt.task.plan.bringsCreature && rt.task.actedAt)
+            wardEntry = rt.task.plan.brought;
+        if (wardEntry)
+            if (Creature* ward = player->FindNearestCreature(wardEntry, 45.0f, true);
+                ward && !player->IsValidAttackTarget(ward) && !ward->IsHostileTo(player) &&
+                (!ward->getAttackers().empty() || (ward->GetVictim() && player->IsValidAttackTarget(ward->GetVictim()))))
+            {
+                if (rt.rest.active)
+                    EndRest(player, rt, "its ward is under attack");
+                return false;
+            }
+    }
     BotRuntime::Rest& rest = rt.rest;
     // A following bot keeps up with whoever it follows.
     if (!settings.restEnable || bot.order.type == OrderType::Follow)
@@ -1207,7 +1263,7 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
     // and 75 % mana, which is 74 %). A pull that was called off for a rest asks for its own amount (CheckPull).
     if (rt.restWant > 0.0f && now >= rt.restWantUntil)
         rt.restWant = 0.0f;
-    float const fightLimit = std::max(0.3f, sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent));
+    float const fightLimit = std::max(0.3f, Risk::EffectiveFightCostLimit(player));
     float const want = !sBotSettings.IsOn(player, Setting::RiskEnable) ? 0.0f :
         std::max(rt.restWant, std::min(0.95f, Escape::FoeCost(rt, player->GetLevel(), 0) / fightLimit));
     float const has = Escape::BudgetOf(player);
@@ -1225,7 +1281,8 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                 return true;
             for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
                 if (Player* member = ref->GetSource(); member && member != player && member->getClass() == CLASS_MAGE &&
-                    member->IsInWorld() && member->IsAlive())
+                    member->IsInWorld() && member->IsAlive() && member->GetMap() == player->GetMap() &&
+                    (KnownRank(member, 5504) != 0 || CountUsable(member, DrinkSpellCategory) > 2))
                     return false;
             return true;
         }();
@@ -1306,19 +1363,92 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
     bool const wet = water == 2 || depth > Escape::RestWaterYards;
 
     // A mage keeps a small stock of water and food it conjures itself (the owner, 2026-11-13: [quote left out]): with fewer than Provisions.ConjureBelow pieces it stops
-    // where nothing hostile is near and casts, up to twice that. What it conjures next (0: nothing):
+    // where nothing hostile is near and casts, up to twice that. In a group/dungeon it also conjures extra water
+    // when nearby mana teammates are short on drink (F-65: Tinkerspark sat at 4 mixed drinks / 100% mana beside
+    // three dry teammates who spent 351 s passively regenerating mana in Deadmines). What it conjures next (0: nothing):
     constexpr uint32 ConjureFood = 587;
     constexpr uint32 ConjureWater = 5504;
     constexpr float ConjureQuietYards = 25.0f;
     constexpr uint32 ConjureRetryMs = 15 * IN_MILLISECONDS;
+    constexpr float MageGiveYards = 40.0f;
+    constexpr uint32 MageSharePieces = 4;
+    constexpr uint32 MageKeepsPieces = 2;
     uint32 conjureSpell = 0;
     char const* conjureWhat = "";
+    bool groupInCombat = false;
+    bool partyNeedsWater = false;
+    if (Group* group = player->GetGroup())
+    {
+        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+        {
+            Player* member = ref->GetSource();
+            if (!member || !member->IsInWorld() || !member->IsAlive() || member->GetMap() != player->GetMap())
+                continue;
+            if (member->IsInCombat() && (!member->getAttackers().empty() || member->GetVictim()) &&
+                member->IsWithinDistInMap(player, 60.0f))
+            {
+                groupInCombat = true;
+                break;
+            }
+        }
+    }
+    if (rest.active && rest.onlyConjure && groupInCombat)
+    {
+        EndRest(player, rt, "its group fights");
+        return false;
+    }
     if (player->getClass() == CLASS_MAGE && settings.provisionsConjureBelow && now >= rt.nextConjure && !wet)
     {
         uint32 const stock = settings.provisionsConjureBelow * (rest.active && rest.conjuring ? 2 : 1);
         uint32 const waterSpell = KnownRank(player, ConjureWater);
         uint32 const foodSpell = KnownRank(player, ConjureFood);
-        if (waterSpell && CountUsable(player, DrinkSpellCategory) < stock)
+        uint32 waterStock = stock;
+        if (waterSpell && !groupInCombat && mana >= 45)
+        {
+            if (Group* group = player->GetGroup())
+            {
+                uint32 waterItemEntry = 0;
+                uint32 waterReqLevel = 0;
+                if (SpellInfo const* waterInfo = sSpellMgr->GetSpellInfo(waterSpell))
+                {
+                    waterItemEntry = waterInfo->Effects[EFFECT_0].ItemType;
+                    if (ItemTemplate const* proto = waterItemEntry ? sObjectMgr->GetItemTemplate(waterItemEntry) : nullptr)
+                        waterReqLevel = proto->RequiredLevel;
+                }
+                ItemPosCountVec canStore;
+                bool const mageHasRoom = !waterItemEntry ||
+                    player->CanStoreNewItem(NULL_BAG, NULL_SLOT, canStore, waterItemEntry, 1) == EQUIP_ERR_OK;
+                uint32 thirstyMates = 0;
+                if (mageHasRoom)
+                {
+                    for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+                    {
+                        Player* member = ref->GetSource();
+                        if (!member || member == player || member->getClass() == CLASS_MAGE || !member->IsInWorld() ||
+                            !member->IsAlive() || member->GetMap() != player->GetMap() ||
+                            !player->IsWithinDistInMap(member, MageGiveYards) || !UsesMana(member) ||
+                            member->GetLevel() < waterReqLevel || !member->GetFreeInventorySpace())
+                            continue;
+                        if (CountUsable(member, DrinkSpellCategory) < MageSharePieces)
+                            ++thirstyMates;
+                    }
+                }
+                bool const partyCapReached = rest.active && rest.onlyConjure &&
+                    getMSTimeDiff(rest.startedAt, now) >= 15 * IN_MILLISECONDS &&
+                    CountUsable(player, DrinkSpellCategory) >= stock;
+                if (thirstyMates > 0 && !partyCapReached)
+                {
+                    uint32 const partyStock = std::min<uint32>(20u,
+                        MageKeepsPieces + std::min<uint32>(thirstyMates, 3u) * MageSharePieces);
+                    if (partyStock > waterStock)
+                    {
+                        waterStock = partyStock;
+                        partyNeedsWater = true;
+                    }
+                }
+            }
+        }
+        if (waterSpell && CountUsable(player, DrinkSpellCategory) < waterStock)
         {
             conjureSpell = waterSpell;
             conjureWhat = "water";
@@ -1346,14 +1476,30 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
         bool const otherReason = health < settings.restBelowHealth || (mana < settings.restBelowMana && !dryInDungeon) || needsAir ||
             shortOfFight || retreat || walkShort;
         // A stop only to conjure: not on a ship, not while it leads or follows a quest's NPC, and only where nothing
-        // hostile is near.
+        // hostile is near outdoors; inside a dungeon, beside the group while nobody in the group is fighting (F-65).
         bool conjureDue = !otherReason && conjureSpell && !player->IsInCombat() && !player->GetTransport() &&
-            rt.task.kind != TaskKind::Escort && rt.task.kind != TaskKind::Event && rt.task.kind != TaskKind::Voyage;
-        if (conjureDue && Escape::HostilesAround(player, ConjureQuietYards))
+            rt.task.kind != TaskKind::Escort && rt.task.kind != TaskKind::Event && rt.task.kind != TaskKind::Voyage &&
+            !(rt.task.kind == TaskKind::Interact && rt.task.plan.bringsCreature && rt.task.actedAt);
+        if (conjureDue)
         {
-            conjureDue = false;
-            rt.nextConjure = now + ConjureRetryMs / 3;
+            if (player->GetMap()->IsDungeon())
+            {
+                bool laggingLeader = false;
+                if (rt.squad.following && !rt.squad.leader.IsEmpty())
+                {
+                    Player* leader = ObjectAccessor::FindConnectedPlayer(rt.squad.leader);
+                    laggingLeader = !leader || leader->GetMap() != player->GetMap() || !player->IsWithinDistInMap(leader, 15.0f);
+                }
+                if (groupInCombat || laggingLeader)
+                    conjureDue = false;
+            }
+            else if (Escape::HostilesAround(player, ConjureQuietYards))
+            {
+                conjureDue = false;
+                rt.nextConjure = now + ConjureRetryMs / 3;
+            }
         }
+        (void)partyNeedsWater;
         if (!otherReason && !conjureDue)
             return false;
         // Not while it walks back the way it came (StartTrailOut): it rests at the end of that walk, not halfway.
@@ -1684,18 +1830,23 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
             (rt.restWant > 0.0f || !rest.forHealth || health >= settings.restUntilHealth);
         if (((rest.forMana && mana < settings.restUntilMana) || drinkForFight) && !drinking && now >= rest.nextUse)
         {
-            if (Item* drink = StorageSupply::TakeOne(player, StorageSupply::Kind::Drink, "to drink"))
+            // When bags carry no drink (or in a dungeon only drink two or more tiers below the character's level),
+            // ask a nearby squad mage for free conjured water BEFORE withdrawing paid/looted drink from guild storage
+            // (F-94b): otherwise guild storage is drained a piece at a time while the mage's party water sits unused.
+            constexpr uint32 StaleDrinkLagLevels = 20;
+            Item* const carriedDrink = FindConsumable(player, DrinkSpellCategory);
+            auto drinkTierLevel = [](ItemTemplate const* proto) -> uint32
             {
-                rest.drank = drink->GetTemplate()->Name1;
-                UseOnSelf(player, drink);
-                rest.nextUse = now + RestUseGapMs;
-                for (BotRuntime::Tally* tally : { &rt.window, &rt.total })
-                    ++tally->drinkUsed;
-            }
-            // The mage of its squad has water: a handful changes bags, as between two players (a shaman that led a
-            // mage through Dustwallow drank the guild storage dry, a piece at a time, and then sat out its mana for
-            // 100 to 190 seconds in every five minutes beside a mage that carried twelve conjured waters).
-            else if ([&]()
+                if (!proto)
+                    return 0;
+                return proto->RequiredLevel
+                    ? uint32(proto->RequiredLevel)
+                    : (proto->ItemLevel > 10 ? uint32(proto->ItemLevel - 10) : 1u);
+            };
+            uint32 const carriedTier = carriedDrink ? drinkTierLevel(carriedDrink->GetTemplate()) : 0u;
+            bool const wantMageWater = !carriedDrink ||
+                (player->GetMap()->IsDungeon() && carriedTier + StaleDrinkLagLevels <= uint32(player->GetLevel()));
+            if (wantMageWater && [&]()
                 {
                     constexpr float GiveYards = 40.0f;
                     constexpr uint32 Pieces = 4;
@@ -1710,8 +1861,16 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                             mage->GetMapId() != player->GetMapId() || !player->IsWithinDistInMap(mage, GiveYards) ||
                             _runtime.find(mage->GetGUID()) == _runtime.end())
                             continue;
+                        // Keep MageKeeps across ALL usable drinks carried by the mage (not per item ID: carrying 2
+                        // conjured waters + 2 looted milks previously picked conjured water with has == MageKeeps ->
+                        // give = 0 and refused to share anything; F-65).
+                        uint32 const totalDrinks = CountUsable(mage, DrinkSpellCategory);
+                        uint32 const spareTotal = totalDrinks > MageKeeps ? totalDrinks - MageKeeps : 0;
+                        if (!spareTotal)
+                            continue;
                         // Its best drink that the thirsty one can use: what it conjured first, else what it bought (it
-                        // conjures its own again when it runs low).
+                        // conjures its own again when it runs low). Skip drinks that are themselves 2+ tiers behind or
+                        // not meaningfully better than a stale drink already carried in bags.
                         Item* best = nullptr;
                         auto consider = [&](Item* item)
                         {
@@ -1719,9 +1878,17 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                             if (!proto || proto->Spells[0].SpellCategory != DrinkSpellCategory || !proto->Spells[0].SpellId ||
                                 proto->RequiredLevel > player->GetLevel() || item->IsSoulBound())
                                 return;
+                            uint32 const tier = drinkTierLevel(proto);
+                            if (tier + StaleDrinkLagLevels <= uint32(player->GetLevel()))
+                                return;
+                            if (carriedDrink && tier < carriedTier + 10)
+                                return;
                             ItemTemplate const* has = best ? best->GetTemplate() : nullptr;
                             if (!has || (proto->IsConjuredConsumable() && !has->IsConjuredConsumable()) ||
-                                (proto->IsConjuredConsumable() == has->IsConjuredConsumable() && proto->RequiredLevel > has->RequiredLevel))
+                                (proto->IsConjuredConsumable() == has->IsConjuredConsumable() &&
+                                    (proto->RequiredLevel > has->RequiredLevel ||
+                                        (proto->RequiredLevel == has->RequiredLevel &&
+                                            mage->GetItemCount(proto->ItemId) > mage->GetItemCount(has->ItemId)))))
                                 best = item;
                         };
                         for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
@@ -1735,7 +1902,7 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                         uint32 const entry = best->GetEntry();
                         std::string const name = best->GetTemplate()->Name1;
                         uint32 const has = mage->GetItemCount(entry);
-                        uint32 const give = std::min(Pieces, has > MageKeeps ? has - MageKeeps : 0);
+                        uint32 const give = std::min({ Pieces, has, spareTotal });
                         ItemPosCountVec dest;
                         if (!give || player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, entry, give) != EQUIP_ERR_OK)
                             continue;
@@ -1748,6 +1915,14 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                     return false;
                 }())
                 rest.nextUse = now + 500;
+            else if (Item* drink = StorageSupply::TakeOne(player, StorageSupply::Kind::Drink, "to drink"))
+            {
+                rest.drank = drink->GetTemplate()->Name1;
+                UseOnSelf(player, drink);
+                rest.nextUse = now + RestUseGapMs;
+                for (BotRuntime::Tally* tally : { &rt.window, &rt.total })
+                    ++tally->drinkUsed;
+            }
             // A mage makes its own water (it costs mana once and gives back many times that): a mage without water
             // rested 85 seconds after every fight.
             else if (uint32 const conjure = player->getClass() == CLASS_MAGE ? KnownRank(player, 5504) : 0)

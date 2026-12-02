@@ -625,7 +625,7 @@ void PerkService::OnTaxiNodeLearned(ObjectGuid character, uint32 node)
     Player const* finder = ObjectAccessor::FindPlayer(character);
     TaxiNodesEntry const* entry = sTaxiNodesStore.LookupEntry(node);
     LOG_INFO("module.ga.activity", "activity: {} discovered the flight path {}: {} more characters of its guild in the world know it "
-        "now (guild perk Shared Maps)", finder ? finder->GetName() : character.ToString(), entry ? entry->name[0] : "?", told);
+        "now (guild perk Shared Maps)", finder ? finder->GetName() : character.ToString(), entry ? GuildAdventure::DbcText(entry->name, "?") : "?", told);
 }
 
 void PerkService::ApplyToGuild(AdventureGuild const& guild)

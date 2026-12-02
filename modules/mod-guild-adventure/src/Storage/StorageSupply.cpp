@@ -123,6 +123,10 @@ namespace
     }
 
     // The best kind of such a piece in the storage that the bot can use (nullptr: none).
+    // Food and drink two or more tiers below the character's level (>= 20 levels behind, e.g. level-1 Refreshing
+    // Spring Water for a level-28 priest) are skipped so bots neither sip 9+ obsolete bottles nor suppress vendor
+    // restock trips while leftover low-level stock sits in guild storage for lower-level alts (F-94a).
+    constexpr uint32 MaxStorageProvisionLagLevels = 20;
     StorageItem const* BestInStorage(Player const* bot, std::vector<StorageItem> const& stock, Kind kind, uint32& worth)
     {
         StorageItem const* best = nullptr;
@@ -132,6 +136,16 @@ namespace
             if (item.itemClass != ITEM_CLASS_CONSUMABLE || !item.amount || item.randomProperty)
                 continue;
             ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item.entry);
+            if (!proto)
+                continue;
+            if (kind == Kind::Food || kind == Kind::Drink)
+            {
+                uint32 const tierLevel = proto->RequiredLevel
+                    ? uint32(proto->RequiredLevel)
+                    : (proto->ItemLevel > 10 ? uint32(proto->ItemLevel - 10) : 1u);
+                if (tierLevel + MaxStorageProvisionLagLevels <= uint32(bot->GetLevel()))
+                    continue;
+            }
             uint32 const value = WorthAs(bot, proto, kind);
             if (value > worth && bot->CanUseItem(proto) == EQUIP_ERR_OK)
             {
@@ -478,6 +492,8 @@ namespace
                 continue;
             ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item.entry);
             if (!proto || proto->RequiredLevel > bot->GetLevel() || bot->CanUseItem(proto) != EQUIP_ERR_OK)
+                continue;
+            if (uint32 const skill = proto->GetSkill(); skill && !bot->HasSkill(skill))
                 continue;
             // A hunter's bow or gun is no use without what it shoots: only when the bot carries that ammunition or
             // the storage holds some (a level-2 hunter with arrows was handed a Pellet Rifle and could not shoot for
@@ -838,4 +854,39 @@ std::string StorageSupply::Step(Player* bot)
     if (settings.storageSupplyProvisions && !bot->IsInCombat())
         add(TakeAmmo(bot));
     return given;
+}
+
+uint32 StorageSupply::ProvisionsTarget(Player const* bot, bool drink)
+{
+    if (!bot)
+        return 0;
+    Settings const settings = sBotSettings.For(bot);
+    if (drink && bot->getPowerType() != POWER_MANA)
+        return 0;
+    uint32 target = drink ? settings.provisionsDrinkStack : settings.provisionsStack;
+
+    uint32 regularBagSlots = INVENTORY_SLOT_ITEM_END - INVENTORY_SLOT_ITEM_START; // 16-slot backpack
+    for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END; ++bagSlot)
+        if (Bag const* bag = bot->GetBagByPos(bagSlot))
+            if (ItemTemplate const* tpl = bag->GetTemplate(); tpl && tpl->SubClass == ITEM_SUBCLASS_CONTAINER)
+                regularBagSlots += bag->GetBagSize();
+
+    bool const lightMana = bot->getClass() == CLASS_PALADIN || bot->getClass() == CLASS_HUNTER;
+    if (drink)
+    {
+        // Paladins and hunters consume far less water than pure casters/healers; one stack is plenty even at 60.
+        if (lightMana)
+            target = std::min<uint32>(target, 20u);
+        // Keep starter-bag characters from filling 3-4 slots with two full stacks of water.
+        if (regularBagSlots <= 24)
+            target = std::min<uint32>(target, lightMana ? 10u : 20u);
+        else if (regularBagSlots <= 36)
+            target = std::min<uint32>(target, 20u);
+    }
+    else if (regularBagSlots <= 24)
+    {
+        // With only a 16-slot starter backpack (+ at most one 6/8-slot bag), half a stack of food (1 slot) suffices.
+        target = std::min<uint32>(target, 10u);
+    }
+    return target;
 }

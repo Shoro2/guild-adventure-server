@@ -35,6 +35,7 @@
 #include "Player.h"
 #include "QuestDef.h"
 #include "QuestEvents.h"
+#include "QuestPartners.h"
 #include "QuestSupport.h"
 #include "RiskModel.h"
 #include "Squads.h"
@@ -508,6 +509,10 @@ bool OrderService::TrackEventQuests(Player* player, BotRuntime& rt)
         QuestEventPlan const* plan = questId ? sQuestEvents.GetEventPlan(questId) : nullptr;
         if (!plan || (plan->kind != QuestEventKind::Stay && plan->kind != QuestEventKind::Lead))
             continue;
+        // Do not interrupt a running task for a group event quest while solo (F-58).
+        if (Quest const* q = sObjectMgr->GetQuestTemplate(questId);
+            q && q->GetSuggestedPlayers() > 1 && sSquadService.CountTogether(player, 60.0f) < 2)
+            continue;
         inLog.insert(questId);
         auto [itr, inserted] = rt.eventQuests.try_emplace(questId);
         BotRuntime::EventQuest& state = itr->second;
@@ -536,8 +541,8 @@ bool OrderService::PlanFreshEvent(GuildBot const& bot, Player* player, BotRuntim
         auto block = bot.questBlocks.find(questId);
         if (block != bot.questBlocks.end() && block->second.blocked)
             continue;
-        if (sQuestSupport.IsLeftAlone(player, questId))
-            continue; // the bot setting Quests.Events is off for it
+        if (sQuestSupport.IsLeftAlone(player, questId) || sQuestPartners.IsSkipped(bot, player, questId))
+            continue; // Quests.Events off or parked for a guild partner (F-58)
         QuestEventPlan const* plan = sQuestEvents.GetEventPlan(questId);
         Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
         if (!plan || !quest || sQuestSupport.GetEscortNpc(questId) || IsCredited(player, quest, *plan))
@@ -1015,10 +1020,18 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
 
     if (plan.kind == QuestEventKind::Stay)
     {
-        if (now - task.startedAt > StayMaxMs)
+        // If nothing has moved and no combat occurred at the giver for 90 s (e.g. a flavor-RP accept script rather
+        // than an active wave/escort event), end well before the 180 s stuck watchdog instead of standing 6 min (F-58).
+        constexpr uint32 StayIdleMaxMs = 90 * IN_MILLISECONDS;
+        bool const npcIdle = !npc || (!npc->IsInCombat() &&
+            npc->GetExactDist2d(task.spot.x, task.spot.y) <= 4.0f);
+        bool const noCombatYet = !player->IsInCombat() &&
+            (!rt.lastFightEndAt || int32(rt.lastFightEndAt - task.startedAt) < 0);
+        uint32 const maxWaitMs = (npcIdle && noCombatYet) ? StayIdleMaxMs : StayMaxMs;
+        if (now - task.startedAt > maxWaitMs)
         {
             LOG_INFO(ActivityLog, "activity: {} waited {} s at {} for the event of quest {} \"{}\": no credit", bot.name,
-                StayMaxMs / IN_MILLISECONDS, task.targetName, questId, title);
+                maxWaitMs / IN_MILLISECONDS, task.targetName, questId, title);
             // "No progress": enough bots with the same result, and the quest is left alone by all (QuestSupport).
             FailQuest(guild, bot, player, questId, "no_progress");
             ClearTask(rt, 5 * IN_MILLISECONDS, "event took too long");

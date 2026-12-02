@@ -26,16 +26,19 @@
 #include "GameTime.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "GuildEvents.h"
 #include "Log.h"
 #include "ObjectMgr.h"
 #include "Perf.h"
 #include "Player.h"
 #include "QuestDef.h"
+#include "QuestPartners.h"
 #include "QuestSupport.h"
 #include "Readiness.h"
 #include "StringFormat.h"
 #include "Timer.h"
+#include "World.h"
 #include "WorldIndex.h"
 #include <algorithm>
 #include <cmath>
@@ -57,12 +60,56 @@ namespace
     // Across regions: at most this many legs (ship, zeppelin, portal); a leg counts as this many yards.
     constexpr int32 ErrandMaxLegs = 2;
     constexpr float ErrandLegCost = 6000.0f;
-    // A flight counts as this many yards on top of the walks to and from it.
+    // A flight counts as this many yards on top of the walks to and from it when InstantFlightPaths = 1.
     constexpr float ErrandFlightCost = 500.0f;
+    // Minimum straight distance from which FindErrand / city-pickup compares a flight against walking.
+    constexpr float ErrandFlightTryDistance = 1500.0f;
+
+    // Exact 3D air-time equivalent (in base walking yards at 7 yd/s) for a taxi route when InstantFlightPaths != 1.
+    // Keeps multi-hop flights (e.g. 3-hop 6-min Westfall -> Loch Modan) honestly priced above closer 1-hop hops
+    // along the way (Stormwind) so errands never fly over a closer capital only to fly straight back (F-50).
+    float ErrandFlightYards(std::vector<uint32> const& route)
+    {
+        if (route.size() < 2 || sWorld->getIntConfig(CONFIG_INSTANT_TAXI) == 1)
+            return ErrandFlightCost;
+        float const speed = std::max(1.0f, sWorld->getFloatConfig(CONFIG_TAXI_FLIGHT_SPEED));
+        float distance = 0.0f;
+        for (std::size_t i = 0; i + 1 < route.size(); ++i)
+        {
+            uint32 path = 0, cost = 0;
+            sObjectMgr->GetTaxiPath(route[i], route[i + 1], path, cost);
+            if (path < sTaxiPathNodesByPath.size() && !sTaxiPathNodesByPath[path].empty())
+            {
+                TaxiPathNodeList const& nodes = sTaxiPathNodesByPath[path];
+                for (std::size_t k = 1; k < nodes.size(); ++k)
+                {
+                    if (nodes[k]->mapid != nodes[k - 1]->mapid)
+                        continue;
+                    float const dx = nodes[k]->x - nodes[k - 1]->x;
+                    float const dy = nodes[k]->y - nodes[k - 1]->y;
+                    float const dz = nodes[k]->z - nodes[k - 1]->z;
+                    distance += std::sqrt(dx * dx + dy * dy + dz * dz);
+                }
+            }
+            else if (TaxiNodesEntry const* a = sTaxiNodesStore.LookupEntry(route[i]);
+                     TaxiNodesEntry const* b = sTaxiNodesStore.LookupEntry(route[i + 1]))
+            {
+                float const dx = b->x - a->x, dy = b->y - a->y, dz = b->z - a->z;
+                distance += std::sqrt(dx * dx + dy * dy + dz * dz);
+            }
+        }
+        constexpr float BaseRunSpeed = 7.0f;
+        constexpr float FlightBookingYards = 150.0f; // ~20 s flight-master interaction, takeoff, landing
+        return FlightBookingYards + (distance / speed) * BaseRunSpeed;
+    }
     // Outside its zone, or after an errand, hand-ins follow without the batch only when their trip costs at most this
     // (no voyage: a leg costs ErrandLegCost); a single one only when it is close (the way back counts as well: a priest
     // walked 2,314 yd to one hand-in and back, eleven minutes).
     constexpr float ErrandChainCost = 2500.0f;
+    // Maximum errand trip cost that counts toward triggering a mid-zone ErrandBatch departure while the bot still
+    // has active quest work in its target zone and healthy quest-log headroom (blocks 3-hop cross-continent flights
+    // like Wetlands -> Duskwood 5,584 yd / 559 s air and sea voyages until the zone finishes or log pressure rises; F-95b).
+    constexpr float ErrandBatchMaxCost = 3500.0f;
     constexpr float ErrandSingleCost = 1000.0f;
     constexpr float ErrandSingleFarCost = 1500.0f;
     // Not into a zone whose level range starts more than this above the bot.
@@ -88,7 +135,7 @@ namespace
         if (ZoneTemplate const* zone = sGuildAdventureMgr.GetZone(zoneId))
             return zone->name;
         AreaTableEntry const* area = zoneId ? sAreaTableStore.LookupEntry(zoneId) : nullptr;
-        return area ? area->area_name[LOCALE_enUS] : "the wilds";
+        return area ? GuildAdventure::DbcText(area->area_name, "the wilds") : "the wilds";
     }
 
     std::string SpawnName(SpawnPoint const& spawn)
@@ -130,6 +177,19 @@ void OrderService::DropErrand(GuildBot const& bot, BotRuntime& rt, char const* w
     rt.errandSkip[rt.errandQuest] = getMSTime() + ErrandSkipMs;
     rt.errandQuest = 0;
     rt.errandStuck = 0;
+}
+
+void OrderService::DropCityPickup(GuildBot const& bot, BotRuntime& rt, char const* why)
+{
+    if (!rt.cityPickupZone)
+        return;
+    constexpr uint32 CityPickupCooldownMs = 45 * MINUTE * IN_MILLISECONDS;
+    LOG_INFO(ActivityLog, "activity: {} puts off its quest pickup trip to {} for {} min ({})", bot.name,
+        ZoneName(rt.cityPickupZone), CityPickupCooldownMs / (MINUTE * IN_MILLISECONDS), why);
+    rt.cityPickupCooldown[rt.cityPickupZone] = getMSTime() + CityPickupCooldownMs;
+    rt.cityPickupZone = 0;
+    rt.cityPickupQuest = 0;
+    rt.cityPickupTravelStarts = 0;
 }
 
 std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot const& bot, Player* player, BotRuntime const& rt,
@@ -224,11 +284,17 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
                 return std::nullopt;
             }
             float const distance = Dist2d(player, spot);
+            float flightCost = -1.0f;
+            if (distance >= ErrandFlightTryDistance)
+            {
+                FlightPlan flight;
+                if (FindFlight(player, rt, spot.mapId, spot.x, spot.y, spot.z, flight, sBotSettings.Get(player, Setting::WalksMaxLevelsAbove)))
+                    flightCost = flight.toMaster + flight.fromLanding + ErrandFlightYards(flight.route);
+            }
             if (distance <= ErrandWalkDistance)
-                return distance;
-            FlightPlan flight;
-            if (FindFlight(player, rt, spot.mapId, spot.x, spot.y, spot.z, flight, sBotSettings.Get(player, Setting::WalksMaxLevelsAbove)))
-                return flight.toMaster + flight.fromLanding + ErrandFlightCost;
+                return flightCost >= 0.0f ? std::min(distance, flightCost) : distance;
+            if (flightCost >= 0.0f)
+                return flightCost;
             reason = "too far to walk and no flight covers the way";
             return std::nullopt;
         }
@@ -275,7 +341,7 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
                 reason = "the dock is too far to walk and no flight covers the way";
                 return std::nullopt;
             }
-            toDock = flight.toMaster + flight.fromLanding + ErrandFlightCost;
+            toDock = flight.toMaster + flight.fromLanding + ErrandFlightYards(flight.route);
         }
         // The walk at the far end is known when one leg gets there; after two legs the errand is looked at again.
         float fromDock = 0.0f;
@@ -347,12 +413,16 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
         {
             rt.errandQuest = 0;
             rt.errandStuck = 0;
-            all = true; // on the road already: the other hand-ins that can be reached from here follow
+            // Only chain further single errands when still outside our target zone; if this errand already brought us
+            // home into zoneId (e.g. Duskwood), let PlanQuests handle local turn-ins/quests instead of flying back out (F-80).
+            if (player->GetZoneId() != zoneId)
+                all = true;
         }
         else if (rt.IsAvoided(rt.errandSpot) || (block != bot.questBlocks.end() && block->second.blocked))
         {
             DropErrand(bot, rt, "the ender could not be dealt with");
-            all = true;
+            if (player->GetZoneId() != zoneId)
+                all = true;
         }
     }
 
@@ -383,26 +453,81 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
             {
                 return !sWorldIndex.QuestTeachesUnlearnedSpell(player, errand.questId);
             });
-        else if (errands.size() < ErrandBatch && FreeQuestSlots(player) >= ErrandLogPressure)
+        else
         {
-            if (!all && !distant)
-                return false;
-            // Outside its zone, or on the road already (an errand has just been done): the hand-ins near follow. One
-            // that is a voyage or a long way off waits for the batch, or until the zone has nothing left (a shaman's
-            // third hand-in in a row was a single quest two ships away, straight after two in Stormwind and Ironforge).
-            if (!distant)
-                std::erase_if(errands, [](ErrandOption const& errand) { return errand.cost > ErrandChainCost; });
-            // A single hand-in only when it is close, a little farther when the zone has nothing left.
-            if (errands.size() == 1 && errands.front().cost > (distant ? ErrandSingleFarCost : ErrandSingleCost))
-                errands.clear();
+            // While actively questing inside the target zone with quest work left (!distant) and healthy quest-log
+            // headroom, do not abandon the zone for cross-continent multi-hop flights or sea voyages (F-95b).
+            if (zoneId && player->GetZoneId() == zoneId && !distant && !all &&
+                FreeQuestSlots(player) >= ErrandLogPressure)
+                std::erase_if(errands, [](ErrandOption const& errand) { return errand.cost > ErrandBatchMaxCost; });
+            if (errands.size() < ErrandBatch && FreeQuestSlots(player) >= ErrandLogPressure)
+            {
+                if (!all && !distant)
+                    return false;
+                // Outside its zone, or on the road already (an errand has just been done): the hand-ins near follow. One
+                // that is a voyage or a long way off waits for the batch, or until the zone has nothing left (a shaman's
+                // third hand-in in a row was a single quest two ships away, straight after two in Stormwind and Ironforge).
+                if (!distant)
+                    std::erase_if(errands, [](ErrandOption const& errand) { return errand.cost > ErrandChainCost; });
+                // A single hand-in only when it is close, or within ErrandSingleFarCost when the zone has nothing left or
+                // the bot is already outside its target zone (e.g. in Stormwind after a turn-in: flying SW -> Redridge
+                // directly beats returning SW -> Westfall only to fly Westfall -> SW -> Redridge 0 s later; F-69).
+                float const singleLimit = (distant || player->GetZoneId() != zoneId) ? ErrandSingleFarCost : ErrandSingleCost;
+                if (errands.size() == 1 && errands.front().cost > singleLimit)
+                    errands.clear();
+                if (errands.empty())
+                    return false;
+            }
             if (errands.empty())
                 return false;
         }
 
-        auto best = std::min_element(errands.begin(), errands.end(), [](ErrandOption const& a, ErrandOption const& b)
+        bool const outsideTargetZone = zoneId && player->GetZoneId() != zoneId;
+        auto orderCost = [&](ErrandOption const& e) -> float
         {
-            return a.cost < b.cost || (a.cost == b.cost && a.questId < b.questId);
+            // When travelling outside targetZone with multiple errands, visit other nearby hubs (e.g. Redridge) before
+            // flying into targetZone itself (e.g. Duskwood) so we fly Westfall -> Redridge -> Duskwood (2 flights)
+            // instead of Westfall -> Duskwood -> Redridge -> Duskwood (3 flights; F-80).
+            if (outsideTargetZone && errands.size() >= 2 && sWorldIndex.GetSpawnZone(e.spot) == zoneId &&
+                Dist2d(player, e.spot) > ErrandArriveDistance)
+                return e.cost + 600.0f;
+            return e.cost;
+        };
+        auto best = std::min_element(errands.begin(), errands.end(), [&](ErrandOption const& a, ErrandOption const& b)
+        {
+            float const ca = orderCost(a);
+            float const cb = orderCost(b);
+            return ca < cb || (ca == cb && a.questId < b.questId);
         });
+        // Never fly/leave our target zone's current village past a completed local turn-in sitting right beside us
+        // (<= NearbyTurnInDistance): let PlanQuests turn in the nearby quest first before departing on an errand (F-80).
+        if (!hasClassSpell && zoneId && player->GetZoneId() == zoneId &&
+            (sWorldIndex.GetSpawnZone(best->spot) != zoneId || Dist2d(player, best->spot) > NearbyTurnInDistance))
+        {
+            Region const hereRegion = GetRegion(player);
+            for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+            {
+                uint32 const qid = player->GetQuestSlotQuestId(slot);
+                if (!qid || player->GetQuestStatus(qid) != QUEST_STATUS_COMPLETE)
+                    continue;
+                Quest const* q = sObjectMgr->GetQuestTemplate(qid);
+                if (q && QuestSupport::OwnsUniqueQuestReward(player, q))
+                    continue;
+                auto qb = bot.questBlocks.find(qid);
+                if (qb != bot.questBlocks.end() && qb->second.blocked)
+                    continue;
+                for (SpawnPoint const& ender : sWorldIndex.GetQuestEnders(qid))
+                {
+                    if (ender.mapId != player->GetMapId() || rt.IsAvoided(ender) || IsNpcBlocked(player, ender) ||
+                        !CanTalkTo(ender, player) || sWorldIndex.GetSpawnRegion(ender) != hereRegion)
+                        continue;
+                    if (Dist2d(player, ender) <= NearbyTurnInDistance &&
+                        !rt.IsInAvoidedArea(ender.mapId, ender.x, ender.y, player->GetLevel()) &&
+                        IsPlaceUsable(player, rt, ender.mapId, ender.x, ender.y, ender.z))
+                        return false;
+                }
+            }
+        }
         rt.errandQuest = best->questId;
         rt.errandSpot = best->spot;
         rt.errandStuck = 0;
@@ -517,7 +642,7 @@ bool OrderService::PlanCityPickup(AdventureGuild& guild, GuildBot& bot, Player* 
         return false;
 
     constexpr uint32 CityPickupCooldownMs = 45 * MINUTE * IN_MILLISECONDS;
-    constexpr float CitySweepRadius = 700.0f;
+    constexpr float CitySweepRadius = 1200.0f; // covers full capitals (e.g. Stormwind Mage Quarter <-> Dwarven District; F-70)
     constexpr uint32 CityMinFreeSlots = 5; // keep headroom above MinFreeQuestSlots (3) so log care never drops them
     constexpr uint32 CityMinQuestsToVisit = 2;
 
@@ -560,8 +685,13 @@ bool OrderService::PlanCityPickup(AdventureGuild& guild, GuildBot& bot, Player* 
             Quest const* q = sObjectMgr->GetQuestTemplate(qid);
             if (!q || rt.IsDangerous(qid, level) || sQuestSupport.IsLeftAlone(player, qid) || !IsQuestPickable(bot, player, q))
                 continue;
-            // Only visit for quests that are yellow/green/orange (never red).
+            // Only visit for quests that are yellow/green/orange (never red) and pass the same reachability/partner
+            // pickup gates that PlanQuests enforces upon arrival in the capital (F-70).
             if (q->GetQuestLevel() > 0 && player->GetQuestLevel(q) >= int32(level) + 5)
+                continue;
+            if (!sQuestPartners.IsGroupQuest(qid) && !QuestWorkReachable(player, rt, cityZone, q))
+                continue;
+            if (!sQuestPartners.AllowsPickup(bot, player, qid, 0.0f))
                 continue;
             std::optional<SpawnPoint> giver;
             for (SpawnPoint const& sp : sWorldIndex.GetQuestStarters(qid))
@@ -611,8 +741,13 @@ bool OrderService::PlanCityPickup(AdventureGuild& guild, GuildBot& bot, Player* 
     }
     else
     {
+        // Starter zones (levels 1-9) are self-contained and their own quests lead into the capital organically;
+        // do not pull level-1 characters out of Northshire / Coldridge Valley toward Stormwind before local quests.
+        if (level < 10 && !atCapEmpty)
+            return false;
         // Only start a fresh proactive capital trip when outside the leveling zone, at level-cap empty, or when a
         // same-region capital holds a batch of quests (or a quest specifically for our target zone) off cooldown.
+        bool const inTargetZone = curZone == zoneId;
         Region const here = GetRegion(player);
         uint32 bestCity = 0, bestQuest = 0, bestCount = 0;
         float bestCost = 0.0f;
@@ -629,15 +764,34 @@ bool OrderService::PlanCityPickup(AdventureGuild& guild, GuildBot& bot, Player* 
                 continue;
             if (sWorldIndex.GetSpawnRegion(sampleSpot) != here || sampleSpot.mapId != player->GetMapId())
                 continue;
-            float cost = Dist2d(player, sampleSpot);
-            if (cost > ErrandWalkDistance)
+            constexpr float CityPickupMaxCost = 2200.0f;
+            // Measure real walking road length instead of 2D crow-flies: Menethil Harbor -> Ironforge is 937 yd
+            // straight across impassable mountains but 8,918 yd by road (previously bypassing both the targetMatches==0
+            // guard and FindFlight/CityPickupMaxCost; F-99).
+            float const straight = Dist2d(player, sampleSpot);
+            float const road = WalkLength(player, sampleSpot.mapId, sampleSpot.x, sampleSpot.y, sampleSpot.z);
+            float cost = road >= 0.0f ? std::max(straight, road) : straight;
+            // While actively questing inside the leveling zone, do not pull the bot onto a distant flight to a capital
+            // that has zero quests for the current leveling zone (e.g. flying Westfall/Wetlands -> Ironforge for
+            // non-zone quests).
+            if (inTargetZone && !atCapEmpty && targetMatches == 0 && (road < 0.0f || cost > ErrandWalkDistance))
+                continue;
+            if (cost >= ErrandFlightTryDistance || road < 0.0f)
             {
                 FlightPlan flight;
-                if (!FindFlight(player, rt, sampleSpot.mapId, sampleSpot.x, sampleSpot.y, sampleSpot.z, flight,
+                if (FindFlight(player, rt, sampleSpot.mapId, sampleSpot.x, sampleSpot.y, sampleSpot.z, flight,
                         sBotSettings.Get(player, Setting::WalksMaxLevelsAbove)))
+                {
+                    float const byFlight = flight.toMaster + flight.fromLanding + ErrandFlightYards(flight.route);
+                    cost = (road >= 0.0f && cost <= ErrandWalkDistance) ? std::min(cost, byFlight) : byFlight;
+                }
+                else if (road < 0.0f || cost > ErrandWalkDistance)
                     continue;
-                cost = flight.toMaster + flight.fromLanding + ErrandFlightCost;
             }
+            // Do not fly cross-continent (e.g. Dun Morogh -> Ironforge -> Stormwind, 3,863 yd / 14.5 min round-trip)
+            // just for proactive capital pickups while leveling; stick to the local regional capital (F-59).
+            if (!atCapEmpty && cost > CityPickupMaxCost)
+                continue;
             if (!bestCity || cost < bestCost || (cost == bestCost && count > bestCount))
             {
                 bestCity = cityZone;
@@ -787,11 +941,17 @@ void OrderService::RunDungeonQuests(AdventureGuild& guild, GuildBot& bot, Player
             if (spot.mapId != player->GetMapId())
                 return std::nullopt;
             float const d = Dist2d(player, spot);
+            float flightCost = -1.0f;
+            if (d >= ErrandFlightTryDistance)
+            {
+                FlightPlan flight;
+                if (FindFlight(player, rt, spot.mapId, spot.x, spot.y, spot.z, flight, walkMargin))
+                    flightCost = flight.toMaster + flight.fromLanding + ErrandFlightYards(flight.route);
+            }
             if (d <= ErrandWalkDistance)
-                return d;
-            FlightPlan flight;
-            if (FindFlight(player, rt, spot.mapId, spot.x, spot.y, spot.z, flight, walkMargin))
-                return flight.toMaster + flight.fromLanding + ErrandFlightCost;
+                return flightCost >= 0.0f ? std::min(d, flightCost) : d;
+            if (flightCost >= 0.0f)
+                return flightCost;
             // Allow longer on-foot travel on the same landmass if no flight is known yet.
             return d + ErrandFlightCost * 2.0f;
         }

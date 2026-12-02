@@ -1087,8 +1087,9 @@ void StorageService::OnTakeReagent(Player* player, uint32 itemId, uint32& count)
         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
         Spell const* spell = player->GetCurrentSpell(CURRENT_GENERIC_SPELL);
         SpellInfo const* info = spell ? spell->GetSpellInfo() : nullptr;
+        char const* spellName = info ? DbcText(info->SpellName) : "";
         LOG_INFO("module.ga.activity", "activity: {} used {} x {} from the guild storage as a reagent{}", player->GetName(), taken,
             proto ? proto->Name1 : Acore::StringFormat("item {}", itemId),
-            info && info->SpellName[0] ? Acore::StringFormat(" for {} (spell {})", info->SpellName[0], info->Id) : std::string());
+            spellName[0] ? Acore::StringFormat(" for {} (spell {})", spellName, info->Id) : std::string());
     }
 }

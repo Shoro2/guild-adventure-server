@@ -9,6 +9,7 @@
 #include "FightProfiles.h"
 #include "FightTriggerTexts.h"
 #include "GuildAdventureMgr.h"
+#include "GuildAdventureUtil.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
 #include "PlayerbotAIConfig.h"
@@ -53,9 +54,10 @@ namespace
             if (!state || state->State == PLAYERSPELL_REMOVED || !state->Active)
                 continue;
             SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
-            if (!info || !info->SpellName[0] || !*info->SpellName[0])
+            char const* raw = info ? DbcText(info->SpellName) : "";
+            if (!raw[0])
                 continue;
-            std::string name = info->SpellName[0];
+            std::string name = raw;
             std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
             spells.emplace(std::move(name), spellId);
         }
@@ -75,8 +77,9 @@ namespace
         SkillLineAbilityMapBounds const bounds = sSpellMgr->GetSkillLineAbilityMapBounds(spellId);
         for (auto itr = bounds.first; itr != bounds.second; ++itr)
             if (SkillLineEntry const* line = sSkillLineStore.LookupEntry(itr->second->SkillLine))
-                if (line->categoryId == SKILL_CATEGORY_CLASS && line->name[0] && *line->name[0])
-                    return line->name[0];
+                if (line->categoryId == SKILL_CATEGORY_CLASS)
+                    if (char const* nm = DbcText(line->name); nm[0])
+                        return nm;
         return "General";
     }
 
@@ -91,11 +94,12 @@ namespace
         for (uint32 id = 1; id < sSpellMgr->GetSpellInfoStoreSize(); ++id)
         {
             SpellInfo const* info = sSpellMgr->GetSpellInfo(id);
-            if (!info || info->SpellFamilyName != family || info->IsPassive() || !info->SpellName[0] || !*info->SpellName[0])
+            char const* raw = (info && info->SpellFamilyName == family && !info->IsPassive()) ? DbcText(info->SpellName) : "";
+            if (!raw[0])
                 continue;
             if (sSpellMgr->GetFirstSpellInChain(id) != id || SpellBookTab(id) == "General")
                 continue;
-            it->second.emplace(Lower(info->SpellName[0]), id);
+            it->second.emplace(Lower(raw), id);
         }
         return it->second;
     }
@@ -171,7 +175,8 @@ namespace
                 record.Set("kn", FP::ClassCanUseBasicAttack(classId, ref));
             else if (SpellInfo const* info = sSpellMgr->GetSpellInfo(ref))
             {
-                bool const known = info->SpellName[0] && spells.count(Lower(info->SpellName[0]));
+                char const* raw = DbcText(info->SpellName);
+                bool const known = raw[0] && spells.count(Lower(raw));
                 record.Set("kn", known);
                 if (!known)
                     record.Set("lv", uint32(std::max(info->SpellLevel, info->BaseLevel)));
@@ -697,7 +702,7 @@ void GadvProtocol::SendFightCatalog(uint32 accountId, AdventureGuild& guild, Obj
             SpellInfo const* info = sSpellMgr->GetSpellInfo(first);
             if (!info || spells.size() >= 250)
                 continue;
-            spells.push_back(Message("FSP").Set("id", first).Set("hi", known).Set("n", std::string(info->SpellName[0]))
+            spells.push_back(Message("FSP").Set("id", first).Set("hi", known).Set("n", std::string(DbcText(info->SpellName)))
                 .Set("tab", SpellBookTab(first)));
         }
         std::unordered_set<uint32> seen;

@@ -17,6 +17,7 @@
 #include "GameTime.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureMgr.h"
+#include "GuildAdventureUtil.h"
 #include "GuildAdventureSettings.h"
 #include "GuildBudget.h"
 #include "GuildEvents.h"
@@ -123,7 +124,7 @@ namespace
         SkillLineAbilityMapBounds const bounds = sSpellMgr->GetSkillLineAbilityMapBounds(spellId);
         for (auto itr = bounds.first; itr != bounds.second; ++itr)
             if (SkillLineEntry const* line = sSkillLineStore.LookupEntry(itr->second->SkillLine))
-                return line->name[0];
+                return GuildAdventure::DbcText(line->name);
         return "a profession";
     }
 

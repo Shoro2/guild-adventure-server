@@ -2,8 +2,7 @@
 
 ## What you need
 
-Your own World of Warcraft 3.3.5a client (build 12340). Guild Adventure contains no game files; the server data is made
-from your client.
+Your own World of Warcraft 3.3.5a client (build 12340) in any supported client locale (`enUS`, `deDE`, `frFR`, `esES`, `ruRU`, `zhCN`, etc.). Guild Adventure contains no game files; the server data is made from your client.
 
 - **Playing alone on your PC:** use the one-click installer of the repository `guild-adventure-local`. It sets up the
   server, the database, your account and the addon, asks for your preferred XP, loot, gold and renown rates during

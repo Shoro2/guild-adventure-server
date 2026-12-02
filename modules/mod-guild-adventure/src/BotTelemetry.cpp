@@ -7,6 +7,7 @@
 #include "BotSettings.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "JsonUtil.h"
 #include "PathProbe.h"
 #include "Bag.h"
@@ -52,8 +53,8 @@ namespace
     std::string AreaName(uint32 id)
     {
         if (AreaTableEntry const* ae = id ? sAreaTableStore.LookupEntry(id) : nullptr)
-            if (ae->area_name[0] && ae->area_name[0][0])
-                return ae->area_name[0];
+            if (char const* nm = GuildAdventure::DbcText(ae->area_name); nm[0])
+                return nm;
         return "";
     }
 
@@ -142,10 +143,20 @@ namespace
                 for (auto const& sp : p->Spells)
                     if (SpellInfo const* si = sp.SpellId ? sSpellMgr->GetSpellInfo(sp.SpellId) : nullptr)
                     {
-                        std::string_view const nm = si->SpellName[0] ? si->SpellName[0] : "";
-                        if (nm == "Food" || nm == "Food & Drink")
+                        bool isFood = sp.SpellCategory == 11;
+                        bool isDrink = sp.SpellCategory == 59;
+                        if (!isFood && !isDrink)
+                            for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                            {
+                                if (si->Effects[e].ApplyAuraName == SPELL_AURA_OBS_MOD_HEALTH)
+                                    isFood = true;
+                                else if (si->Effects[e].ApplyAuraName == SPELL_AURA_OBS_MOD_POWER &&
+                                         si->Effects[e].MiscValue == POWER_MANA)
+                                    isDrink = true;
+                            }
+                        if (isFood)
                             outFood += it->GetCount();
-                        if (nm == "Drink" || nm == "Food & Drink")
+                        if (isDrink)
                             outDrink += it->GetCount();
                     }
             }
@@ -615,7 +626,7 @@ std::string BotTelemetry::BuildBlackboxJson(Player* player, BotRuntime const* rt
         SpellInfo const* si = aura->GetSpellInfo();
         w.BeginObject();
         w.FieldUInt("id", spId);
-        w.FieldString("name", (si && si->SpellName[0]) ? si->SpellName[0] : "");
+        w.FieldString("name", si ? GuildAdventure::DbcText(si->SpellName) : "");
         w.FieldInt("durMs", aura->GetDuration());
         w.FieldBool("debuff", !aurApp->IsPositive());
         w.EndObject();
@@ -634,7 +645,8 @@ std::string BotTelemetry::BuildBlackboxJson(Player* player, BotRuntime const* rt
         SkillLineEntry const* sl = sSkillLineStore.LookupEntry(sid);
         w.BeginObject();
         w.FieldUInt("id", sid);
-        w.FieldString("name", (sl && sl->name[0]) ? sl->name[0] : std::to_string(sid));
+        char const* slName = sl ? GuildAdventure::DbcText(sl->name) : "";
+        w.FieldString("name", slName[0] ? std::string(slName) : std::to_string(sid));
         w.FieldUInt("value", player->GetPureSkillValue(sid));
         w.FieldUInt("max", player->GetPureMaxSkillValue(sid));
         w.EndObject();
@@ -888,7 +900,8 @@ void BotTelemetry::RecordLevelMilestone(Player* player, GuildBot const& bot, Bot
         if (!player->HasSkill(sid))
             continue;
         SkillLineEntry const* sl = sSkillLineStore.LookupEntry(sid);
-        std::string const nm = (sl && sl->name[0]) ? sl->name[0] : std::to_string(sid);
+        char const* slName = sl ? GuildAdventure::DbcText(sl->name) : "";
+        std::string const nm = slName[0] ? std::string(slName) : std::to_string(sid);
         pw.FieldString(nm, Acore::StringFormat("{}/{}", player->GetPureSkillValue(sid), player->GetPureMaxSkillValue(sid)));
     }
     pw.EndObject();

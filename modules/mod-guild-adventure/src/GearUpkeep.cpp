@@ -60,9 +60,17 @@ namespace
             uint32 const price = uint32(std::floor(float(proto->BuyPrice) * discount));
             if (price > budget || bot->CanUseItem(proto) != EQUIP_ERR_OK)
                 continue;
+            // Player::CanUseItem(ItemTemplate const*) skips weapon/armor proficiency checks (e.g. a level-4 hunter
+            // lacks Two-Handed Swords until trained at level 10); verify both skill and actual equip eligibility so
+            // bots never buy vendor weapons or armour they cannot wear and later resell at a loss.
+            if (uint32 const skill = proto->GetSkill(); skill && !bot->HasSkill(skill))
+                continue;
             if (vendor && item->maxcount && !vendor->GetVendorItemCurrentCount(item))
                 continue;
             if (!BotDriver::IsUpgrade(bot, proto->ItemId, 0))
+                continue;
+            uint16 equipDest = 0;
+            if (bot->CanEquipNewItem(NULL_SLOT, equipDest, proto->ItemId, true) != EQUIP_ERR_OK)
                 continue;
             float const score = BotDriver::ItemScore(bot, proto->ItemId, 0);
             // (Jewellery that only fills a bare place is taken from loot and the storage, not bought.)

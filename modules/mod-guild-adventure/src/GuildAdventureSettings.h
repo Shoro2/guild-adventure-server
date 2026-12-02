@@ -205,7 +205,7 @@ namespace GuildAdventure
         uint32 escapeMaxSeconds = 35;           // a run that has not shaken the foes off by then ends: the bot fights on
         bool riskEnable = true;
         uint8 riskMaxFoeLevelAbove = 3;         // quest targets more levels above the bot wait (one more with a pet)
-        float riskMaxFightCost = 0.8f;          // a spot waits while the fight it means would cost the bot more than this share of what it has
+        float riskMaxFightCost = 1.0f;          // a spot waits while the fight it means would cost the bot more than this share of what it has (adaptive: 1.2x confident, 0.8x after recent struggle)
         uint8 riskCautiousDeaths = 4;           // this many deaths within the window make a bot play it safe (0 = never)
         uint32 riskCautiousWindowMinutes = 20;
         uint32 riskCautiousMinutes = 15;        // ... for this long (or until its next level): no objectives, a safe grind spot

@@ -441,7 +441,11 @@ local dialog
 local openTimer
 
 local function SaveDraft()
-    if not GA.db then
+    if not GA.db or (form.savedResult and form.savedResult.ok) then
+        return
+    end
+    if not form.cat and not form.sub and form.desc == "" and form.expected == "" and form.freq == "" and form.when == "now" then
+        GA.db.bugDraft = nil
         return
     end
     GA.db.bugDraft = {
@@ -485,24 +489,40 @@ local function RestoreDraft()
     end
 end
 
-local function ClearDraft()
+local function ResetForm()
     form.cat = nil
     form.sub = nil
     form.when = "now"
+    form.day = ""
     form.slot = "all"
     form.incidentId = 0
     form.questId = 0
     form.itemEntry = 0
     form.itemLabel = ""
+    form.dungeonId = 0
     form.freq = ""
     form.tags = {}
     form.desc = ""
     form.expected = ""
+    form.errorMsg = ""
     form.savedResult = nil
     form.submitting = false
+end
+
+local function ClearDraft()
+    ResetForm()
     if GA.db then
         GA.db.bugDraft = nil
     end
+end
+
+local function SetFormEditTexts(d, desc, expected)
+    desc = desc or ""
+    expected = expected or ""
+    d.descBox.edit.gaIgnoreDraftText = desc
+    d.descBox.edit:SetText(desc)
+    d.expEdit.gaIgnoreDraftText = expected
+    d.expEdit:SetText(expected)
 end
 
 local function CaptureClientContext()
@@ -1286,6 +1306,16 @@ local function CreateDialog()
     local descLbl = W.Label(fg, "What happened? (required)", "GameFontHighlightSmall")
     descLbl:SetPoint("TOPLEFT", descHeader, "BOTTOMLEFT", 0, -6)
     f.descBox = CreateMultilineInput(fg, 604, 72, 1800, function(text)
+        local eb = f.descBox and f.descBox.edit
+        if eb and eb.gaIgnoreDraftText ~= nil then
+            local ignored = eb.gaIgnoreDraftText
+            eb.gaIgnoreDraftText = nil
+            if text == ignored then
+                local trimmed = string.gsub(text, "^%s*(.-)%s*$", "%1")
+                W.SetEnabled(f.submitBtn, (not form.submitting) and State.IsConnected() and form.cat ~= nil and form.sub ~= nil and trimmed ~= "")
+                return
+            end
+        end
         form.desc = text
         SaveDraft()
         local trimmed = string.gsub(text, "^%s*(.-)%s*$", "%1")
@@ -1298,7 +1328,15 @@ local function CreateDialog()
     f.expEdit = W.EditBox(fg, 424, false, 600)
     f.expEdit:SetPoint("LEFT", expLbl, "RIGHT", 10, 0)
     f.expEdit:SetScript("OnTextChanged", function(self)
-        form.expected = self:GetText() or ""
+        local text = self:GetText() or ""
+        if self.gaIgnoreDraftText ~= nil then
+            local ignored = self.gaIgnoreDraftText
+            self.gaIgnoreDraftText = nil
+            if text == ignored then
+                return
+            end
+        end
+        form.expected = text
         SaveDraft()
     end)
 
@@ -1367,8 +1405,7 @@ local function CreateDialog()
 
     f.clearBtn = W.Button(fg, "Clear", 64, 24, function()
         ClearDraft()
-        f.descBox.edit:SetText("")
-        f.expEdit:SetText("")
+        SetFormEditTexts(f, "", "")
         RefreshDialog()
     end)
     f.clearBtn:SetPoint("RIGHT", f.submitBtn, "LEFT", -6, 0)
@@ -1411,9 +1448,7 @@ local function CreateDialog()
 
     f.resNewBtn = W.Button(rg, "Report another bug", 140, 24, function()
         ClearDraft()
-        form.errorMsg = ""
-        f.descBox.edit:SetText("")
-        f.expEdit:SetText("")
+        SetFormEditTexts(f, "", "")
         CaptureClientContext()
         RequestServerSnapshot()
         RefreshDialog()
@@ -1467,8 +1502,7 @@ function UI.OpenBugReport(skipScreenshot)
         return
     end
 
-    form.savedResult = nil
-    form.submitting = false
+    ResetForm()
     form.screenshotNote = ""
     form.screenshotTaken = false
     form.includeScreenshot = false
@@ -1476,10 +1510,12 @@ function UI.OpenBugReport(skipScreenshot)
     RestoreDraft()
     CaptureClientContext()
     RequestServerSnapshot()
+    if State.IsConnected() and not State.dungeonsLoaded and GA.Protocol and GA.Protocol.Get then
+        GA.Protocol.Get("dungeons")
+    end
 
     local function ShowLoaded()
-        d.descBox.edit:SetText(form.desc or "")
-        d.expEdit:SetText(form.expected or "")
+        SetFormEditTexts(d, form.desc, form.expected)
         d:Show()
         RefreshDialog()
     end
@@ -1549,19 +1585,30 @@ GA.On("BUG_INCIDENTS", function()
     RefreshDialog()
 end)
 
+GA.On("DUNGEONS", function()
+    if dialog and dialog:IsShown() then
+        RefreshDialog()
+    end
+end)
+
 GA.On("BUG_SAVED", function(res)
-    form.submitting = false
-    form.errorMsg = ""
-    form.savedResult = res
     if res and res.ok then
+        -- Reset form fields & saved draft immediately on success so reopening starts clean.
+        ClearDraft()
         form.screenshotTaken = false
         form.screenshotAt = 0
-        if GA.db then
-            GA.db.bugDraft = nil
+        form.savedResult = res
+        if dialog then
+            SetFormEditTexts(dialog, "", "")
         end
         GA.Print("Bug report saved (" .. tostring(res.kb or 0) .. " KB): " .. tostring(res.path or res.file or ""))
-    elseif res and res.err and res.err ~= "" then
-        GA.Print("Bug report failed: " .. tostring(res.err))
+    else
+        form.submitting = false
+        form.errorMsg = ""
+        form.savedResult = res
+        if res and res.err and res.err ~= "" then
+            GA.Print("Bug report failed: " .. tostring(res.err))
+        end
     end
     if dialog and dialog:IsShown() then
         RefreshDialog()

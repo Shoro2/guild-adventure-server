@@ -8,6 +8,7 @@
 #include "DatabaseEnv.h"
 #include "DBCStores.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "Item.h"
 #include "Log.h"
 #include "Map.h"
@@ -242,7 +243,12 @@ std::string ClassAbilities::LearnWeaponSkills(Player* player)
     uint16 const max = player->GetMaxSkillValueForLevel();
     for (Weapon const& weapon : weapons)
     {
-        if (player->HasSkill(weapon.skill) || !sSpellMgr->GetSpellInfo(weapon.spell) || !player->IsSpellFitByClassAndRace(weapon.spell))
+        // Match Player::_LoadSpells / _LoadSkills (SkillRaceClassInfo.dbc): IsSpellFitByClassAndRace alone passes
+        // historical DBC class masks such as Staves (227) on Paladins and Polearms (200) on Shamans, which the core
+        // then deletes with an error on next login.
+        if (player->HasSkill(weapon.skill) ||
+            !GetSkillRaceClassInfo(weapon.skill, player->getRace(), player->getClass()) ||
+            !sSpellMgr->GetSpellInfo(weapon.spell) || !player->IsSpellFitByClassAndRace(weapon.spell))
             continue;
         player->learnSpell(weapon.spell);
         if (!player->HasSkill(weapon.skill))
@@ -304,7 +310,7 @@ std::string ClassAbilities::Grant(Player* player)
         {
             player->learnSpell(row.spell, false);
             if (SpellInfo const* info = sSpellMgr->GetSpellInfo(row.spell))
-                add(info->SpellName[0]);
+                add(GuildAdventure::DbcText(info->SpellName));
         }
         if (row.item && !player->HasItemCount(row.item, 1, true))
         {
@@ -432,7 +438,7 @@ namespace
     std::string TalentName(TalentEntry const* talent)
     {
         if (SpellInfo const* info = sSpellMgr->GetSpellInfo(talent->RankID[0]))
-            return info->SpellName[0];
+            return GuildAdventure::DbcText(info->SpellName);
         return Acore::StringFormat("talent {}", talent->TalentID);
     }
 

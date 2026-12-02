@@ -26,6 +26,7 @@
 #include "GameTime.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureMgr.h"
+#include "GuildAdventureUtil.h"
 #include "GuildAdventureSettings.h"
 #include "Player.h"
 #include "ScriptMgr.h"
@@ -215,7 +216,7 @@ public:
         for (GuildAchievement const* achievement : sAchievementService.GetNewest(*guild, 10))
         {
             AchievementEntry const* entry = sAchievementStore.LookupEntry(achievement->id);
-            char const* name = entry ? entry->name[LOCALE_enUS] : nullptr;
+            char const* name = entry ? GuildAdventure::DbcText(entry->name) : nullptr;
             std::string earner;
             sCharacterCache->GetCharacterNameByGuid(achievement->earnedBy, earner);
             handler->PSendSysMessage("  {} \"{}\" - {}, +{} renown, {}", achievement->id, name ? name : "?", earner.empty() ? "?" : earner,
@@ -246,7 +247,7 @@ public:
         }
         if (player->HasAchieved(achievementId))
         {
-            handler->PSendSysMessage("{} already has \"{}\" ({}).", player->GetName(), entry->name[LOCALE_enUS], achievementId);
+            handler->PSendSysMessage("{} already has \"{}\" ({}).", player->GetName(), GuildAdventure::DbcText(entry->name), achievementId);
             return true;
         }
         if (player->IsGameMaster())
@@ -258,11 +259,11 @@ public:
         player->CompletedAchievement(entry);
         if (!player->HasAchieved(achievementId))
         {
-            handler->SendErrorMessage(Acore::StringFormat("{} could not earn \"{}\" ({}).", player->GetName(), entry->name[LOCALE_enUS],
+            handler->SendErrorMessage(Acore::StringFormat("{} could not earn \"{}\" ({}).", player->GetName(), GuildAdventure::DbcText(entry->name),
                 achievementId), false);
             return false;
         }
-        handler->PSendSysMessage("{} earned \"{}\" ({}, {} points).", player->GetName(), entry->name[LOCALE_enUS], achievementId, entry->points);
+        handler->PSendSysMessage("{} earned \"{}\" ({}, {} points).", player->GetName(), GuildAdventure::DbcText(entry->name), achievementId, entry->points);
         return true;
     }
 };

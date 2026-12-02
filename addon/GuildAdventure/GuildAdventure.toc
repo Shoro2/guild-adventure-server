@@ -2,7 +2,7 @@
 ## Title: Guild Adventure
 ## Notes: Management UI for the Guild Adventure server: guild bots, orders, professions, progression and take-control.
 ## Author: Shoro2
-## Version: 0.2.1
+## Version: 0.2.2
 ## SavedVariables: GuildAdventureDB
 
 Core.lua

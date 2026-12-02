@@ -9,6 +9,7 @@
 #include "CraftService.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "GuildBotHolder.h"
 #include "Item.h"
 #include "LootService.h"
@@ -199,7 +200,7 @@ void GadvProtocol::SendRecipes(uint32 accountId, Player* crafter)
                 break;
             }
         ItemTemplate const* proto = recipe.item ? sObjectMgr->GetItemTemplate(recipe.item) : nullptr;
-        recipe.name = proto ? proto->Name1 : (info->SpellName[0] ? info->SpellName[0] : "");
+        recipe.name = proto ? proto->Name1 : DbcText(info->SpellName);
         recipe.max = CraftService::CraftableCount(crafter, info);
         recipes.push_back(std::move(recipe));
     }

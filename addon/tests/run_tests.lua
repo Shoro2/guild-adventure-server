@@ -929,7 +929,7 @@ Test("the farm order", function()
     Equal(done, true, "the search is answered")
     Equal(GA.State.farm.q, "cloth", "the answer names the text")
     Equal(GA.State.farm.g, high.g, "... and the bot")
-    Equal(#GA.State.farm.items, 5, "five kinds of cloth")
+    Equal(#GA.State.farm.items, 6, "six kinds of cloth")
     local linen = GA.State.FarmItem(2589)
     Check(linen and linen.n == "Linen Cloth" and linen.k > 0, "Linen Cloth with its sources")
     Equal(linen.need, linen.lv + 4, "the level a bot needs is four above the lowest creature")
@@ -1600,8 +1600,10 @@ Test("fight profiles: the editor", function()
 
     -- Add a spell from the dropdown (its submenu of spells), then move it about.
     local top = Stub.OpenDropDown(ed.addSpell, 1)
-    Check(#top >= 1 and top[1].hasArrow, "the spells come in submenus")
-    local spells = Stub.OpenDropDown(ed.addSpell, 2, top[1].value)
+    Check(#top >= 2 and top[1].hasArrow and top[2].hasArrow, "the spells come in submenus")
+    Check(string.find(top[1].text, "Basic attacks", 1, true) == 1, "the first submenu is Basic attacks")
+    Check(string.find(top[2].text, "Arms", 1, true) == 1, "the second submenu is a tab of the spellbook")
+    local spells = Stub.OpenDropDown(ed.addSpell, 2, top[2].value)
     local strike
     for _, item in ipairs(spells) do
         if item.value == 78 then
@@ -1609,11 +1611,10 @@ Test("fight profiles: the editor", function()
         end
     end
     Check(strike ~= nil, "Heroic Strike is offered")
-    Check(string.find(top[1].text, "Arms", 1, true) == 1, "the first submenu is a tab of the spellbook")
     Equal(#spells, 3, "with that tab's spells only")
     local tabs = GA.UI.FightSpellTabs(bot.g)
-    Equal(#tabs, 2, "two tabs: Arms and Fury")
-    Equal(tabs[2].spells[1].n, "Battle Shout", "Battle Shout stands on the Fury tab")
+    Equal(#tabs, 3, "three tabs: Basic attacks, Arms and Fury")
+    Equal(tabs[3].spells[1].n, "Battle Shout", "Battle Shout stands on the Fury tab")
 
     -- A row's trigger of mod-playerbots: in words in the list and as the first condition, which X takes away.
     local melee
@@ -2664,10 +2665,9 @@ Test("guild farm orders: search sources, add/delete, elite group & dungeon run j
     Equal(GA.UI.DungeonWizard.runs, 0, "targeted dungeon farm defaults to Until I stop it")
     -- Start targeted farm run and verify fi is sent and DRUN carries fi/fin
     local activeBot
-    for _, b in pairs(GA.State.bots) do
-        if b.s == "active" then
+    for _, b in ipairs(Bots()) do
+        if b.s == "active" and (not activeBot or (b.lvl or 0) > (activeBot.lvl or 0)) then
             activeBot = b
-            break
         end
     end
     Check(activeBot ~= nil, "found active bot for targeted dungeon farm")
@@ -2675,9 +2675,19 @@ Test("guild farm orders: search sources, add/delete, elite group & dungeon run j
     GA.UI.DungeonWizard.step = 4
     GA.UI.RequestRefresh()
     Pump(0.1)
-    local groupsPage = GA.UI.Pages.groups
-    Check(groupsPage and groupsPage.clearFarm:IsShown(), "Full run clear button visible during targeted farm")
-    groupsPage.next:Click()
+    local clearFarmBtn, startBtn
+    for _, o in ipairs(Stub.Objects()) do
+        if rawget(o, "__type") == "Button" and o:IsVisible() then
+            if o:GetText() == "Full run" then
+                clearFarmBtn = o
+            elseif o:GetText() == "Start" then
+                startBtn = o
+            end
+        end
+    end
+    Check(clearFarmBtn ~= nil and clearFarmBtn:IsShown(), "Full run clear button visible during targeted farm")
+    Check(startBtn ~= nil and startBtn:IsEnabled(), "Start button visible and enabled for targeted farm")
+    startBtn:Click()
     Pump(0.5)
     Equal(GA.MockServer.lastDungeonStart.fi, barb.item, "DUNGEON_START sent farm item id")
     Check(#GA.State.dungeonRuns > 0 and GA.State.dungeonRuns[#GA.State.dungeonRuns].fi == barb.item, "active DRUN carries fi")
@@ -2757,7 +2767,7 @@ Test("bug reporter button, screenshot setting, acute and past reports", function
     Check(dlg.resultGroup:IsShown(), "saved confirmation view shown")
     Check(string.find(dlg.resPath:GetText() or "", "%.zip$") ~= nil, "copyable .zip file path displayed")
 
-    -- Report another bug in the past with auto-screenshot disabled
+    -- Report another bug in the past with auto-screenshot disabled: reopening after a sent report starts clean
     dlg.resCloseBtn:Click()
     Check(not dlg:IsShown(), "dialog closed")
     GA.db.ui.bugAutoScreenshot = false
@@ -2766,6 +2776,29 @@ Test("bug reporter button, screenshot setting, acute and past reports", function
     Equal(Stub.screenshots, shotsBefore, "no screenshot when auto-screenshot is disabled")
     Check(dlg:IsShown(), "dialog opens immediately when auto-screenshot is off")
     Pump(0.3)
+    Equal(GA.UI.BugForm.cat, nil, "category cleared after previous submission")
+    Equal(GA.UI.BugForm.sub, nil, "subcategory cleared after previous submission")
+    Equal(GA.UI.BugForm.desc, "", "description cleared after previous submission")
+    Equal(GA.UI.BugForm.expected, "", "expected text cleared after previous submission")
+    Equal(GA.UI.BugForm.freq, "", "frequency cleared after previous submission")
+    Check(next(GA.UI.BugForm.tags) == nil, "tags cleared after previous submission")
+    Equal(dlg.descBox.edit:GetText(), "", "description box empty on reopen")
+    Equal(dlg.expEdit:GetText(), "", "expected box empty on reopen")
+    Equal(GA.db.bugDraft, nil, "no stale bug draft stored on reopen")
+    Check(not dlg.submitBtn:IsEnabled(), "submit disabled on fresh dialog after previous submission")
+
+    -- Unsent draft still restores if closed without submitting
+    dlg.catButtons[1]:Click()
+    dlg.descBox.edit:SetText("Unsent draft text")
+    Pump(0.1)
+    GA.UI.CloseBugReport()
+    GA.UI.OpenBugReport()
+    Pump(0.1)
+    Equal(GA.UI.BugForm.cat, "bot", "unsent draft category restored")
+    Equal(dlg.descBox.edit:GetText(), "Unsent draft text", "unsent draft description restored")
+    dlg.clearBtn:Click()
+    Pump(0.1)
+    Equal(GA.db.bugDraft, nil, "Clear wipes saved draft")
 
     dlg.catButtons[6]:Click() -- Dungeon / Raid
     dlg.subButtons[1]:Click() -- Encounter / Boss

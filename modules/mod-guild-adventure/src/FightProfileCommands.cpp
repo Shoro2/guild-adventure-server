@@ -29,6 +29,7 @@
 #include "Chat.h"
 #include "CommandScript.h"
 #include "GuildAdventureMgr.h"
+#include "GuildAdventureUtil.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
@@ -366,10 +367,10 @@ namespace
                     "Fight.TemplatesByDefault is off)"), words[0]));
                 if (id && inWorld)
                     if (FP::StoredProfile const* profile = sFightProfileStore.Get(id);
-                        profile && profile->tab != AiFactory::GetPlayerSpecTab(player))
+                        profile && profile->tab != FP::TalentTree(player))
                         handler->SendSysMessage(Acore::StringFormat("Its talents are of tree {}, the profile is made for tree {}: it plays "
                             "the template of its tree by default (or mod-playerbots' rotation) until they match.",
-                            uint32(AiFactory::GetPlayerSpecTab(player)), uint32(profile->tab)));
+                            uint32(FP::TalentTree(player)), uint32(profile->tab)));
                 return true;
             }
             if (what == "option")
@@ -467,7 +468,7 @@ namespace
                                 known = player->HasSpell(rank);
                             if (!known)
                                 if (SpellInfo const* info = sSpellMgr->GetSpellInfo(rule.ref))
-                                    unknown += (unknown.empty() ? "" : ", ") + std::string(info->SpellName[0]);
+                                    unknown += (unknown.empty() ? "" : ", ") + std::string(GuildAdventure::DbcText(info->SpellName));
                         }
                     FP::Played const* active = FP::Active(player, 0);
                     handler->SendSysMessage(Acore::StringFormat("{}: {}{}", player->GetName(), active && active->profileId == id ?

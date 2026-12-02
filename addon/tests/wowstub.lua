@@ -56,13 +56,14 @@ local FONT_INSTANCE = { "SetFontObject", "GetFontObject", "SetFont", "GetFont", 
 local TEXTURE = { "SetTexture", "GetTexture", "SetTexCoord", "GetTexCoord", "SetDesaturated",
     "IsDesaturated", "SetBlendMode", "GetBlendMode", "SetGradient", "SetGradientAlpha" }
 local FONT_STRING = { "SetText", "GetText", "SetFormattedText", "GetStringWidth", "GetStringHeight",
-    "SetNonSpaceWrap", "SetTextHeight" }
+    "SetNonSpaceWrap", "SetWordWrap", "CanWordWrap", "SetTextHeight" }
 local FRAME = { "SetScript", "GetScript", "HookScript", "HasScript", "RegisterEvent", "UnregisterEvent",
     "UnregisterAllEvents", "IsEventRegistered", "EnableMouse", "IsMouseEnabled", "EnableMouseWheel",
     "IsMouseWheelEnabled", "EnableKeyboard", "SetMovable", "IsMovable", "SetResizable", "IsResizable",
     "SetMinResize", "SetMaxResize", "StartMoving", "StartSizing", "StopMovingOrSizing", "SetUserPlaced",
     "RegisterForDrag", "SetFrameStrata", "GetFrameStrata", "SetFrameLevel", "GetFrameLevel",
-    "SetToplevel", "IsToplevel", "SetClampedToScreen", "SetBackdrop", "SetBackdropColor",
+    "SetToplevel", "IsToplevel", "SetClampedToScreen", "SetClampRectInsets", "GetClampRectInsets",
+    "SetBackdrop", "SetBackdropColor",
     "SetBackdropBorderColor", "CreateTexture", "CreateFontString", "SetScale", "GetScale",
     "GetEffectiveScale", "SetID", "GetID", "GetChildren", "GetRegions", "SetHitRectInsets", "Raise",
     "Lower", "SetAttribute", "GetAttribute" }

@@ -1,0 +1,1343 @@
+diff --git a/src/Ai/Base/Actions/GenericSpellActions.cpp b/src/Ai/Base/Actions/GenericSpellActions.cpp
+index dc39a1e4..c16aeb57 100644
+--- a/src/Ai/Base/Actions/GenericSpellActions.cpp
++++ b/src/Ai/Base/Actions/GenericSpellActions.cpp
+@@ -16,6 +16,7 @@
+ #include "PlayerbotAI.h"
+ #include "Playerbots.h"
+ #include "ServerFacade.h"
++#include "SpellIdValue.h"
+ #include "WorldPacket.h"
+ #include <ctime>
+ #include <unordered_set>
+@@ -146,6 +147,9 @@ bool CastSpellAction::Execute(Event /*event*/)
+         //     return false;
+ 
+         uint32 castId = 0;
++        std::wstring wantedConjure;
++        if (!PlayerbotSpellLocale::ResolveSearchWStr(spell, wantedConjure))
++            return false;
+ 
+         for (PlayerSpellMap::iterator itr = bot->GetSpellMap().begin(); itr != bot->GetSpellMap().end(); ++itr)
+         {
+@@ -155,14 +159,8 @@ bool CastSpellAction::Execute(Event /*event*/)
+             if (!spellInfo)
+                 continue;
+ 
+-            std::string const namepart = spellInfo->SpellName[0];
+-            std::wstring wnamepart;
+-            if (!Utf8toWStr(namepart, wnamepart))
+-                return false;
+-
+-            wstrToLower(wnamepart);
+-
+-            if (!Utf8FitTo(spell, wnamepart) || spellInfo->Effects[0].Effect != SPELL_EFFECT_CREATE_ITEM)
++            if (!PlayerbotSpellLocale::NameMatches(spellInfo, wantedConjure) ||
++                spellInfo->Effects[0].Effect != SPELL_EFFECT_CREATE_ITEM)
+                 continue;
+ 
+             uint32 itemId = spellInfo->Effects[0].ItemType;
+diff --git a/src/Ai/Base/Value/ItemForSpellValue.cpp b/src/Ai/Base/Value/ItemForSpellValue.cpp
+index 30ca156a..ca4a95c5 100644
+--- a/src/Ai/Base/Value/ItemForSpellValue.cpp
++++ b/src/Ai/Base/Value/ItemForSpellValue.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "ItemForSpellValue.h"
+ #include "Playerbots.h"
++#include "SpellIdValue.h"
+ 
+ #ifndef WIN32
+ inline int strcmpi(char const* s1, char const* s2)
+@@ -51,10 +52,10 @@ Item* ItemForSpellValue::Calculate()
+     if (!(spellInfo->Targets & TARGET_FLAG_ITEM))
+         return nullptr;
+ 
+-    if (!strcmpi(spellInfo->SpellName[0], "disenchant"))
++    if (PlayerbotSpellLocale::NameMatches(spellInfo, "disenchant"))
+         return nullptr;
+ 
+-    if (!strcmpi(spellInfo->SpellName[0], "pick lock"))
++    if (PlayerbotSpellLocale::NameMatches(spellInfo, "pick lock"))
+         return nullptr;
+ 
+     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; slot++)
+diff --git a/src/Ai/Base/Value/SpellCastUsefulValue.cpp b/src/Ai/Base/Value/SpellCastUsefulValue.cpp
+index bbeadc8a..2b4c0056 100644
+--- a/src/Ai/Base/Value/SpellCastUsefulValue.cpp
++++ b/src/Ai/Base/Value/SpellCastUsefulValue.cpp
+@@ -7,6 +7,7 @@
+ #include "SpellCastUsefulValue.h"
+ #include "LastSpellCastValue.h"
+ #include "Playerbots.h"
++#include "SpellIdValue.h"
+ 
+ bool SpellCastUsefulValue::Calculate()
+ {
+@@ -53,20 +54,17 @@ bool SpellCastUsefulValue::Calculate()
+     if (skipSpells.find(spellid) != skipSpells.end())
+         return false;
+ 
+-    std::string const spellName = spellInfo->SpellName[0];
+-    for (uint32 skipSpellId : skipSpells)
++    std::wstring wspellName;
++    char const* rawSpellName = PlayerbotSpellLocale::SpellName(spellInfo);
++    if (rawSpellName[0] && Utf8toWStr(rawSpellName, wspellName))
+     {
+-        SpellInfo const* skipSpellInfo = sSpellMgr->GetSpellInfo(skipSpellId);
+-        if (!skipSpellInfo)
+-            continue;
+-
+-        std::wstring wnamepart;
+-        if (!Utf8toWStr(skipSpellInfo->SpellName[0], wnamepart))
+-            continue;
+-
+-        wstrToLower(wnamepart);
+-        if (!spellName.empty() && spellName.length() == wnamepart.length() && Utf8FitTo(spellName, wnamepart))
+-            return false;
++        wstrToLower(wspellName);
++        for (uint32 skipSpellId : skipSpells)
++        {
++            SpellInfo const* skipSpellInfo = sSpellMgr->GetSpellInfo(skipSpellId);
++            if (skipSpellInfo && PlayerbotSpellLocale::NameMatches(skipSpellInfo, wspellName))
++                return false;
++        }
+     }
+ 
+     return true;
+diff --git a/src/Ai/Base/Value/SpellIdValue.cpp b/src/Ai/Base/Value/SpellIdValue.cpp
+index e632688c..7fa903b7 100644
+--- a/src/Ai/Base/Value/SpellIdValue.cpp
++++ b/src/Ai/Base/Value/SpellIdValue.cpp
+@@ -8,6 +8,1008 @@
+ #include "ChatHelper.h"
+ #include "Playerbots.h"
+ #include "Vehicle.h"
++#include "World.h"
++#include <cctype>
++#include <unordered_map>
++
++namespace PlayerbotSpellLocale
++{
++    namespace
++    {
++        char const* PickDbcText(std::array<char const*, 16> const& field)
++        {
++            std::size_t const def = static_cast<std::size_t>(sWorld->GetDefaultDbcLocale());
++            if (def < field.size() && field[def] && field[def][0])
++                return field[def];
++            if (field[LOCALE_enUS] && field[LOCALE_enUS][0])
++                return field[LOCALE_enUS];
++            for (char const* entry : field)
++                if (entry && entry[0])
++                    return entry;
++            return "";
++        }
++
++        bool IsEnUsSpellDbcPopulated()
++        {
++            static bool const populated = []()
++            {
++                for (uint32 probeId : { 6603u, 430u, 324u })
++                    if (SpellInfo const* info = sSpellMgr->GetSpellInfo(probeId))
++                        if (info->SpellName[LOCALE_enUS] && info->SpellName[LOCALE_enUS][0])
++                            return true;
++                return false;
++            }();
++            return populated;
++        }
++
++        // Hardcoded English spell/aura names referenced by mod-playerbots strategies/actions/triggers mapped to
++        // canonical WotLK 3.3.5a spell IDs. Only queried on non-enUS DBC servers where SpellName[LOCALE_enUS] is empty,
++        // so the user's own extracted Spell.dbc translates each English literal into the active server locale.
++        std::unordered_map<std::string, std::wstring> const& EnglishToLocalWStr()
++        {
++            static std::unordered_map<std::string, std::wstring> const table = []()
++            {
++                struct Ref { char const* en; uint32 spellId; };
++                static constexpr Ref kRefs[] = {
++    { "abolish disease", 552u },
++    { "abolish poison", 2893u },
++    { "achievement", 72928u },
++    { "adrenaline rush", 13750u },
++    { "agility", 3159u },
++    { "aimed shot", 19434u },
++    { "alchemy", 2259u },
++    { "ambush", 8676u },
++    { "ancestral spirit", 2008u },
++    { "aquatic form", 1066u },
++    { "arcane barrage", 44425u },
++    { "arcane blast", 30451u },
++    { "arcane brilliance", 23028u },
++    { "arcane explosion", 1449u },
++    { "arcane field", 47346u },
++    { "arcane intellect", 1459u },
++    { "arcane missiles", 5143u },
++    { "arcane power", 12042u },
++    { "arcane shot", 3044u },
++    { "arcane torrent", 25046u },
++    { "argent dawn", 17351u },
++    { "armor", 3220u },
++    { "army of the dead", 42650u },
++    { "aspect of the cheetah", 5118u },
++    { "aspect of the dragonhawk", 61846u },
++    { "aspect of the hawk", 13165u },
++    { "aspect of the monkey", 13163u },
++    { "aspect of the pack", 13159u },
++    { "aspect of the viper", 34074u },
++    { "aspect of the wild", 20043u },
++    { "attack", 3606u },
++    { "attacking", 8386u },
++    { "auto attack", 6603u },
++    { "auto shot", 75u },
++    { "avenger's shield", 31935u },
++    { "avenging wrath", 31884u },
++    { "backlash", 34936u },
++    { "backstab", 53u },
++    { "ball lightning", 28299u },
++    { "bandage", 35207u },
++    { "banish", 710u },
++    { "barkskin", 22812u },
++    { "bash", 5211u },
++    { "battle shout", 2048u },
++    { "battle stance", 2457u },
++    { "beacon of light", 53563u },
++    { "bear form", 5487u },
++    { "beast mastery", 53270u },
++    { "berserk", 50334u },
++    { "berserker rage", 18499u },
++    { "berserker stance", 2458u },
++    { "berserking", 26297u },
++    { "bestial wrath", 19574u },
++    { "binding heal", 32546u },
++    { "biting cold", 62038u },
++    { "black arrow", 3674u },
++    { "blacksmithing", 2018u },
++    { "blade flurry", 13877u },
++    { "blade salvo", 67195u },
++    { "bladestorm", 46924u },
++    { "blast wave", 11113u },
++    { "blessing of kings", 20217u },
++    { "blessing of might", 19740u },
++    { "blessing of protection", 41450u },
++    { "blessing of sanctuary", 20911u },
++    { "blessing of wisdom", 19742u },
++    { "blind", 2094u },
++    { "blink", 1953u },
++    { "blizzard", 10u },
++    { "block", 107u },
++    { "blood boil", 48721u },
++    { "blood fury", 20572u },
++    { "blood mirror", 50844u },
++    { "blood plague", 59879u },
++    { "blood presence", 48266u },
++    { "blood strike", 45902u },
++    { "blood tap", 45529u },
++    { "bloodlust", 2825u },
++    { "bloodrage", 2687u },
++    { "bloodthirst", 23880u },
++    { "bone armor", 11445u },
++    { "bone shield", 49222u },
++    { "bone storm", 69075u },
++    { "bows", 264u },
++    { "brain freeze", 44546u },
++    { "buff", 64036u },
++    { "call of the elements", 66842u },
++    { "call pet", 883u },
++    { "cannon blast", 42576u },
++    { "cat form", 768u },
++    { "chain heal", 1064u },
++    { "chain lightning", 421u },
++    { "chains of ice", 45524u },
++    { "challenging roar", 5209u },
++    { "challenging shout", 1161u },
++    { "chaos", 51902u },
++    { "chaos bolt", 50796u },
++    { "charge", 100u },
++    { "chastise", 36863u },
++    { "cheap shot", 1833u },
++    { "chicken", 3245u },
++    { "chill", 21098u },
++    { "chilled", 12484u },
++    { "chilled to the bone", 44566u },
++    { "chimera shot", 53209u },
++    { "circle of healing", 34861u },
++    { "claw", 1082u },
++    { "cleanse", 4987u },
++    { "cleanse magic", 55598u },
++    { "cleanse spirit", 51886u },
++    { "cleansing totem", 8170u },
++    { "clearcasting", 12536u },
++    { "cleave", 845u },
++    { "cleave armor", 5480u },
++    { "cloak of shadows", 31224u },
++    { "cloth", 9078u },
++    { "cold blood", 14177u },
++    { "cold snap", 11958u },
++    { "combustion", 11129u },
++    { "command", 20575u },
++    { "commanding shout", 469u },
++    { "concentration aura", 19746u },
++    { "concussion blow", 12809u },
++    { "concussive shot", 5116u },
++    { "cone of cold", 120u },
++    { "conflagrate", 17962u },
++    { "conjure food", 587u },
++    { "conjure mana gem", 759u },
++    { "conjure water", 5504u },
++    { "consecration", 20116u },
++    { "cooking", 2550u },
++    { "corpse explode", 49555u },
++    { "corpse explosion", 49158u },
++    { "corruption", 172u },
++    { "counterspell", 2139u },
++    { "cower", 1742u },
++    { "create firestone", 6366u },
++    { "create healthstone", 5699u },
++    { "create item", 42008u },
++    { "create soul shard", 24827u },
++    { "create soulstone", 693u },
++    { "create spellstone", 2362u },
++    { "crossbows", 5011u },
++    { "crusader aura", 32223u },
++    { "crusader strike", 35395u },
++    { "cure disease", 528u },
++    { "cure poison", 8946u },
++    { "cure toxins", 526u },
++    { "curse of agony", 980u },
++    { "curse of doom", 603u },
++    { "curse of exhaustion", 18223u },
++    { "curse of the elements", 1490u },
++    { "curse of tongues", 1714u },
++    { "curse of weakness", 702u },
++    { "cut off", 56129u },
++    { "cyclone", 33786u },
++    { "d", 49891u },
++    { "daggers", 1180u },
++    { "damage", 48360u },
++    { "damaged", 64770u },
++    { "dancing rune weapon", 49028u },
++    { "dark command", 56222u },
++    { "dark water", 25743u },
++    { "dash", 1850u },
++    { "dead", 69962u },
++    { "deadly poison", 2818u },
++    { "deadly throw", 26679u },
++    { "death", 41218u },
++    { "death and decay", 43265u },
++    { "death coil", 6789u },
++    { "death count", 36657u },
++    { "death grip", 49560u },
++    { "death pact", 48743u },
++    { "death plague", 55604u },
++    { "death rune mastery", 49467u },
++    { "death strike", 45463u },
++    { "death wish", 12292u },
++    { "deathchill", 49796u },
++    { "decimate", 10268u },
++    { "decimation", 63156u },
++    { "deep freeze", 44572u },
++    { "defend", 52317u },
++    { "defense", 204u },
++    { "defensive stance", 71u },
++    { "demon armor", 706u },
++    { "demon charge", 54785u },
++    { "demon skin", 687u },
++    { "demonic empowerment", 47193u },
++    { "demoralizing roar", 99u },
++    { "demoralizing shout", 1160u },
++    { "desecration", 55666u },
++    { "desolation", 66799u },
++    { "desperate prayer", 19236u },
++    { "destroy", 35516u },
++    { "destruction", 28508u },
++    { "deterrence", 19263u },
++    { "devastate", 20243u },
++    { "devotion aura", 465u },
++    { "devour magic", 19505u },
++    { "devouring plague", 2944u },
++    { "dire bear form", 9634u },
++    { "disarm", 676u },
++    { "disenchant", 13262u },
++    { "disengage", 781u },
++    { "dismantle", 51722u },
++    { "dispel magic", 527u },
++    { "disperse", 52770u },
++    { "dispersion", 47585u },
++    { "distract", 1725u },
++    { "distracting shot", 20736u },
++    { "divine favor", 20216u },
++    { "divine guardian", 53527u },
++    { "divine hymn", 64843u },
++    { "divine illumination", 31842u },
++    { "divine plea", 54428u },
++    { "divine protection", 498u },
++    { "divine sacrifice", 64205u },
++    { "divine shield", 642u },
++    { "divine spirit", 14752u },
++    { "divine storm", 53385u },
++    { "dodge", 81u },
++    { "dominate mind", 7645u },
++    { "dragon's breath", 31661u },
++    { "drain life", 689u },
++    { "drain mana", 5138u },
++    { "drain soul", 1120u },
++    { "drink", 430u },
++    { "drinking", 14823u },
++    { "duel", 7266u },
++    { "dummy", 36177u },
++    { "earth shield", 974u },
++    { "earth shock", 8042u },
++    { "earthbind", 3600u },
++    { "earthbind totem", 2484u },
++    { "earthliving weapon", 51730u },
++    { "eat ooze", 70360u },
++    { "eating", 44813u },
++    { "eclipse (lunar)", 48518u },
++    { "eclipse (solar)", 48517u },
++    { "elemental mastery", 16166u },
++    { "elite", 71195u },
++    { "emerald vigor", 70873u },
++    { "empower rune weapon", 47568u },
++    { "enchanted", 60580u },
++    { "enchanting", 7411u },
++    { "energy", 36514u },
++    { "engineering", 4036u },
++    { "enrage", 5229u },
++    { "enraged regeneration", 55694u },
++    { "entangling roots", 339u },
++    { "envenom", 32645u },
++    { "escape artist", 20589u },
++    { "essence of the blood queen", 70867u },
++    { "evasion", 5277u },
++    { "every man for himself", 59752u },
++    { "eviscerate", 2098u },
++    { "evocation", 12051u },
++    { "execute", 5308u },
++    { "exorcism", 879u },
++    { "expertise", 60344u },
++    { "explode ghoul", 52480u },
++    { "explosive shot", 53301u },
++    { "explosive trap", 13813u },
++    { "explosive trap effect", 13812u },
++    { "expose armor", 8647u },
++    { "fade", 586u },
++    { "faerie fire", 770u },
++    { "faerie fire (feral)", 16857u },
++    { "fan of knives", 51723u },
++    { "fear", 5782u },
++    { "fear ward", 6346u },
++    { "feed pet", 6991u },
++    { "feedback", 32897u },
++    { "feign death", 5384u },
++    { "feint", 1966u },
++    { "fel armor", 28176u },
++    { "fel domination", 18708u },
++    { "feral charge", 49377u },
++    { "feral charge - bear", 16979u },
++    { "feral charge - cat", 49376u },
++    { "feral combat", 61977u },
++    { "feral spirit", 51533u },
++    { "ferocious bite", 22568u },
++    { "ferocity", 16934u },
++    { "find fish", 43308u },
++    { "find herbs", 2383u },
++    { "find minerals", 2580u },
++    { "find target", 41081u },
++    { "find treasure", 2481u },
++    { "fingers of frost", 44544u },
++    { "fire", 44146u },
++    { "fire blast", 2136u },
++    { "fire cannon", 6250u },
++    { "fire elemental totem", 2894u },
++    { "fire nova", 1535u },
++    { "fire resistance", 4057u },
++    { "fire resistance aura", 19891u },
++    { "fire resistance totem", 8184u },
++    { "fire ward", 543u },
++    { "fireball", 133u },
++    { "fireball!", 57761u },
++    { "firestarter", 54741u },
++    { "firestone", 55153u },
++    { "first aid", 746u },
++    { "fishing", 7620u },
++    { "fist weapons", 15590u },
++    { "flame shock", 8050u },
++    { "flame tsunami", 57491u },
++    { "flamestrike", 2120u },
++    { "flametongue totem", 8227u },
++    { "flametongue weapon", 8024u },
++    { "flash heal", 2061u },
++    { "flash of light", 19750u },
++    { "flee", 5024u },
++    { "flight", 43775u },
++    { "flight form", 33943u },
++    { "focus", 18803u },
++    { "focus magic", 54646u },
++    { "focused", 43339u },
++    { "focused eyebeam", 63346u },
++    { "food", 433u },
++    { "forbearance", 25771u },
++    { "force obedience", 55479u },
++    { "force of nature", 33831u },
++    { "forget", 36328u },
++    { "freezing cloud", 47563u },
++    { "freezing fog", 59052u },
++    { "freezing trap", 1499u },
++    { "frenzied bloodthirst", 70877u },
++    { "frenzied regeneration", 22842u },
++    { "frost", 18977u },
++    { "frost armor", 168u },
++    { "frost breath", 3129u },
++    { "frost fever", 59921u },
++    { "frost nova", 122u },
++    { "frost presence", 48263u },
++    { "frost resistance", 20596u },
++    { "frost resistance aura", 19888u },
++    { "frost resistance totem", 8181u },
++    { "frost shock", 8056u },
++    { "frost strike", 49143u },
++    { "frost trap", 13809u },
++    { "frost ward", 6143u },
++    { "frostbite", 12494u },
++    { "frostbolt", 116u },
++    { "frostbrand weapon", 8033u },
++    { "frostfire bolt", 44614u },
++    { "fury", 40601u },
++    { "garrote", 703u },
++    { "gaseous bloat", 70215u },
++    { "gastric bloat", 72214u },
++    { "ghost", 8326u },
++    { "ghost wolf", 2645u },
++    { "ghoul frenzy", 63560u },
++    { "gift of tharon'ja", 52509u },
++    { "gift of the naaru", 28880u },
++    { "gift of the wild", 21849u },
++    { "glaive throw", 44478u },
++    { "gnaw", 47481u },
++    { "gouge", 1776u },
++    { "greater blessing of kings", 25898u },
++    { "greater blessing of might", 25782u },
++    { "greater blessing of sanctuary", 25899u },
++    { "greater blessing of wisdom", 25894u },
++    { "greater heal", 2060u },
++    { "ground slam", 33525u },
++    { "grounding totem", 8177u },
++    { "growl", 2649u },
++    { "guardian", 4070u },
++    { "guardian spirit", 47788u },
++    { "guns", 266u },
++    { "hammer of justice", 853u },
++    { "hammer of the righteous", 53595u },
++    { "hammer of wrath", 24239u },
++    { "hamstring", 1715u },
++    { "hand of freedom", 1044u },
++    { "hand of reckoning", 62124u },
++    { "harvest soul", 28679u },
++    { "harvest souls", 73654u },
++    { "haste", 65u },
++    { "haunt", 48181u },
++    { "heal", 2054u },
++    { "healing", 37455u },
++    { "healing potion", 3447u },
++    { "healing stream", 5672u },
++    { "healing stream totem", 5394u },
++    { "healing touch", 5185u },
++    { "healing wave", 331u },
++    { "health", 2378u },
++    { "healthstone", 5720u },
++    { "heart strike", 55050u },
++    { "hearthstone", 8690u },
++    { "hellfire", 1949u },
++    { "herbalism", 9134u },
++    { "heroic fury", 60970u },
++    { "heroic strike", 78u },
++    { "heroic throw", 57755u },
++    { "heroism", 32182u },
++    { "hex of weakness", 25816u },
++    { "hibernate", 2637u },
++    { "holy fire", 14914u },
++    { "holy light", 635u },
++    { "holy nova", 15237u },
++    { "holy shield", 20925u },
++    { "holy shock", 20473u },
++    { "holy wrath", 2812u },
++    { "honorless target", 2479u },
++    { "horn of winter", 57330u },
++    { "hot streak", 44445u },
++    { "howling blast", 49184u },
++    { "hunger for blood", 51662u },
++    { "hungering cold", 49203u },
++    { "hunter's mark", 1130u },
++    { "hurl boulder", 47801u },
++    { "hurricane", 16914u },
++    { "hymn of hope", 64901u },
++    { "hysteria", 49016u },
++    { "ice armor", 7302u },
++    { "ice barrier", 11426u },
++    { "ice block", 45438u },
++    { "ice lance", 30455u },
++    { "icebolt", 22357u },
++    { "icebound fortitude", 48792u },
++    { "icy clutch", 50434u },
++    { "icy touch", 45477u },
++    { "icy veins", 12472u },
++    { "idle", 43680u },
++    { "immolate", 348u },
++    { "immolation aura", 50589u },
++    { "immolation trap", 13795u },
++    { "improved icy talons", 55610u },
++    { "improved scorch", 22959u },
++    { "improved tracking", 52783u },
++    { "inactive", 43681u },
++    { "incendiary rocket", 66541u },
++    { "incinerate", 29722u },
++    { "incinerating blast", 69401u },
++    { "inner fire", 588u },
++    { "inner focus", 14751u },
++    { "innervate", 29166u },
++    { "insect swarm", 5570u },
++    { "instability", 34114u },
++    { "instant poison", 8679u },
++    { "intellect", 3167u },
++    { "intense cold", 48094u },
++    { "intercept", 20252u },
++    { "intervene", 3411u },
++    { "intimidating shout", 5246u },
++    { "intimidation", 19577u },
++    { "invisibility", 66u },
++    { "invocation of blood", 70934u },
++    { "jewelcrafting", 25229u },
++    { "judgement", 10321u },
++    { "judgement of justice", 20184u },
++    { "judgement of light", 20185u },
++    { "judgement of wisdom", 20186u },
++    { "kick", 1766u },
++    { "kidney shot", 408u },
++    { "kill command", 34026u },
++    { "kill shot", 53351u },
++    { "killing machine", 51123u },
++    { "killing spree", 51690u },
++    { "kneel", 68442u },
++    { "lacerate", 33745u },
++    { "land", 30202u },
++    { "last stand", 12975u },
++    { "laugh", 33716u },
++    { "lava burst", 51505u },
++    { "lava lash", 60103u },
++    { "lay on hands", 633u },
++    { "leather", 9077u },
++    { "leatherworking", 2108u },
++    { "left", 43703u },
++    { "lesser heal", 2050u },
++    { "lesser healing wave", 8004u },
++    { "levitate", 1706u },
++    { "life tap", 1454u },
++    { "lifeblood", 55428u },
++    { "lifebloom", 33763u },
++    { "lightning bolt", 403u },
++    { "lightning nova", 52960u },
++    { "lightning ring", 50840u },
++    { "lightning shield", 324u },
++    { "lightwell", 724u },
++    { "living bomb", 44457u },
++    { "lock and load", 56453u },
++    { "locust swarm", 28785u },
++    { "maelstrom weapon", 51528u },
++    { "mage armor", 6117u },
++    { "magma", 57634u },
++    { "magma totem", 8190u },
++    { "mail", 8737u },
++    { "maim", 22570u },
++    { "mana", 13606u },
++    { "mana agate", 54414u },
++    { "mana burn", 8129u },
++    { "mana citrine", 54412u },
++    { "mana emerald", 54410u },
++    { "mana jade", 54413u },
++    { "mana potion", 3452u },
++    { "mana ruby", 54411u },
++    { "mana sapphire", 54409u },
++    { "mana shield", 1463u },
++    { "mana spring", 5677u },
++    { "mana spring totem", 5675u },
++    { "mana tide totem", 16190u },
++    { "mangle (bear)", 33878u },
++    { "mangle (cat)", 33876u },
++    { "mapid", 44087u },
++    { "mark of blood", 49005u },
++    { "mark of the wild", 1126u },
++    { "mass dispel", 32375u },
++    { "master fishing", 33100u },
++    { "maul", 6807u },
++    { "mend pet", 136u },
++    { "metamorphosis", 47241u },
++    { "mind blast", 8092u },
++    { "mind control", 605u },
++    { "mind flay", 15407u },
++    { "mind freeze", 47528u },
++    { "mind sear", 48045u },
++    { "mind soothe", 453u },
++    { "mining", 2575u },
++    { "mirror image", 55342u },
++    { "mirrored soul", 69023u },
++    { "misdirection", 34477u },
++    { "missile barrage", 44401u },
++    { "mocking blow", 694u },
++    { "molten armor", 30482u },
++    { "molten core", 47245u },
++    { "mongoose bite", 1495u },
++    { "moonfire", 8921u },
++    { "moonkin form", 24858u },
++    { "mortal strike", 12294u },
++    { "mortal wound", 25646u },
++    { "mount", 29769u },
++    { "move", 30012u },
++    { "multi-shot", 2643u },
++    { "mutated infection", 69674u },
++    { "mutated plague", 72451u },
++    { "mutated slash", 70542u },
++    { "mutated transformation", 70308u },
++    { "mutating injection", 28169u },
++    { "mutilate", 1329u },
++    { "mystic buffet", 70127u },
++    { "napalm", 49714u },
++    { "nature resistance", 20551u },
++    { "nature resistance totem", 10595u },
++    { "nature's grasp", 16689u },
++    { "nature's swiftness", 16188u },
++    { "necrotic aura", 55593u },
++    { "necrotic plague", 70337u },
++    { "negative charge", 28084u },
++    { "nether portal - dominance", 30423u },
++    { "nether portal - serenity", 30422u },
++    { "not there", 28762u },
++    { "nourish", 50464u },
++    { "obliterate", 49020u },
++    { "one-handed axes", 196u },
++    { "one-handed maces", 198u },
++    { "one-handed swords", 201u },
++    { "onyxia", 18387u },
++    { "ooze flood", 69782u },
++    { "opening", 3365u },
++    { "overpower", 7384u },
++    { "pact of the darkfallen", 71336u },
++    { "pain suppression", 33206u },
++    { "parry", 3127u },
++    { "penance", 47540u },
++    { "permanent feign death", 29266u },
++    { "pestilence", 50842u },
++    { "phoenix", 36723u },
++    { "pick lock", 1804u },
++    { "piercing howl", 12323u },
++    { "plague strike", 45462u },
++    { "player", 62206u },
++    { "point", 57305u },
++    { "poison nova", 55081u },
++    { "poisons", 2842u },
++    { "polearms", 200u },
++    { "polymorph", 118u },
++    { "positive charge", 28059u },
++    { "pounce", 9005u },
++    { "power infusion", 10060u },
++    { "power spark", 55845u },
++    { "power word: fortitude", 1243u },
++    { "power word: shield", 17u },
++    { "prayer of fortitude", 21562u },
++    { "prayer of healing", 596u },
++    { "prayer of mending", 33076u },
++    { "prayer of shadow protection", 27683u },
++    { "prayer of spirit", 27681u },
++    { "predator's swiftness", 69369u },
++    { "presence of mind", 12043u },
++    { "protection", 42206u },
++    { "prowl", 5215u },
++    { "psychic horror", 64044u },
++    { "psychic scream", 8122u },
++    { "pummel", 6552u },
++    { "purge", 370u },
++    { "purify", 1152u },
++    { "pyroblast", 11366u },
++    { "quest complete", 47134u },
++    { "rage", 6612u },
++    { "rain of fire", 5740u },
++    { "raise dead", 46584u },
++    { "rake", 1822u },
++    { "ram", 50652u },
++    { "rampage", 29801u },
++    { "rapid fire", 3045u },
++    { "raptor strike", 2973u },
++    { "ravage", 6785u },
++    { "readiness", 23989u },
++    { "rebirth", 20484u },
++    { "recently infected", 72884u },
++    { "recklessness", 1719u },
++    { "recruit", 37795u },
++    { "redemption", 7328u },
++    { "redridge goulash", 2547u },
++    { "regrowth", 8936u },
++    { "regurgitated ooze", 70539u },
++    { "rejuvenation", 774u },
++    { "remove curse", 475u },
++    { "rend", 772u },
++    { "renew", 139u },
++    { "repair", 31532u },
++    { "repentance", 20066u },
++    { "resilience", 41876u },
++    { "resistance", 2380u },
++    { "restoration", 11359u },
++    { "resurrect", 37449u },
++    { "resurrection", 2006u },
++    { "retaliation", 20230u },
++    { "retribution", 49898u },
++    { "retribution aura", 7294u },
++    { "return", 41060u },
++    { "revenge", 6572u },
++    { "revive", 50769u },
++    { "revive pet", 982u },
++    { "revivify", 57090u },
++    { "righteous defense", 31789u },
++    { "righteous fury", 25780u },
++    { "rip", 1079u },
++    { "riposte", 14251u },
++    { "riptide", 61295u },
++    { "roar", 56748u },
++    { "rockbiter weapon", 8017u },
++    { "rocket blast", 1940u },
++    { "root", 40885u },
++    { "rune of blood", 72408u },
++    { "rune strike", 56815u },
++    { "rune tap", 48982u },
++    { "rupture", 1943u },
++    { "sacred shield", 53601u },
++    { "sap", 2070u },
++    { "savage roar", 52610u },
++    { "scan", 36296u },
++    { "scare beast", 1513u },
++    { "scorch", 2948u },
++    { "scorpid sting", 3043u },
++    { "scourge strike", 55090u },
++    { "seal of command", 20375u },
++    { "seal of corruption", 53736u },
++    { "seal of justice", 20164u },
++    { "seal of light", 20165u },
++    { "seal of righteousness", 20154u },
++    { "seal of vengeance", 31801u },
++    { "seal of wisdom", 20166u },
++    { "searing pain", 5676u },
++    { "searing totem", 3599u },
++    { "seed of corruption", 27243u },
++    { "sense undead", 5502u },
++    { "serpent sting", 1978u },
++    { "shackle undead", 9484u },
++    { "shadow bolt", 686u },
++    { "shadow cleave", 50581u },
++    { "shadow crash", 60833u },
++    { "shadow fissure", 27810u },
++    { "shadow prison", 33071u },
++    { "shadow protection", 976u },
++    { "shadow resistance aura", 19876u },
++    { "shadow trance", 17941u },
++    { "shadow ward", 6229u },
++    { "shadow word: death", 32379u },
++    { "shadow word: pain", 589u },
++    { "shadowburn", 17877u },
++    { "shadowfiend", 34433u },
++    { "shadowflame", 47897u },
++    { "shadowform", 15473u },
++    { "shadowfury", 30283u },
++    { "shadowguard", 32861u },
++    { "shamanistic rage", 30823u },
++    { "shattering throw", 64380u },
++    { "shield", 9116u },
++    { "shield bash", 72u },
++    { "shield block", 2565u },
++    { "shield of righteousness", 53600u },
++    { "shield slam", 23922u },
++    { "shield wall", 871u },
++    { "shield-breaker", 62575u },
++    { "shiv", 5938u },
++    { "shock", 2606u },
++    { "shockwave", 46968u },
++    { "shoot", 5019u },
++    { "shoot bow", 29120u },
++    { "shoot gun", 33808u },
++    { "shred", 5221u },
++    { "shroud of darkness", 54524u },
++    { "silence", 15487u },
++    { "silencing shot", 34490u },
++    { "sinister strike", 1752u },
++    { "skinning", 8613u },
++    { "slam", 1464u },
++    { "slam!", 46916u },
++    { "slaying strike", 36838u },
++    { "sleep", 700u },
++    { "slice and dice", 5171u },
++    { "slow", 31589u },
++    { "smite", 585u },
++    { "snake wrap", 55099u },
++    { "soul fire", 6353u },
++    { "soul link", 19028u },
++    { "soulbound", 60830u },
++    { "soulshatter", 29858u },
++    { "soulstone", 6203u },
++    { "soulstorm", 68870u },
++    { "speed", 2379u },
++    { "spell lock", 19244u },
++    { "spell reflection", 23920u },
++    { "spellsteal", 30449u },
++    { "spellstone", 54730u },
++    { "spirit", 8112u },
++    { "spirit walk", 58875u },
++    { "sprint", 2983u },
++    { "stamina", 8099u },
++    { "starfall", 48505u },
++    { "starfire", 2912u },
++    { "starshards", 22822u },
++    { "static overload", 52658u },
++    { "stats", 13824u },
++    { "staves", 227u },
++    { "steady shot", 34120u },
++    { "stealth", 1784u },
++    { "steam blast", 50375u },
++    { "steam rush", 62346u },
++    { "stomp", 4282u },
++    { "stoneclaw totem", 5730u },
++    { "stoneform", 20594u },
++    { "stoneskin", 28995u },
++    { "stoneskin totem", 8071u },
++    { "stormstrike", 17364u },
++    { "strangulate", 47476u },
++    { "strength", 3163u },
++    { "strength of earth", 8076u },
++    { "strength of earth totem", 8075u },
++    { "stuck", 7355u },
++    { "stun", 25u },
++    { "stunned", 47923u },
++    { "subtlety", 17118u },
++    { "sudden death", 29723u },
++    { "summon", 15734u },
++    { "summon felguard", 30146u },
++    { "summon felhunter", 691u },
++    { "summon gargoyle", 49206u },
++    { "summon imp", 688u },
++    { "summon succubus", 712u },
++    { "summon voidwalker", 697u },
++    { "summon water elemental", 31687u },
++    { "sunder armor", 7386u },
++    { "survival instincts", 50322u },
++    { "swarming shadows", 71264u },
++    { "sweep", 26103u },
++    { "sweeping strikes", 12328u },
++    { "swift flight form", 40120u },
++    { "swiftmend", 18562u },
++    { "swipe (bear)", 769u },
++    { "swipe (cat)", 62078u },
++    { "sword and board", 46951u },
++    { "tailoring", 3908u },
++    { "talk", 73128u },
++    { "taste for blood", 56636u },
++    { "taunt", 355u },
++    { "teleport", 4801u },
++    { "tenacity", 33668u },
++    { "teron gorefiend", 37748u },
++    { "test", 63008u },
++    { "test pet passive", 24401u },
++    { "the art of war", 53489u },
++    { "the light of dawn", 53606u },
++    { "thorns", 467u },
++    { "threat", 41602u },
++    { "throw", 2764u },
++    { "thrown", 2567u },
++    { "thrust", 62544u },
++    { "thunder clap", 6343u },
++    { "thunderstorm", 51490u },
++    { "tiger's fury", 5217u },
++    { "time bomb", 51121u },
++    { "totem of wrath", 30706u },
++    { "totemic recall", 36936u },
++    { "touch of life", 49617u },
++    { "track beasts", 1494u },
++    { "track demons", 19878u },
++    { "track dragonkin", 19879u },
++    { "track elementals", 19880u },
++    { "track giants", 19882u },
++    { "track hidden", 19885u },
++    { "track humanoids", 5225u },
++    { "track undead", 19884u },
++    { "tranquility", 740u },
++    { "tranquilizing shot", 19801u },
++    { "trauma", 46856u },
++    { "travel form", 783u },
++    { "tree form", 22688u },
++    { "tree of life", 33891u },
++    { "tremor totem", 8143u },
++    { "tricks of the trade", 57933u },
++    { "trueshot aura", 19506u },
++    { "turn undead", 19725u },
++    { "twisted nightmares", 71940u },
++    { "two-handed axes", 197u },
++    { "two-handed maces", 199u },
++    { "two-handed swords", 202u },
++    { "typhoon", 50516u },
++    { "unbound plague", 70911u },
++    { "unbreakable armor", 51271u },
++    { "unchained magic", 69762u },
++    { "uncontrollable frenzy", 70923u },
++    { "unending breath", 5697u },
++    { "unholy blight", 50536u },
++    { "unholy presence", 48265u },
++    { "unstable affliction", 30108u },
++    { "unused", 56992u },
++    { "vampiric bite", 70946u },
++    { "vampiric blood", 55233u },
++    { "vampiric embrace", 15286u },
++    { "vampiric touch", 34914u },
++    { "vanish", 1856u },
++    { "victory rush", 34428u },
++    { "vigilance", 50720u },
++    { "vile gas", 69240u },
++    { "vindication", 67u },
++    { "viper sting", 3034u },
++    { "void shift", 54361u },
++    { "voidwalker", 5108u },
++    { "volatile ooze adhesive", 70447u },
++    { "volley", 1510u },
++    { "wands", 5009u },
++    { "war stomp", 20549u },
++    { "warning", 43812u },
++    { "watched", 49754u },
++    { "water", 22422u },
++    { "water breathing", 131u },
++    { "water shield", 52127u },
++    { "water walking", 546u },
++    { "wavering will", 7127u },
++    { "weakened", 64162u },
++    { "weakened soul", 6788u },
++    { "well fed", 19705u },
++    { "whirling slash", 55249u },
++    { "whirlwind", 1680u },
++    { "wild growth", 48438u },
++    { "will of the forsaken", 7744u },
++    { "wind shear", 57994u },
++    { "windfury", 32910u },
++    { "windfury totem", 8512u },
++    { "windfury weapon", 8232u },
++    { "wing clip", 2974u },
++    { "wound", 13486u },
++    { "wrath", 5176u },
++    { "wrath of air totem", 3738u },
++    { "wyvern sting", 19386u },
++    { "x", 44084u },
++    { "yellow", 45677u },
++                };
++                std::unordered_map<std::string, std::wstring> out;
++                out.reserve(sizeof(kRefs) / sizeof(kRefs[0]));
++                for (Ref const& r : kRefs)
++                {
++                    SpellInfo const* info = sSpellMgr->GetSpellInfo(r.spellId);
++                    char const* local = info ? PickDbcText(info->SpellName) : "";
++                    if (!local[0])
++                        continue;
++                    std::wstring wlocal;
++                    if (!Utf8toWStr(local, wlocal) || wlocal.empty())
++                        continue;
++                    wstrToLower(wlocal);
++                    out.emplace(r.en, std::move(wlocal));
++                }
++                return out;
++            }();
++            return table;
++        }
++    }
++
++    char const* SpellName(SpellInfo const* spellInfo)
++    {
++        return spellInfo ? PickDbcText(spellInfo->SpellName) : "";
++    }
++
++    char const* SpellRank(SpellInfo const* spellInfo)
++    {
++        return spellInfo ? PickDbcText(spellInfo->Rank) : "";
++    }
++
++    bool ResolveSearchWStr(std::string const& name, std::wstring& outLower)
++    {
++        if (name.empty())
++            return false;
++
++        if (!IsEnUsSpellDbcPopulated())
++        {
++            std::string key;
++            key.reserve(name.size());
++            for (unsigned char c : name)
++                key.push_back(static_cast<char>(c < 128 ? std::tolower(c) : c));
++            auto const& map = EnglishToLocalWStr();
++            if (auto it = map.find(key); it != map.end())
++            {
++                outLower = it->second;
++                return !outLower.empty();
++            }
++        }
++
++        if (!Utf8toWStr(name, outLower) || outLower.empty())
++            return false;
++
++        wstrToLower(outLower);
++        return true;
++    }
++
++    bool NameMatches(SpellInfo const* spellInfo, std::wstring const& lowerTarget)
++    {
++        if (!spellInfo || lowerTarget.empty())
++            return false;
++
++        char const* raw = SpellName(spellInfo);
++        if (!raw[0])
++            return false;
++
++        wchar_t const first = lowerTarget[0];
++        unsigned char const c0 = static_cast<unsigned char>(raw[0]);
++        if (first < 128 && c0 < 128 && static_cast<wchar_t>(std::tolower(c0)) != first)
++            return false;
++
++        std::wstring wspell;
++        if (!Utf8toWStr(raw, wspell) || wspell.length() != lowerTarget.length())
++            return false;
++
++        wstrToLower(wspell);
++        return wspell == lowerTarget;
++    }
++
++    bool NameMatches(SpellInfo const* spellInfo, std::string const& name)
++    {
++        std::wstring wtarget;
++        return ResolveSearchWStr(name, wtarget) && NameMatches(spellInfo, wtarget);
++    }
++}
+ 
+ SpellIdValue::SpellIdValue(PlayerbotAI* botAI) : CalculatedValue<uint32>(botAI, "spell id", 20 * IN_MILLISECONDS) {}
+ 
+@@ -22,18 +1024,13 @@ uint32 SpellIdValue::Calculate()
+     uint32 extractedSpellId = handler.extractSpellId(namepart);
+     if (extractedSpellId)
+         if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(extractedSpellId))
+-            namepart = spellInfo->SpellName[0];
++            namepart = PlayerbotSpellLocale::SpellName(spellInfo);
+ 
+     std::wstring wnamepart;
+-    if (!Utf8toWStr(namepart, wnamepart))
++    bool const hasName = PlayerbotSpellLocale::ResolveSearchWStr(namepart, wnamepart);
++    if (!hasName && itemIds.empty())
+         return 0;
+ 
+-    wstrToLower(wnamepart);
+-    char firstSymbol = tolower(namepart[0]);
+-    size_t spellLength = wnamepart.length();
+-
+-    LocaleConstant loc = LOCALE_enUS;
+-
+     std::set<uint32> spellIds;
+     for (PlayerSpellMap::iterator itr = bot->GetSpellMap().begin(); itr != bot->GetSpellMap().end(); ++itr)
+     {
+@@ -60,16 +1057,14 @@ uint32 SpellIdValue::Calculate()
+             }
+         }
+ 
+-        char const* spellName = spellInfo->SpellName[loc];
+-        if (!useByItem && (tolower(spellName[0]) != firstSymbol || strlen(spellName) != spellLength ||
+-                           !Utf8FitTo(spellName, wnamepart)))
++        if (!useByItem && (!hasName || !PlayerbotSpellLocale::NameMatches(spellInfo, wnamepart)))
+             continue;
+ 
+         spellIds.insert(spellId);
+     }
+ 
+     Pet* pet = bot->GetPet();
+-    if (spellIds.empty() && pet)
++    if (spellIds.empty() && pet && hasName)
+     {
+         for (PetSpellMap::const_iterator itr = pet->m_spells.begin(); itr != pet->m_spells.end(); ++itr)
+         {
+@@ -84,9 +1079,7 @@ uint32 SpellIdValue::Calculate()
+             if (spellInfo->Effects[0].Effect == SPELL_EFFECT_LEARN_SPELL)
+                 continue;
+ 
+-            char const* spellName = spellInfo->SpellName[loc];
+-            if (tolower(spellName[0]) != firstSymbol || strlen(spellName) != spellLength ||
+-                !Utf8FitTo(spellName, wnamepart))
++            if (!PlayerbotSpellLocale::NameMatches(spellInfo, wnamepart))
+                 continue;
+ 
+             spellIds.insert(spellId);
+@@ -111,13 +1104,13 @@ uint32 SpellIdValue::Calculate()
+             if (!pSpellInfo)
+                 continue;
+ 
+-            std::string spellName = pSpellInfo->Rank[0];
++            std::string spellName = PlayerbotSpellLocale::SpellRank(pSpellInfo);
+ 
+             // For atoi, the input string has to start with a digit, so lets search for the first digit
+             size_t i = 0;
+             for (; i < spellName.length(); i++)
+             {
+-                if (isdigit(spellName[i]))
++                if (isdigit(static_cast<unsigned char>(spellName[i])))
+                     break;
+             }
+ 
+@@ -184,18 +1177,12 @@ uint32 VehicleSpellIdValue::Calculate()
+     uint32 extractedSpellId = handler.extractSpellId(namepart);
+     if (extractedSpellId)
+         if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(extractedSpellId))
+-            namepart = spellInfo->SpellName[0];
++            namepart = PlayerbotSpellLocale::SpellName(spellInfo);
+ 
+     std::wstring wnamepart;
+-    if (!Utf8toWStr(namepart, wnamepart))
++    if (!PlayerbotSpellLocale::ResolveSearchWStr(namepart, wnamepart))
+         return 0;
+ 
+-    wstrToLower(wnamepart);
+-    char firstSymbol = tolower(namepart[0]);
+-    size_t spellLength = wnamepart.length();
+-
+-    const int loc = LocaleConstant::LOCALE_enUS;
+-
+     Creature* creature = vehicleBase->ToCreature();
+     for (uint32 x = 0; x < MAX_CREATURE_SPELLS; ++x)
+     {
+@@ -207,9 +1194,7 @@ uint32 VehicleSpellIdValue::Calculate()
+         if (!spellInfo || spellInfo->IsPassive())
+             continue;
+ 
+-        char const* spellName = spellInfo->SpellName[loc];
+-        if (tolower(spellName[0]) != firstSymbol || strlen(spellName) != spellLength ||
+-            !Utf8FitTo(spellName, wnamepart))
++        if (!PlayerbotSpellLocale::NameMatches(spellInfo, wnamepart))
+             continue;
+ 
+         return spellId;
+diff --git a/src/Ai/Base/Value/SpellIdValue.h b/src/Ai/Base/Value/SpellIdValue.h
+index 28dbf807..ab2567d2 100644
+--- a/src/Ai/Base/Value/SpellIdValue.h
++++ b/src/Ai/Base/Value/SpellIdValue.h
+@@ -9,8 +9,23 @@
+ 
+ #include "NamedObjectContext.h"
+ #include "Value.h"
++#include <string>
+ 
+ class PlayerbotAI;
++class SpellInfo;
++
++namespace PlayerbotSpellLocale
++{
++    // Best non-empty DBC string from SpellInfo::SpellName / Rank (default DBC locale, then LOCALE_enUS, then any).
++    char const* SpellName(SpellInfo const* spellInfo);
++    char const* SpellRank(SpellInfo const* spellInfo);
++    // Resolves a spell/aura name (localized or hardcoded English on a non-enUS DBC server) to lowercase UTF-16/wchar.
++    // Returns false on empty or invalid UTF-8 input.
++    bool ResolveSearchWStr(std::string const& name, std::wstring& outLower);
++    // UTF-8 safe exact case-insensitive comparison against SpellInfo's active DBC locale name.
++    bool NameMatches(SpellInfo const* spellInfo, std::wstring const& lowerTarget);
++    bool NameMatches(SpellInfo const* spellInfo, std::string const& name);
++}
+ 
+ class SpellIdValue : public CalculatedValue<uint32>, public Qualified
+ {
+diff --git a/src/Bot/PlayerbotAI.cpp b/src/Bot/PlayerbotAI.cpp
+index 0e325a8..63b16c4 100644
+--- a/src/Bot/PlayerbotAI.cpp
++++ b/src/Bot/PlayerbotAI.cpp
+@@ -40,6 +40,7 @@
+ #include "PlayerbotTextMgr.h"
+ #include "Playerbots.h"
+ #include "PositionValue.h"
++#include "SpellIdValue.h"
+ #include "RBAC.h"
+ #include "RaceMgr.h"
+ #include "RandomPlayerbotMgr.h"
+@@ -3261,11 +3262,9 @@ bool PlayerbotAI::HasAura(std::string const name, Unit* unit, bool maxStack, boo
+         return false;
+ 
+     std::wstring wnamepart;
+-    if (!Utf8toWStr(name, wnamepart))
++    if (!PlayerbotSpellLocale::ResolveSearchWStr(name, wnamepart))
+         return false;
+ 
+-    wstrToLower(wnamepart);
+-
+     int auraAmount = 0;
+ 
+     // Iterate through all aura types
+@@ -3286,8 +3285,7 @@ bool PlayerbotAI::HasAura(std::string const name, Unit* unit, bool maxStack, boo
+                 continue;
+ 
+             // Check if the aura name matches
+-            std::string_view const auraName = spellInfo->SpellName[0];
+-            if (auraName.empty() || auraName.length() != wnamepart.length() || !Utf8FitTo(auraName, wnamepart))
++            if (!PlayerbotSpellLocale::NameMatches(spellInfo, wnamepart))
+                 continue;
+ 
+             // Check if this is a valid aura for the bot
+@@ -3347,11 +3345,9 @@ Aura* PlayerbotAI::GetAura(std::string const name, Unit* unit, bool checkIsOwner
+         return nullptr;
+ 
+     std::wstring wnamepart;
+-    if (!Utf8toWStr(name, wnamepart))
++    if (!PlayerbotSpellLocale::ResolveSearchWStr(name, wnamepart))
+         return nullptr;
+ 
+-    wstrToLower(wnamepart);
+-
+     for (uint32 auraType = SPELL_AURA_BIND_SIGHT; auraType < TOTAL_AURAS; ++auraType)
+     {
+         Unit::AuraEffectList const& auras = unit->GetAuraEffectsByType((AuraType)auraType);
+@@ -3364,10 +3360,8 @@ Aura* PlayerbotAI::GetAura(std::string const name, Unit* unit, bool checkIsOwner
+             if (!spellInfo)
+                 continue;
+ 
+-            std::string const& auraName = spellInfo->SpellName[0];
+-
+             // Directly skip if name mismatch (both length and content)
+-            if (auraName.empty() || auraName.length() != wnamepart.length() || !Utf8FitTo(auraName, wnamepart))
++            if (!PlayerbotSpellLocale::NameMatches(spellInfo, wnamepart))
+                 continue;
+ 
+             if (!IsRealAura(bot, aurEff, unit))
+@@ -4543,25 +4537,26 @@ bool PlayerbotAI::canDispel(SpellInfo const* spellInfo, uint32 dispelType)
+     if (spellInfo->Dispel != dispelType)
+         return false;
+ 
+-    if (!spellInfo->SpellName[0])
++    char const* localName = PlayerbotSpellLocale::SpellName(spellInfo);
++    if (!localName[0])
+     {
+         return true;
+     }
+ 
+     for (std::string& wl : dispel_whitelist)
+     {
+-        if (strcmpi((char const*)spellInfo->SpellName[0], wl.c_str()) == 0)
++        if (PlayerbotSpellLocale::NameMatches(spellInfo, wl))
+         {
+             return false;
+         }
+     }
+ 
+-    return !spellInfo->SpellName[0] || (strcmpi((char const*)spellInfo->SpellName[0], "demon skin") &&
+-                                        strcmpi((char const*)spellInfo->SpellName[0], "mage armor") &&
+-                                        strcmpi((char const*)spellInfo->SpellName[0], "frost armor") &&
+-                                        strcmpi((char const*)spellInfo->SpellName[0], "wavering will") &&
+-                                        strcmpi((char const*)spellInfo->SpellName[0], "chilled") &&
+-                                        strcmpi((char const*)spellInfo->SpellName[0], "ice armor"));
++    return !PlayerbotSpellLocale::NameMatches(spellInfo, "demon skin") &&
++           !PlayerbotSpellLocale::NameMatches(spellInfo, "mage armor") &&
++           !PlayerbotSpellLocale::NameMatches(spellInfo, "frost armor") &&
++           !PlayerbotSpellLocale::NameMatches(spellInfo, "wavering will") &&
++           !PlayerbotSpellLocale::NameMatches(spellInfo, "chilled") &&
++           !PlayerbotSpellLocale::NameMatches(spellInfo, "ice armor");
+ }
+ 
+ bool IsRealPlayer(Player* player)

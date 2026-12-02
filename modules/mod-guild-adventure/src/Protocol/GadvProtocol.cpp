@@ -49,7 +49,6 @@ using GuildAdventure::Gadv::Message;
 
 namespace
 {
-    constexpr char const* ModuleVersion = "0.2.1";
     constexpr uint32 PartialTimeoutMs = 15 * IN_MILLISECONDS;
     constexpr std::size_t MaxPartials = 4;
     constexpr uint32 DeltaIntervalMs = 2000;

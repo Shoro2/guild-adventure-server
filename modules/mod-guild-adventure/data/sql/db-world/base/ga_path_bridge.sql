@@ -20,9 +20,28 @@ CREATE TABLE IF NOT EXISTS `ga_path_bridge` (
     PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Guild Adventure: crossings of gaps in the path finder''s ground';
 
-DELETE FROM `ga_path_bridge` WHERE `id` IN (1);
+DELETE FROM `ga_path_bridge` WHERE `id` IN (1, 2, 3, 4, 5);
 INSERT INTO `ga_path_bridge` (`id`, `map`, `x1`, `y1`, `z1`, `x2`, `y2`, `z2`, `comment`) VALUES
 -- Stormwind Keep: where the corridor to the Royal Library leaves the entrance ramp. The hall's ground ends at the
 -- first point, the library wing's begins at the second (probed with .ga admin path); a guard's patrol walks across
 -- (waypoint_data 105280, points 8 to 9). Behind it: Milton Sheaf ("An Old History Book"), Donyal Tovald.
-(1, 0, -8471.8, 413.0, 111.6, -8469.3, 413.0, 112.0, 'Stormwind Keep: the corridor to the Royal Library');
+(1, 0, -8471.8, 413.0, 111.6, -8469.3, 413.0, 112.0, 'Stormwind Keep: the corridor to the Royal Library'),
+-- Dun Morogh <-> Loch Modan (South Gate Pass eastern tunnel mouth): the tunnel-side navmesh ends at (-5650.4, -2538.7)
+-- and the Loch Modan road navmesh begins ~3 yd south-east although open paved road runs straight through
+-- (playerbots_travelnode_path 2558 -> 3458 nr 37 to nr 38; probed both ways with .ga admin path and .ga admin navway).
+(2, 0, -5649.0, -2538.4, 372.9, -5653.0, -2542.5, 369.7, 'Dun Morogh <-> Loch Modan: South Gate Pass eastern tunnel mouth'),
+-- Stormwind City <-> The Park (western archway, Canals/Mage Quarter side): the entire Park district is a disconnected
+-- navmesh island in stock AC mmaps; Officer Pomeroy's guard patrol walks straight across both archways
+-- (waypoint_data 904840, points 152 to 153 here; probed both ways with .ga admin path and .ga admin navway, on the ground
+-- all the way). Behind it: Argos Nightwhisper ("The Corruption Abroad"), Druid/Night Elf Park NPCs.
+(3, 0, -8772.8, 966.9, 100.5, -8765.2, 973.4, 99.2, 'Stormwind City <-> The Park: western archway'),
+-- Stormwind City <-> The Park (eastern archway, Cathedral Square side): second entrance to The Park walked by Officer
+-- Pomeroy's patrol (waypoint_data 904840, points 31 to 30; probed both ways with .ga admin path and .ga admin navway,
+-- on the ground all the way).
+(4, 0, -8733.7, 942.3, 101.0, -8736.0, 948.7, 101.2, 'Stormwind City <-> The Park: eastern archway'),
+-- Stormwind City Trade District <-> Trias' Cheese front porch: stock AC mmaps disconnect the entire Trias' Cheese Shop
+-- interior & front porch from Trade District across a 3 yd flat cobblestone curb seam (probed both ways with .ga admin
+-- path "on the ground all the way" and .ga admin navway: Side A connects to SW Innkeeper 90 yd & Flight Master 212 yd;
+-- Side B connects to Elaine Trias 28 yd & upstairs Elling Trias 50 yd path: normal). Behind it: Elling Trias ("The
+-- Missing Diplomat" Q1242/Q1243), Elaine Trias, Ben Trias, Battleground Emissaries.
+(5, 0, -8853.0, 591.5, 93.1, -8850.7, 589.5, 93.8, 'Stormwind City Trade District <-> Trias'' Cheese: front porch');

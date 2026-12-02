@@ -130,6 +130,7 @@ namespace GuildAdventure
         bool sell = false;             // Vendor: the trip is (also) to sell loot for bag space
         bool seenTarget = false;       // NPC task: the NPC was in sight at least once (else it was not there)
         bool reachedTarget = false;    // NPC task: the bot actually reached interaction distance on the NPC's floor
+        bool chasingPatrol = false;    // NPC task: live target is a moving patrol (wider timeout, skip side detours)
         uint32 directSince = 0;        // NPC task: getMSTime() since the planner walks the bot to the NPC itself
         bool anyDock = false;          // Voyage: the bot was found on board without a voyage; it goes ashore at the next dock
         bool shoreLeave = false;       // Voyage: ... and that is what this voyage is (it stays so when the stop is known)
@@ -170,6 +171,7 @@ namespace GuildAdventure
         RoadRoute route;
         bool routePlanned = false;     // a route was looked for (found or not) for routeDest
         bool routeBlocked = false;     // a step of the route had no way on the ground: the rest of the task walks straight
+        bool campReplanned = false;    // route was replanned once around an avoided camp ahead without ending the task
         bool blockedProbed = false;    // ... and whether a way to the destination was looked for since (at blockedX/Y)
         float blockedX = 0.0f, blockedY = 0.0f;
         bool straightTried = false;    // Objective: the road map's way was far around, the path finder was asked for a straight one
@@ -569,6 +571,7 @@ namespace GuildAdventure
         [[nodiscard]] bool IsEventFresh(uint32 questId) const;
         std::string why;
         std::string whyBeforeAside;    // the why line before a keep-away or a walk around a pack (back when the task goes on)
+        std::string whyBeforePull;     // the why line before a careful pull (restored once rt.pull.active ends)
         bool dead = false;             // dead or a ghost at the last tick
         bool seenAlive = false;        // alive at some tick since it entered the world
         // An objective task NewRpg leaves at once, again and again: which quest, how often, when last.
@@ -1300,6 +1303,9 @@ namespace GuildAdventure
         // The pack of the last keep-away walks a round (its creatures are on waypoints or in a fight): it passes, the
         // task waits for it (OrderService, Escape::Result::ClearOfPack) instead of ending.
         bool packWalked = false;
+        std::string packWalkedWho;     // e.g. "a walking group of 2 (Wendigo, level 7)"
+        float packWalkedX = 0.0f;
+        float packWalkedY = 0.0f;
         uint8 unfedRests = 0;          // rests in a row that had no food or no drink for what they were for
 
         // Risk (RiskModel.h): where the bot died lately, and whether it plays it safe after several deaths.
@@ -2288,6 +2294,8 @@ private:
         std::vector<std::string>& lines) const;
     // Gives up the current errand; its quest is not tried again for a while.
     void DropErrand(GuildAdventure::GuildBot const& bot, GuildAdventure::BotRuntime& rt, char const* why);
+    // Gives up the current capital-city pickup trip and puts that capital on cooldown so refused routes do not loop.
+    void DropCityPickup(GuildAdventure::GuildBot const& bot, GuildAdventure::BotRuntime& rt, char const* why);
     bool PlanDiscovery(Player* player, GuildAdventure::BotRuntime& rt);
     // Quest events (OrderEvents.cpp). TrackEventQuests watches the quest log for quests whose event starts when they
     // are taken; true when one just appeared and the running task should end for it. PlanFreshEvent starts the event

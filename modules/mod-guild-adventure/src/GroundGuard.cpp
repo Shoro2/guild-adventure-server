@@ -9,6 +9,7 @@
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "Log.h"
 #include "Map.h"
 #include "MotionMaster.h"
@@ -179,7 +180,7 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
         if (end.z < player->GetPositionZ() - 1.0f &&
             !player->GetMap()->IsInWater(player->GetPhaseMask(), end.x, end.y, end.z, player->GetCollisionHeight()))
         {
-            Map const* map = player->GetMap();
+            Map* map = player->GetMap();
             uint32 const phase = player->GetPhaseMask();
             float const startFloor = map->GetHeight(phase, player->GetPositionX(), player->GetPositionY(),
                 player->GetPositionZ() + 2.0f, true, 12.0f);
@@ -188,9 +189,17 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
             {
                 float const above = map->GetHeight(phase, end.x, end.y, end.z + 20.0f, true, 19.0f);
                 float const top = map->GetHeight(phase, end.x, end.y, MAX_HEIGHT, true, MAX_HEIGHT);
-                if (above > end.z + 1.5f)
+                // Outdoors on a PATHFIND_NORMAL path, Recast's voxel mesh on steep lakeside banks/porches (e.g.
+                // exiting Lakeshire Inn upstairs to (-9263, -2125, 63)) can sit up to PathProbe's HumpAbove (4 yd)
+                // below the outdoor surface while PathProbe reports 0 solid / 0 air. Keep the strict 1.5 yd void
+                // check indoors (cave/mine WMO seams; F-54).
+                PositionFullTerrainStatus status;
+                map->GetFullTerrainStatusForPosition(phase, end.x, end.y,
+                    above > end.z + 1.5f ? above : end.z, DEFAULT_COLLISION_HEIGHT, status);
+                float const maxHump = status.outdoors ? 4.5f : 1.5f;
+                if (above > end.z + maxHump)
                     underFloor = above - end.z;
-                else if (top > end.z + 1.5f)
+                else if (top > end.z + maxHump)
                     underFloor = top - end.z;
             }
         }
@@ -424,7 +433,7 @@ bool GroundGuard::MayLeap(Player* player, SpellInfo const* spell, float x, float
     {
         ++_refused;
         logLeap(Acore::StringFormat("activity: {} does not cast {} at {} ({:.0f}, {:.0f}, {:.0f}): the path finder has no walkable ground there "
-            "(it would leap {:.0f} yd onto it)", player->GetName(), spell->SpellName[0], targetName, x, y, z, player->GetExactDist(x, y, z)));
+            "(it would leap {:.0f} yd onto it)", player->GetName(), GuildAdventure::DbcText(spell->SpellName), targetName, x, y, z, player->GetExactDist(x, y, z)));
         return false;
     }
 
@@ -466,7 +475,7 @@ bool GroundGuard::MayLeap(Player* player, SpellInfo const* spell, float x, float
         {
             ++_refused;
             logLeap(Acore::StringFormat("activity: {} does not cast {} at {}: unengaged packmate {} (level {}) stands {:.0f} yd from landing",
-                player->GetName(), spell->SpellName[0], targetName, packmate->GetName(), uint32(packmate->GetLevel()),
+                player->GetName(), GuildAdventure::DbcText(spell->SpellName), targetName, packmate->GetName(), uint32(packmate->GetLevel()),
                 std::hypot(packmate->GetPositionX() - x, packmate->GetPositionY() - y)));
             return false;
         }
@@ -630,15 +639,15 @@ bool GroundGuard::MayCastOffensiveAoe(Player* player, Spell* spell)
     {
         if (ccVictim)
             LOG_INFO(ActivityLog, "activity: {} does not cast {}: {} (level {}) has breakable crowd control within {:.0f} yd",
-                player->GetName(), info->SpellName[0], ccVictim->GetName(), uint32(ccVictim->GetLevel()),
+                player->GetName(), GuildAdventure::DbcText(info->SpellName), ccVictim->GetName(), uint32(ccVictim->GetLevel()),
                 std::hypot(ccVictim->GetPositionX() - cx, ccVictim->GetPositionY() - cy));
         else if (bystander)
             LOG_INFO(ActivityLog, "activity: {} does not cast {}: unengaged {} (level {}) stands {:.0f} yd from impact",
-                player->GetName(), info->SpellName[0], bystander->GetName(), uint32(bystander->GetLevel()),
+                player->GetName(), GuildAdventure::DbcText(info->SpellName), bystander->GetName(), uint32(bystander->GetLevel()),
                 std::hypot(bystander->GetPositionX() - cx, bystander->GetPositionY() - cy));
         else if (GetSettings().debug)
             LOG_INFO(ActivityLog, "activity: {} does not cast {}: no engaged enemy within {:.0f} yd",
-                player->GetName(), info->SpellName[0], aoeRadius);
+                player->GetName(), GuildAdventure::DbcText(info->SpellName), aoeRadius);
     }
     return false;
 }

@@ -15,6 +15,7 @@
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "Item.h"
 #include "ItemTemplate.h"
 #include "LFG.h"
@@ -122,13 +123,14 @@ void Readiness::Load()
         if (entry->Flags & LfgFlagSeasonal)
             continue;
         MapEntry const* map = sMapStore.LookupEntry(entry->MapID);
-        if (!map || !map->IsDungeon() || !entry->Name[0] || !entry->Name[0][0])
+        char const* dungeonName = DbcText(entry->Name);
+        if (!map || !map->IsDungeon() || !dungeonName[0])
             continue;
 
         DungeonInfo dungeon;
         dungeon.id = entry->ID;
         dungeon.mapId = entry->MapID;
-        dungeon.name = entry->Name[0];
+        dungeon.name = dungeonName;
         dungeon.minLevel = uint8(std::min<uint32>(entry->MinLevel, 255));
         dungeon.maxLevel = uint8(std::min<uint32>(std::max(entry->MaxLevel, entry->MinLevel), 255));
         uint32 const target = entry->TargetLevel ? entry->TargetLevel : (entry->MinLevel + entry->MaxLevel) / 2;

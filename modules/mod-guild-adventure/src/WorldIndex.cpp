@@ -20,6 +20,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "QuestDef.h"
+#include "ReputationMgr.h"
 #include "RoadMap.h"
 #include "Timer.h"
 #include "StringFormat.h"
@@ -2160,7 +2161,17 @@ bool WorldIndex::IsFriendlyFaction(uint32 factionTemplateId, Player const* playe
     FactionTemplateEntry const* own = player ? player->GetFactionTemplateEntry() : nullptr;
     if (!faction || !own)
         return false;
-    return !faction->IsHostileTo(*own);
+    if (ReputationRank const* forced = player->GetReputationMgr().GetForcedRankIfAny(faction))
+        return *forced >= REP_NEUTRAL;
+    if (faction->IsHostileTo(*own))
+        return false;
+    // Also honor per-player reputation standing (matches Player::GetNPCIfCanInteractWith <= REP_UNFRIENDLY):
+    // neutral-template factions that start Unfriendly/Hostile/Hated (Timbermaw Hold, Bloodsail Buccaneers,
+    // Gelkis/Magram Clan, Syndicate, or soured neutral towns) are not usable until the bot reaches Neutral.
+    if (FactionEntry const* fe = faction->faction ? sFactionStore.LookupEntry(faction->faction) : nullptr)
+        if (fe->CanHaveReputation() && player->GetReputationMgr().GetRank(fe) < REP_NEUTRAL)
+            return false;
+    return true;
 }
 
 bool WorldIndex::IsFriendlyFaction(uint32 factionTemplateId, TeamId team)
@@ -2197,6 +2208,19 @@ bool WorldIndex::IsAttackableFaction(uint32 factionTemplateId, Player const* pla
     FactionTemplateEntry const* own = player ? player->GetFactionTemplateEntry() : nullptr;
     if (!faction || !own)
         return false;
+    if (ReputationRank const* forced = player->GetReputationMgr().GetForcedRankIfAny(faction))
+        return *forced < REP_FRIENDLY;
+    if (FactionEntry const* fe = faction->faction ? sFactionStore.LookupEntry(faction->faction) : nullptr)
+    {
+        if (fe->CanHaveReputation())
+        {
+            ReputationRank const rank = player->GetReputationMgr().GetRank(fe);
+            if (rank >= REP_FRIENDLY && !player->GetReputationMgr().IsAtWar(fe))
+                return false;
+            if (rank <= REP_UNFRIENDLY)
+                return true;
+        }
+    }
     return !faction->IsFriendlyTo(*own);
 }
 

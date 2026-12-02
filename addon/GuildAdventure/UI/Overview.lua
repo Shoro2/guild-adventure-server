@@ -170,9 +170,13 @@ local function UpdateBountyRow(row, b)
         b.lv or 1, b.rp or 0, Data.FormatMoney(b.gold or 0)))
     if b.done then
         row.send:Hide()
+        row.title:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+        row.reward:SetPoint("RIGHT", row, "RIGHT", -4, 0)
     else
         W.SetEnabled(row.send, State.IsConnected() and State.IsOrderAllowed("LEVEL_ZONE"))
         row.send:Show()
+        row.title:SetPoint("RIGHT", row, "RIGHT", -76, 0)
+        row.reward:SetPoint("RIGHT", row, "RIGHT", -76, 0)
     end
 end
 
@@ -229,15 +233,15 @@ local function Create(parent)
         anchor = line
     end
 
-    f.rosterButton = W.Button(left, "Roster", 100, 22, function()
+    f.rosterButton = W.Button(left, "Roster", 86, 22, function()
         UI.ShowPage("roster")
     end)
     f.rosterButton:SetPoint("BOTTOMLEFT", left, "BOTTOMLEFT", 0, 0)
-    f.recruitButton = W.Button(left, "Recruit", 100, 22, function()
+    f.recruitButton = W.Button(left, "Recruit", 86, 22, function()
         UI.ShowPage("recruitment")
     end)
     f.recruitButton:SetPoint("LEFT", f.rosterButton, "RIGHT", 6, 0)
-    f.awayButton = W.Button(left, "While you were away", 140, 22, function()
+    f.awayButton = W.Button(left, "While you were away", 166, 22, function()
         UI.ShowAwaySummary()
     end)
     f.awayButton:SetPoint("LEFT", f.recruitButton, "RIGHT", 6, 0)

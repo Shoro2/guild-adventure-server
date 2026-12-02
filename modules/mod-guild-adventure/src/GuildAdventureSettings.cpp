@@ -184,7 +184,7 @@ void GuildAdventure::LoadSettings()
     settings.escapeStepAside = sConfigMgr->GetOption<bool>("GuildAdventure.Escape.StepAside", true);
     settings.riskEnable = sConfigMgr->GetOption<bool>("GuildAdventure.Risk.Enable", true);
     settings.riskMaxFoeLevelAbove = uint8(std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Risk.MaxFoeLevelAbove", 3), 10));
-    settings.riskMaxFightCost = float(std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Risk.MaxFightCostPercent", 80), 10, 1000)) / 100.0f;
+    settings.riskMaxFightCost = float(std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Risk.MaxFightCostPercent", 100), 10, 1000)) / 100.0f;
     settings.riskCautiousDeaths = uint8(std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Risk.CautiousDeaths", 4), 100));
     settings.riskCautiousWindowMinutes = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Risk.CautiousWindowMinutes", 20), 1, 30);
     settings.riskCautiousMinutes = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Risk.CautiousMinutes", 15), 1, 240);

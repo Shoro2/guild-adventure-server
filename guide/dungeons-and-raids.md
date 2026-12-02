@@ -65,7 +65,8 @@ The list of running runs has **Last run** (finish this run, then stop) and **Sto
   boss's room is cleared before the boss.
 - Bots automatically restore their combat weapons before entering a dungeon (never fighting with a fishing pole) and
   field-repair out of combat if durability drops low during long clears or after a wipe.
-- Bosses that an event or an object brings are played: talks, escorts, gongs, levers, altars.
+- Bosses that an event or an object brings are played: talks, escorts, gongs, levers, altars (clearing nearby courtyard
+  mobs first before triggering wave events). Melee and healers step out of boss Whirlwinds and ground hazards.
 - The dead are brought back after a fight. Two wipes end a run (five in a raid).
 - **Loot:** bots roll on what is an upgrade for them; everything else goes into the guild storage through the loot
   filter.

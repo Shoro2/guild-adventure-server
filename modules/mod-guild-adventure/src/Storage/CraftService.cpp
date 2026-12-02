@@ -6,6 +6,7 @@
 #include "BotDriver.h"
 #include "GadvProtocol.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "GuildBotHolder.h"
 #include "Log.h"
 #include "LootService.h"
@@ -32,7 +33,7 @@ namespace
             if (spell->Effects[i].Effect == SPELL_EFFECT_CREATE_ITEM || spell->Effects[i].Effect == SPELL_EFFECT_CREATE_ITEM_2)
                 if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(spell->Effects[i].ItemType))
                     return proto->Name1;
-        return spell->SpellName[0] ? spell->SpellName[0] : "the recipe";
+        return DbcText(spell->SpellName, "the recipe");
     }
 }
 

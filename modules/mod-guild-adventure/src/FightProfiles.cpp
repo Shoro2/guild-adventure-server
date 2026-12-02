@@ -15,6 +15,7 @@
 #include "GenericSpellActions.h"
 #include "Group.h"
 #include "GuildAdventureMgr.h"
+#include "GuildAdventureUtil.h"
 #include "GuildEvents.h"
 #include "Item.h"
 #include "Log.h"
@@ -27,6 +28,7 @@
 #include "PlayerbotAI.h"
 #include "Playerbots.h"
 #include "ScriptMgr.h"
+#include "SpecService.h"
 #include "Spell.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
@@ -204,7 +206,36 @@ namespace
     std::string SpellName(uint32 spellId)
     {
         SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
-        return info ? std::string(info->SpellName[0]) : Acore::StringFormat("spell {}", spellId);
+        char const* name = info ? GuildAdventure::DbcText(info->SpellName) : "";
+        return name[0] ? std::string(name) : Acore::StringFormat("spell {}", spellId);
+    }
+
+    // Locale-independent aura lookup by spell ID / spell chain (with active-locale name fallback for unchained ranks
+    // or triggered auras that share the spell name).
+    Aura* FindAuraBySpellId(Unit* unit, uint32 spellId, Player const* ownerOnly = nullptr)
+    {
+        if (!unit || !spellId)
+            return nullptr;
+        uint32 const targetFirst = sSpellMgr->GetFirstSpellInChain(spellId);
+        SpellInfo const* wantedInfo = sSpellMgr->GetSpellInfo(spellId);
+        std::string_view const wantedName = wantedInfo ? std::string_view(GuildAdventure::DbcText(wantedInfo->SpellName)) : std::string_view();
+        for (auto const& [auraId, app] : unit->GetAppliedAuras())
+        {
+            Aura* aura = app ? app->GetBase() : nullptr;
+            if (!aura || aura->IsExpired())
+                continue;
+            if (ownerOnly && aura->GetCasterGUID() != ownerOnly->GetGUID())
+                continue;
+            bool match = auraId == spellId;
+            if (!match && targetFirst && sSpellMgr->GetFirstSpellInChain(auraId) == targetFirst)
+                match = true;
+            if (!match && !wantedName.empty())
+                if (SpellInfo const* info = aura->GetSpellInfo())
+                    match = std::string_view(GuildAdventure::DbcText(info->SpellName)) == wantedName;
+            if (match)
+                return aura;
+        }
+        return nullptr;
     }
 
     // The highest rank of a spell's chain the character knows (0: none).
@@ -392,10 +423,10 @@ namespace
         if (key == "combat")
             return flag(bot->IsInCombat());
         if (key == "aura")
-            return flag(ai->HasAura(Lower(SpellName(ParamNumber(condition))), bot));
+            return flag(FindAuraBySpellId(bot, ParamNumber(condition)) != nullptr);
         if (key == "stacks")
         {
-            Aura* aura = ai->GetAura(Lower(SpellName(ParamNumber(condition))), bot);
+            Aura* aura = FindAuraBySpellId(bot, ParamNumber(condition));
             return out = aura ? float(aura->GetStackAmount()) : 0.0f, true;
         }
         if (key == "moving")
@@ -477,9 +508,9 @@ namespace
         if (key == "thp")
             return out = target->GetHealthPct(), true;
         if (key == "tdebuff")
-            return flag(ai->HasAura(Lower(SpellName(ParamNumber(condition))), target, false, true));
+            return flag(FindAuraBySpellId(target, ParamNumber(condition), bot) != nullptr);
         if (key == "taura")
-            return flag(ai->HasAura(Lower(SpellName(ParamNumber(condition))), target));
+            return flag(FindAuraBySpellId(target, ParamNumber(condition)) != nullptr);
         if (key == "tcasting")
             return flag(target->IsNonMeleeSpellCast(false));
         if (key == "tinterrupt")
@@ -517,7 +548,7 @@ namespace
         if (key == "tdebuffleft")
         {
             // Seconds left of the bot's own aura on the target (0 when it has none; a lasting one counts as 10 minutes).
-            Aura* aura = ai->GetAura(Lower(SpellName(ParamNumber(condition))), target, true);
+            Aura* aura = FindAuraBySpellId(target, ParamNumber(condition), bot);
             if (!aura)
                 return out = 0.0f, true;
             int32 const duration = aura->GetDuration();
@@ -776,13 +807,38 @@ namespace
         }
 
         Unit* GetTarget() override { return Chosen(bot, *_core); }
-        bool isUseful() override { return Ready(botAI, bot, context, *_core) && CastSpellAction::isUseful(); }
-        bool isPossible() override { return GetTarget() && CastSpellAction::isPossible(); }
-
-        bool Execute(Event event) override
+        bool isUseful() override
         {
-            SwingAt(GetTarget());
-            if (!CastSpellAction::Execute(event))
+            if (!Ready(botAI, bot, context, *_core))
+                return false;
+            Unit* target = GetTarget();
+            if (!target || !target->IsInWorld() || target->GetMapId() != bot->GetMapId())
+                return false;
+            uint32 const spellId = HighestKnown(bot, _core->rule.ref);
+            if (!spellId)
+                return false;
+            if (_nextSwing)
+                if (Spell* cur = bot->GetCurrentSpell(CURRENT_MELEE_SPELL))
+                    if (cur->m_spellInfo->Id == spellId && cur->IsNextMeleeSwingSpell() &&
+                        bot->HasUnitState(UNIT_STATE_MELEE_ATTACKING))
+                        return false;
+            return CastSpellAction::isUseful();
+        }
+        bool isPossible() override
+        {
+            Unit* target = GetTarget();
+            uint32 const spellId = target ? HighestKnown(bot, _core->rule.ref) : 0;
+            return spellId && botAI->CanCastSpell(spellId, target);
+        }
+
+        bool Execute(Event /*event*/) override
+        {
+            Unit* target = GetTarget();
+            uint32 const spellId = target ? HighestKnown(bot, _core->rule.ref) : 0;
+            if (!spellId)
+                return false;
+            SwingAt(target);
+            if (!botAI->CastSpell(spellId, target))
                 return false;
             NoteFired(*_core);
             return true;
@@ -798,7 +854,9 @@ namespace
         // melee reach.
         void SwingAt(Unit* target)
         {
-            if (!_nextSwing || !target || target == bot || !target->IsAlive() || !bot->IsWithinMeleeRange(target) ||
+            bool const meleeClass = bot->getClass() == CLASS_WARRIOR || bot->getClass() == CLASS_PALADIN ||
+                bot->getClass() == CLASS_ROGUE || bot->getClass() == CLASS_DEATH_KNIGHT;
+            if ((!_nextSwing && !meleeClass) || !target || target == bot || !target->IsAlive() || !bot->IsWithinMeleeRange(target) ||
                 !bot->IsValidAttackTarget(target))
                 return;
             if (!bot->HasInArc(float(M_PI) / 2.0f, target))
@@ -1094,6 +1152,8 @@ namespace
     struct FightWatch
     {
         uint32 idleSince = 0;
+        ObjectGuid targetGuid;
+        float targetHpPct = 100.0f;
         std::string refusal;      // the last "plays its default because ..." line, said once
     };
 
@@ -1178,6 +1238,10 @@ namespace
         out = FP::Played();
         out.replaced = stands;
         uint16 node = 0;
+        // Strategies in the non-combat BuffSet ("nc", "buff", "rshadow") each inherit NonCombatStrategy::InitTriggers,
+        // emitting identical hidden base rows ("clean quest log", "check mount state") once per strategy. Deduplicate
+        // identical (trigger, action) pairs among hidden rows so we neither duplicate engine TriggerNodes nor list them 3x.
+        std::unordered_set<std::string> seenHidden;
         for (std::string const& name : stands)
         {
             Strategy* strategy = context->GetStrategy(name);
@@ -1199,6 +1263,8 @@ namespace
                     row.rule.action = handler.getName();
                     row.rule.relevance = handler.getRelevance();
                     row.hidden = !OwnsRow(engine, context, row.rule.action);
+                    if (row.hidden && !seenHidden.insert(row.rule.trigger + '\x1f' + row.rule.action).second)
+                        continue;
                     out.rules.push_back(row);
                 }
                 delete triggerNode;
@@ -1212,6 +1278,8 @@ namespace
                 row.rule.action = handler.getName();
                 row.rule.relevance = handler.getRelevance();
                 row.hidden = !OwnsRow(engine, context, row.rule.action);
+                if (row.hidden && !seenHidden.insert(std::string("\x1f") + row.rule.action).second)
+                    continue;
                 out.rules.push_back(row);
             }
         }
@@ -1529,7 +1597,7 @@ bool FP::CopyTemplate(Player* player, StoredProfile& out, std::string& why)
 {
     out = StoredProfile();
     out.classId = player->getClass();
-    out.tab = AiFactory::GetPlayerSpecTab(player);
+    out.tab = TalentTree(player);
     std::string key;
     for (uint8 engine = 0; engine < 2; ++engine)
     {
@@ -1611,8 +1679,9 @@ std::vector<std::string> FP::DescribePlayed(Played const& played)
             lines.push_back(Acore::StringFormat("#{} [{}] {}", index++, row.rule.source.empty() ? std::string("own") : row.rule.source,
                 RuleText(row.rule)));
     std::string left;
+    std::unordered_set<std::string> seenLeft;
     for (PlayedRule const& row : played.rules)
-        if (row.hidden)
+        if (row.hidden && seenLeft.insert(row.rule.action).second)
             left += (left.empty() ? "" : ", ") + row.rule.action;
     if (!left.empty())
         lines.push_back("left as they are: " + left);
@@ -1677,7 +1746,7 @@ std::vector<std::string> FP::DescribeBot(Player* player)
                     own ? "its own value" : "the profile's"));
             }
     }
-    lines.push_back(Acore::StringFormat("talent tree now: {}", uint32(AiFactory::GetPlayerSpecTab(player))));
+    lines.push_back(Acore::StringFormat("talent tree now: {}", uint32(TalentTree(player))));
     for (uint8 engine = 0; engine < 2; ++engine)
         if (Played const* active = Active(player, engine); active && active->byDefault)
         {
@@ -1729,6 +1798,19 @@ std::string FP::Refusal(ObjectGuid guid)
 
 uint8 FP::TalentTree(Player* player)
 {
+    std::map<uint8, uint32> const tabs = AiFactory::GetPlayerSpecTabs(player);
+    auto tabCount = [&](uint8 i) -> uint32
+    {
+        auto it = tabs.find(i);
+        return it != tabs.end() ? it->second : 0u;
+    };
+    if (tabCount(0) + tabCount(1) + tabCount(2) > 0)
+        return AiFactory::GetPlayerSpecTab(player);
+    // Before talent points are spent (levels 1-9 or right after a reset), follow the bot's effective spec template
+    // instead of mod-playerbots' hardcoded 0-point defaults (which treat every level 1-9 priest as Holy, shaman as
+    // Elemental, druid as Balance, rogue as Assassination).
+    if (GuildAdventure::SpecTemplate const* spec = sSpecService.GetEffective(player->GetGUID(), player->getClass()))
+        return spec->tab;
     return AiFactory::GetPlayerSpecTab(player);
 }
 
@@ -1776,11 +1858,25 @@ uint32 FP::DefaultFor(Player* player, bool groupSlot)
     if (!sBotSettings.IsOn(player, GuildAdventure::Setting::FightTemplatesByDefault))
         return 0;
     uint8 const classId = player->getClass();
-    uint8 const tab = AiFactory::GetPlayerSpecTab(player);
-    // Its role by its talents (not by its strategies, which a profile replaces): in a group a tank plays the tank
-    // template of its tree and a healer the healer template, or mod-playerbots' rotation when there is none; alone the
-    // solo template of its tree first, else the one of its role (a healer that levels alone heals itself and fights).
-    uint8 const role = PlayerbotAI::IsTank(player, true) ? TemplateTank : PlayerbotAI::IsHeal(player, true) ? TemplateHeal : TemplateSolo;
+    uint8 const tab = TalentTree(player);
+    // Its role by its spent talents when available (not by its strategies, which a profile replaces); before talents
+    // are spent (levels 1-9), follow the effective spec template's role so a level 1-9 Shadow-levelling priest gets
+    // Priest Solo Shadow instead of Healer: Holy Priest. In a group a tank plays the tank template of its tree and a
+    // healer the healer template, or mod-playerbots' rotation when there is none; alone the solo template of its tree
+    // first, else the one of its role (a healer that levels alone heals itself and fights).
+    std::map<uint8, uint32> const tabs = AiFactory::GetPlayerSpecTabs(player);
+    auto tabCount = [&](uint8 i) -> uint32
+    {
+        auto it = tabs.find(i);
+        return it != tabs.end() ? it->second : 0u;
+    };
+    uint8 role = TemplateSolo;
+    if (tabCount(0) + tabCount(1) + tabCount(2) > 0)
+        role = PlayerbotAI::IsTank(player, true) ? TemplateTank : PlayerbotAI::IsHeal(player, true) ? TemplateHeal : TemplateSolo;
+    else if (GuildAdventure::SpecTemplate const* spec = sSpecService.GetEffective(player->GetGUID(), classId))
+        role = spec->role <= TemplateHeal ? spec->role : TemplateSolo;
+    else
+        role = PlayerbotAI::IsTank(player, true) ? TemplateTank : PlayerbotAI::IsHeal(player, true) ? TemplateHeal : TemplateSolo;
     if (groupSlot)
         return PlayableTemplate(player, sFightProfileStore.TemplateFor(classId, tab, role));
     if (uint32 const solo = sFightProfileStore.TemplateFor(classId, tab, TemplateSolo))
@@ -1798,12 +1894,13 @@ void FP::Keep(Player* player, bool groupSlot)
     Slot slot = groupSlot && group ? Slot::Group : Slot::Solo;
     uint32 wanted = slot == Slot::Group ? group : solo;
     bool byDefault = !wanted && (wanted = DefaultFor(player, groupSlot)) != 0;
+    uint8 const activeTab = TalentTree(player);
     // Its own profile is of another talent tree (a tank or healer whose dungeon role's talents are on only in a run):
     // the default template of the tree it has now, as for a bot with nothing of its own in that slot.
     if (!byDefault && wanted)
     {
         StoredProfile const* own = sFightProfileStore.Get(wanted);
-        if (own && own->classId == player->getClass() && own->tab != AiFactory::GetPlayerSpecTab(player))
+        if (own && own->classId == player->getClass() && own->tab != activeTab)
             if (uint32 const fallback = DefaultFor(player, groupSlot))
             {
                 wanted = fallback;
@@ -1827,9 +1924,9 @@ void FP::Keep(Player* player, bool groupSlot)
     std::string refusal;
     if (profile && profile->classId != player->getClass())
         refusal = Acore::StringFormat("profile #{} \"{}\" is of another class", profile->id, profile->name);
-    else if (profile && profile->tab != AiFactory::GetPlayerSpecTab(player))
+    else if (profile && profile->tab != activeTab)
         refusal = Acore::StringFormat("profile #{} \"{}\" is made for talent tree {}, its talents are of tree {}", profile->id,
-            profile->name, uint32(profile->tab), uint32(AiFactory::GetPlayerSpecTab(player)));
+            profile->name, uint32(profile->tab), uint32(activeTab));
     else if (auto s = Suspended().find(guid.GetRawValue()); profile && s != Suspended().end())
     {
         if (s->second.profileId == profile->id && s->second.version == version && s->second.revision == profile->revision)
@@ -1928,12 +2025,37 @@ void FP::WatchFight(Player* player)
     Unit* target = ai && ai->GetAiObjectContext() ? CurrentTarget(ai->GetAiObjectContext()) : nullptr;
     if (!target)
         target = player->GetVictim();
-    // Doing something: a cast, a swing, a shot, a step, or held by crowd control (FC9 counts only standing idle).
+    // Doing something: a cast, a swing, a shot, a step, held by crowd control, a pet actively fighting, or target HP
+    // actively dropping (FC9 counts only genuine combat stalls with zero progress).
     uint32 const lastCast = LastCast(player);
+    Pet* pet = player->GetPet();
+    bool const petBusy = pet && pet->IsAlive() && pet->IsInCombat() &&
+        (pet->HasUnitState(UNIT_STATE_MELEE_ATTACKING) || pet->IsNonMeleeSpellCast(false));
+    bool targetProgress = false;
+    if (player->IsInCombat() && target && target->IsAlive())
+    {
+        float const hpPct = target->GetHealthPct();
+        if (target->GetGUID() != watch.targetGuid)
+        {
+            watch.targetGuid = target->GetGUID();
+            watch.targetHpPct = hpPct;
+            targetProgress = true;
+        }
+        else if (hpPct + 1.0f < watch.targetHpPct)
+        {
+            watch.targetHpPct = hpPct;
+            targetProgress = true;
+        }
+    }
+    else
+    {
+        watch.targetGuid.Clear();
+        watch.targetHpPct = 100.0f;
+    }
     bool const busy = !player->IsInCombat() || !player->IsAlive() || !target || !target->IsAlive() ||
         player->IsNonMeleeSpellCast(false) || player->HasUnitState(UNIT_STATE_MELEE_ATTACKING) ||
         player->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL) || player->isMoving() || player->HasUnitState(UNIT_STATE_CONTROLLED) ||
-        (lastCast && getMSTimeDiff(lastCast, now) < FallbackMs);
+        petBusy || targetProgress || (lastCast && getMSTimeDiff(lastCast, now) < FallbackMs);
     if (busy)
     {
         watch.idleSince = 0;
@@ -1997,7 +2119,7 @@ void FP::NoteCast(Player* player, Spell const* spell)
     watch.lastSpell = sSpellMgr->GetFirstSpellInChain(spell->GetSpellInfo()->Id);
     if (!player->IsInCombat())
         return;
-    std::string const name = spell->GetSpellInfo()->SpellName[0];
+    std::string const name = GuildAdventure::DbcText(spell->GetSpellInfo()->SpellName);
     ++watch.fightCasts;
     ++watch.fightSpells[name];
     if (watch.counting)

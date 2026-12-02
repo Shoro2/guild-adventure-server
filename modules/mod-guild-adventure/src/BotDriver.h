@@ -19,6 +19,7 @@
 #include <list>
 #include <source_location>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 class Creature;
@@ -185,6 +186,25 @@ namespace GuildAdventure
         void LetGo(Player* bot, Unit* target);
         // Whether the bot let go of that creature in the last 30 s (mod-playerbots' "attack anything" leaves it alone).
         bool IsLetGo(Player const* bot, Unit const* target);
+
+        // Proactive pull filter for mod-playerbots' "grind target" / "attack anything" (read on map threads, written
+        // on the world thread by OrderService). Filters out bystanders, holiday spawns, off-work creatures, and
+        // undying/let-go targets BEFORE AttackAnythingAction selects them and clears MotionMaster (eliminating
+        // stop-and-go halts beside neutral/non-quest mobs), and lets objective bots skip closer non-quest mobs to
+        // pick their actual quest target immediately.
+        struct PullFilter
+        {
+            bool enabled = false;
+            bool holdAll = false;
+            bool restrictToWork = false;
+            bool allowHoliday = false;
+            uint32 workEntry = 0;
+            std::unordered_set<uint32> wantedEntries;
+            std::unordered_set<ObjectGuid> undying;
+        };
+        void SetPullFilter(Player const* bot, PullFilter filter);
+        void SetPullFilterHold(ObjectGuid guid, bool holdAll);
+        void ClearPullFilter(ObjectGuid guid);
 
         // Lets a ghost accept the spirit healer's resurrection the way a client does (CMSG_SPIRIT_HEALER_ACTIVATE): back
         // to life at the graveyard with half health and mana, resurrection sickness and the durability loss. False

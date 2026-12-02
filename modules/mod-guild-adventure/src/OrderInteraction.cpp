@@ -25,12 +25,14 @@
 #include "SpellMgr.h"
 #include "LootService.h"
 #include "StringFormat.h"
+#include "TemporarySummon.h"
 #include "Timer.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include <algorithm>
 #include <cmath>
 #include <list>
+#include <unordered_map>
 
 using namespace GuildAdventure;
 
@@ -56,8 +58,24 @@ namespace
     constexpr float SightDistance = 60.0f;
     // After an act: this long for the credit (scripts react a few seconds after the cast).
     constexpr uint32 InteractResultMs = 6 * IN_MILLISECONDS;
+    // A friendly summoned ward (e.g. Infused Crystal of "Powering our Defenses") runs a wave defense that can outlast
+    // one minute; keep defending while the ward is alive up to this upper bound (matches OrderEvents StayMaxMs).
+    constexpr uint32 DefendWardMaxMs = 6 * MINUTE * IN_MILLISECONDS;
+    constexpr float DefendStayDistance = 10.0f;
     // This many acts in a row without progress are a failure (A21).
     constexpr uint8 InteractMaxMisses = 5;
+    // Consecutive zero-progress interact tasks on the same (questId, objective) where the object stayed spawned or
+    // never progressed: pause the quest for 15 min after 3 strikes instead of looping 45-s respawn waits (Q9740; F-71).
+    constexpr uint8 InteractZeroProgressLimit = 3;
+    constexpr uint32 InteractZeroProgressWindowMs = 5 * MINUTE * IN_MILLISECONDS;
+    struct ZeroProgressInteract
+    {
+        uint32 questId = 0;
+        uint8 objective = 0;
+        uint8 strikes = 0;
+        uint32 at = 0;
+    };
+    std::unordered_map<ObjectGuid::LowType, ZeroProgressInteract> sZeroProgressInteract;
     // A creature target that is not in sight: wait this long for a respawn before trying another spawn.
     constexpr uint32 TargetWaitMs = 45 * IN_MILLISECONDS;
     // The last yards to one more target after the first act: this long, then the next target.
@@ -103,6 +121,40 @@ namespace
         player->RemoveAurasByType(SPELL_AURA_MOUNTED);
     }
 
+    // The creature an interaction's item or object brought: prefer this bot's own summon when several bots run the
+    // same defense/summon quest side by side, falling back to the nearest live match in sight.
+    Creature* FindBroughtCreature(Player* player, uint32 entry)
+    {
+        if (!entry)
+            return nullptr;
+        std::list<Creature*> list;
+        player->GetCreatureListWithEntryInGrid(list, entry, SightDistance);
+        Creature* own = nullptr;
+        float ownDist = SightDistance + 1.0f;
+        Creature* any = nullptr;
+        float anyDist = SightDistance + 1.0f;
+        for (Creature* creature : list)
+        {
+            if (!creature || !creature->IsAlive() || !creature->IsInWorld())
+                continue;
+            float const distance = player->GetDistance(creature);
+            if (TempSummon const* summon = creature->ToTempSummon(); summon && summon->GetSummonerGUID() == player->GetGUID())
+            {
+                if (distance < ownDist)
+                {
+                    own = creature;
+                    ownDist = distance;
+                }
+            }
+            else if (distance < anyDist)
+            {
+                any = creature;
+                anyDist = distance;
+            }
+        }
+        return own ? own : any;
+    }
+
     std::string QuestTitle(uint32 questId)
     {
         Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
@@ -138,6 +190,14 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
     QuestStatus const status = player->GetQuestStatus(task.questId);
     if (!quest || status != QUEST_STATUS_INCOMPLETE)
     {
+        if (quest && status == QUEST_STATUS_FAILED)
+        {
+            LOG_INFO(ActivityLog, "activity: {} quest {} \"{}\" failed during interaction ({})", bot.name, task.questId,
+                QuestTitle(task.questId), plan.describe);
+            FailQuest(guild, bot, player, task.questId, "interaction_failed");
+            ClearTask(rt, 5 * IN_MILLISECONDS, "quest failed");
+            return false;
+        }
         ClearTask(rt, 0, status == QUEST_STATUS_COMPLETE ? "quest complete" : "quest no longer open");
         return false;
     }
@@ -167,10 +227,16 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
         ClearTask(rt, 0, "objective done");
         return false;
     }
-    // An item that brings the creature may be used up by its use (the Horn of Echeyakee): the minute for the creature
-    // still runs.
+    uint32 const broughtEntry = plan.brought ? plan.brought : (task.objective >= 0 && task.objective < QUEST_OBJECTIVES_COUNT &&
+        quest->RequiredNpcOrGo[task.objective] > 0) ? uint32(quest->RequiredNpcOrGo[task.objective]) : 0;
+    Creature* brought = (plan.bringsCreature && task.actedAt && broughtEntry) ? FindBroughtCreature(player, broughtEntry) : nullptr;
+    bool const friendlyWard = brought && !player->IsValidAttackTarget(brought) && !brought->IsHostileTo(player);
+    uint32 const broughtWaitMs = friendlyWard ? DefendWardMaxMs : MINUTE * IN_MILLISECONDS;
+
+    // An item that brings the creature may be used up by its use (the Horn of Echeyakee): the wait for the creature
+    // (or the defense of a friendly summoned ward) still runs.
     if (plan.kind == InteractionKind::UseItem && !player->HasItemCount(plan.itemId, 1) &&
-        !(plan.bringsCreature && task.actedAt && getMSTimeDiff(task.actedAt, now) < MINUTE * IN_MILLISECONDS))
+        !(plan.bringsCreature && task.actedAt && getMSTimeDiff(task.actedAt, now) < broughtWaitMs))
     {
         ClearTask(rt, 30 * IN_MILLISECONDS, "the quest item is gone");
         return false;
@@ -214,18 +280,41 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
     // The result of the last act: progress, or one more miss.
     if (task.actedAt)
     {
-        // The creature an item brings walks up first (Zelfrax comes along a path from the water): a minute for it. It is
-        // attacked once it is there: a Stonemaul Spirit stands and talks and attacks nobody, and Retadin stood beside it
-        // until the owner took over and hit it ("Spirits of Stonemaul Hold", 2026-11-14).
+        // The creature an item brings walks up first (Zelfrax comes along a path from the water): a minute for it. A
+        // hostile summon is attacked once it is there (Stonemaul Spirit); a friendly summoned ward (Infused Crystal of
+        // "Powering our Defenses") is actively defended against attackers while it lives.
         bool const waitBrought = plan.bringsCreature && task.lastActOk;
-        if (have == task.lastHave && getMSTimeDiff(task.actedAt, now) < (waitBrought ? MINUTE * IN_MILLISECONDS : InteractResultMs))
+        if (have == task.lastHave && getMSTimeDiff(task.actedAt, now) < (waitBrought ? broughtWaitMs : InteractResultMs))
         {
-            uint32 const broughtEntry = plan.brought ? plan.brought : (task.objective >= 0 && task.objective < QUEST_OBJECTIVES_COUNT &&
-                quest->RequiredNpcOrGo[task.objective] > 0) ? uint32(quest->RequiredNpcOrGo[task.objective]) : 0;
-            if (waitBrought && !player->IsInCombat() && broughtEntry)
+            if (waitBrought && brought)
             {
-                Creature* brought = player->FindNearestCreature(broughtEntry, SightDistance, true);
-                if (brought && player->IsValidAttackTarget(brought))
+                if (friendlyWard)
+                {
+                    rt.why = Acore::StringFormat("Defending {} for \"{}\"", brought->GetName(), QuestTitle(task.questId));
+                    if (task.approachTarget != brought->GetGUID())
+                    {
+                        task.approachTarget = brought->GetGUID();
+                        task.approachSince = now;
+                        LOG_INFO(ActivityLog, "activity: {} quest {}: defends {} its item brought ({:.1f} yd)", bot.name, task.questId,
+                            brought->GetName(), player->GetDistance(brought));
+                    }
+                    if (player->IsInCombat() && player->GetVictim() && player->GetVictim()->IsAlive())
+                        return true;
+                    if (DefendWard(player, brought))
+                        return true;
+                    if (player->GetDistance2d(brought) > DefendStayDistance)
+                    {
+                        if (now - task.lastAssert >= AssertGapMs)
+                        {
+                            BotDriver::GoTo(player, brought->GetMapId(), brought->GetPositionX(), brought->GetPositionY(),
+                                brought->GetPositionZ(), false);
+                            task.lastAssert = now;
+                        }
+                    }
+                    else if (BotDriver::GetRpgState(player) != RpgState::Rest)
+                        BotDriver::Rest(player);
+                }
+                else if (!player->IsInCombat() && player->IsValidAttackTarget(brought))
                 {
                     if (task.approachTarget != brought->GetGUID())
                     {
@@ -250,6 +339,7 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             task.misses = 0;
             task.spellIndex = 0;
             task.anyActOk = true;
+            sZeroProgressInteract.erase(player->GetGUID().GetCounter());
             if (task.actTarget && std::find(task.usedTargets.begin(), task.usedTargets.end(), task.actTarget) == task.usedTargets.end())
                 task.usedTargets.push_back(task.actTarget);
             LOG_INFO(ActivityLog, "activity: {} quest {} progress {}/{} ({})", bot.name, task.questId, have, need, plan.describe);
@@ -324,8 +414,14 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             if (!player->IsInCombat() && !rt.pull.active)
                 if (Creature* guard = FindCampGuardToPeel(player, rt, task.spot.x, task.spot.y, task.spot.z))
                 {
-                    LOG_INFO(ActivityLog, "activity: {} peels outer guard {} (level {}) on approach to quest {}", bot.name,
-                        guard->GetName(), uint32(guard->GetLevel()), task.questId);
+                    static std::unordered_map<ObjectGuid, std::pair<ObjectGuid, uint32>> sPeelLog;
+                    auto& last = sPeelLog[player->GetGUID()];
+                    if (last.first != guard->GetGUID() || getMSTimeDiff(last.second, now) >= 15 * IN_MILLISECONDS)
+                    {
+                        last = { guard->GetGUID(), now };
+                        LOG_INFO(ActivityLog, "activity: {} peels outer guard {} (level {}) on approach to quest {}", bot.name,
+                            guard->GetName(), uint32(guard->GetLevel()), task.questId);
+                    }
                     if (!Escape::BeginPull(player, rt, guard))
                         BotDriver::Attack(player, guard);
                     rt.why = Acore::StringFormat("Clearing guard {} for \"{}\"", guard->GetName(), QuestTitle(task.questId));
@@ -644,12 +740,42 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
         uint32 const patience = plan.target == InteractionTarget::Creature ? TargetWaitMs : 5 * IN_MILLISECONDS;
         if (since > patience)
         {
-            // Only mark a spot respawnOnly when the target actually went away, was absent on arrival, or at least one
-            // act succeeded: a spot where every cast failed its spell check (e.g. SPELL_FAILED_CASTER_AURASTATE) must
-            // not be revived every 30 s by checkActiveQuestRespawn in an infinite loop.
+            // Only mark a spot respawnOnly when the target actually went away, was absent on arrival, or an act both
+            // succeeded AND advanced quest progress: an object that stayed spawned and gave 0 progress (e.g. Q9740
+            // Sun Gate before its 4 Portal Controllers are disabled) must NOT be revived every 30-45 s by
+            // checkActiveQuestRespawn in a 15-min loop (F-71).
             bool const down = OrderService::IsSpawnDown(player, task.spot);
-            bool const respawnOnly = down || !task.acts || task.anyActOk;
+            bool const madeProgress = task.acts > task.misses;
+            bool const respawnOnly = down || !task.acts || (task.anyActOk && madeProgress);
             AvoidSpot(rt, task.spot, respawnOnly ? RetryMs : AvoidSpawnMs, respawnOnly, down);
+            bool const isItemChest = plan.kind == InteractionKind::UseObject && task.objective >= QUEST_OBJECTIVES_COUNT;
+            if (task.acts > 0 && !madeProgress && (!down || !isItemChest))
+            {
+                ZeroProgressInteract& rec = sZeroProgressInteract[player->GetGUID().GetCounter()];
+                if (rec.questId != task.questId || rec.objective != task.objective ||
+                    getMSTimeDiff(rec.at, now) > InteractZeroProgressWindowMs)
+                {
+                    rec.questId = task.questId;
+                    rec.objective = task.objective;
+                    rec.strikes = 0;
+                }
+                rec.at = now;
+                if (++rec.strikes >= InteractZeroProgressLimit)
+                {
+                    BotRuntime::Danger& danger = rt.dangerousQuests[task.questId];
+                    danger.level = player->GetLevel();
+                    danger.until = now + 15 * MINUTE * IN_MILLISECONDS;
+                    if (rt.activeQuest == task.questId)
+                    {
+                        rt.activeQuest = 0;
+                        rt.activeQuestNoSpawnSince = 0;
+                    }
+                    LOG_INFO(ActivityLog, "activity: {} quest {} \"{}\" made no progress after {} interaction tries at {} "
+                        "(still {}/{}): setting it aside for 15 min", bot.name, task.questId, QuestTitle(task.questId),
+                        uint32(rec.strikes), plan.describe, have, need);
+                    rec.strikes = 0;
+                }
+            }
             ClearTask(rt, 5 * IN_MILLISECONDS, task.acts ? "nothing left to act on here" : "no target in sight");
             return false;
         }

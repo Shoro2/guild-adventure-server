@@ -10,6 +10,7 @@
 #include "GameTime.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "GuildEvents.h"
 #include "Log.h"
 #include "ObjectAccessor.h"
@@ -54,7 +55,7 @@ namespace
 
     std::string AchievementName(AchievementEntry const* entry)
     {
-        char const* name = entry->name[LOCALE_enUS];
+        char const* name = GuildAdventure::DbcText(entry->name);
         return name && *name ? std::string(name) : Acore::StringFormat("achievement {}", entry->ID);
     }
 

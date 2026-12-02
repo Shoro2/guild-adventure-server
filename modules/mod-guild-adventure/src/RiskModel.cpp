@@ -384,7 +384,18 @@ namespace
         return info ? info->faction : 0;
     }
 
-    float NeedOf(std::vector<Part>& parts, float share)
+    // Adaptive caution per bot: a recent death or combat escape at the current level tightens fight-cost limits and
+    // green-mob crowd rules until StruggleWindowMs passes or the bot levels up.
+    struct StruggleNote
+    {
+        uint32 at = 0;
+        uint8 level = 0;
+    };
+    constexpr uint32 StruggleWindowMs = 15 * MINUTE * IN_MILLISECONDS;
+    constexpr int32 ConfidentGroupLevelsBelow = 3;
+    std::unordered_map<ObjectGuid::LowType, StruggleNote> struggleNotes;
+
+    float NeedOf(Player const* player, std::vector<Part>& parts, float share)
     {
         std::sort(parts.begin(), parts.end(), [](Part const& a, Part const& b) { return a.cost * a.weight < b.cost * b.weight; });
         float standing = 0.0f;
@@ -395,9 +406,9 @@ namespace
             if (part.grouped)
                 groupedStanding += part.weight;
         }
-        // (Four or more at once scatter widely: Escape::CrowdTail; creatures more than Escape::GroupLevelsBelow below
+        // (Four or more at once scatter widely: Risk::CrowdTailFor; creatures more than GroupLevelsBelowFor below
         // the bot do not.)
-        float const tail = Escape::CrowdTail(groupedStanding);
+        float const tail = Risk::CrowdTailFor(player, groupedStanding);
         float need = 0.0f;
         for (Part const& part : parts)
         {
@@ -478,7 +489,7 @@ namespace
             for (MobSpawn const& follower : FormationFollowers(a, player))
                 if (std::find(inPack.begin(), inPack.end(), follower.spawn.spawnId) == inPack.end())
                     pack.push_back({ JoinerCost(player, rt, follower, level), 1.0f, true });
-            if (pack.size() >= 2 && NeedOf(pack, Escape::OthersShareOf(player)) > limit)
+            if (pack.size() >= 2 && NeedOf(player, pack, Escape::OthersShareOf(player)) > limit)
                 packs[i] = uint8(std::min<std::size_t>(pack.size(), 255));
         }
         return packs;
@@ -512,7 +523,8 @@ namespace
         float const fetchYards = sWorld->getFloatConfig(CONFIG_CREATURE_FAMILY_FLEE_ASSISTANCE_RADIUS);
         std::size_t helper = 0; // index into parts, 0 = none (parts[0] is the target when there is one)
         float helperDistance = 0.0f;
-        float const limit = sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent);
+        float const limit = Risk::EffectiveFightCostLimit(player);
+        int32 const groupBelow = Risk::GroupLevelsBelowFor(player);
         std::vector<std::pair<ObjectGuid::LowType, std::size_t>> counted; // spawn id -> its part
         // Where each part's spawn stands and whether it is of the target's faction (the helper's neighbours come with it).
         struct Where
@@ -555,7 +567,7 @@ namespace
                 weight = std::max(weight, 1.0f);
             bool const joins = weight >= 1.0f;
             // (What comes with the target is not held by a pet: FoeCostAlone.)
-            parts.push_back({ JoinerCost(player, rt, mob, level), weight, int32(mob.maxLevel) + Escape::GroupLevelsBelow >= level });
+            parts.push_back({ JoinerCost(player, rt, mob, level), weight, int32(mob.maxLevel) + groupBelow >= level });
             where.resize(parts.size(), Where{ spot.x, spot.y, false });
             where.back() = { mob.spawn.x, mob.spawn.y, targetFaction && mob.factionTemplate == targetFaction && !mob.rare };
             counted.push_back({ mob.spawn.spawnId, parts.size() - 1 });
@@ -626,7 +638,7 @@ namespace
             }
             else
             {
-                parts.push_back({ JoinerCost(player, rt, mob, level), weight, int32(mob.maxLevel) + Escape::GroupLevelsBelow >= level });
+                parts.push_back({ JoinerCost(player, rt, mob, level), weight, int32(mob.maxLevel) + groupBelow >= level });
                 where.resize(parts.size(), Where{ spot.x, spot.y, false });
             }
             if (joinsNew)
@@ -674,13 +686,13 @@ namespace
                 bool const elite = info->rank != CREATURE_ELITE_NORMAL && info->rank != CREATURE_ELITE_RARE;
                 float const cost = Escape::FoeCostAlone(player, rt, botLevel, summonLevel - level, summon) * (elite ? EliteCostFactor : 1.0f);
                 for (uint8 n = 0; n < count; ++n)
-                    parts.push_back({ cost, 1.0f, summonLevel + Escape::GroupLevelsBelow >= level });
+                    parts.push_back({ cost, 1.0f, summonLevel + groupBelow >= level });
             }
         for (Part const& part : parts)
             fight.company += part.weight;
         if (fight.target)
             fight.company -= 1.0f;
-        float need = NeedOf(parts, Escape::OthersShareOf(player));
+        float need = NeedOf(player, parts, Escape::OthersShareOf(player));
         need *= PetFactor(player, rt);
         fight.need = need;
         return fight;
@@ -716,7 +728,7 @@ Risk::SpotVerdict Risk::JudgeSpot(Player const* player, BotRuntime const& rt, Sp
     }
 
     uint32 const together = sSquadService.CountTogether(player, SquadRiskYards) + extraTogether;
-    float const limit = sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent) * float(together);
+    float const limit = Risk::EffectiveFightCostLimit(player) * float(together);
     uint32 const maxFoes = uint32(sBotSettings.Get(player, Setting::EscapeMaxFoes)) * together;
     int32 const capAbove = int32(MaxFoeLevel(player)) - int32(level);
     // (Whether the spot lies in the middle of a camp the bot cannot take: no single-target exemption there.)
@@ -734,10 +746,17 @@ Risk::SpotVerdict Risk::JudgeSpot(Player const* player, BotRuntime const& rt, Sp
         // A single ordinary target with less than half a foe more to be expected beside it, outside the middle of a
         // camp the bot cannot take, is no refusal (the owner, 2026-11-14: a detour or a refusal only for elites, for
         // creatures four or more levels above the bot and for groups it cannot take); the target's level cap stays.
+        // Exception: when this bot already learned that this exact species alone costs more than its fight limit
+        // (e.g. dying 1v1 to a ranged Black Dragon Whelp -> 100% learned cost), respect the learned verdict (F-56a).
         // (Up to a whole foe more it let a paladin of level 52 work the Jaedenar Cultists of "Forces of Jaedenar" one
         // spawn after the other into the middle of their camp, where every way out had creatures on it, and it died
         // against four of them: in a camp the shares of the creatures around stay small, the camp is still a group.)
-        if (fight.need > limit && !(fight.target && !fight.eliteTarget && fight.company < 0.5f && !inCamp))
+        bool learnedTooCostly = false;
+        if (fight.target && !spot.gameObject && spot.entry)
+            if (auto itr = rt.foeCost.find(spot.entry); itr != rt.foeCost.end() &&
+                (itr->second.fights >= 2 || itr->second.cost >= 0.8f))
+                learnedTooCostly = Escape::FoeCost(rt, atLevel, int32(foe) - int32(atLevel), spot.entry) > limit;
+        if (fight.need > limit && (learnedTooCostly || !(fight.target && !fight.eliteTarget && fight.company < 0.5f && !inCamp)))
             return "the fight would cost too much";
         return nullptr;
     };
@@ -875,7 +894,7 @@ Risk::SummonVerdict Risk::JudgeSummon(Player const* player, BotRuntime const& rt
 
     uint8 const level = player->GetLevel();
     int32 const capAbove = int32(MaxFoeLevel(player)) - int32(level);
-    float const limit = sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent) *
+    float const limit = Risk::EffectiveFightCostLimit(player) *
         float(sSquadService.CountTogether(player, SquadRiskYards));
     // Too much for a bot of `at`: above the cap, too strong, or a fight that costs more than the limit (the summons
     // come together, so their costs add up).
@@ -940,7 +959,7 @@ std::string Risk::DescribeSpot(Player const* player, BotRuntime const& rt, Spawn
     std::string joiners;
     uint32 count = 0;
     uint32 const targetFaction = FactionOf(spot);
-    float const limit = sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent);
+    float const limit = Risk::EffectiveFightCostLimit(player);
     ForEachMobNear(spot.mapId, spot.x, spot.y, MaxPullYards, [&](MobSpawn const& mob)
     {
         float const distance = Dist2d(mob.spawn.x, mob.spawn.y, spot.x, spot.y);
@@ -1014,10 +1033,11 @@ std::string Risk::DescribeSpot(Player const* player, BotRuntime const& rt, Spawn
         Acore::StringFormat(", {} ({:.1f} yd of water there: {})", Escape::WaterAt(player, spot.x, spot.y, spot.z) ? "in the water" : "at the water's surface",
             depth, Escape::TooWetToRest(player, spot.x, spot.y, spot.z) ? "no place to rest" : "shallow enough to rest in");
     return Acore::StringFormat("{} (level {}; a foe of its level costs it {:.0f}%): at ({:.0f}, {:.0f}, {:.0f}) the target is level {}{}, {} "
-        "hostile spawn{} within reach{}{}; the fight would cost about {:.0f}% of what it has (limit {:.0f}%, level cap {}): {}{}",
+        "hostile spawn{} within reach{}{}; the fight would cost about {:.0f}% of what it has (limit {:.0f}%{}, level cap {}): {}{}",
         player->GetName(), level, Escape::FoeCost(rt, uint8(level), 0) * 100.0f, spot.x, spot.y, spot.z, uint32(foe),
         waterText, count, count == 1 ? "" : "s", joiners.empty() ? "" : ": ",
-        joiners, verdict.cost * 100.0f, limit * 100.0f, uint32(MaxFoeLevel(player)),
+        joiners, verdict.cost * 100.0f, limit * 100.0f, IsStruggling(player) ? ", cautious after recent struggle" : "",
+        uint32(MaxFoeLevel(player)),
         verdict.usable ? std::string("it would work there") : Acore::StringFormat("the spot waits: {}{}", verdict.reason,
             verdict.retryLevel ? Acore::StringFormat(" (worth another look at level {})", uint32(verdict.retryLevel)) : std::string()),
         campText);
@@ -1030,13 +1050,14 @@ bool Risk::CanFight(Player const* player, BotRuntime const& rt, uint8 foeLevel, 
     if (foeLevel > MaxFoeLevel(player))
         return false;
     int32 const levelsAbove = int32(foeLevel) - int32(player->GetLevel());
+    int32 const groupBelow = GroupLevelsBelowFor(player);
     std::vector<Part> parts(std::max<uint32>(foes, 1), Part{ Escape::FoeCostAlone(player, rt, player->GetLevel(), levelsAbove, entry),
-        1.0f, int32(foeLevel) + Escape::GroupLevelsBelow >= int32(player->GetLevel()) });
+        1.0f, int32(foeLevel) + groupBelow >= int32(player->GetLevel()) });
     parts[0].cost = Escape::FoeCost(rt, player->GetLevel(), levelsAbove, entry); // a pet holds one
-    float need = NeedOf(parts, Escape::OthersShareOf(player));
+    float need = NeedOf(player, parts, Escape::OthersShareOf(player));
     need *= PetFactor(player, rt);
     // A squad shares the fight, as for the spots (SaferSpot): the limit grows with the characters together (Squads.h).
-    return need <= sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent) * float(sSquadService.CountTogether(player, SquadRiskYards));
+    return need <= EffectiveFightCostLimit(player) * float(sSquadService.CountTogether(player, SquadRiskYards));
 }
 
 namespace
@@ -1228,6 +1249,7 @@ void Risk::SaveFightStats(ObjectGuid guid, BotRuntime const& rt)
 
 void Risk::Load()
 {
+    struggleNotes.clear();
     fightStats.clear();
     if (QueryResult result = CharacterDatabase.Query("SELECT bot_guid, fight_cost, health_rate, run_factor, fights FROM ga_bot_fight_stats"))
         do
@@ -1451,7 +1473,7 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
                     uint32(camp.minLevel), uint32(camp.maxLevel));
                 return false;
             }
-            else if (distance > OwnCompanyYards + 5.0f &&
+            else if (distance > OwnCompanyYards + 5.0f && distance <= StraightApproachYards &&
                 EntersCamp(player, rt, spawn.mapId, player->GetPositionX(), player->GetPositionY(), spawn.x, spawn.y, &camp, &at,
                     OwnGroupYards, OwnCompanyYards))
             {
@@ -1890,7 +1912,7 @@ bool Risk::OnStrongRoad(Player const* player, BotRuntime const& rt, uint32 mapId
     if (!player || !sBotSettings.IsOn(player, Setting::RiskEnable))
         return false;
     int32 const level = player->GetLevel();
-    float const limit = sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent);
+    float const limit = EffectiveFightCostLimit(player);
     // (Or one of a pack on the road that the bot cannot take together: the Crimson Courier and its four bodyguards
     // walk paths of their own side by side, none of them too strong alone, and a level-60 shaman rested 33 yd from
     // their road after a walk of 58 yd to a quieter place and died to the five of them, round 187.)
@@ -2033,6 +2055,7 @@ void Risk::SetPlaceAside(Player const* player, BotRuntime& rt, uint32 mapId, flo
 
 std::string Risk::OnDeath(Player* player, BotRuntime& rt, uint8 foeLevel, uint8 foes)
 {
+    NoteStruggle(player);
     Settings const settings = sBotSettings.For(player);
     if (!settings.riskEnable)
         return "";
@@ -2236,4 +2259,45 @@ bool Risk::Rescue(Player* player, BotRuntime& rt)
 bool Risk::IsCautious(BotRuntime const& rt, uint8 level)
 {
     return rt.cautiousUntil && level <= rt.cautiousLevel && getMSTime() < rt.cautiousUntil;
+}
+
+void Risk::NoteStruggle(Player const* player)
+{
+    if (!player)
+        return;
+    struggleNotes[player->GetGUID().GetCounter()] = { std::max<uint32>(getMSTime(), 1), player->GetLevel() };
+}
+
+bool Risk::IsStruggling(Player const* player)
+{
+    if (!player)
+        return false;
+    auto itr = struggleNotes.find(player->GetGUID().GetCounter());
+    if (itr == struggleNotes.end())
+        return false;
+    if (itr->second.level != player->GetLevel() || getMSTimeDiff(itr->second.at, getMSTime()) > StruggleWindowMs)
+    {
+        struggleNotes.erase(itr);
+        return false;
+    }
+    return true;
+}
+
+float Risk::EffectiveFightCostLimit(Player const* player)
+{
+    float const base = sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent);
+    return base * (IsStruggling(player) ? 0.8f : 1.2f);
+}
+
+int32 Risk::GroupLevelsBelowFor(Player const* player)
+{
+    return IsStruggling(player) ? Escape::GroupLevelsBelow : ConfidentGroupLevelsBelow;
+}
+
+float Risk::CrowdTailFor(Player const* player, float foesAtOnce)
+{
+    if (IsStruggling(player))
+        return Escape::CrowdTail(foesAtOnce);
+    float const over = foesAtOnce - 3.0f;
+    return 1.0f + 0.5f * (over <= 0.0f ? 0.0f : (over >= 1.0f ? 1.0f : over));
 }

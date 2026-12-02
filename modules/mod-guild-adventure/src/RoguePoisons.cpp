@@ -4,6 +4,7 @@
 
 #include "RoguePoisons.h"
 #include "BotSettings.h"
+#include "GuildAdventureUtil.h"
 #include "Chat.h"
 #include "ChatCommand.h"
 #include "CommandScript.h"
@@ -142,7 +143,7 @@ namespace
             return Acore::StringFormat("{} without a poison", weapon->GetTemplate()->Name1);
         SpellItemEnchantmentEntry const* enchant = sSpellItemEnchantmentStore.LookupEntry(id);
         return Acore::StringFormat("{} with {} ({} min left)", weapon->GetTemplate()->Name1,
-            enchant ? enchant->description[0] : "an enchantment", weapon->GetEnchantmentDuration(TEMP_ENCHANTMENT_SLOT) / MINUTE / IN_MILLISECONDS);
+            enchant ? GuildAdventure::DbcText(enchant->description, "an enchantment") : "an enchantment", weapon->GetEnchantmentDuration(TEMP_ENCHANTMENT_SLOT) / MINUTE / IN_MILLISECONDS);
     }
 }
 

@@ -26,7 +26,7 @@ local COLUMNS = {
     { key = "state", label = "State", sort = "state" },
     { key = "xp", label = "XP", sort = "XP" },
 }
-local WIDTH = { icon = 18, name = 92, lvl = 22, ilvl = 26, role = 30, prof = 74, order = 96, state = 62, xp = 52, play = 54 }
+local WIDTH = { icon = 18, name = 92, lvl = 22, ilvl = 26, role = 30, prof = 74, order = 96, state = 82, xp = 52, play = 54 }
 -- Columns that sort the highest first on the first click.
 local SORT_DESC = { lvl = true, xp = true, ilvl = true, prof = true }
 

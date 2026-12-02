@@ -95,9 +95,9 @@ Write-Conf (Join-Path $GA.Configs 'worldserver.conf.dist') (Join-Path $GA.Config
     'Rate.Creature.Aggro'      = '0.5'
     'Death.SicknessLevel'      = '81'
     'SkipCinematics'           = '1'
-    # Also set by the owner by hand later on 2026-11-12: every flight path known, flights without travel time.
-    'AllFlightPaths'           = '1'
-    'InstantFlightPaths'       = '1'
+    # Authentic flight paths (matches public installer defaults: bots discover nearby flight masters and fly in real time).
+    'AllFlightPaths'           = '0'
+    'InstantFlightPaths'       = '0'
     # Freeze detector (2026-11-12): a world update stuck for 10 minutes crashes the worldserver with a crash dump in
     # Crashes\ instead of hanging silently (the playerbots chat reply loop froze the world for 20+ minutes).
     'MaxCoreStuckTime'         = '600'

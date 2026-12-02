@@ -318,12 +318,24 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     // leader at the Cenarion Hold inn for half an hour). Not a quest partner (its pair's rules part it).
     uint32 const capLevel = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
     bool leaderCapIdle = false;
-    if (following && player->GetLevel() < capLevel && leader->GetLevel() >= capLevel &&
-        !sSquadService.GetPartnerQuest(bot.guid) && !sSquadService.GetFarmOrder(bot.guid))
-        if (auto lead = _runtime.find(leader->GetGUID()); lead != _runtime.end() && lead->second.capIdleUntil)
+    bool leaderCatchUp = false;
+    if (following && !sSquadService.GetPartnerQuest(bot.guid) && !sSquadService.GetFarmOrder(bot.guid) &&
+        !IsOnDungeonRun(guild, bot))
+        if (auto lead = _runtime.find(leader->GetGUID()); lead != _runtime.end())
         {
-            leaderCapIdle = true;
-            following = false;
+            if (player->GetLevel() < capLevel && leader->GetLevel() >= capLevel && lead->second.capIdleUntil)
+            {
+                leaderCapIdle = true;
+                following = false;
+            }
+            // Nor does a regular squad member follow a leader on a solo gathering catch-up (Herbalism / Mining /
+            // Skinning; F-102): otherwise a non-gathering member travels across continents only to wait at a flight
+            // master while its leader gathers in another zone. It plays its own order until the catch-up finishes.
+            else if (lead->second.catchUp.skill)
+            {
+                leaderCatchUp = true;
+                following = false;
+            }
         }
 
     // Quest partners (QuestPartners.h) and guild farm groups (Farming.h): a member that has not met its leader yet
@@ -457,7 +469,8 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     if (rejoining)
         meeting = true;
     if (!meeting && rt.task.partnerMeet)
-        ClearTask(rt, 0, following ? (squad.rejoined ? "back beside its squad leader" : "met its quest partner") : "the quest partners parted");
+        ClearTask(rt, 0, following ? (squad.rejoined ? "back beside its squad leader" : "met its quest partner") :
+            leaderCatchUp ? "its squad leader catches up a profession" : "the quest partners parted");
     squad.rejoined = rejoining;
     squad.meeting = meeting;
     if (meeting)
@@ -487,7 +500,10 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
         {
             LOG_INFO(ActivityLog, "activity: {} plays its own order again: {}", bot.name, leaderCapIdle ?
                 Acore::StringFormat("its leader {} waits at an inn at the level cap with no quest left for it, and it is level {}",
-                    leader->GetName(), uint32(player->GetLevel())) : std::string(GuildAdventure::Describe(state)));
+                    leader->GetName(), uint32(player->GetLevel())) :
+                leaderCatchUp ?
+                Acore::StringFormat("its leader {} catches up a gathering profession", leader->GetName()) :
+                std::string(GuildAdventure::Describe(state)));
             BotDriver::Rest(player);
             rt.zoneChosenAt = 0;
         }
@@ -690,6 +706,8 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
             if (player->TeleportTo(leader->GetMapId(), spot.GetPositionX(), spot.GetPositionY(), leader->GetPositionZ(), leader->GetOrientation()))
             {
                 rt.hasLastPosition = false;
+                rt.dropUntil = 0;
+                rt.dropAt = 0;
                 LOG_INFO(ActivityLog, "activity: {} caught up with its squad leader {} in {} ({}{})", bot.name, leader->GetName(),
                     ZoneName(leader->GetZoneId()), away < 0.0f ? std::string("it was on another map") :
                     Acore::StringFormat("it was {:.0f} yd behind", away), dungeonRun ? Acore::StringFormat(", with no way on foot to it{}",
@@ -699,8 +717,9 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
         return;
     }
 
-    // A leader: wait for a member that needs it.
-    std::vector<Player*> const followers = state == SquadState::Leads ? sSquadService.GetFollowers(guild, bot.guid) : std::vector<Player*>();
+    // A leader: wait for a member that needs it (paused while the leader catches up a gathering profession; F-102).
+    std::vector<Player*> const followers = (state == SquadState::Leads && !rt.catchUp.skill) ?
+        sSquadService.GetFollowers(guild, bot.guid) : std::vector<Player*>();
     squad.leads = !followers.empty();
     // The most pressing reason over all members: a dead one first, then one that rests, one that fights, one behind.
     std::string reason;
@@ -887,7 +906,11 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
                 partnerComing = true;
             }
             else if (sameMap && distance > (squad.waitFor.empty() ? LagStartYards : LagEndYards) &&
-                distance <= settings.squadsCatchUpYards && !member->IsInFlight() && !runTakesItIn)
+                distance <= settings.squadsCatchUpYards && !member->IsInFlight() && !runTakesItIn &&
+                !(dungeonRun && rt.dungeon.id && rt.dungeon.phase == 2))
+                // Inside an active dungeon run (PhaseInside), StepDungeonSpread owns waiting for lagging members
+                // (from 15 yd on, driving WalkDungeonWay and fetching strayed bots after 60-180 s). Setting waitFor
+                // here made StepSquadWait return before RunDungeon could call StepDungeonSpread for 600 s (F-84).
                 consider(1, Acore::StringFormat("{} catches up ({:.0f} yd behind)", member->GetName(), distance), member->GetGUID());
         }
     }

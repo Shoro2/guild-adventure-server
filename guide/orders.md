@@ -28,9 +28,10 @@ A bot on the Autopilot:
 - **quests**: takes the quests of the givers it meets, works their objectives (killing, collecting, using items and
   objects, escorts and quest events), hands them in, and leaves alone quests it cannot finish;
 - **grinds** when no quest for its level is left nearby, on creatures of about its level or a little below;
-- **travels** like a player: on foot along paved roads and city bridges, by flight path, ship, zeppelin, portal and
-  Deeprun Tram (between Stormwind and Ironforge when no flight path is known), and by hearthstone when it is far from
-  home; it makes the inn of a hub it hands quests in at its home;
+- **travels** like a player: on foot along paved roads and city bridges, mounted up to the shoreline before swimming,
+  by flight path (proactively detouring to discover nearby unknown flight masters as it passes through zones), ship,
+  zeppelin, portal and Deeprun Tram (between Stormwind and Ironforge when no flight path is known), and by casting its
+  10-second Hearthstone when far from home; it makes the inn of a hub it hands quests in at its home;
 - **looks after itself**: rests and eats and drinks between fights, sells and repairs at a hub after handing in quests
   (or at once when its bags are full or its gear is breaking), buys food and drink from level 8, takes better gear and
   consumables out of the guild storage;

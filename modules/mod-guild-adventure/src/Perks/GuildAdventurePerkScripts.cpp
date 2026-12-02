@@ -27,6 +27,7 @@
 #include "DBCStores.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureMgr.h"
+#include "GuildAdventureUtil.h"
 #include "LootMgr.h"
 #include "ObjectMgr.h"
 #include "PerkService.h"
@@ -424,11 +425,11 @@ public:
             player->GetSpeedRate(MOVE_SWIM));
 
         if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(SampleCraftSpell))
-            handler->PSendSysMessage("{}: cast time {} {} ms (base {} ms).", player->GetName(), spell->SpellName[LOCALE_enUS],
+            handler->PSendSysMessage("{}: cast time {} {} ms (base {} ms).", player->GetName(), GuildAdventure::DbcText(spell->SpellName),
                 spell->CalcCastTime(player), spell->CastTimeEntry ? spell->CastTimeEntry->CastTime : 0);
         for (uint32 id : SampleGatherSpells)
             if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(id))
-                handler->PSendSysMessage("{}: cast time {} {} ms (base {} ms).", player->GetName(), spell->SpellName[LOCALE_enUS],
+                handler->PSendSysMessage("{}: cast time {} {} ms (base {} ms).", player->GetName(), GuildAdventure::DbcText(spell->SpellName),
                     spell->CalcCastTime(player), spell->CastTimeEntry ? spell->CastTimeEntry->CastTime : 0);
 
         uint32 known = 0;

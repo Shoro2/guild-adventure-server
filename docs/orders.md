@@ -179,13 +179,16 @@ teleported to the spell's target (`StepVoyage`, the portal branch). Without them
 blood elf levels to 20 in Eversong Woods and Ghostlands, and the zones of its next levels lie behind the orb.
 
 **Flight paths.** A walk of more than 1500 yd (to a zone hub or a dock) becomes a flight when the bot knows a flight
-path that saves at least half of the way: the nearest friendly flight master (its node is learned there, like a player
-talking to it), a route over nodes the bot knows (breadth-first over the taxi paths), the landing node nearest to the
-destination, enough money for the fare. A flight master more than 120 yd away is reached by the task's own walk first
-(a route; live, NewRpg's single straight move to a flight master 2351 yd away was what the ground guard had to stop);
-next to it the flight is booked: NewRpg talks to the flight master, pays and flies; the walk continues from the
-landing spot. Bots learn flight paths like players: a bot that plans next to a flight master it does not know (within
-120 yd) talks to it first (task *discover*). Looked at once a minute while walking. With the worldserver's
+path whose door-to-door travel time (walk to departure FM + actual taxi leg time + walk from landing FM, priced at the
+bot's real riding/walking speed via `SKILL_RIDING`) beats walking directly and saves meaningful time: the nearest
+friendly flight master (same-zone departure walk capped at `MaxSameZoneDepartureWalkYards = 2400` yd), a route over
+nodes the bot knows (breadth-first over the taxi paths), the landing node nearest to the destination, and enough money
+for the fare. A flight master more than 120 yd away is reached by the task's own walk first (a route; live, NewRpg's
+single straight move to a flight master 2351 yd away was what the ground guard had to stop); next to it the flight is
+booked: NewRpg talks to the flight master, pays and flies; the walk continues from the landing spot. Bots learn flight
+paths like players: a bot proactively detours to an unknown friendly flight master within 250 yd (task *discover*,
+checked while planning and en route) and also learns any flight master it passes within close reach (including as a
+squad follower), sharing discoveries guild-wide when the *Shared Maps* perk is unlocked. With the worldserver's
 `AllFlightPaths = 1` (the owner's setting, the design log §7 L5) the core lets every character fly to every node of its team;
 the planner then plans over all of them and discovers none (before 2026-11-12 it planned only over learned nodes, so
 the setting had no effect on bots).

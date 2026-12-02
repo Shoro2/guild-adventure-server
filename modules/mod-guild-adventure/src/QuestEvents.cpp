@@ -498,7 +498,10 @@ void QuestEvents::Load()
             if (!quest || !quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT) || explored.count(questId) ||
                 hasPlan(questId, -1) || !spawnedCreatures.count(giver))
                 continue;
-            bool other = false;
+            // Quests that grant a start item (e.g. Q9711 "Matis the Cruel" Flare Gun 24278) are carried away and used
+            // elsewhere in the world even when the quest giver runs a short RP SmartScript on accept — never classify
+            // them as stay-at-giver events (F-58).
+            bool other = quest->GetSrcItemId() != 0;
             for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT && !other; ++i)
                 other = quest->RequiredNpcOrGo[i] != 0;
             for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT && !other; ++i)

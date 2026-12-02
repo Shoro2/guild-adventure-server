@@ -5,6 +5,7 @@
 #include "DebugHttpServer.h"
 #include "BotTelemetry.h"
 #include "GuildAdventureMgr.h"
+#include "GuildAdventureUtil.h"
 #include "GuildBotHolder.h"
 #include "JsonUtil.h"
 #include "OrderService.h"
@@ -57,8 +58,8 @@ namespace
     std::string LookupZoneName(uint32 zoneId)
     {
         if (AreaTableEntry const* ae = zoneId ? sAreaTableStore.LookupEntry(zoneId) : nullptr)
-            if (ae->area_name[0] && ae->area_name[0][0])
-                return ae->area_name[0];
+            if (char const* nm = GuildAdventure::DbcText(ae->area_name); nm[0])
+                return nm;
         return "";
     }
 

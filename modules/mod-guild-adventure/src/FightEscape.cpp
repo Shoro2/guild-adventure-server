@@ -4,6 +4,7 @@
 
 #include "FightEscape.h"
 #include "Ammunition.h"
+#include "Bag.h"
 #include "BotSettings.h"
 #include "BotDriver.h"
 #include "CellImpl.h"
@@ -13,6 +14,8 @@
 #include "GridNotifiersImpl.h"
 #include "GridTerrainData.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
+#include "Item.h"
 #include "Log.h"
 #include "Map.h"
 #include "MapMgr.h"
@@ -103,6 +106,10 @@ namespace
     // levels below it learned a cost for its own level a quarter too high (a shaman's went from 0.39 to 0.51 in a
     // round of crocolisks one to five levels below it), and the spots of its own level were refused for it.
     constexpr float CostPerLevelBelow = 0.92f;
+    // Evaluation decay for green creatures 3 to 8 levels below the bot (keeps OnFightEnd's learning divisor at
+    // CostPerLevelBelow so single-mob learned costs are never inflated, while reflecting that 3-8 levels below hits
+    // for far less in multi-mob encounters: -3 -> 0.69, -4 -> 0.57, -5 -> 0.47, -6 -> 0.38, -7 -> 0.31, -8 -> 0.26).
+    constexpr float EvalCostPerGreenLevel = 0.82f;
     constexpr float EliteFactor = 2.5f;
     constexpr float LearnRate = 0.25f;
     // A single foe is only judged when it is an elite or this many levels above the bot.
@@ -258,6 +265,16 @@ namespace
         return diff >= 0 ? std::pow(CostPerLevelAbove, float(diff)) : std::pow(CostPerLevelBelow, float(-diff));
     }
 
+    float EvalLevelFactor(int32 levelsAbove)
+    {
+        if (levelsAbove >= 0)
+            return std::pow(CostPerLevelAbove, float(std::min<int32>(levelsAbove, 5)));
+        int32 const below = std::min<int32>(-levelsAbove, 8);
+        if (below <= 2)
+            return std::pow(CostPerLevelBelow, float(below));
+        return std::pow(CostPerLevelBelow, 2.0f) * std::pow(EvalCostPerGreenLevel, float(below - 2));
+    }
+
     // What an elite counts for beside its level factor: EliteFactor, or what its health and damage are worth (the
     // look-outs' measure, ThreatLevelOf) when that is more. The Scarlet Praetorians of Tyr's Hand (three times the
     // health, 3.75 times the damage) counted as level-56 creatures times 2.5 in a level-60 mage's pack look, "the fight
@@ -276,6 +293,26 @@ namespace
         };
         float const byLevel = byStrength(foe->GetLevel());
         return std::max(EliteFactor, byLevel > 0.0f ? byStrength(std::min<uint32>(worth, 255)) / byLevel : EliteFactor);
+    }
+
+    // Rare creatures (CREATURE_ELITE_RARE) are not flagged by Creature::isElite(), yet many carry elevated health and
+    // damage modifiers (e.g. Gibblewilt in Dun Morogh). Scale them by their actual stat strength.
+    float RareMultiplier(Player const* player, Creature const* foe)
+    {
+        CreatureTemplate const* info = foe->GetCreatureTemplate();
+        if (!info || info->rank != CREATURE_ELITE_RARE)
+            return 1.0f;
+        float const strength = std::max(1.0f, info->ModHealth) * std::max(1.0f, info->DamageModifier);
+        if (strength <= 1.05f)
+            return 1.15f;
+        uint32 const worth = foe->GetLevel() + uint32(std::floor(std::log(strength) / std::log(StrengthPerLevel) + 0.01f));
+        auto const byStrength = [player](uint32 lvl)
+        {
+            int32 const diff = std::clamp<int32>(int32(lvl) - int32(player->GetLevel()), -5, 5);
+            return diff >= 0 ? std::pow(StrengthPerLevel, float(diff)) : std::pow(CostPerLevelBelow, float(-diff));
+        };
+        float const byLevel = byStrength(foe->GetLevel());
+        return std::max(1.25f, byLevel > 0.0f ? byStrength(std::min<uint32>(worth, 255)) / byLevel : 1.25f);
     }
 
     // A hunter and a warlock learn what a fight costs them with the pet holding the foe. A pet holds one: every
@@ -317,6 +354,8 @@ namespace
             for (Creature const* foe : foes)
                 if (foe->GetVictim() == pet)
                     held = true;
+        bool const clothOrRanged = player->getClass() == CLASS_MAGE || player->getClass() == CLASS_PRIEST ||
+            player->getClass() == CLASS_WARLOCK || player->getClass() == CLASS_HUNTER;
         for (std::size_t i = 0; i < foes.size(); ++i)
         {
             Creature const* foe = foes[i];
@@ -325,9 +364,15 @@ namespace
             // Before the pull nothing is on the pet yet: it will take the first foe, the bot's target.
             bool const petTakes = onPet || (petUp && !held && i == 0);
             float const own = notes ? EntryCost(*notes, player->GetLevel(), foe->GetEntry()) : cost;
-            float part = foe->GetHealthPct() / 100.0f * (petTakes ? own : CostAlone(player, own)) * LevelFactor(player, foe->GetLevel());
+            // Solo ranged/cloth kiters learn very low 1v1 costs (e.g. 0.15 from single-target Frostbolt kiting), which
+            // severely understates extra attackers that run into melee unimpeded and cause cast pushback.
+            float const baseCost = petTakes ? own :
+                ((clothOrRanged && foes.size() >= 2 && i >= 1) ? std::max(own, PriorCost(player->GetLevel())) : CostAlone(player, own));
+            float part = foe->GetHealthPct() / 100.0f * baseCost * EvalLevelFactor(int32(foe->GetLevel()) - int32(player->GetLevel()));
             if (foe->isElite())
                 part *= EliteMultiplier(player, foe);
+            else if (foe->GetCreatureTemplate() && foe->GetCreatureTemplate()->rank == CREATURE_ELITE_RARE)
+                part *= RareMultiplier(player, foe);
             // The pet holds it (what the pet's fights cost the bot is in `cost` already: it was learned with the pet).
             if (onPet)
                 part *= PetTankShare;
@@ -338,7 +383,7 @@ namespace
                 if (CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(summon))
                 {
                     float const summonOwn = notes ? EntryCost(*notes, player->GetLevel(), summon) : cost;
-                    float summonPart = CostAlone(player, summonOwn) * LevelFactor(player, uint8(std::max(info->minlevel, info->maxlevel)));
+                    float summonPart = CostAlone(player, summonOwn) * EvalLevelFactor(int32(std::max(info->minlevel, info->maxlevel)) - int32(player->GetLevel()));
                     if (info->rank != CREATURE_ELITE_NORMAL && info->rank != CREATURE_ELITE_RARE)
                         summonPart *= EliteFactor;
                     for (uint8 n = 0; n < count; ++n)
@@ -351,7 +396,7 @@ namespace
                     if (CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(summon))
                     {
                         float const summonOwn = notes ? EntryCost(*notes, player->GetLevel(), summon) : cost;
-                        float summonPart = CostAlone(player, summonOwn) * LevelFactor(player, uint8(std::max(info->minlevel, info->maxlevel)));
+                        float summonPart = CostAlone(player, summonOwn) * EvalLevelFactor(int32(std::max(info->minlevel, info->maxlevel)) - int32(player->GetLevel()));
                         if (info->rank != CREATURE_ELITE_NORMAL && info->rank != CREATURE_ELITE_RARE)
                             summonPart *= EliteFactor;
                         for (uint8 n = 0; n < count; ++n)
@@ -573,22 +618,37 @@ namespace
     // guild leader beside Ogron, who fought them too; the leader left at 72 % health and the escort was over, 2026-11-25.
     constexpr float WardBesideYards = 30.0f;
     constexpr float WardStayHealthPct = 35.0f;
-    bool WardFightsBeside(Player* player, BotRuntime const& rt)
+    Creature* ActiveWardBeside(Player* player, BotRuntime const& rt)
     {
         // (The same for a quest event the bot defends at its NPC or leads an NPC through: Thrakgar, a level-29 shaman,
         // left the first wave of three Galak Assassins at Kanati Greycloud ("Protect Kanati Greycloud") at 94 % health,
-        // was netted, could not shake them off and died 9 s after the event had ended, round 243.)
+        // was netted, could not shake them off and died 9 s after the event had ended, round 243. And likewise a friendly
+        // summoned ward of a quest interaction, such as the Infused Crystal of "Powering our Defenses".)
         uint32 ward = 0;
+        bool requireFriendly = false;
         if (rt.task.kind == TaskKind::Escort)
             ward = rt.task.escortEntry;
         else if (rt.task.kind == TaskKind::Event &&
             (rt.task.event.kind == QuestEventKind::Stay || rt.task.event.kind == QuestEventKind::Lead))
             ward = rt.task.event.entry;
+        else if (rt.task.kind == TaskKind::Interact && rt.task.plan.bringsCreature && rt.task.actedAt && rt.task.plan.brought)
+        {
+            ward = rt.task.plan.brought;
+            requireFriendly = true;
+        }
         if (!ward)
-            return false;
+            return nullptr;
+        Creature* creature = player->FindNearestCreature(ward, WardBesideYards, true);
+        if (creature && requireFriendly && (player->IsValidAttackTarget(creature) || creature->IsHostileTo(player)))
+            return nullptr;
+        return creature;
+    }
+
+    bool WardFightsBeside(Player* player, BotRuntime const& rt)
+    {
         // (In a fight or not: Ogron stood beside the guild leader while the ambush was on it alone, and leaving it there
         // ended the escort as well.)
-        return player->FindNearestCreature(ward, WardBesideYards, true) != nullptr;
+        return ActiveWardBeside(player, rt) != nullptr;
     }
 
     bool ShouldLeave(Player* player, BotRuntime const& rt, std::vector<Creature*> const& foes, float& need, bool& byCount,
@@ -1418,8 +1478,9 @@ namespace
         {
             return WayDistanceAlong(creature, way) + ApproachYards <= creature->GetExactDist2d(player);
         };
+        int32 const groupBelow = Risk::GroupLevelsBelowFor(player);
         std::vector<Creature*> ahead;
-        for (Creature* creature : LiveHostiles(player, AheadYards + 15.0f, uint8(Escape::GroupLevelsBelow + 1)))
+        for (Creature* creature : LiveHostiles(player, AheadYards + 15.0f, uint8(groupBelow + 1)))
         {
             if (creature->IsInCombat())
                 continue;
@@ -1451,7 +1512,7 @@ namespace
             constexpr float CallMarginYards = 2.0f;
             float const assistYards = sWorld->getFloatConfig(CONFIG_CREATURE_FAMILY_ASSISTANCE_RADIUS) + CallMarginYards;
             std::size_t const inReach = ahead.size();
-            for (Creature* creature : LiveHostiles(player, AheadYards + 15.0f + assistYards, uint8(Escape::GroupLevelsBelow + 1)))
+            for (Creature* creature : LiveHostiles(player, AheadYards + 15.0f + assistYards, uint8(groupBelow + 1)))
             {
                 if (creature->IsInCombat() || std::find(ahead.begin(), ahead.end(), creature) != ahead.end())
                     continue;
@@ -1473,9 +1534,9 @@ namespace
             if (creature->GetLevel() + 1 >= player->GetLevel())
                 ++serious;
         uint32 const maxFoes = uint32(sBotSettings.Get(player, Setting::EscapeMaxFoes)) * sSquadService.CountTogether(player, SquadPartnerYards);
-        // (A fight on its way is no fight for its work: four or more count as they scatter, CrowdTail.)
-        float const need = FightNeed(player, ahead, CostOf(rt, player->GetLevel()), nullptr, &rt) * Escape::CrowdTail(float(ahead.size()));
-        if (!(maxFoes && serious >= maxFoes) && need <= Budget(player) * sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent))
+        // (A fight on its way is no fight for its work: four or more count as they scatter, Risk::CrowdTailFor.)
+        float const need = FightNeed(player, ahead, CostOf(rt, player->GetLevel()), nullptr, &rt) * Risk::CrowdTailFor(player, float(ahead.size()));
+        if (!(maxFoes && serious >= maxFoes) && need <= Budget(player) * Risk::EffectiveFightCostLimit(player))
         {
             // (With the debug setting, at most every five seconds: what the look saw and why it let the way be.)
             static std::unordered_map<ObjectGuid, uint32> noted;
@@ -1525,8 +1586,9 @@ namespace
             return one->GetMotionMaster()->GetCurrentMovementGeneratorType() == WAYPOINT_MOTION_TYPE ||
                 one->GetDefaultMovementType() == WAYPOINT_MOTION_TYPE;
         };
+        int32 const groupBelow = Risk::GroupLevelsBelowFor(player);
         std::vector<Creature*> coming;
-        for (Creature* creature : LiveHostiles(player, LookYards, uint8(Escape::GroupLevelsBelow + 1)))
+        for (Creature* creature : LiveHostiles(player, LookYards, uint8(groupBelow + 1)))
         {
             if (creature->IsInCombat() || !creature->isMoving() || creature->movespline->Finalized())
                 continue;
@@ -1554,7 +1616,7 @@ namespace
                         std::find(all.begin(), all.end(), member) == all.end() && member->IsHostileTo(player))
                         all.push_back(member);
         std::size_t const inReach = all.size();
-        for (Creature* creature : LiveHostiles(player, LookYards + assistYards, uint8(Escape::GroupLevelsBelow + 1)))
+        for (Creature* creature : LiveHostiles(player, LookYards + assistYards, uint8(groupBelow + 1)))
         {
             if (creature->IsInCombat() || std::find(all.begin(), all.end(), creature) != all.end())
                 continue;
@@ -1572,8 +1634,8 @@ namespace
             if (creature->GetLevel() + 1 >= player->GetLevel())
                 ++serious;
         uint32 const maxFoes = uint32(sBotSettings.Get(player, Setting::EscapeMaxFoes)) * sSquadService.CountTogether(player, SquadPartnerYards);
-        float const need = FightNeed(player, all, CostOf(rt, player->GetLevel()), nullptr, &rt) * Escape::CrowdTail(float(all.size()));
-        if (!(maxFoes && serious >= maxFoes) && need <= Budget(player) * sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent))
+        float const need = FightNeed(player, all, CostOf(rt, player->GetLevel()), nullptr, &rt) * Risk::CrowdTailFor(player, float(all.size()));
+        if (!(maxFoes && serious >= maxFoes) && need <= Budget(player) * Risk::EffectiveFightCostLimit(player))
             return nullptr;
         count = uint32(all.size());
         Creature* nearest = coming.front();
@@ -1591,6 +1653,9 @@ namespace
     // neighbours as seen from the bot (through a gap that wide it is at the camp's edge, and walks off).
     // `nearest`: the nearest of them.
     constexpr float CampAroundYards = 55.0f;
+    // Distance from a pack/camp at which a keep-away considers the bot clear (kept above aggro range with margin so
+    // a bot stepping back from 25-29 yd creates real breathing room and packs spotted beyond it do not trigger 0-s runs).
+    constexpr float PackClearYards = 35.0f;
     // One number per task and target (0: no task), to tell a new task from the one looked at before.
     uint64 TaskKeyOf(BotTask const& task)
     {
@@ -1674,8 +1739,9 @@ namespace
     Creature* FindCampAhead(Player* player, BotRuntime const& rt, uint32& count, std::vector<Creature*>& pack, float& destX,
         float& destY)
     {
-        constexpr float CampAheadYards = 90.0f;
-        constexpr float CampBeyondYards = 30.0f;
+        bool const riding = player->IsMounted();
+        float const campAheadYards = riding ? 90.0f : 55.0f;
+        float const campBeyondYards = riding ? 25.0f : 10.0f;
         constexpr float OwnSpotYards = 80.0f;
         constexpr float EntryYards = 55.0f;
         count = 0;
@@ -1690,7 +1756,7 @@ namespace
         if (length < 8.0f)
             return nullptr;
         // Along the movement's own path (WayAhead), piece by piece: where it first leads into the middle of a camp.
-        std::vector<std::pair<float, float>> const way = WayAhead(player, CampAheadYards, CampBeyondYards);
+        std::vector<std::pair<float, float>> const way = WayAhead(player, campAheadYards, campBeyondYards);
         Risk::CampAt camp;
         float at = 0.0f;
         float ex = px;
@@ -2035,8 +2101,53 @@ namespace
     // cost it little health because its foes die on the way to it; at its back they do not).
     constexpr float MinHealthRate = 0.01f;
     constexpr float MaxHealthRate = 0.10f;
-    // A bot that stays because running would cost more than it has does not think about running again for this long.
+    // A bot that stays because running would cost more than it has does not think about running again for this long,
+    // unless a new foe joins the fight or a heal/potion meaningfully raises its health.
     constexpr uint32 StandMs = 12 * IN_MILLISECONDS;
+    struct StandGuard
+    {
+        uint8 foes = 0;
+        uint8 healthPct = 0;
+    };
+    std::unordered_map<ObjectGuid, StandGuard> sStandState;
+
+    // Expected health share from a ready, usable healing potion in bags (0 if combat potion lock is active or none ready).
+    float ReadyHealPotionShare(Player* player)
+    {
+        if (!player || player->GetLastPotionId() != 0 || !player->GetMaxHealth())
+            return 0.0f;
+        float best = 0.0f;
+        auto checkItem = [&](Item* it)
+        {
+            if (!it)
+                return;
+            ItemTemplate const* proto = it->GetTemplate();
+            if (!proto || proto->Class != ITEM_CLASS_CONSUMABLE || proto->SubClass != ITEM_SUBCLASS_POTION ||
+                proto->RequiredLevel > player->GetLevel() || player->CanUseItem(it) != EQUIP_ERR_OK)
+                return;
+            for (auto const& sp : proto->Spells)
+            {
+                if (!sp.SpellId)
+                    continue;
+                SpellInfo const* si = sSpellMgr->GetSpellInfo(sp.SpellId);
+                if (!si || player->HasSpellCooldown(sp.SpellId))
+                    continue;
+                for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                    if (si->Effects[e].Effect == SPELL_EFFECT_HEAL)
+                    {
+                        float const heal = float(std::max<int32>(si->Effects[e].BasePoints + 1, 0));
+                        best = std::max(best, std::clamp(heal / float(player->GetMaxHealth()), 0.15f, 0.45f));
+                    }
+            }
+        };
+        for (uint8 s = INVENTORY_SLOT_ITEM_START; s < INVENTORY_SLOT_ITEM_END; ++s)
+            checkItem(player->GetItemByPos(INVENTORY_SLOT_BAG_0, s));
+        for (uint8 b = INVENTORY_SLOT_BAG_START; b < INVENTORY_SLOT_BAG_END; ++b)
+            if (Bag* bag = player->GetBagByPos(b))
+                for (uint8 s = 0; s < bag->GetBagSize(); ++s)
+                    checkItem(bag->GetItemByPos(s));
+        return best;
+    }
 
     uint32 HighestKnownRank(Player const* player, uint32 firstRank)
     {
@@ -2151,6 +2262,8 @@ namespace
                 part *= std::clamp(EntryCost(rt, level, foe->GetEntry()) / base, 1.0f, MaxKindFactor);
             if (foe->isElite())
                 part *= EliteMultiplier(player, foe);
+            else if (foe->GetCreatureTemplate() && foe->GetCreatureTemplate()->rank == CREATURE_ELITE_RARE)
+                part *= RareMultiplier(player, foe);
             if (pet && pet->IsAlive() && foe->GetVictim() == pet)
                 part *= PetTankShare;
             parts.push_back(part);
@@ -2235,7 +2348,7 @@ namespace
                 if (help.kind == HelpKind::Getaway)
                     escape.getawayCast = true;
                 if (SpellInfo const* info = sSpellMgr->GetSpellInfo(spell))
-                    escape.helps += (escape.helps.empty() ? "" : ", ") + std::string(info->SpellName[0]);
+                    escape.helps += (escape.helps.empty() ? "" : ", ") + std::string(GuildAdventure::DbcText(info->SpellName));
                 // Nothing after a Feign Death: a Disengage leaps and stands the hunter up again (round 191).
                 if (help.firstRank == FeignDeathSpell)
                     break;
@@ -2246,7 +2359,7 @@ namespace
                 escape.helpsNoted |= bit;
                 SpellInfo const* info = sSpellMgr->GetSpellInfo(spell);
                 LOG_INFO(ActivityLog, "activity: {} could not cast {} on its run: cast result {} (target {}, power {} of {}, cooldown {})",
-                    player->GetName(), info ? info->SpellName[0] : "?", uint32(result), target == player ? "itself" : target->GetName(),
+                    player->GetName(), info ? GuildAdventure::DbcText(info->SpellName, "?") : "?", uint32(result), target == player ? "itself" : target->GetName(),
                     player->GetPower(player->getPowerType()), player->GetMaxPower(player->getPowerType()),
                     player->HasSpellCooldown(spell) ? "yes" : "no");
             }
@@ -2268,7 +2381,7 @@ namespace
             if (!spell || player->CastSpell(player, spell, false) != SPELL_CAST_OK)
                 continue;
             if (SpellInfo const* info = sSpellMgr->GetSpellInfo(spell))
-                escape.helps += (escape.helps.empty() ? "" : ", ") + std::string(info->SpellName[0]);
+                escape.helps += (escape.helps.empty() ? "" : ", ") + std::string(GuildAdventure::DbcText(info->SpellName));
             return true;
         }
         return false;
@@ -2296,7 +2409,7 @@ namespace
                 {
                     longest = left;
                     if (name)
-                        *name = effect->GetSpellInfo()->SpellName[0];
+                        *name = GuildAdventure::DbcText(effect->GetSpellInfo()->SpellName);
                 }
             }
         return uint32(longest);
@@ -2408,11 +2521,21 @@ namespace
         {
             float wx = point.first;
             float wy = point.second;
+            float distance = player->GetDistance2d(wx, wy);
+            // Wide camps (e.g. mine entrances with 15+ linked spawns) can push the full tangent past DetourMaxYards;
+            // take an intermediate 45-yd flank step along the same safe tangent direction instead of giving up.
+            if (distance > DetourMaxYards)
+            {
+                constexpr float WideCampStepYards = 45.0f;
+                float const scale = WideCampStepYards / distance;
+                wx = px + (wx - px) * scale;
+                wy = py + (wy - py) * scale;
+                distance = WideCampStepYards;
+            }
+            if (distance < 5.0f)
+                continue;
             float wz = player->GetPositionZ();
             player->UpdateAllowedPositionZ(wx, wy, wz);
-            float const distance = player->GetDistance2d(wx, wy);
-            if (distance > DetourMaxYards || distance < 5.0f)
-                continue;
             bool blocked = false;
             std::vector<std::pair<float, float>> const leg{ { px, py }, { wx, wy } };
             for (Creature const* creature : around)
@@ -2464,8 +2587,22 @@ namespace
         uint32 lastEndedAt = 0;
         uint32 windowStart = 0;
         uint8 count = 0;
+        // Same-spot and same-mob backoff so a narrow riverbank/bridge choke point never triggers an endless
+        // steer-around loop (e.g. Vaelora orbiting one grey Lv-10 Murloc 28x over 629 s until stuck timeout; F-81).
+        uint32 spotMap = 0;
+        float spotX = 0.0f;
+        float spotY = 0.0f;
+        uint32 spotSince = 0;
+        uint8 spotCount = 0;
+        uint32 spotSuppressUntil = 0;
+        ObjectGuid lastMobGuid;
+        uint32 lastMobAt = 0;
+        uint8 sameMobCount = 0;
     };
     std::unordered_map<ObjectGuid, TravelDetourState> sTravelDetourState;
+    // Ignore trivial grey mobs 8+ levels below the rider (their aggro radius is minimal and circling them on narrow
+    // paths wastes minutes; genuine packs/elites are still handled by FindPackAhead/FindRoamer; F-81).
+    constexpr uint8 TravelMobLevelsBelow = 8;
 
     // Finds a hostile creature directly in the bot's travel path that would aggro and interrupt the journey
     // (mounted by default via Travel.AvoidMobsMounted, optionally on foot via Travel.AvoidMobsOnFoot).
@@ -2504,7 +2641,7 @@ namespace
         constexpr float ApproachYards = 2.5f;
         float const margin = rides ? 4.0f : 3.0f;
 
-        std::vector<Creature*> const hostiles = LiveHostiles(player, aheadYards + 14.0f, 100);
+        std::vector<Creature*> const hostiles = LiveHostiles(player, aheadYards + 14.0f, TravelMobLevelsBelow);
         Creature* nearest = nullptr;
         float nearestDist = std::numeric_limits<float>::max();
         for (Creature* creature : hostiles)
@@ -2568,6 +2705,10 @@ namespace
         constexpr uint32 CooldownMs = 1200;
         constexpr uint32 WindowMs = 90 * IN_MILLISECONDS;
         constexpr uint8 MaxInWindow = 12;
+        constexpr float SpotRadiusYards = 60.0f;
+        constexpr uint8 MaxInSpot = 3;
+        constexpr uint8 MaxSameMob = 2;
+        constexpr uint32 SpotSuppressMs = 45 * IN_MILLISECONDS;
         if (state.lastEndedAt && getMSTimeDiff(state.lastEndedAt, now) < CooldownMs)
             return false;
         if (!state.windowStart || getMSTimeDiff(state.windowStart, now) > WindowMs)
@@ -2576,6 +2717,37 @@ namespace
             state.count = 0;
         }
         if (state.count >= MaxInWindow)
+            return false;
+        float const curX = player->GetPositionX();
+        float const curY = player->GetPositionY();
+        uint32 const curMap = player->GetMapId();
+        bool const leftSpot = state.spotMap != curMap || std::hypot(curX - state.spotX, curY - state.spotY) > SpotRadiusYards;
+        if (state.spotSuppressUntil)
+        {
+            if (leftSpot || now >= state.spotSuppressUntil)
+            {
+                state.spotSuppressUntil = 0;
+                state.spotCount = 0;
+                state.spotSince = 0;
+            }
+            else
+                return false;
+        }
+        if (!state.spotSince || getMSTimeDiff(state.spotSince, now) > WindowMs || leftSpot)
+        {
+            state.spotMap = curMap;
+            state.spotX = curX;
+            state.spotY = curY;
+            state.spotSince = now;
+            state.spotCount = 0;
+        }
+        if (state.spotCount >= MaxInSpot)
+        {
+            state.spotSuppressUntil = now + SpotSuppressMs;
+            return false;
+        }
+        if (state.lastMobGuid == nearest->GetGUID() && state.lastMobAt &&
+            getMSTimeDiff(state.lastMobAt, now) <= WindowMs && state.sameMobCount >= MaxSameMob)
             return false;
 
         float cx = 0.0f;
@@ -2650,7 +2822,7 @@ namespace
         constexpr float MinLegYards = 6.0f;
         constexpr float MaxLegYards = 55.0f;
         constexpr float MaxDetourOverheadYards = 35.0f;
-        std::vector<Creature*> const around = LiveHostiles(player, 75.0f, 100);
+        std::vector<Creature*> const around = LiveHostiles(player, 75.0f, TravelMobLevelsBelow);
 
         for (std::pair<float, float> const& point : points)
         {
@@ -2719,6 +2891,15 @@ namespace
             escape.foeEntry = nearest->GetEntry();
             escape.foeLevel = nearest->GetLevel();
             ++state.count;
+            ++state.spotCount;
+            if (state.lastMobGuid == nearest->GetGUID() && state.lastMobAt && getMSTimeDiff(state.lastMobAt, now) <= WindowMs)
+                state.sameMobCount = uint8(std::min<uint32>(state.sameMobCount + 1, 255));
+            else
+            {
+                state.lastMobGuid = nearest->GetGUID();
+                state.sameMobCount = 1;
+            }
+            state.lastMobAt = now;
             player->GetMotionMaster()->Clear();
             player->GetMotionMaster()->MovePoint(0, wx, wy, wz, FORCED_MOVEMENT_RUN);
             return true;
@@ -3224,7 +3405,7 @@ namespace
                         break;
                     }
         verdict.need = FightNeed(player, foes, CostOf(rt, player->GetLevel()), &weights, &rt);
-        verdict.limit = sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent);
+        verdict.limit = Risk::EffectiveFightCostLimit(player);
         verdict.budget = PullBudget(player);
         verdict.together = sSquadService.CountTogether(player, SquadPartnerYards);
         uint32 serious = 0;
@@ -3408,11 +3589,11 @@ namespace
                     plan.pullZ = plan.fightZ = z;
                     return true;
                 }
-                plan.note = Acore::StringFormat("{}: {} {:.0f} yd from it", info->SpellName[0],
+                plan.note = Acore::StringFormat("{}: {} {:.0f} yd from it", GuildAdventure::DbcText(info->SpellName),
                     reachable ? "no line of sight" : "no way to a place", stand);
             }
             else
-                plan.note = Acore::StringFormat("{}: the bot stands too near ({:.0f} yd)", info->SpellName[0], dist);
+                plan.note = Acore::StringFormat("{}: the bot stands too near ({:.0f} yd)", GuildAdventure::DbcText(info->SpellName), dist);
         }
 
         // Into its sight and a few steps back: only a creature that attacks on sight comes that way. (From the side
@@ -3627,7 +3808,7 @@ namespace
 
         SpellInfo const* info = plan.spell ? sSpellMgr->GetSpellInfo(plan.spell) : nullptr;
         LOG_INFO(ActivityLog, "activity: {} pulls {} (level {}) to it {}{}{}", rt.name, target->GetName(), uint32(target->GetLevel()),
-            plan.ranged ? Acore::StringFormat("with {} from {:.0f} yd{}", info ? info->SpellName[0] : "a shot", plan.fromYards,
+            plan.ranged ? Acore::StringFormat("with {} from {:.0f} yd{}", info ? GuildAdventure::DbcText(info->SpellName, "a shot") : "a shot", plan.fromYards,
                     plan.side ? ", from the side away from the others" : "") :
                 Acore::StringFormat("by walking into its sight ({:.0f} yd) and {:.0f} yd back", plan.fromYards,
                     std::hypot(plan.fightX - plan.pullX, plan.fightY - plan.pullY)),
@@ -3781,6 +3962,9 @@ static bool OffItsWork(Player* player, BotRuntime& rt, Creature* target)
     }
     if (rt.squad.following || player->GetMap()->IsDungeon() || target->GetVictim() == player || target->IsInCombatWith(player))
         return false;
+    // Never drop a target that the planner is actively pulling or peeling as an outer camp guard for the current task (F-96).
+    if (rt.pull.active && rt.pull.target == target->GetGUID())
+        return false;
     if (!rt.task.spot.gameObject && rt.task.spot.entry && target->GetEntry() == rt.task.spot.entry)
         return false;
     // (A creature that does not attack by itself, a neutral one, stands in nobody's way however near it is: a level-1
@@ -3793,6 +3977,27 @@ static bool OffItsWork(Player* player, BotRuntime& rt, Creature* target)
         float const reach = std::max(MinReach, target->GetAggroRange(player) + ReachMargin);
         if (target->GetExactDist2d(player) <= reach)
             return false;
+        // Hostile camp guards around or blocking the direct approach to the task's spot (matches FindCampGuardToPeel's
+        // guardsTarget / blocksPath envelope so peeling an outer guard 25-34 yd away is never immediately dropped; F-96).
+        if (rt.task.hasSpot && rt.task.spot.mapId == player->GetMapId())
+        {
+            float const fx = rt.task.spot.x, fy = rt.task.spot.y, fz = rt.task.spot.z;
+            float const dTarget = target->GetExactDist2d(fx, fy);
+            if (dTarget <= 28.0f && std::fabs(target->GetPositionZ() - fz) <= 14.0f)
+                return false;
+            float const dFinal = player->GetExactDist2d(fx, fy);
+            if (dFinal <= 75.0f && player->GetExactDist2d(target) <= 35.0f && dTarget < dFinal + 6.0f &&
+                std::fabs(target->GetPositionZ() - player->GetPositionZ()) <= 10.0f)
+            {
+                float const vx = fx - player->GetPositionX(), vy = fy - player->GetPositionY();
+                float const lenSq = vx * vx + vy * vy;
+                float const wx = target->GetPositionX() - player->GetPositionX(), wy = target->GetPositionY() - player->GetPositionY();
+                float const t = lenSq > 1e-4f ? std::clamp((wx * vx + wy * vy) / lenSq, 0.0f, 1.0f) : 0.0f;
+                float const segDist = std::hypot(wx - t * vx, wy - t * vy);
+                if (segDist <= 18.0f)
+                    return false;
+            }
+        }
         std::vector<std::pair<float, float>> const way = WayAhead(player, 45.0f, 0.0f);
         if (way.size() >= 2 && WayDistanceAlong(target, way) <= reach)
             return false;
@@ -4098,7 +4303,7 @@ bool Escape::StepInterrupt(Player* player, BotRuntime& rt)
                 if (player->GetShapeshiftForm() != FORM_BERSERKERSTANCE)
                     return true;
             }
-            std::string const foeSpell = cast->GetSpellInfo()->SpellName[0];
+            std::string const foeSpell = GuildAdventure::DbcText(cast->GetSpellInfo()->SpellName);
             // (Its own cast gives way: the interrupt matters more.)
             if (player->IsNonMeleeSpellCast(false, false, true))
                 player->InterruptNonMeleeSpells(false);
@@ -4109,7 +4314,7 @@ bool Escape::StepInterrupt(Player* player, BotRuntime& rt)
             rt.pummelTarget.Clear();
             if (GetSettings().debug)
                 LOG_INFO(ActivityLog, "activity: {} interrupts {}'s {} with {} ({:.0f} yd away)", rt.name, foe->GetName(), foeSpell,
-                    info->SpellName[0], player->GetExactDist(foe));
+                    GuildAdventure::DbcText(info->SpellName), player->GetExactDist(foe));
             return true;
         }
     }
@@ -4199,7 +4404,7 @@ bool Escape::StepStopRunner(Player* player, BotRuntime& rt)
             continue;
         LOG_INFO(ActivityLog, "activity: {} stops {} (level {}, {:.0f}% health), which runs for help to {} ({:.0f} yd from it), with {}",
             rt.name, runner->GetName(), uint32(runner->GetLevel()), runner->GetHealthPct(), helper->GetName(), helper->GetExactDist(runner),
-            info->SpellName[0]);
+            GuildAdventure::DbcText(info->SpellName));
         return true;
     }
     return false;
@@ -4393,12 +4598,11 @@ Escape::Pull Escape::CheckPull(Player* player, BotRuntime& rt, float& x, float& 
     // The quest's own creature that the bot's item or key just brought (QuestBroughtIt): no verdict, no careful pull.
     if (QuestBroughtIt(player, target))
         return Pull::Fine;
-    // The fight of an escort beside its NPC: the escort is over when the bot does not take it (the guild leader called
-    // off its attack on Lieutenant Caldwell's ambush of "Questioning Reethe" as a pull it could not afford, and the
-    // escort ended, 2026-11-25). Ogron fights it too.
-    if (rt.task.kind == TaskKind::Escort && rt.task.escortEntry && target->IsHostileTo(player))
-        if (Creature* ward = player->FindNearestCreature(rt.task.escortEntry, WardBesideYards, true);
-            ward && ward->GetExactDist(target) <= WardBesideYards)
+    // The fight of an escort or defense ward beside its NPC/summon: the event fails when the bot does not take it
+    // (the guild leader called off its attack on Lieutenant Caldwell's ambush of "Questioning Reethe" as a pull it could
+    // not afford, and the escort ended, 2026-11-25).
+    if (target->IsHostileTo(player))
+        if (Creature* ward = ActiveWardBeside(player, rt); ward && ward->GetExactDist(target) <= WardBesideYards)
             return Pull::Fine;
     // A bystander (IsBystander) is not fought at all.
     if (IsBystander(player, target))
@@ -4955,7 +5159,7 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
                 // creature attacks on sight; else the bot simply goes to it.
                 SpellInfo const* info = sSpellMgr->GetSpellInfo(pull.spell);
                 LOG_INFO(ActivityLog, "activity: {} could not open on {} with {} ({} tries, the last cast result {}): {}", rt.name,
-                    target->GetName(), info ? info->SpellName[0] : "its opener", uint32(pull.casts), uint32(pull.castResult),
+                    target->GetName(), info ? GuildAdventure::DbcText(info->SpellName, "its opener") : "its opener", uint32(pull.casts), uint32(pull.castResult),
                     target->IsHostileTo(player) ? "it walks into its sight instead" : "it goes to it");
                 if (!target->IsHostileTo(player))
                 {
@@ -5263,8 +5467,9 @@ bool Escape::BackOutAfterFight(Player* player, BotRuntime& rt)
     if (rt.escape.active || !player->IsAlive() || player->IsInCombat() || player->GetMap()->IsDungeon() || player->GetTransport() ||
         !sBotSettings.IsOn(player, Setting::EscapeEnable))
         return false;
+    int32 const groupBelow = Risk::GroupLevelsBelowFor(player);
     std::vector<Creature*> pack;
-    for (Creature* creature : LiveHostiles(player, AroundYards, uint8(GroupLevelsBelow + 1)))
+    for (Creature* creature : LiveHostiles(player, AroundYards, uint8(groupBelow + 1)))
         if (!creature->IsInCombat() && player->GetExactDist(creature) <= creature->GetAggroRange(player) + ReachMargin)
             pack.push_back(creature);
     if (pack.empty())
@@ -5273,7 +5478,7 @@ bool Escape::BackOutAfterFight(Player* player, BotRuntime& rt)
     constexpr float CallMarginYards = 2.0f;
     float const assistYards = sWorld->getFloatConfig(CONFIG_CREATURE_FAMILY_ASSISTANCE_RADIUS) + CallMarginYards;
     std::size_t const inReach = pack.size();
-    for (Creature* creature : LiveHostiles(player, AroundYards + assistYards, uint8(GroupLevelsBelow + 1)))
+    for (Creature* creature : LiveHostiles(player, AroundYards + assistYards, uint8(groupBelow + 1)))
     {
         if (creature->IsInCombat() || std::find(pack.begin(), pack.end(), creature) != pack.end())
             continue;
@@ -5286,8 +5491,8 @@ bool Escape::BackOutAfterFight(Player* player, BotRuntime& rt)
     }
     if (pack.size() < 2)
         return false;
-    float const need = FightNeed(player, pack, CostOf(rt, player->GetLevel()), nullptr, &rt) * CrowdTail(float(pack.size()));
-    if (need <= Budget(player) * sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent))
+    float const need = FightNeed(player, pack, CostOf(rt, player->GetLevel()), nullptr, &rt) * Risk::CrowdTailFor(player, float(pack.size()));
+    if (need <= Budget(player) * Risk::EffectiveFightCostLimit(player))
         return false;
     std::string const why = Acore::StringFormat("after its fight, beside {} creatures it cannot take together (the fight about {:.0f}% "
         "of its {:.0f}%)", pack.size(), need * 100.0f, Budget(player) * 100.0f);
@@ -5631,6 +5836,9 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
                 escape.standing = false;
                 escape.camp = false;
                 escape.waiting = false;
+                rt.packWalked = false;
+                rt.packWalkedWho.clear();
+                rt.packWalkedX = rt.packWalkedY = 0.0f;
                 escape.startedAt = now;
                 escape.fromX = roamer->GetPositionX();
                 escape.fromY = roamer->GetPositionY();
@@ -5757,7 +5965,6 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
         }
         // From a pack it keeps away until none of it is within PackClearYards (the look-out for one strong roamer
         // does not see ordinary creatures: a first build was "clear of it after 1 s" and rode on into the pack).
-        constexpr float PackClearYards = 30.0f;
         Creature* threat = nullptr;
         if (escape.pack)
         {
@@ -6021,6 +6228,7 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
             rt.AddAvoidArea(escape.mapId, escape.fromX, escape.fromY, std::max<uint8>(player->GetLevel(), escape.foeLevel), avoidMs, false);
             for (BotRuntime::Tally* tally : { &rt.window, &rt.total })
                 ++tally->escapes;
+            Risk::NoteStruggle(player);
             End(player, rt, earlier ? "got away again (the place is set aside longer)" : "got away");
             return Result::GotAway;
         }
@@ -6348,6 +6556,9 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
             if (rt.detours < MaxDetours && StartDetour(player, rt, pack, threat, destX, destY))
             {
                 ++rt.detours;
+                rt.packWalked = false;
+                rt.packWalkedWho.clear();
+                rt.packWalkedX = rt.packWalkedY = 0.0f;
                 BotDriver::PauseAI(player, PauseMs);
                 LOG_INFO(ActivityLog, "activity: {} goes around {} creatures on its way that it cannot take together (the nearest: {} "
                     "level {}, {:.0f} yd away{}){}{}", rt.name, packAhead, threat->GetName(), uint32(threat->GetLevel()), player->GetDistance(threat),
@@ -6414,6 +6625,18 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
                 // minute and a half on it (round 112). Its middle: a way into the camp comes nearer to it, which is
                 // what CrossesAvoidedArea asks.
                 rt.packWalked = escape.pack && packWalks;
+                if (rt.packWalked)
+                {
+                    rt.packWalkedWho = Acore::StringFormat("a walking group of {} ({}, level {})",
+                        packAhead, threat->GetName(), uint32(threat->GetLevel()));
+                    rt.packWalkedX = threat->GetPositionX();
+                    rt.packWalkedY = threat->GetPositionY();
+                }
+                else
+                {
+                    rt.packWalkedWho.clear();
+                    rt.packWalkedX = rt.packWalkedY = 0.0f;
+                }
                 // (Not for a pack that walks a round: it does not stay there, and its place set aside closed the way out
                 // after it had passed. Northwatch Hold, 2026-11-24: a level-23 tauren kept away from six marines on their
                 // round, its walk out was refused at their place, and it went home by hearthstone.)
@@ -6428,7 +6651,49 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
                     }
                     escape.fromX = cx / float(pack.size());
                     escape.fromY = cy / float(pack.size());
-                    rt.AddAvoidArea(escape.mapId, escape.fromX, escape.fromY, player->GetLevel(), AsideAvoidMs, false);
+                    rt.AddAvoidArea(escape.mapId, escape.fromX, escape.fromY, player->GetLevel(), AsideAvoidMs, false,
+                        campAhead ? 75.0f : 45.0f);
+                }
+                // Already outside PackClearYards (e.g. a camp or walking pack spotted 42-53 yd ahead): starting a
+                // keep-away leg would clear on the very next tick ("clear of it after 0 s"). Handle cleanly in place:
+                // walking packs go straight to the roamer pause, and stationary camps whose target lies well beyond
+                // the camp trigger one route replan around the newly added AvoidArea instead of aborting the task.
+                if (escape.pack && player->GetExactDist(threat) > PackClearYards)
+                {
+                    float const campX = escape.fromX;
+                    float const campY = escape.fromY;
+                    escape = BotRuntime::Escape();
+                    player->StopMoving();
+                    player->GetMotionMaster()->Clear();
+                    if (packWalks)
+                    {
+                        LOG_INFO(ActivityLog, "activity: {} stops for {} walking creatures on its way (the nearest: {} level {}, {:.0f} yd away)",
+                            rt.name, packAhead, threat->GetName(), uint32(threat->GetLevel()), player->GetDistance(threat));
+                        return Result::ClearOfPack;
+                    }
+                    float const clearSpotYards = campAhead ? 90.0f : 55.0f;
+                    bool const targetOutsideCamp = !rt.task.hasSpot || rt.task.spot.mapId != player->GetMapId() ||
+                        std::hypot(rt.task.spot.x - campX, rt.task.spot.y - campY) > clearSpotYards;
+                    if (!packComing && !rt.task.campReplanned && rt.task.kind != TaskKind::None && targetOutsideCamp)
+                    {
+                        rt.task.campReplanned = true;
+                        rt.task.routePlanned = false;
+                        rt.task.nextRoutePlan = 0;
+                        rt.task.route = RoadRoute();
+                        rt.task.routeBlocked = false;
+                        rt.task.openWay = false;
+                        rt.task.navActive = false;
+                        rt.task.walkX = rt.task.walkY = 0.0f;
+                        LOG_INFO(ActivityLog, "activity: {} avoids {} creatures on its way (the nearest: {} level {}, {:.0f} yd away{}) "
+                            "and replans its route around them", rt.name, packAhead, threat->GetName(), uint32(threat->GetLevel()),
+                            player->GetDistance(threat), campAhead ? " [its way led into the middle of their camp]" : "");
+                        return Result::WentAround;
+                    }
+                    LOG_INFO(ActivityLog, "activity: {} turns back from {} creatures on its way (the nearest: {} level {}, {:.0f} yd away{}){}",
+                        rt.name, packAhead, threat->GetName(), uint32(threat->GetLevel()), player->GetDistance(threat),
+                        player->IsMounted() ? "; it was riding" : "",
+                        campAhead ? " [its way led into the middle of their camp]" : "");
+                    return Result::ClearOfPack;
                 }
                 escape.healthStart = uint8(player->GetHealthPct());
                 escape.foes = 1;
@@ -6457,14 +6722,29 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
         }
     }
 
-    if (!settings.escapeEnable || followsMaster || !player->IsAlive() || !player->IsInCombat() || now < rt.noEscapeUntil ||
-        !CanRun(player))
+    if (!settings.escapeEnable || followsMaster || !player->IsAlive() || !player->IsInCombat() || !CanRun(player))
     {
         escape.leaveTicks = 0;
         return Result::None;
     }
 
     std::vector<Creature*> foes = FoesOf(player);
+    if (now < rt.noEscapeUntil)
+    {
+        bool recheck = false;
+        if (auto it = sStandState.find(player->GetGUID()); it != sStandState.end())
+        {
+            uint8 const curHp = uint8(std::clamp(player->GetHealthPct(), 0.0f, 100.0f));
+            if (foes.size() > it->second.foes || curHp >= it->second.healthPct + 20)
+                recheck = true;
+        }
+        if (!recheck)
+        {
+            escape.leaveTicks = 0;
+            return Result::None;
+        }
+        rt.noEscapeUntil = 0;
+    }
     // Nothing is on the bot (the fight is over but for the game's own count of it): there is no fight to leave for
     // a strong creature near; out of combat it steps aside. (A warrior "left a fight against 0 foes at 55% health".)
     if (threatNear && foes.empty())
@@ -6575,7 +6855,8 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
         // creatures at its back lived five to nine seconds each time). It fights on with what it has; what is
         // lost either way at least takes a creature with it, and a fight sometimes turns.
         constexpr float RunSurviveShare = 0.9f;
-        bool const runLethal = run >= player->GetHealthPct() / 100.0f * RunSurviveShare;
+        float const surviveBudget = std::min(1.0f, player->GetHealthPct() / 100.0f + ReadyHealPotionShare(player));
+        bool const runLethal = run >= surviveBudget * RunSurviveShare;
         if (!stay && runLethal)
         {
             stay = true;
@@ -6584,6 +6865,8 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
         if (stay)
         {
             rt.noEscapeUntil = now + StandMs;
+            sStandState[player->GetGUID()] = { uint8(std::min<std::size_t>(foes.size(), 255)),
+                uint8(std::clamp(player->GetHealthPct(), 0.0f, 100.0f)) };
             escape.leaveTicks = 0;
             LOG_INFO(ActivityLog, "activity: {} stays in a fight against {} foe{} at {}% health: the fight would cost it about {:.0f}%{}, "
                 "the run about {:.0f}%{}{}{}{}", rt.name, foes.size(), foes.size() == 1 ? "" : "s", uint32(player->GetHealthPct()),
@@ -6655,9 +6938,12 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
         if (foes.size() >= 2 || player->GetHealthPct() < StandHelpBelowHealth)
             CastHelp(player, stand, foes, true);
         rt.noEscapeUntil = now + StandMs;
+        sStandState[player->GetGUID()] = { uint8(std::min<std::size_t>(foes.size(), 255)),
+            uint8(std::clamp(player->GetHealthPct(), 0.0f, 100.0f)) };
         End(player, rt, "no open way, fights on");
         return Result::Failed;
     }
+    sStandState.erase(player->GetGUID());
     LOG_DEBUG("module", "mod-guild-adventure: {} leaves a fight ({} foes, the rest of it would cost {:.0f}% of its health, it has {}%)",
         rt.name, foes.size(), need * 100.0f, uint32(escape.healthStart));
     return Result::Running;
@@ -6665,8 +6951,7 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
 
 float Escape::FoeCost(BotRuntime const& rt, uint8 botLevel, int32 levelsAbove, uint32 entry)
 {
-    int32 const diff = std::clamp<int32>(levelsAbove, -5, 5);
-    return EntryCost(rt, botLevel, entry) * (diff >= 0 ? std::pow(CostPerLevelAbove, float(diff)) : std::pow(CostPerLevelBelow, float(-diff)));
+    return EntryCost(rt, botLevel, entry) * EvalLevelFactor(levelsAbove);
 }
 
 std::string Escape::DescribeFoeCosts(BotRuntime const& rt)
@@ -6710,7 +6995,7 @@ std::string Escape::StepDefend(Player* player, BotRuntime& rt)
             return ""; // the global cooldown, a form, a cast: the next look
         fight.defended = true;
         SpellInfo const* info = sSpellMgr->GetSpellInfo(spell);
-        fight.defence = info ? info->SpellName[0] : "a spell";
+        fight.defence = info ? GuildAdventure::DbcText(info->SpellName, "a spell") : "a spell";
         return fight.defence;
     }
     fight.defended = true; // nothing it has is ready
@@ -6954,14 +7239,15 @@ float Escape::FoeCostAlone(Player const* player, BotRuntime const& rt, uint8 bot
     float const cost = FoeCost(rt, botLevel, levelsAbove, entry);
     if (!OwnsPet(player))
         return cost;
-    int32 const diff = std::clamp<int32>(levelsAbove, -5, 5);
-    return std::max(cost, PriorCost(botLevel) * (diff >= 0 ? std::pow(CostPerLevelAbove, float(diff)) : std::pow(CostPerLevelBelow, float(-diff))));
+    return std::max(cost, PriorCost(botLevel) * EvalLevelFactor(levelsAbove));
 }
 
 void Escape::OnFightEnd(Player const* player, BotRuntime& rt, uint8 foes, uint8 foeLevel, uint8 healthStart, uint8 healthLow,
     uint8 manaStart, uint8 manaEnd, bool died, uint32 seconds, uint32 foeEntry, bool oneKind, bool foesLost,
     std::vector<std::pair<uint32, uint8>> const& kinds)
 {
+    if (player)
+        sStandState.erase(player->GetGUID());
     if (!foeLevel)
         return;
     // A fight in which its foes lost nothing teaches nothing about what they cost: the bot could not get at them (a

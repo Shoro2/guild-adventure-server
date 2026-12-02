@@ -1772,11 +1772,14 @@ GuildAdventure.Escape.MaxFoes = 3
 #                     creatures four or more levels above the bot and for groups it cannot take): a target, or a
 #                     creature beside a spot, four or more levels above the bot makes the spot wait; a single
 #                     ordinary target with no more than a share of one foe beside it waits for nothing else.
-#        Default:     1, 3, 80, 4, 20, 15, 3, 10
+#                     MaxFightCostPercent adapts per bot: while fighting smoothly at its current level it allows
+#                     1.2x the limit (and milder green-mob crowd scaling), and automatically tightens to 0.8x the
+#                     limit (with full crowd caution) for 15 minutes after a death or combat escape at that level.
+#        Default:     1, 3, 100, 4, 20, 15, 3, 10
 
 GuildAdventure.Risk.Enable = 1
 GuildAdventure.Risk.MaxFoeLevelAbove = 3
-GuildAdventure.Risk.MaxFightCostPercent = 80
+GuildAdventure.Risk.MaxFightCostPercent = 100
 GuildAdventure.Risk.CautiousDeaths = 4
 GuildAdventure.Risk.CautiousWindowMinutes = 20
 GuildAdventure.Risk.CautiousMinutes = 15

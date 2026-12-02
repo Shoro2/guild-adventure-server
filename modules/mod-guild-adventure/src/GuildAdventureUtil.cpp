@@ -7,10 +7,26 @@
 #include "GameTime.h"
 #include "Player.h"
 #include "StringFormat.h"
+#include "World.h"
 
 uint32 GuildAdventure::Now()
 {
     return uint32(GameTime::GetGameTime().count());
+}
+
+char const* GuildAdventure::DbcText(char const* const* field, std::size_t count, char const* fallback)
+{
+    if (!field || !count)
+        return fallback ? fallback : "";
+    std::size_t const def = std::size_t(sWorld->GetDefaultDbcLocale());
+    if (def < count && field[def] && field[def][0])
+        return field[def];
+    if (std::size_t(LOCALE_enUS) < count && field[LOCALE_enUS] && field[LOCALE_enUS][0])
+        return field[LOCALE_enUS];
+    for (std::size_t i = 0; i < count; ++i)
+        if (field[i] && field[i][0])
+            return field[i];
+    return fallback ? fallback : "";
 }
 
 std::string GuildAdventure::GetAreaName(uint32 areaId)
@@ -22,9 +38,7 @@ std::string GuildAdventure::GetAreaName(uint32 areaId)
     if (!area)
         return {};
 
-    // The protocol sends English text; the DBC strings of the enUS client data are in slot 0.
-    char const* name = area->area_name[LOCALE_enUS];
-    return name ? name : "";
+    return DbcText(area->area_name);
 }
 
 std::string GuildAdventure::ProfessionSkillSummary(Player const* player)

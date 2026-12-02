@@ -83,8 +83,9 @@ hide it under **Settings → Addon**, or open the dialog anytime with `/ga bug` 
   taking one altogether).
 - Click **Save Bug Report**: the server bundles everything — a readable `SUMMARY.md`, full telemetry (`report.json`),
   sliced server logs and (when included on a local install) the screenshot — into one compressed `.zip` file in your
-  `bugreports/` folder (with personal paths stripped) and shows the copyable file path so you can send it straight to
-  the developer.
+  `bugreports/` folder (with personal paths stripped), shows the copyable file path so you can send it straight to the
+  developer, and clears the form and saved draft cleanly for the next report (unsent drafts are kept if you close the
+  dialog without saving).
 
 ## While you were away
 

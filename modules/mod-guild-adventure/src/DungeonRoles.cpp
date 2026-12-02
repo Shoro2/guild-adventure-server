@@ -1649,7 +1649,7 @@ namespace
         }
     };
 
-    // The guild and the roster bot behind a character name (an error for the handler when it is none).
+    // The guild and the roster member (bot or leader) behind a character name (an error for the handler when it is none).
     bool FindBot(ChatHandler* handler, PlayerIdentifier const& target, AdventureGuild*& guild, GuildBot*& bot)
     {
         if (!IsModuleEnabled())
@@ -1658,10 +1658,10 @@ namespace
             return false;
         }
         guild = sGuildAdventureMgr.FindGuildOfMember(target.GetGUID());
-        bot = guild ? guild->FindBot(target.GetGUID()) : nullptr;
+        bot = guild ? guild->FindMember(target.GetGUID()) : nullptr;
         if (!bot)
         {
-            handler->SendErrorMessage(Acore::StringFormat("{} is no bot of an adventure guild.", target.GetName()), false);
+            handler->SendErrorMessage(Acore::StringFormat("{} is no member of an adventure guild.", target.GetName()), false);
             return false;
         }
         return true;

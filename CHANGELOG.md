@@ -2,6 +2,37 @@
 
 All notable changes to Guild Adventure are documented here.
 
+## v0.2.2 (2026-12-02)
+
+### Non-English client locale support
+- **Non-`enUS` DBC support (`mod-playerbots` patch `0009` + module `DbcText`):** clients extracted from `deDE`, `frFR`, `esES`, `ruRU`, `zhCN` and other non-`enUS` 3.3.5a locales now resolve spells, auras, dispels, conjures, fight profiles, quest items and professions cleanly without missing entries or empty names, with zero overhead on `enUS`.
+
+### Travel, flight paths, swimming and Hearthstone
+- **Proactive flight-master discovery and Shared Maps:** travelling bots detour up to 250 yards to learn nearby unknown flight masters (and followers learn nearby flight masters passively), sharing newly discovered paths guild-wide when **Shared Maps** is unlocked.
+- **Realistic flight-vs-ride costing and stale-zone guard:** flight-vs-overland travel now prices riding speed accurately door-to-door, caps same-zone departure walks at 2,400 yards, and re-checks empty or out-levelled target zones before boarding a cross-zone flight.
+- **Authentic 10-second Hearthstone cast and cooldown display:** bots now dismount and cast the real 10-second Hearthstone spell (interrupted cleanly if attacked in combat) and sync the 60-minute cooldown straight to the client bag/action-bar display.
+- **Smoother backtracking, shore mounting and fatigue-safe swimming:** `StepTrailOut` chains navmesh-verified lookahead splines continuously without stop-and-go pauses between breadcrumbs; `StepSwim` mounts up for dry-land approaches (`>= 45 yd`) to the coast, avoids open-sea fatigue water (`MAP_LIQUID_TYPE_DARK_WATER`), and chooses the nearest bot-facing shore landing; added city canal bridge links (`ga_path_bridge.sql`).
+- **Reputation-aware NPC and mob checks:** `WorldIndex::IsFriendlyFaction` and `IsAttackableFaction` now honor per-player reputation standing and forced reactions so bots skip Unfriendly/Hostile/Hated neutral-template factions (such as Timbermaw Hold vendors, Bloodsail Buccaneers, or Gelkis/Magram clans) until reaching Neutral.
+
+### Questing, combat and professions
+- **Quest hardening:** bots now defend friendly summoned quest wards, abandon unrecoverable quest interactions cleanly, keep distant-zone active quests counted accurately, honor transit piers (*Rut'theran Village*, *Sardor Isle*) without false sea cooldowns, and price capital quest pickups along real road distance.
+- **Smoother default levelling (`Risk.Enable`):** *Careful quest and grind spots* now defaults to **OFF** for brisk levelling and activates automatically for individual bots that start struggling or die repeatedly.
+- **Combat and class fixes:** fixed level 16+ Hunter Auto Shot deadzone paralysis, added level 1–9 default fight profile rules and solo healer mana fillers (`ga_fight_template.sql`), improved multi-mob flee/potion/add evaluation, and fixed melee combat stalls.
+- **Gathering and ammo upkeep:** gatherers prefer dry-land nodes over submerged ones, squad members pause following while their leader catches up on gathering, cliff fishing spots validate real path length, and the ammo vendor guard no longer blocks quest or recipe purchases.
+
+### Dungeons and group play
+- **Boss mechanics and healer positioning:** added boss Whirlwind avoidance (Herod, Bloodlord Mandokir) with wall-escape fallback and generic healer step-back during boss fights (`< 10 -> 18 yd`).
+- **Wave-event reliability:** object-triggered dungeon events (such as the Razorfen Downs gong) now clear reachable surrounding courtyard trash before ringing the gong, delegate pulls to Tank/DPS so healer leaders never stall when healer DPS is off, and actively hunt orphaned wave adds after wipes.
+- **Dungeon pathing and prep:** paused dungeon prep gather timeouts while a member is in flight, plus pathing, multi-level room-clear, stair, and boss-interaction fixes across Deadmines, Wailing Caverns, Shadowfang Keep, Blackfathom Deeps, Stormwind Stockade, Razorfen Kraul, Gnomeregan, Scarlet Monastery, and Razorfen Downs.
+
+### Addon and UI
+- **Bug Reporter form reset:** submitting a bug report now clears the form and saved draft cleanly so reopening starts fresh, while unsent drafts remain preserved if you close without submitting.
+- **Resilient addon transport and polish:** `Transport.lua` now drains queues using `GetTime()` so monitor sleep or D3D9 pauses no longer stall addon communication; Bug Reporter auto-fetches the dungeon list; layout and text polish across ControlBar, Roster, Overview, Perks, Storage, and AwaySummary.
+
+### Installer (`guild-adventure-local`)
+- Updated `installer/release.json` for `v0.2.2` while preserving server defaults `InstantFlightPaths = 0`, `AllFlightPaths = 0`, `PreventAFKLogout = 2` and `GuildAdventure.BugReport.ScreenshotsDir`.
+- Hardened local MySQL shutdown (`Stop-GaDatabase` waits for `mysqld.exe` exit so `ibdata1` is released before rapid restarts) and scoped stale-MySQL cleanup strictly to the installation's own `my.ini`.
+
 ## v0.2.1 (2026-12-01)
 
 ### In-game bug reporter and UI improvements

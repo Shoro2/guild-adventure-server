@@ -343,8 +343,9 @@ local function HelloTimeout()
         end
         return
     end
-    SendHello()
+    -- Arm retry timer before SendHello() so synchronous live-stub WELCOME replies cancel it cleanly (F-83).
     helloTimer = GA.After(Protocol.HELLO_RETRIES[helloAttempt], HelloTimeout)
+    SendHello()
 end
 
 -- Connect(restart): sends HELLO with retries. restart = true begins a fresh attempt series
@@ -358,8 +359,8 @@ function Protocol.Connect(restart)
     if State.connection ~= "connected" then
         State.SetConnection("connecting")
     end
-    SendHello()
     helloTimer = GA.After(Protocol.HELLO_RETRIES[1], HelloTimeout)
+    SendHello()
 end
 
 -- SetMode("live" | "mock"): drops all server state and reconnects through the new backend.

@@ -16,6 +16,7 @@
 #include "BugReportService.h"
 #include "ClassAbilities.h"
 #include "ControlSwapService.h"
+#include "DBCStores.h"
 #include "DebugHttpServer.h"
 #include "GadvProtocol.h"
 #include "GuildAdventureConfig.h"
@@ -37,10 +38,12 @@
 #include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "StringFormat.h"
 #include "Farming.h"
 #include "Professions.h"
 #include "RoadMap.h"
+#include "World.h"
 #include "WorldIndex.h"
 #include "WorldSession.h"
 #include <mutex>
@@ -236,6 +239,17 @@ namespace
                 if (sGuildAdventureMgr.FindGuildOfMember(event.guid))
                     if (Player* player = ObjectAccessor::FindConnectedPlayer(event.guid))
                     {
+                        // Clear stale PLAYER_EXTRA_TAXICHEAT saved in characters.extra_flags from earlier sessions
+                        // with AllFlightPaths = 1 once AllFlightPaths = 0 and BotCheatMask::taxi is off (AzerothCore
+                        // sets the flag on login when AllFlightPaths = 1 but never clears it when turned off).
+                        if (event.type == HookType::Login && !sWorld->getBoolConfig(CONFIG_ALL_TAXI_PATHS) &&
+                            !(sPlayerbotAIConfig.BotCheatMask & uint32(BotCheatMask::taxi)) &&
+                            !player->IsGameMaster() && player->isTaxiCheater())
+                        {
+                            player->SetTaxiCheater(false);
+                            LOG_INFO("module", "mod-guild-adventure: cleared stale taxi-cheat flag on {} (AllFlightPaths = 0)",
+                                player->GetName());
+                        }
                         if (std::string const learned = ClassAbilities::LearnWeaponSkills(player); !learned.empty())
                             LOG_INFO("module", "mod-guild-adventure: {} (level {}) learned weapon skills its class may use: {}",
                                 player->GetName(), uint32(player->GetLevel()), learned);
@@ -286,11 +300,33 @@ public:
         PLAYERHOOK_ON_PLAYER_JUST_DIED,
         PLAYERHOOK_ON_CREATURE_KILL,
         PLAYERHOOK_CAN_PLAYER_USE_PRIVATE_CHAT,
-        PLAYERHOOK_ON_SPELL_CAST
+        PLAYERHOOK_ON_SPELL_CAST,
+        PLAYERHOOK_CAN_LEARN_SPELL
     }) { }
 
     // Only the private-chat overload is used; keep the others visible.
     using PlayerScript::OnPlayerCanUseChat;
+
+    // Prevent external modules (e.g. mod-autolearn-skills teaching Staves 227 to Paladins/DKs or Polearms 200 to
+    // Shamans) from writing race/class-invalid skill spells into character_spell that Player::_LoadSpells would
+    // otherwise reject and delete with an error on every subsequent login.
+    bool OnPlayerCanLearnSpell(Player* player, uint32 spellId) override
+    {
+        if (!IsModuleEnabled() || !player || !sWorld->getBoolConfig(CONFIG_VALIDATE_SKILL_LEARNED_BY_SPELLS))
+            return true;
+        SkillLineAbilityMapBounds const bounds = sSpellMgr->GetSkillLineAbilityMapBounds(spellId);
+        uint32 invalidSkill = 0;
+        for (auto itr = bounds.first; itr != bounds.second; ++itr)
+        {
+            SkillLineEntry const* skill = sSkillLineStore.LookupEntry(itr->second->SkillLine);
+            if (!skill)
+                continue;
+            if (GetSkillRaceClassInfo(skill->id, player->getRace(), player->getClass()))
+                return true;
+            invalidSkill = skill->id;
+        }
+        return invalidSkill == 0;
+    }
 
     void OnPlayerLogin(Player* player) override
     {
@@ -335,7 +371,7 @@ public:
             return;
         Unit const* target = spell->m_targets.GetUnitTarget();
         LOG_INFO("module.ga.activity", "activity: {} casts {} ({}) in its fight on {}", player->GetName(),
-            spell->GetSpellInfo()->SpellName[0], spell->GetSpellInfo()->Id, target ? (target == player ? std::string("itself") :
+            GuildAdventure::DbcText(spell->GetSpellInfo()->SpellName), spell->GetSpellInfo()->Id, target ? (target == player ? std::string("itself") :
             target->GetName()) : std::string("no unit"));
     }
 

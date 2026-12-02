@@ -5,6 +5,7 @@
 #include "RoadMap.h"
 #include "RiskModel.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "Creature.h"
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
@@ -540,7 +541,7 @@ uint8 RoadMap::CrowdAt(uint32 mapId, float x, float y, float z, TeamId team, uin
 
 bool RoadMap::GroupCounts(uint8 count, uint8 crowdLevel, int32 walkerLevel)
 {
-    constexpr uint8 FarBelowFrom = 4;
+    constexpr uint8 FarBelowFrom = 7;
     constexpr int32 FarBelowLevels = 8; // Escape::GroupLevelsBelow
     if (count < CrowdMin())
         return false;
@@ -1482,12 +1483,13 @@ bool RoadMap::OnDungeonGround(Node const& node) const
     {
         std::vector<std::string> names;
         for (MapEntry const* map : sMapStore)
-            if (map->IsDungeon() && map->name[0] && std::strlen(map->name[0]) >= 6)
-            {
-                std::string name = map->name[0];
-                std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-                names.push_back(std::move(name));
-            }
+            if (map->IsDungeon())
+                if (char const* raw = DbcText(map->name); std::strlen(raw) >= 6)
+                {
+                    std::string name = raw;
+                    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                    names.push_back(std::move(name));
+                }
         return names;
     }();
     uint32 zone = 0, area = 0;
@@ -1496,7 +1498,7 @@ bool RoadMap::OnDungeonGround(Node const& node) const
     for (uint32 id : { zone, area })
         if (AreaTableEntry const* entry = id ? sAreaTableStore.LookupEntry(id) : nullptr)
         {
-            std::string name = entry->area_name[0] ? entry->area_name[0] : "";
+            std::string name = DbcText(entry->area_name);
             std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
             for (std::string const& instance : dungeons)
                 dungeon = dungeon || name.find(instance) != std::string::npos;

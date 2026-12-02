@@ -19,6 +19,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "Professions.h"
+#include "QuestDef.h"
 #include "ScriptMgr.h"
 #include "ShoppingList.h"
 #include "StorageService.h"
@@ -35,6 +36,24 @@ using namespace GuildAdventure;
 namespace
 {
     constexpr char const* ActivityLog = "module.ga.activity";
+    thread_local uint32 sDirectBuyDepth = 0;
+
+    bool NeededForActiveQuest(Player const* player, uint32 itemId)
+    {
+        for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+        {
+            uint32 const qid = player->GetQuestSlotQuestId(slot);
+            if (!qid || player->GetQuestStatus(qid) != QUEST_STATUS_INCOMPLETE)
+                continue;
+            Quest const* q = sObjectMgr->GetQuestTemplate(qid);
+            if (!q)
+                continue;
+            for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+                if (q->RequiredItemId[i] == itemId && player->GetItemCount(itemId) < q->RequiredItemCount[i])
+                    return true;
+        }
+        return false;
+    }
     // The levels below which a hunter stocks less (the owner: [quote left out]).
     constexpr uint8 StarterLevel = 5;
     constexpr uint8 LowLevel = 20;
@@ -631,16 +650,41 @@ namespace
             if (proto->Class == ITEM_CLASS_CONSUMABLE &&
                 (proto->Spells[0].SpellCategory == FoodSpellCategory || proto->Spells[0].SpellCategory == DrinkSpellCategory))
             {
-                // (A purchase for the guild storage's shopping list buys for the storage, not for the bot.)
-                if (!BotDriver::GetAI(player) || !sStorageService.GetOwnerOf(player) || ShoppingList::IsBuying())
+                // (A purchase for the guild storage's shopping list, a module-initiated quest/recipe buy, or an active
+                // quest objective item like Flagon of Mead for Q288 "The Third Fleet" must never be blocked by the
+                // food/drink provision cap; F-100.)
+                if (!BotDriver::GetAI(player) || !sStorageService.GetOwnerOf(player) || ShoppingList::IsBuying() ||
+                    Ammo::IsDirectBuying() || NeededForActiveQuest(player, item))
                     return;
-                StorageSupply::Kind const kind = proto->Spells[0].SpellCategory == DrinkSpellCategory ? StorageSupply::Kind::Drink :
-                    StorageSupply::Kind::Food;
+                bool const isDrink = proto->Spells[0].SpellCategory == DrinkSpellCategory;
+                StorageSupply::Kind const kind = isDrink ? StorageSupply::Kind::Drink : StorageSupply::Kind::Food;
                 bool const conjures = StorageSupply::Conjures(player, kind);
-                if (conjures || StorageSupply::Has(player, kind))
+                // Match OrderService::BuyProvisions: food is skipped when guild storage holds some, whereas drink is
+                // still restocked in town so storage only bridges between hubs instead of being drained dry.
+                if (conjures || (!isDrink && StorageSupply::Has(player, kind)))
                 {
                     LOG_DEBUG(ActivityLog, "activity: {} does not buy {}: {}", player->GetName(), proto->Name1,
                         conjures ? "it conjures its own" : "the guild storage has some for it");
+                    item = 0;
+                    return;
+                }
+                // Hold mod-playerbots' own food/drink buy to the same bag-size & class-aware cap as BuyProvisions so
+                // starter-bag bots do not receive an oversized 20-stack before BuyProvisions runs.
+                uint32 const target = StorageSupply::ProvisionsTarget(player, isDrink);
+                uint32 const cat = proto->Spells[0].SpellCategory;
+                uint32 have = 0;
+                ForEachInBags(player, [&](Item* carried)
+                {
+                    if (ItemTemplate const* cp = carried->GetTemplate(); cp && cp->Class == ITEM_CLASS_CONSUMABLE &&
+                        cp->Spells[0].SpellCategory == cat)
+                        have += carried->GetCount();
+                });
+                uint32 const bundle = std::max<uint32>(1, proto->BuyCount);
+                uint32 const buyPieces = bundle * std::max<uint32>(1, count);
+                if (have >= target || (have + buyPieces > target && !(have == 0 && buyPieces <= target + bundle - 1)))
+                {
+                    LOG_DEBUG(ActivityLog, "activity: {} does not buy {} x {}: it carries {} of the {} it stocks",
+                        player->GetName(), buyPieces, proto->Name1, have, target);
                     item = 0;
                 }
                 return;
@@ -664,4 +708,11 @@ void AddGuildAdventureAmmoScripts()
 {
     new GuildAdventureAmmoPlayerScript();
     new GuildAdventureAmmoCommandScript();
+}
+
+namespace GuildAdventure::Ammo
+{
+    DirectBuyGuard::DirectBuyGuard() { ++sDirectBuyDepth; }
+    DirectBuyGuard::~DirectBuyGuard() { if (sDirectBuyDepth) --sDirectBuyDepth; }
+    bool IsDirectBuying() { return sDirectBuyDepth > 0; }
 }

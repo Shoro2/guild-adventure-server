@@ -185,7 +185,8 @@ AwaySummary OfflineService::Finish(AdventureGuild const& guild, Tracker const& t
         std::string line = bot.name + ": ";
         line += levelChanged ? Acore::StringFormat("{} -> {}", start.level, bot.snapshot.level) : Acore::StringFormat("level {}", bot.snapshot.level);
         if (quests || deaths)
-            line += Acore::StringFormat(" ({} quests, {} deaths)", quests, deaths);
+            line += Acore::StringFormat(" ({} {}, {} {})", quests, quests == 1 ? "quest" : "quests",
+                deaths, deaths == 1 ? "death" : "deaths");
         if (zoneChanged)
         {
             std::string const from = GetAreaName(start.zoneId);

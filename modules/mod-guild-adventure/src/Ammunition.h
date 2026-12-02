@@ -86,6 +86,17 @@ namespace GuildAdventure::Ammo
     // .ga admin ammo: how the rules judge a character, and (test aid) a purchase at the vendor it stands at.
     std::vector<std::string> Describe(Player* player);
     std::string BuyHere(Player* player);
+
+    // RAII bypass for module-initiated vendor purchases (quest items and profession reagents that happen to carry
+    // food/drink SpellCategory 11/59, e.g. Flagon of Mead for Q288 "The Third Fleet"; F-100).
+    struct DirectBuyGuard
+    {
+        DirectBuyGuard();
+        ~DirectBuyGuard();
+        DirectBuyGuard(DirectBuyGuard const&) = delete;
+        DirectBuyGuard& operator=(DirectBuyGuard const&) = delete;
+    };
+    bool IsDirectBuying();
 }
 
 #endif

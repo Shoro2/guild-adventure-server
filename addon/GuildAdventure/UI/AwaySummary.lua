@@ -81,8 +81,10 @@ local function Fill(summary)
         period = period .. "  |cff9d9d9d(" .. date("%H:%M", summary.from) .. " - " .. date("%H:%M", summary.to or summary.from) .. ")|r"
     end
     frame.period:SetText(period)
-    frame.totals:SetText(string.format("|cffffd100+%d|r levels   |cffff8000+%d|r renown   %s   |cff40ff40%d|r quests   |cffff4040%d|r deaths",
-        summary.lv or 0, summary.rp or 0, Data.FormatMoney(summary.gold or 0), summary.q or 0, summary.d or 0))
+    local lv, q, d = summary.lv or 0, summary.q or 0, summary.d or 0
+    frame.totals:SetText(string.format("|cffffd100+%d|r %s   |cffff8000+%d|r renown   %s   |cff40ff40%d|r %s   |cffff4040%d|r %s",
+        lv, lv == 1 and "level" or "levels", summary.rp or 0, Data.FormatMoney(summary.gold or 0),
+        q, q == 1 and "quest" or "quests", d, d == 1 and "death" or "deaths"))
     local lines = summary.lines or {}
     for i = 1, MAX_LINES do
         local entry = lines[i]
@@ -95,7 +97,8 @@ local function Fill(summary)
         end
     end
     if #lines > MAX_LINES then
-        frame.more:SetText("... and " .. (#lines - MAX_LINES) .. " more bots.")
+        local extra = #lines - MAX_LINES
+        frame.more:SetText("... and " .. extra .. (extra == 1 and " more bot." or " more bots."))
     else
         frame.more:SetText("")
     end

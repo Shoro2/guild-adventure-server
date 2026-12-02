@@ -15,13 +15,18 @@
 #include "AiObjectContext.h"
 #include "Bag.h"
 #include "BotSettings.h"
+#include "Creature.h"
 #include "DBCStores.h"
 #include "Engine.h"
 #include "FightEscape.h"
 #include "FightProfiles.h"
 #include "Fishing.h"
+#include "GenericTriggers.h"
+#include "GrindTargetValue.h"
+#include "PvpValues.h"
 #include "Group.h"
 #include "GuildAdventureSettings.h"
+#include "GuildAdventureUtil.h"
 #include "GuildBotHolder.h"
 #include "GroupMgr.h"
 #include "Item.h"
@@ -68,6 +73,7 @@
 #include "Timer.h"
 #include "Transport.h"
 #include "TravelMgr.h"
+#include "WorldIndex.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include <cstring>
@@ -738,7 +744,22 @@ bool BotDriver::Attack(Player* bot, Unit* target, bool requireSight)
     bot->SetSelection(target->GetGUID());
     context->GetValue<Unit*>("old target")->Set(old);
     context->GetValue<Unit*>("current target")->Set(target);
+    if (!bot->IsInCombat() && !bot->IsInFlight() && !bot->GetTransport())
+    {
+        bool const moveControlled = bot->GetMotionMaster()->GetMotionSlotType(MOTION_SLOT_CONTROLLED) != NULL_MOTION_TYPE;
+        if (bot->isMoving() && !moveControlled)
+        {
+            if (auto* lm = context->GetValue<LastMovement&>("last movement");
+                lm && lm->Get().priority < MovementPriority::MOVEMENT_COMBAT)
+                lm->Get().clear();
+            bot->GetMotionMaster()->Clear(false);
+            bot->StopMoving();
+        }
+        if (ai->CanMove() && !bot->HasInArc(CAST_ANGLE_IN_FRONT, target))
+            bot->SetFacingToObject(target);
+    }
     ai->ChangeEngine(BOT_STATE_COMBAT);
+    WakeForNewWay(ai, bot);
     uint8 const customRange = FightProfiles::PullRange(bot);
     bool const startMelee = bot->IsWithinMeleeRange(target) ||
         (customRange > 0 ? (customRange <= FightProfiles::MinPullRange) : PlayerbotAI::IsMelee(bot));
@@ -896,6 +917,53 @@ namespace
         static std::unordered_map<ObjectGuid, std::unordered_map<ObjectGuid, uint32>> until;
         return until;
     }
+
+    std::mutex& PullFilterLock()
+    {
+        static std::mutex lock;
+        return lock;
+    }
+
+    std::unordered_map<ObjectGuid, BotDriver::PullFilter>& PullFilters()
+    {
+        static std::unordered_map<ObjectGuid, BotDriver::PullFilter> filters;
+        return filters;
+    }
+
+    bool GetPullFilter(ObjectGuid guid, BotDriver::PullFilter& out)
+    {
+        std::lock_guard<std::mutex> guard(PullFilterLock());
+        auto it = PullFilters().find(guid);
+        if (it == PullFilters().end())
+            return false;
+        out = it->second;
+        return true;
+    }
+}
+
+void BotDriver::SetPullFilter(Player const* bot, PullFilter filter)
+{
+    if (!bot)
+        return;
+    std::lock_guard<std::mutex> guard(PullFilterLock());
+    PullFilters()[bot->GetGUID()] = std::move(filter);
+}
+
+void BotDriver::SetPullFilterHold(ObjectGuid guid, bool holdAll)
+{
+    if (guid.IsEmpty())
+        return;
+    std::lock_guard<std::mutex> guard(PullFilterLock());
+    if (auto it = PullFilters().find(guid); it != PullFilters().end())
+        it->second.holdAll = holdAll;
+}
+
+void BotDriver::ClearPullFilter(ObjectGuid guid)
+{
+    if (guid.IsEmpty())
+        return;
+    std::lock_guard<std::mutex> guard(PullFilterLock());
+    PullFilters().erase(guid);
 }
 
 bool BotDriver::IsLetGo(Player const* bot, Unit const* target)
@@ -1110,7 +1178,7 @@ namespace
 std::string BotDriver::GroundEffectOn(Player* bot)
 {
     Aura const* aura = bot ? HostileGroundAura(bot) : nullptr;
-    return aura ? std::string(aura->GetSpellInfo()->SpellName[LOCALE_enUS]) : std::string();
+    return aura ? std::string(GuildAdventure::DbcText(aura->GetSpellInfo()->SpellName, "a ground effect")) : std::string();
 }
 
 DynamicObject const* BotDriver::GroundEffectObject(Player* bot)
@@ -2074,6 +2142,309 @@ float BotDriver::BuffScore(Player* bot, int8 role, uint32 itemEntry, SpellInfo c
 
 namespace
 {
+    bool IsWantedByFilter(Creature const* creature, BotDriver::PullFilter const& filter)
+    {
+        uint32 const entry = creature->GetEntry();
+        if ((filter.workEntry && entry == filter.workEntry) || filter.wantedEntries.count(entry))
+            return true;
+        if (CreatureTemplate const* info = creature->GetCreatureTemplate())
+        {
+            if ((info->KillCredit[0] && (info->KillCredit[0] == filter.workEntry || filter.wantedEntries.count(info->KillCredit[0]))) ||
+                (info->KillCredit[1] && (info->KillCredit[1] == filter.workEntry || filter.wantedEntries.count(info->KillCredit[1]))))
+                return true;
+        }
+        return false;
+    }
+
+    bool IsBystanderCandidate(Player const* bot, Creature const* creature, bool wanted)
+    {
+        if (wanted || creature->GetVictim() == bot || creature->IsInCombatWith(bot))
+            return false;
+        bool const civilian = creature->GetCreatureTemplate() &&
+            (creature->GetCreatureTemplate()->flags_extra & CREATURE_FLAG_EXTRA_CIVILIAN);
+        constexpr uint32 Services = UNIT_NPC_FLAG_GOSSIP | UNIT_NPC_FLAG_QUESTGIVER | UNIT_NPC_FLAG_TRAINER | UNIT_NPC_FLAG_VENDOR |
+            UNIT_NPC_FLAG_FLIGHTMASTER | UNIT_NPC_FLAG_INNKEEPER | UNIT_NPC_FLAG_BANKER | UNIT_NPC_FLAG_REPAIR | UNIT_NPC_FLAG_AUCTIONEER |
+            UNIT_NPC_FLAG_STABLEMASTER | UNIT_NPC_FLAG_SPIRITHEALER | UNIT_NPC_FLAG_BATTLEMASTER;
+        FactionTemplateEntry const* faction = creature->GetFactionTemplateEntry();
+        bool const serves = (creature->GetNpcFlags() & Services) && faction && !faction->IsHostileToPlayers();
+        return civilian || serves;
+    }
+
+    bool IsHolidayCandidate(Player const* bot, Creature const* creature, bool wanted)
+    {
+        return !wanted && creature->GetVictim() != bot && !creature->IsInCombatWith(bot) &&
+            !creature->IsHostileTo(bot) && sWorldIndex.IsEventSpawn(creature->GetSpawnId());
+    }
+
+    bool InWayAheadMapThread(Player const* bot, Creature const* creature, float reach)
+    {
+        if (creature->GetExactDist2d(bot) <= reach)
+            return true;
+        if (!bot->isMoving() || !bot->movespline || bot->movespline->Finalized())
+            return false;
+        auto const& path = bot->movespline->_Spline().getPoints();
+        if (path.empty())
+            return false;
+        float const px = bot->GetPositionX();
+        float const py = bot->GetPositionY();
+        std::size_t nearest = 0;
+        float nearestDist = -1.0f;
+        for (std::size_t i = 0; i < path.size(); ++i)
+        {
+            float const d = std::hypot(path[i].x - px, path[i].y - py);
+            if (nearestDist < 0.0f || d < nearestDist)
+            {
+                nearest = i;
+                nearestDist = d;
+            }
+        }
+        float const cx = creature->GetPositionX();
+        float const cy = creature->GetPositionY();
+        float fx = px, fy = py;
+        float walked = 0.0f;
+        constexpr float AheadYards = 45.0f;
+        for (std::size_t i = std::min(nearest + 1, path.size() - 1); i < path.size() && walked < AheadYards; ++i)
+        {
+            float tx = path[i].x;
+            float ty = path[i].y;
+            float const step = std::hypot(tx - fx, ty - fy);
+            if (step < 0.5f)
+                continue;
+            if (walked + step > AheadYards)
+            {
+                float const frac = (AheadYards - walked) / step;
+                tx = fx + (tx - fx) * frac;
+                ty = fy + (ty - fy) * frac;
+            }
+            float const dx = tx - fx;
+            float const dy = ty - fy;
+            float const len2 = dx * dx + dy * dy;
+            float const t = len2 > 0.0001f ? std::clamp(((cx - fx) * dx + (cy - fy) * dy) / len2, 0.0f, 1.0f) : 0.0f;
+            float const nx = fx + dx * t;
+            float const ny = fy + dy * t;
+            if (std::hypot(cx - nx, cy - ny) <= reach)
+                return true;
+            walked += step;
+            fx = tx;
+            fy = ty;
+        }
+        return false;
+    }
+
+    bool ShouldSkipGrindCandidate(Player const* bot, Unit const* unit, BotDriver::PullFilter const& filter, bool& outWanted)
+    {
+        outWanted = false;
+        if (!bot || !unit)
+            return true;
+        if (unit->GetVictim() == bot || unit->IsInCombatWith(bot))
+            return false;
+        if (BotDriver::IsLetGo(bot, unit))
+            return true;
+        if (filter.undying.count(unit->GetGUID()))
+            return true;
+        Creature const* creature = unit->ToCreature();
+        if (!creature)
+            return false;
+        outWanted = IsWantedByFilter(creature, filter);
+        if (IsBystanderCandidate(bot, creature, outWanted))
+            return true;
+        if (!filter.allowHoliday && IsHolidayCandidate(bot, creature, outWanted))
+            return true;
+        if (filter.restrictToWork && !outWanted)
+        {
+            if (!creature->IsHostileTo(bot))
+                return true;
+            constexpr float ReachMargin = 5.0f;
+            constexpr float MinReach = 12.0f;
+            float const reach = std::max(MinReach, creature->GetAggroRange(bot) + ReachMargin);
+            if (!InWayAheadMapThread(bot, creature, reach))
+                return true;
+        }
+        return false;
+    }
+
+    uint32 CountTargetingGroupMembers(Player* bot, Unit* unit)
+    {
+        Group* group = bot->GetGroup();
+        if (!group)
+            return 0;
+        uint32 count = 0;
+        for (Group::member_citerator itr = group->GetMemberSlots().begin(); itr != group->GetMemberSlots().end(); ++itr)
+        {
+            Player* member = ObjectAccessor::FindPlayer(itr->guid);
+            if (!member || !member->IsAlive() || member == bot)
+                continue;
+            PlayerbotAI* memberAI = GET_PLAYERBOT_AI(member);
+            if ((memberAI && *memberAI->GetAiObjectContext()->GetValue<Unit*>("current target") == unit) ||
+                (!memberAI && member->GetTarget() == unit->GetGUID()))
+                ++count;
+        }
+        return count;
+    }
+
+    // Replaces mod-playerbots' "grind target" value for guild bots: filters out bystanders, holiday spawns, off-work
+    // mobs, and let-go / undying targets BEFORE AttackAnythingAction ever picks them and clears MotionMaster, and
+    // prefers active quest/objective targets over closer non-quest mobs so bots neither stutter along roads nor stall
+    // beside quest mobs while a closer non-quest mob sits in front of them.
+    class GuildGrindTargetValue : public GrindTargetValue
+    {
+    public:
+        explicit GuildGrindTargetValue(PlayerbotAI* botAI) : GrindTargetValue(botAI) { }
+
+        Unit* Calculate() override
+        {
+            BotDriver::PullFilter filter;
+            if (!GetPullFilter(bot->GetGUID(), filter) || !filter.enabled)
+                return GrindTargetValue::Calculate();
+
+            GuidVector const attackers = context->GetValue<GuidVector>("attackers")->Get();
+            for (ObjectGuid const guid : attackers)
+            {
+                Unit* unit = botAI->GetUnit(guid);
+                if (unit && unit->IsAlive())
+                    return unit;
+            }
+            if (filter.holdAll)
+                return nullptr;
+
+            auto findWantedCritter = [&]() -> Unit*
+            {
+                // AttackersValue::IsPossibleTarget excludes out-of-combat critters (e.g. Giant Marsh Frog for Q1218),
+                // so PossibleTargetsValue never lists them; scan directly when the active work entry is a critter.
+                if (!filter.workEntry)
+                    return nullptr;
+                CreatureTemplate const* workTpl = sObjectMgr->GetCreatureTemplate(filter.workEntry);
+                if (!workTpl || workTpl->type != CREATURE_TYPE_CRITTER)
+                    return nullptr;
+                std::list<Creature*> critters;
+                bot->GetCreatureListWithEntryInGrid(critters, filter.workEntry, sPlayerbotAIConfig.SightDistance);
+                Unit* best = nullptr;
+                float bestDist = 0.0f;
+                for (Creature* creature : critters)
+                {
+                    if (!creature || !creature->IsAlive() || !creature->IsInWorld() || creature->IsDuringRemoveFromWorld() ||
+                        creature->IsInEvadeMode() || !bot->CanSeeOrDetect(creature) || !bot->IsValidAttackTarget(creature) ||
+                        BotDriver::IsLetGo(bot, creature) || filter.undying.count(creature->GetGUID()) ||
+                        std::fabs(bot->GetPositionZ() - creature->GetPositionZ()) > 16.0f ||
+                        !bot->IsWithinLOSInMap(creature))
+                        continue;
+                    float const dist = bot->GetDistance(creature);
+                    if (!best || dist < bestDist)
+                    {
+                        best = creature;
+                        bestDist = dist;
+                    }
+                }
+                return best;
+            };
+
+            GuidVector const targets = *context->GetValue<GuidVector>("possible targets");
+            if (targets.empty())
+                return findWantedCritter();
+
+            Group* group = bot->GetGroup();
+            uint32 const memberCount = group ? group->GetMembersCount() : 1u;
+            Player* master = botAI->GetMaster();
+            if (master && (master == bot || master->GetMapId() != bot->GetMapId() || master->IsBeingTeleported() ||
+                !GET_PLAYERBOT_AI(master)))
+                master = nullptr;
+            bool const followMaster = !bot->InBattleground() && master &&
+                botAI->HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT);
+            bool const canFightElite = context->GetValue<bool>("can fight elite")->Get();
+            bool const inactiveGrindStatus = botAI->rpgInfo.GetStatus() != RPG_WANDER_RANDOM &&
+                botAI->rpgInfo.GetStatus() != RPG_IDLE;
+            bool const inDungeon = bot->GetMap() && bot->GetMap()->IsDungeon();
+
+            for (uint32 assistCount = 0; assistCount < memberCount; ++assistCount)
+            {
+                Unit* bestWanted = nullptr;
+                float bestWantedDist = 0.0f;
+                Unit* bestOther = nullptr;
+                float bestOtherDist = 0.0f;
+
+                for (ObjectGuid const guid : targets)
+                {
+                    Unit* unit = botAI->GetUnit(guid);
+                    if (!unit || !unit->IsAlive() || !unit->IsInWorld() || unit->IsDuringRemoveFromWorld())
+                        continue;
+
+                    bool wanted = false;
+                    if (ShouldSkipGrindCandidate(bot, unit, filter, wanted))
+                        continue;
+
+                    if (!wanted && unit->ToCreature() && !unit->ToCreature()->GetCreatureTemplate()->lootid &&
+                        bot->GetReactionTo(unit) >= REP_NEUTRAL)
+                        continue;
+                    if (!bot->IsHostileTo(unit) && unit->GetNpcFlags() != UNIT_NPC_FLAG_NONE)
+                        continue;
+                    if (!wanted && !bot->isHonorOrXPTarget(unit))
+                        continue;
+                    // Outdoors, wanted quest mobs on hillsides (e.g. Dun Morogh slopes) often sit > 5 yd higher/lower
+                    // while well within spell range and clear LOS; keep the tight 5-yd floor check in dungeons and for
+                    // ambient non-quest mobs.
+                    float const maxDz = (wanted && !inDungeon) ? 16.0f : INTERACTION_DISTANCE;
+                    if (std::fabs(bot->GetPositionZ() - unit->GetPositionZ()) > maxDz)
+                        continue;
+                    if (!bot->InBattleground() && CountTargetingGroupMembers(bot, unit) > assistCount)
+                        continue;
+                    if (followMaster && master->GetExactDist2d(unit) > sPlayerbotAIConfig.LootDistance)
+                        continue;
+                    if (!bot->InBattleground() && int(unit->GetLevel()) - int(bot->GetLevel()) > 4 && !unit->GetGUID().IsPlayer())
+                        continue;
+                    if (Creature* creature = unit->ToCreature())
+                        if (CreatureTemplate const* tpl = creature->GetCreatureTemplate())
+                            if (tpl->rank > CREATURE_ELITE_NORMAL && !canFightElite)
+                                continue;
+                    if (!bot->IsWithinLOSInMap(unit))
+                        continue;
+
+                    if (!wanted && inactiveGrindStatus && unit->ToCreature())
+                    {
+                        float const aggroRange = std::min(30.0f, unit->ToCreature()->GetAggroRange(bot) + 10.0f);
+                        if (bot->GetDistance(unit) > aggroRange)
+                            continue;
+                    }
+
+                    float dist = bot->GetDistance(unit);
+                    if (group)
+                    {
+                        float minDist = dist;
+                        for (Group::member_citerator itr = group->GetMemberSlots().begin(); itr != group->GetMemberSlots().end(); ++itr)
+                        {
+                            if (Player* member = ObjectAccessor::FindPlayer(itr->guid); member && member->IsAlive())
+                                minDist = std::min(minDist, member->GetDistance(unit));
+                        }
+                        dist = minDist;
+                    }
+
+                    if (wanted)
+                    {
+                        if (!bestWanted || dist < bestWantedDist)
+                        {
+                            bestWanted = unit;
+                            bestWantedDist = dist;
+                        }
+                    }
+                    else
+                    {
+                        if (!bestOther || dist < bestOtherDist)
+                        {
+                            bestOther = unit;
+                            bestOtherDist = dist;
+                        }
+                    }
+                }
+                if (bestWanted)
+                    return bestWanted;
+                if (Unit* critter = findWantedCritter())
+                    return critter;
+                if (bestOther)
+                    return bestOther;
+            }
+            return nullptr;
+        }
+    };
+
     // Not the creature the module just let go of beside the bot's way (Escape::CheckPull: nothing its work wants, a
     // bystander, a foe it cannot get to). mod-playerbots' grind target is the nearest creature within its aggro range
     // and ten yards while NewRpg walks, and "attack anything" took it again at every look of the AI; the module let it
@@ -2087,8 +2458,18 @@ namespace
 
         bool isUseful() override
         {
-            if (Unit* target = GetTarget(); target && BotDriver::IsLetGo(bot, target))
-                return false;
+            if (Unit* target = GetTarget())
+            {
+                if (BotDriver::IsLetGo(bot, target))
+                    return false;
+                BotDriver::PullFilter filter;
+                if (GetPullFilter(bot->GetGUID(), filter) && filter.enabled)
+                {
+                    bool wanted = false;
+                    if (filter.holdAll || ShouldSkipGrindCandidate(bot, target, filter, wanted))
+                        return false;
+                }
+            }
             return AttackAnythingAction::isUseful();
         }
     };
@@ -2187,9 +2568,9 @@ namespace
     {
         std::string text = "set outside an action";
         if (Spell const* spell = bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL); spell && spell->GetSpellInfo())
-            text += Acore::StringFormat(", channelling {} ({})", spell->GetSpellInfo()->SpellName[0], spell->GetSpellInfo()->Id);
+            text += Acore::StringFormat(", channelling {} ({})", GuildAdventure::DbcText(spell->GetSpellInfo()->SpellName), spell->GetSpellInfo()->Id);
         else if (Spell const* cast = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL); cast && cast->GetSpellInfo())
-            text += Acore::StringFormat(", casting {} ({})", cast->GetSpellInfo()->SpellName[0], cast->GetSpellInfo()->Id);
+            text += Acore::StringFormat(", casting {} ({})", GuildAdventure::DbcText(cast->GetSpellInfo()->SpellName), cast->GetSpellInfo()->Id);
         if (bot->IsBeingTeleportedFar() || bot->IsBeingTeleportedNear())
             text += ", being teleported";
         if (bot->IsSitState())
@@ -2338,6 +2719,16 @@ namespace
         {
             if (FightProfiles::PullRange(bot) > 0)
                 return false;
+            // Hunters have a 5 yd combat-range minimum on Auto Shot / ranged abilities (~8 yd center-to-center),
+            // wider than upstream FleeAction::isUseful()'s IsWithinMeleeRange check (F-103a).
+            if (bot->getClass() == CLASS_HUNTER)
+            {
+                if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
+                    return false;
+                Unit* target = AI_VALUE(Unit*, "current target");
+                if (target && target->IsInWorld() && bot->IsWithinCombatRange(target, 5.5f))
+                    return true;
+            }
             return FleeAction::isUseful();
         }
 
@@ -2769,6 +3160,40 @@ namespace
         }
     };
 
+    // Keeps wanted quest critters (e.g. Giant Marsh Frog for Q1218) valid in CombatStrategy while out of combat so
+    // AttackersValue::IsPossibleTarget's critter exclusion does not bounce them via "invalid target" -> "drop target".
+    class GuildInvalidTargetTrigger : public InvalidTargetTrigger
+    {
+    public:
+        explicit GuildInvalidTargetTrigger(PlayerbotAI* botAI) : InvalidTargetTrigger(botAI) { }
+
+        bool IsActive() override
+        {
+            if (!InvalidTargetTrigger::IsActive())
+                return false;
+            Unit* target = AI_VALUE(Unit*, "current target");
+            Creature* creature = target ? target->ToCreature() : nullptr;
+            if (!creature || creature->GetCreatureType() != CREATURE_TYPE_CRITTER || creature->IsInCombat())
+                return true;
+            BotDriver::PullFilter filter;
+            if (!GetPullFilter(bot->GetGUID(), filter) || !filter.enabled || filter.holdAll ||
+                !IsWantedByFilter(creature, filter))
+                return true;
+            if (IsUnavailableCombatTarget(bot, creature) || creature->GetMapId() != bot->GetMapId() ||
+                !creature->IsInWorld() || creature->IsDuringRemoveFromWorld() || !creature->IsVisible() ||
+                !creature->IsAlive() || creature->IsInEvadeMode() || creature->IsFriendlyTo(bot) ||
+                creature->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE) || creature->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE) ||
+                creature->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE_2) || creature->HasUnitFlag(UNIT_FLAG_IMMUNE_TO_PC) ||
+                (creature->IsImmunedToDamage(SPELL_SCHOOL_MASK_NORMAL) &&
+                    creature->IsImmunedToDamage(SPELL_SCHOOL_MASK_MAGIC)) ||
+                creature->IsPolymorphed() || creature->HasFearAura() || creature->HasUnitState(UNIT_STATE_ISOLATED) ||
+                !bot->CanSeeOrDetect(creature) || !bot->IsValidAttackTarget(creature) ||
+                !bot->IsWithinLOSInMap(creature))
+                return true;
+            return false;
+        }
+    };
+
     template<class Base>
     class GuildNoKiteTrigger : public Base
     {
@@ -2780,6 +3205,30 @@ namespace
             if (FightProfiles::PullRange(this->bot) > 0)
                 return false;
             return Base::IsActive();
+        }
+    };
+
+    // Fixes Lv 16+ Hunter deadzone paralysis (F-103a): upstream EnemyTooCloseForAutoShotTrigger suppresses fleeing
+    // whenever Immolation Trap is off cooldown (waiting forever when a fight profile owns the rotation or Explosive
+    // Trap is skipped) and only checks IsWithinMeleeRange (~5 yd center) instead of Auto Shot's 5 yd combat-range
+    // minimum (~8 yd center).
+    class GuildEnemyTooCloseForAutoShotTrigger : public EnemyTooCloseForAutoShotTrigger
+    {
+    public:
+        explicit GuildEnemyTooCloseForAutoShotTrigger(PlayerbotAI* botAI) : EnemyTooCloseForAutoShotTrigger(botAI) { }
+
+        bool IsActive() override
+        {
+            if (FightProfiles::PullRange(bot) > 0)
+                return false;
+            if (bot->getClass() != CLASS_HUNTER)
+                return EnemyTooCloseForAutoShotTrigger::IsActive();
+            Unit* target = AI_VALUE(Unit*, "current target");
+            if (!target || !target->IsInWorld() || !target->IsAlive())
+                return false;
+            if (target->GetVictim() == bot && !target->isFrozen() && !target->HasRootAura())
+                return false;
+            return bot->IsWithinCombatRange(target, 5.5f);
         }
     };
 
@@ -2795,10 +3244,14 @@ namespace
         {
             return context->*(&ContextAccess::triggerContexts);
         }
+        static NamedObjectContextList<UntypedValue>& Values(AiObjectContext* context)
+        {
+            return context->*(&ContextAccess::valueContexts);
+        }
     };
 
-    // The actions and triggers the module took out of a context: an engine may still hold one in its queue for this
-    // tick, so they are kept (small objects per bot and context).
+    // The actions, triggers and values the module took out of a context: an engine may still hold one in its queue for
+    // this tick, so they are kept (small objects per bot and context).
     std::vector<std::unique_ptr<Action>>& RetiredActions()
     {
         static std::vector<std::unique_ptr<Action>> retired;
@@ -2808,6 +3261,12 @@ namespace
     std::vector<std::unique_ptr<Trigger>>& RetiredTriggers()
     {
         static std::vector<std::unique_ptr<Trigger>> retired;
+        return retired;
+    }
+
+    std::vector<std::unique_ptr<UntypedValue>>& RetiredValues()
+    {
+        static std::vector<std::unique_ptr<UntypedValue>> retired;
         return retired;
     }
 }
@@ -2838,6 +3297,11 @@ void BotDriver::GuardConsumables(Player* bot)
         RetiredActions().emplace_back(attack);
         created["attack anything"] = new GuildAttackAnythingAction(ai);
     }
+    if (UntypedValue* grind = context->GetUntypedValue("grind target"); grind && !dynamic_cast<GuildGrindTargetValue*>(grind))
+    {
+        RetiredValues().emplace_back(grind);
+        ContextAccess::Values(context).created["grind target"] = new GuildGrindTargetValue(ai);
+    }
     if (Action* flee = context->GetAction("flee"); flee && !dynamic_cast<GuildFleeAction*>(flee))
     {
         RetiredActions().emplace_back(flee);
@@ -2863,9 +3327,10 @@ void BotDriver::GuardConsumables(Player* bot)
     };
     wrapTrigger.template operator()<GuildEnemyOutOfSpellTrigger>("enemy out of spell");
     wrapTrigger.template operator()<GuildEnemyOutOfMeleeTrigger>("enemy out of melee");
+    wrapTrigger.template operator()<GuildInvalidTargetTrigger>("invalid target");
     wrapTrigger.template operator()<GuildNoKiteTrigger<EnemyTooCloseForSpellTrigger>>("enemy too close for spell");
     wrapTrigger.template operator()<GuildNoKiteTrigger<EnemyTooCloseForShootTrigger>>("enemy too close for shoot");
-    wrapTrigger.template operator()<GuildNoKiteTrigger<EnemyTooCloseForAutoShotTrigger>>("enemy too close for auto shot");
+    wrapTrigger.template operator()<GuildEnemyTooCloseForAutoShotTrigger>("enemy too close for auto shot");
     auto wrapStableTarget = [&]<class Wrapped>(char const* name)
     {
         if (Action* act = context->GetAction(name); act && !dynamic_cast<Wrapped*>(act))
@@ -3049,7 +3514,7 @@ std::string BotDriver::AIState(Player* bot)
     if (!spell)
         spell = bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
     if (spell && spell->GetSpellInfo())
-        add(Acore::StringFormat("casting {} ({}, state {})", spell->GetSpellInfo()->SpellName[0], spell->GetSpellInfo()->Id,
+        add(Acore::StringFormat("casting {} ({}, state {})", GuildAdventure::DbcText(spell->GetSpellInfo()->SpellName), spell->GetSpellInfo()->Id,
             uint32(spell->getState())));
     add(ai->IsInRealGuild() ? "in a player's guild for playerbots" : "not in a player's guild for playerbots");
     add(ai->AllowActivity(ALL_ACTIVITY) ? "active" : "inactive (Playerbots.BotActiveAlone)");

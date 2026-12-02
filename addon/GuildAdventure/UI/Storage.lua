@@ -727,10 +727,13 @@ local function CreateCategoryRow(list)
     row.highlight = row:CreateTexture(nil, "BACKGROUND")
     row.highlight:SetAllPoints(row)
     row.highlight:SetTexture("Interface\\Buttons\\WHITE8X8")
+    row.count = W.Label(row, "", "GameFontDisableSmall", "RIGHT")
+    row.count:SetPoint("RIGHT", row, "RIGHT", -6, 0)
     row.label = W.Label(row, "", "GameFontHighlightSmall")
     row.label:SetPoint("LEFT", row, "LEFT", 6, 0)
-    row.count = W.Label(row, "", "GameFontDisableSmall", "RIGHT")
-    row.count:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+    row.label:SetPoint("RIGHT", row.count, "LEFT", -6, 0)
+    row.label:SetHeight(16)
+    row.label:SetWordWrap(false)
     row:SetScript("OnClick", function(self)
         local view = list.view
         if view.category ~= self.category.key then
@@ -750,9 +753,9 @@ local function UpdateCategoryRow(row, category)
     local selected = row:GetParent().view.category == category.key
     row.highlight:SetVertexColor(1, 0.82, 0, selected and 0.18 or 0)
     local rule = category.key ~= "all" and State.AuctionCategoryRule(category.key)
+    row.count:SetText(category.count and category.count > 0 and tostring(category.count) or "")
     row.label:SetText((selected and "|cffffd100" or "|cffffffff") .. category.label .. "|r"
         .. (rule and (rule.on ~= false and " |cffffd100AH|r" or " |cff808080AH|r") or ""))
-    row.count:SetText(category.count and category.count > 0 and tostring(category.count) or "")
 end
 
 local function CreateItemsView(parent)
@@ -766,7 +769,7 @@ local function CreateItemsView(parent)
     local catPanel = W.Panel(v)
     catPanel:SetPoint("TOPLEFT", v, "TOPLEFT", 0, 0)
     catPanel:SetPoint("BOTTOMLEFT", v, "BOTTOMLEFT", 0, 34)
-    catPanel:SetWidth(170)
+    catPanel:SetWidth(186)
     v.categories = W.ScrollList(catPanel, { rowHeight = 18, createRow = CreateCategoryRow, updateRow = UpdateCategoryRow })
     v.categories.view = v
     v.categories:SetPoint("TOPLEFT", catPanel, "TOPLEFT", 4, -4)
@@ -775,7 +778,7 @@ local function CreateItemsView(parent)
     -- The label sits left of the box: above it, it was hidden behind the view buttons.
     local searchLabel = W.Label(v, "Search:", "GameFontNormalSmall")
     searchLabel:SetPoint("TOPLEFT", catPanel, "TOPRIGHT", 8, -6)
-    v.search = W.EditBox(v, 115, false, 40)
+    v.search = W.EditBox(v, 105, false, 40)
     v.search:SetPoint("LEFT", searchLabel, "RIGHT", 10, 0)
     v.search:SetScript("OnTextChanged", function()
         UI.RequestRefresh()
@@ -898,10 +901,13 @@ local function CreateItemsView(parent)
         "of its own keeps that many in the storage, the rest is auctioned by the guild leader at the default price.",
         "The gold goes into the guild bank. Choose a category on the left first.",
     })
-    v.hint = W.Label(v, "Alt+click an item in your bags to store it.  Everything the bots loot lands here (Loot filter).",
+    v.hint = W.Label(v, "Alt+click bag items to store them. Bot loot lands here (see Loot filter).",
         "GameFontDisableSmall")
     v.hint:SetPoint("LEFT", v.catAuction, "RIGHT", 10, 0)
     v.hint:SetPoint("RIGHT", v, "RIGHT", -8, 0)
+    v.hint:SetHeight(28)
+    v.hint:SetJustifyV("MIDDLE")
+    v.hint:SetWordWrap(true)
     return v
 end
 

@@ -58,6 +58,11 @@ namespace GuildAdventure::StorageSupply
     // none and takes none out of the storage (the owner, 2026-11-13: [quote left out]).
     bool Conjures(Player const* bot, Kind kind);
 
+    // Target pieces of food or drink a bot carries, scaled to general bag capacity and class mana usage so
+    // starter-bag characters and light-mana melee/hunter classes do not fill 3-5 backpack slots with unused stacks.
+    // Safe to call from any thread (used by both OrderService and the vendor purchase hook).
+    uint32 ProvisionsTarget(Player const* bot, bool drink);
+
     // Buffs for a bot that works on a task with fights: the best scroll of its main stat and the best battle and
     // guardian elixir that help it, one piece each out of the guild storage when it lacks the effect (through
     // DungeonSupplies::Use, which writes the log line per piece). Not in a fight, not mounted, not in a dungeon (a

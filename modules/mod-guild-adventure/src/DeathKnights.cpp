@@ -4,6 +4,7 @@
 
 #include "DeathKnights.h"
 #include "BotDriver.h"
+#include "GuildAdventureUtil.h"
 #include "BotSettings.h"
 #include "DatabaseEnv.h"
 #include "DBCStores.h"
@@ -73,7 +74,8 @@ namespace
     std::string SpellNameOf(uint32 spellId)
     {
         SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
-        return info && info->SpellName[0] ? std::string(info->SpellName[0]) : Acore::StringFormat("spell {}", spellId);
+        char const* name = info ? GuildAdventure::DbcText(info->SpellName) : "";
+        return name[0] ? std::string(name) : Acore::StringFormat("spell {}", spellId);
     }
 
     std::string ItemNameOf(uint32 entry)

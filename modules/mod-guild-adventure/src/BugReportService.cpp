@@ -61,7 +61,7 @@ using namespace GuildAdventure;
 
 namespace
 {
-    constexpr char const* ModuleVersionStr = "0.2.0";
+    constexpr char const* ModuleVersionStr = GuildAdventure::ModuleVersion;
     constexpr std::size_t MaxLogBytesGuildAdventure = 6 * 1024 * 1024;
     constexpr std::size_t MaxLogBytesServer = 4 * 1024 * 1024;
     constexpr std::size_t MaxLogBytesErrors = 2 * 1024 * 1024;
@@ -76,8 +76,7 @@ namespace
     std::string LookupAreaName(uint32 id)
     {
         if (AreaTableEntry const* ae = id ? sAreaTableStore.LookupEntry(id) : nullptr)
-            if (ae->area_name[0] && ae->area_name[0][0])
-                return ae->area_name[0];
+            return GuildAdventure::DbcText(ae->area_name);
         return "";
     }
 

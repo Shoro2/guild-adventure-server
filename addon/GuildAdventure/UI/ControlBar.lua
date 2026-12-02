@@ -34,7 +34,7 @@ end
 local function Create()
     bar = CreateFrame("Frame", "GuildAdventureControlBar", UIParent)
     bar:SetWidth(UI.CONTROL_BAR_WIDTH)
-    bar:SetHeight(62)
+    bar:SetHeight(72)
     local p = GA.db.ui.controlBarPoint
     if p then
         bar:SetPoint(p[1], UIParent, p[2], p[3], p[4])
@@ -111,13 +111,13 @@ local function Create()
     bar:Hide()
 end
 
--- The bar's height follows its info line (one to three lines).
+-- The bar's height follows its info line (one to four lines), leaving clearance above the bottom buttons and Switch dropdown.
 function UI.FitControlBar()
     if not bar then
         return
     end
     local h = bar.info:GetStringHeight() or 12
-    bar:SetHeight(math.max(62, 50 + math.min(h, 40)))
+    bar:SetHeight(math.max(72, 62 + math.min(h, 48)))
 end
 
 -------------------------------------------------------------------------------

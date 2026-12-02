@@ -209,6 +209,16 @@ namespace GuildAdventure
         // True while the bot plays it safe after several deaths in a short time: no quest objectives, a safe grind spot.
         bool IsCautious(BotRuntime const& rt, uint8 level);
 
+        // Adaptive caution: a bot that has not died or fled a fight at its current level in the last 15 minutes gets a
+        // looser fight-cost budget (1.2x Risk.MaxFightCostPercent) and milder green-mob crowd scaling so it does not
+        // skip easy green quests; after a death or combat escape it tightens to 0.8x Risk.MaxFightCostPercent and full
+        // crowd caution until 15 minutes pass or it levels up.
+        void NoteStruggle(Player const* player);
+        bool IsStruggling(Player const* player);
+        float EffectiveFightCostLimit(Player const* player);
+        int32 GroupLevelsBelowFor(Player const* player);
+        float CrowdTailFor(Player const* player, float foesAtOnce);
+
         // Rescue from a death loop in a place far above the bot (OnDeath sets BotRuntime::rescue: several deaths within
         // minutes where the foes or the zone are far above its level, e.g. a spirit healer that stands between level-25
         // skeletons): the dead bot gives the place up like a player would, takes the spirit healer's resurrection with

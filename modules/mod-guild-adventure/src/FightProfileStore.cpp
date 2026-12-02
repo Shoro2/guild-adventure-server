@@ -7,6 +7,7 @@
 #include "DatabaseEnv.h"
 #include "Field.h"
 #include "GameTime.h"
+#include "GuildAdventureUtil.h"
 #include "ItemTemplate.h"
 #include "Log.h"
 #include "ObjectMgr.h"
@@ -126,7 +127,8 @@ namespace
             return param;
         }
         SpellInfo const* info = sSpellMgr->GetSpellInfo(id);
-        return info ? std::string(info->SpellName[0]) : param;
+        char const* name = info ? GuildAdventure::DbcText(info->SpellName) : "";
+        return name[0] ? std::string(name) : param;
     }
 }
 
@@ -729,9 +731,9 @@ std::string FP::Store::CheckRule(StoredProfile const& profile, Rule const& rule)
             if (!info)
                 return Acore::StringFormat("no spell {}", rule.ref);
             if (info->IsPassive())
-                return Acore::StringFormat("{} is passive", info->SpellName[0]);
+                return Acore::StringFormat("{} is passive", GuildAdventure::DbcText(info->SpellName));
             if (info->SpellFamilyName != ClassFamily(profile.classId) && info->SpellFamilyName != SPELLFAMILY_GENERIC)
-                return Acore::StringFormat("{} is no spell of the class", info->SpellName[0]);
+                return Acore::StringFormat("{} is no spell of the class", GuildAdventure::DbcText(info->SpellName));
             break;
         }
         case ActionKind::Item:

@@ -410,11 +410,23 @@ bool Fishing::FindShore(Player* player, float x, float y, float z, float reach, 
             float ahead = 0.0f;
             if (!WaterAhead(player, px, py, ground, ahead))
                 continue;
-            if (walk > StandDistance && !(fromPlace ? WalkReaches(player, x, y, z, px, py, ground) :
-                    WalkReaches(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), px, py, ground)))
+            float pathLength = 0.0f;
+            if (walk > StandDistance)
+            {
+                bool const reaches = fromPlace
+                    ? WalkReaches(player, x, y, z, px, py, ground, &pathLength)
+                    : WalkReaches(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), px, py, ground, &pathLength);
+                if (!reaches)
+                    continue;
+                // Reject cliff-drop shore spots whose real walkable navmesh path detours far around terrain (F-34).
+                if (pathLength > std::max(reach * 2.5f, 80.0f))
+                    continue;
+            }
+            float const scoreDist = pathLength > 0.0f ? pathLength : walk;
+            if (found && scoreDist >= best)
                 continue;
             found = true;
-            best = walk;
+            best = scoreDist;
             stand.mapId = uint16(player->GetMapId());
             stand.x = px;
             stand.y = py;
@@ -826,6 +838,20 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
                 ClearTask(rt, 5 * IN_MILLISECONDS, "no way to the spot at the water");
                 return false;
             }
+        }
+        // When GroundGuard refused a straight MovePoint step (setting task.ownSteps), or the shore spot sits across
+        // a slope/height drop, behind a wall (F-60: Darnassus Temple Gardens), or more than a few yards away, let
+        // WalkTo drive the validated navmesh/ownSteps path instead of re-issuing MovePoint every 3 s until stuck_timeout.
+        bool const wallBlocked = distance <= 12.0f &&
+            !player->GetMap()->isInLineOfSight(player->GetPositionX(), player->GetPositionY(), player->GetPositionZ() + 1.5f,
+                task.spot.x, task.spot.y, task.spot.z + 1.5f, player->GetPhaseMask(), LINEOFSIGHT_CHECK_VMAP,
+                VMAP::ModelIgnoreFlags::M2);
+        if (wallBlocked)
+            task.ownSteps = true;
+        if (task.ownSteps || distance > 12.0f || std::fabs(player->GetPositionZ() - task.spot.z) > 4.0f)
+        {
+            WalkTo(player, rt, task.spot.mapId, task.spot.x, task.spot.y, task.spot.z);
+            return true;
         }
         if (now - task.lastAssert >= 3 * IN_MILLISECONDS)
         {
