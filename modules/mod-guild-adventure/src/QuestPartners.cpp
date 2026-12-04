@@ -602,6 +602,22 @@ void QuestPartnerService::Update(AdventureGuild& guild)
         // be the one its order or the autopilot chose (the one it stands in only while it has none: its planner leaves a
         // quest of the zone it passes through alone).
         uint32 const questZone = sWorldIndex.GetQuestZone(questId);
+        // (L32) Not a character that is leaving: on a taxi, a ship or a zeppelin, on a voyage, or on a travel to another
+        // zone or to a hand-in. A character on a taxi is in the zone under it, and a flyer that passed within 400 yd of a
+        // leader with the same hard quest was paired: Nayeli was paired with Kodahorn in Felwood 51 s into its flight to
+        // Un'Goro Crater, and Kodahorn waited 8 min beside Jaedenar's enforcers for a partner in the air (2026-12-03).
+        // Such a character can be paired once it has arrived.
+        auto leaving = [](Player const* character, BotRuntime const* runtime, uint32 zone)
+        {
+            if (character->IsInFlight() || character->GetTransport())
+                return true;
+            if (!runtime)
+                return false;
+            if (runtime->task.kind == TaskKind::Voyage)
+                return true;
+            return runtime->task.kind == TaskKind::Travel && !runtime->task.partnerMeet &&
+                (runtime->errandQuest || (runtime->targetZone && runtime->targetZone != zone));
+        };
         for (std::size_t i = 0; i < list.size(); ++i)
         {
             Player* leader = list[i];
@@ -609,7 +625,7 @@ void QuestPartnerService::Update(AdventureGuild& guild)
                 continue;
             BotRuntime const* leaderRt = OrderService::Instance().FindRuntime(leader->GetGUID());
             uint32 const plansFor = leaderRt && leaderRt->targetZone ? leaderRt->targetZone : leader->GetZoneId();
-            if (!questZone || questZone != plansFor)
+            if (!questZone || questZone != plansFor || leaving(leader, leaderRt, plansFor))
                 continue;
             // A quest that is hard because it was too much for one (rank 2): judged for the level of the one it was too
             // much for, so a partner more than a level below the leader is not taken into its places (a level-19 partner
@@ -631,7 +647,8 @@ void QuestPartnerService::Update(AdventureGuild& guild)
                 if (taken.count(member->GetGUID()) || member->GetMapId() != leader->GetMapId() ||
                     member->GetZoneId() != leader->GetZoneId() ||
                     std::abs(int32(member->GetLevel()) - int32(leader->GetLevel())) > maxGap ||
-                    !member->IsWithinDistInMap(leader, settings.squadsPartnerYards))
+                    !member->IsWithinDistInMap(leader, settings.squadsPartnerYards) ||
+                    leaving(member, OrderService::Instance().FindRuntime(member->GetGUID()), plansFor))
                     continue;
                 eligibleMembers.push_back(member);
             }

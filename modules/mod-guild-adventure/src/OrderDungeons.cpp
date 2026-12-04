@@ -4754,6 +4754,7 @@ void OrderService::StepDungeonRescue(AdventureGuild& guild, GuildBot const& bot,
         Creature* creature = nullptr;
         bool tankWent = false;
         bool outOfSight = false;
+        bool walked = false;
         bool taunted = false;
         bool cameToTank = false;
         uint32 turned = 0;
@@ -4833,6 +4834,22 @@ void OrderService::StepDungeonRescue(AdventureGuild& guild, GuildBot const& bot,
         Threat const* current = threatOf(protector->GetVictim());
         bool const better = go && (!current || (go->victim == healer && current->victim != healer) ||
             (staysOff && !current->creature->IsWithinDistInMap(protector, WalkToYards)));
+        // The tank walks there itself while the creature is out of its sight, or out of its reach while it stands:
+        // mod-playerbots' AI does not set off for a target it does not see, and BotDriver::Attack moves nobody.
+        // Maraudon, 2026-12-03: a Corruptor held the healer 31-37 yd away without coming, the tank had it as its target
+        // 43 yd away out of its sight and stood for two minutes, and the leader waited "for its squad (Grpheal fights)"
+        // (the bug report of a group that ran to and fro on the way to Lord Vyletongue). It walks the dungeon's way to
+        // it, a stretch a tick, until it sees it and stands at it (GoForWalkIn walks the way's walk-ins the same way).
+        auto walkThere = [&](Creature* creature) -> bool
+        {
+            if (!sGuildBotHolder.IsAIPlayed(protector->GetGUID()) || protector->IsNonMeleeSpellCast(false) ||
+                protector->HasUnitState(UNIT_STATE_ROOT | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
+                return false;
+            bool const sees = protector->IsWithinLOSInMap(creature);
+            if (sees && (protector->IsWithinMeleeRange(creature) || protector->isMoving()))
+                return false;
+            return WalkDungeonWay(protector, creature->GetPositionX(), creature->GetPositionY(), creature->GetPositionZ(), true);
+        };
         if (better && protector->GetVictim() != go->creature)
         {
             bool const inSight = protector->IsWithinLOSInMap(go->creature);
@@ -4842,8 +4859,12 @@ void OrderService::StepDungeonRescue(AdventureGuild& guild, GuildBot const& bot,
                 help.creature = go->creature;
                 help.tankWent = true;
                 help.outOfSight = !inSight;
+                help.walked = walkThere(go->creature);
             }
         }
+        else if (Threat const* onIt = threatOf(protector->GetVictim()); onIt && !protector->IsWithinMeleeRange(onIt->creature) &&
+            protector->IsWithinDistInMap(onIt->creature, tankReach))
+            walkThere(onIt->creature);
     }
 
     // Aggro means: to the tank (package P5). A healer or a ranged member with a creature on it runs to a point right in
@@ -4946,7 +4967,9 @@ void OrderService::StepDungeonRescue(AdventureGuild& guild, GuildBot const& bot,
             bot.name, victim->GetName(), victim == healer ? " (its healer)" : "", uint32(victim->GetHealthPct()), help.creature->GetName(),
             uint32(help.creature->GetLevel()), protector->GetDistance(help.creature), protector->GetName(),
             help.tankWent ? Acore::StringFormat("{} {} goes to it{}", tank ? "the tank" : "its leader", protector->GetName(),
-                help.outOfSight ? " (out of its sight: it walks there)" : "") : help.taunted ?
+                help.walked ? (help.outOfSight ? " (out of its sight: it walks the dungeon's way there)" :
+                    " (it walks the dungeon's way there)") : help.outOfSight ? " (out of its sight, and no way there on the navmesh)" :
+                "") : help.taunted ?
                 Acore::StringFormat("{} {} taunts it", tank ? "the tank" : "its leader", protector->GetName()) : std::string(),
             (help.tankWent || help.taunted) && (help.turned || help.cameToTank) ? ", " : "",
             help.turned ? Acore::StringFormat("{} damage dealer{} turned to it", help.turned, help.turned == 1 ? "" : "s") :
@@ -9245,7 +9268,7 @@ bool OrderService::SkipDungeonBosses(AdventureGuild& guild, ObjectGuid leaderGui
     }
     run.bossStuckSince = 0;
     run.hopped = false;
-    run.objectAt = run.objectNext = run.objectSince = run.objectsUsed = 0;
+    run.objectAt = run.objectNext = run.objectSince = run.objectsUsed = run.objectPhaseBoss = 0;
     run.lootSince = 0;
     player->CombatStop(true);
     LOG_INFO(ActivityLog, "activity: test aid: {}'s run in {} goes on at {} (boss {} of {}); killed for it: {}", bot->name, plan->name,
@@ -9960,6 +9983,8 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
         lead->dungeon.cthunPut.clear();
         lead->dungeon.twinPlacedAt = lead->dungeon.twinSwapAt = 0;
         lead->dungeon.twinOpened = false;
+        // (From the entrance the boss walk leads it back to where the object phase begins, #22.)
+        lead->dungeon.objectPhaseBoss = 0;
         // A raid leaves a boss that wiped it twice for this run and goes on to the next (a guild raid does the same with a
         // boss beyond it): the run's wipes are for every boss, not two tries at one. (Garr wiped the first Molten Core raid
         // twice, and the run would have ended there before Lucifron and Magmadar.)
@@ -10667,8 +10692,8 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             Region const there = GetRegionAt(plan->outMap, run.approachX, run.approachY, run.approachZ);
             if (here != there)
             {
-                TravelLink const* link = sWorldIndex.NextTravelLink(here, there, player->GetTeamId(), player->GetMapId(),
-                    player->GetPositionX(), player->GetPositionY(), plan->outMap, run.approachX, run.approachY);
+                TravelLink const* link = CrossingTowards(player, rt, here, there, plan->outMap, run.approachX, run.approachY,
+                    run.approachZ, 0, 0, true);
                 if (!link)
                 {
                     EndDungeonRun(guild, bot, player, rt, "no ship, zeppelin or portal for us leads to its entrance from here", false);
@@ -11565,10 +11590,18 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             // (Out of sight counts only until every object was used once: Atal'alarion woke in the pit after the sixth
             // statue, out of the balcony's sight, and the group started again at the first, which poisons its user.)
             (!player->IsWithinLOSInMap(creature) && (boss.useObjects.empty() || run.objectAt < boss.useObjects.size())));
-        if (!boss.useObjects.empty() && asleep && Dist2dTo(player, boss.x, boss.y) <= 150.0f &&
+        // The phase begins within 150 yd of the boss and goes on from there wherever the leader's walk to the next
+        // object leads (bug triage #22): the way from the Sunken Temple's lower hallway to Atal'alarion's first statue
+        // (672 yd on the navmesh, 176 yd straight) leads east first, away from him, and up the stairs to the balcony;
+        // 42 yd into it the leader stood more than 150 yd from him, the phase ended, the boss walk took it back west
+        // and the phase began again (a reported group of the public release, eight minutes to and fro, 2026-12-02).
+        // The way to Archaedas's second altar and to Chromaggus's lever can lead away from the boss as well.
+        if (!boss.useObjects.empty() && asleep &&
+            (Dist2dTo(player, boss.x, boss.y) <= 150.0f || run.objectPhaseBoss == run.boss + 1) &&
             (!player->IsInCombat() || !player->GetVictim() || player->GetVictim() == creature) &&
             run.objectsUsed < 4 * boss.useObjects.size())
         {
+            run.objectPhaseBoss = run.boss + 1;
             if (player->GetVictim() == creature)
             {
                 player->AttackStop();
@@ -11761,7 +11794,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             ++run.boss;
             run.bossStuckSince = 0;
             run.hopped = false;
-            run.objectAt = run.objectNext = run.objectSince = run.objectsUsed = 0;
+            run.objectAt = run.objectNext = run.objectSince = run.objectsUsed = run.objectPhaseBoss = 0;
             continue;
         }
         // A boss that is a friend of the group's side (Baelog and his brothers in Uldaman are the Alliance's friends; not a
@@ -11880,7 +11913,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             ++run.boss;
             run.bossStuckSince = 0;
             run.hopped = false;
-            run.objectAt = run.objectNext = run.objectSince = run.objectsUsed = 0;
+            run.objectAt = run.objectNext = run.objectSince = run.objectsUsed = run.objectPhaseBoss = 0;
             continue;
         }
         // No nearer for a long time (a door, a way the path finder does not have): on to the next one. Nearer along the

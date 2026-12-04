@@ -1094,6 +1094,17 @@ void OrderService::EndFight(Player* player, BotRuntime& rt, bool died)
             died ? 0 : ManaPercent(player), died, getMSTimeDiff(fight.startedAt, getMSTime()) / IN_MILLISECONDS, fight.foeEntry,
             fight.oneKind && fight.seen.size() == fight.foes, fight.firstLossAt != 0,
             fight.seen.size() == fight.foes ? fight.kinds : std::vector<std::pair<uint32, uint8>>());
+    // (L18) A fight won at 15 % health or less, or with a healing potion, is a struggle like a run that got away: the
+    // confident limits (Risk::EffectiveFightCostLimit) do not hold for the next pull. Thanegrim won a pull of five at
+    // 6 % with a Superior Healing Potion, stayed confident, and died in its next pull seven minutes later (2026-12-03).
+    if (!died && !left && !fight.stale)
+    {
+        uint8 const low = std::min(fight.healthLow, healthEnd);
+        constexpr uint8 NearDeathPct = 15;
+        constexpr uint8 PotionHealthPct = 35; // a healing potion is drunk below Fight.PotionBelowHealth; a mana potion above
+        if (low <= NearDeathPct || (!fight.potion.empty() && low <= PotionHealthPct))
+            Risk::NoteStruggle(player);
+    }
     // Its own pull brought two or more foes than it expected and it lived: its count does not hold at this place (a
     // creature that runs for help, a camp beyond its sight), and the next pull there would be counted the same way. The
     // place is set aside for a while. Again (60) pulled in Zul'Mashar "1 expected, 1 more possible", three came and it
@@ -1653,7 +1664,7 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
             rt.why = wet ? "Getting out of the water to rest" : "Resting: walking to a quieter place first";
             if (rt.task.kind != TaskKind::None)
             {
-                rt.task.startedAt += rt.stepGapMs;
+                rt.task.startedAt += std::min<uint32>(rt.stepGapMs, getMSTimeDiff(rt.task.startedAt, getMSTime())); // never past now (a task begun this step ended "after 4294967 s")
                 if (rt.task.nearSince)
                     rt.task.nearSince += rt.stepGapMs;
             }
@@ -1972,7 +1983,7 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
     // The task and its clocks wait.
     if (rt.task.kind != TaskKind::None)
     {
-        rt.task.startedAt += rt.stepGapMs;
+        rt.task.startedAt += std::min<uint32>(rt.stepGapMs, getMSTimeDiff(rt.task.startedAt, getMSTime())); // never past now (a task begun this step ended "after 4294967 s")
         if (rt.task.nearSince)
             rt.task.nearSince += rt.stepGapMs;
     }

@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <optional>
 #include <unordered_set>
 
 using namespace GuildAdventure;
@@ -1282,6 +1283,151 @@ void WorldIndex::IndexMobs()
         } while (result->NextRow());
     }
 
+    // What game objects' own SmartAI scripts summon (L16), with the time it comes at: on a timer while the object stands
+    // (update events), once when it is created, or when it is used (a spell on it, its gossip, its state). A row fired by
+    // another (a link, a timed event another row creates) takes that row's time. The Crate of Ghost Magnets of
+    // "Ghost-o-plasm Round Up" puts down a Ghost Magnet (a generic object, no trap) whose script summons a Magrami
+    // Spectre at 3, 10, 17, 24 and 31 s and each again every 35 s; the risk model knew traps only, and Thalindra (45) put
+    // down a second magnet and died with nine spectres on it, 2026-12-03.
+    _objectSummons.clear();
+    if (QueryResult result = WorldDatabase.Query("SELECT entryorguid, id, link, event_type, event_flags, event_param1, event_param2, "
+        "event_param3, event_param4, action_type, action_param1, action_param2, action_param3, action_param4, action_param5 FROM "
+        "smart_scripts WHERE source_type = 1 AND entryorguid > 0 ORDER BY entryorguid, id"))
+    {
+        struct Row
+        {
+            uint16 id = 0;
+            uint16 link = 0;
+            uint8 event = 0;
+            uint16 flags = 0;
+            uint32 e[4] = {};
+            uint8 action = 0;
+            uint32 a[5] = {};
+        };
+        std::unordered_map<uint32, std::vector<Row>> scripts;
+        do
+        {
+            Field* fields = result->Fetch();
+            Row row;
+            row.id = fields[1].Get<uint16>();
+            row.link = fields[2].Get<uint16>();
+            row.event = fields[3].Get<uint8>();
+            row.flags = fields[4].Get<uint16>();
+            for (uint8 i = 0; i < 4; ++i)
+                row.e[i] = fields[5 + i].Get<uint32>();
+            row.action = fields[9].Get<uint8>();
+            for (uint8 i = 0; i < 5; ++i)
+                row.a[i] = fields[10 + i].Get<uint32>();
+            scripts[uint32(fields[0].Get<int32>())].push_back(row);
+        } while (result->NextRow());
+
+        struct When
+        {
+            uint32 first = 0;          // ms after the object's creation (or its use)
+            uint32 repeat = 0;         // and again this often (0: once)
+            bool onUse = false;
+        };
+        for (auto const& [object, rows] : scripts)
+        {
+            // When a row's action runs; none when no event the object goes through fires it.
+            auto when = [&rows](Row const& row, auto& self, uint8 depth) -> std::optional<When>
+            {
+                When at;
+                switch (row.event)
+                {
+                    case 1:  // SMART_EVENT_UPDATE_OOC (an object is never in a fight)
+                    case 60: // SMART_EVENT_UPDATE
+                        at.first = (row.e[0] + row.e[1]) / 2;
+                        at.repeat = (row.flags & 0x01) ? 0 : (row.e[2] + row.e[3]) / 2; // SMART_EVENT_FLAG_NOT_REPEATABLE
+                        return at;
+                    case 11: // SMART_EVENT_RESPAWN
+                    case 25: // SMART_EVENT_RESET
+                    case 37: // SMART_EVENT_AI_INIT
+                    case 63: // SMART_EVENT_JUST_CREATED
+                        return at;
+                    case 8:  // SMART_EVENT_SPELLHIT
+                    case 62: // SMART_EVENT_GOSSIP_SELECT
+                    case 64: // SMART_EVENT_GOSSIP_HELLO
+                    case 70: // SMART_EVENT_GO_STATE_CHANGED
+                    case 71: // SMART_EVENT_GO_EVENT_INFORM
+                        at.onUse = true;
+                        return at;
+                    case 61: // SMART_EVENT_LINK: right after the row that links to it
+                        if (depth < 4)
+                            for (Row const& origin : rows)
+                                if (origin.link == row.id && &origin != &row)
+                                    return self(origin, self, uint8(depth + 1));
+                        return std::nullopt;
+                    case 59: // SMART_EVENT_TIMED_EVENT_TRIGGERED: after the row that creates the timed event, plus its delay
+                        if (depth < 4)
+                            for (Row const& creator : rows)
+                                if (creator.action == 67 && creator.a[0] == row.e[0] && &creator != &row) // SMART_ACTION_CREATE_TIMED_EVENT
+                                    if (std::optional<When> base = self(creator, self, uint8(depth + 1)))
+                                    {
+                                        base->first += (creator.a[1] + creator.a[2]) / 2;
+                                        if (creator.a[3] || creator.a[4])
+                                            base->repeat = (creator.a[3] + creator.a[4]) / 2;
+                                        return base;
+                                    }
+                        return std::nullopt;
+                    default:
+                        return std::nullopt;
+                }
+            };
+            for (Row const& row : rows)
+            {
+                // SMART_ACTION_CAST, SMART_ACTION_SUMMON_CREATURE, SMART_ACTION_SUMMON_CREATURE_GROUP
+                if (row.action != 11 && row.action != 12 && row.action != 107)
+                    continue;
+                std::optional<When> const at = when(row, when, 0);
+                if (!at)
+                    continue;
+                std::vector<std::pair<uint32, uint32>> made; // creature, how many
+                if (row.action == 12)
+                    made.push_back({ row.a[0], 1 });
+                else if (row.action == 11)
+                {
+                    if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(row.a[0]))
+                        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+                            if (spell->Effects[i].Effect == SPELL_EFFECT_SUMMON && spell->Effects[i].MiscValue > 0)
+                                made.push_back({ uint32(spell->Effects[i].MiscValue),
+                                    uint32(std::clamp<int32>(spell->Effects[i].BasePoints + spell->Effects[i].DieSides, 1, 10)) });
+                }
+                else if (std::vector<TempSummonData> const* group = sObjectMgr->GetSummonGroup(object, SUMMONER_TYPE_GAMEOBJECT, uint8(row.a[0])))
+                    for (TempSummonData const& summon : *group)
+                        made.push_back({ summon.entry, 1 });
+                for (auto const& [entry, count] : made)
+                {
+                    CreatureTemplate const* info = entry ? sObjectMgr->GetCreatureTemplate(entry) : nullptr;
+                    if (!info || info->type == CREATURE_TYPE_CRITTER || info->type == CREATURE_TYPE_TOTEM ||
+                        info->HasFlagsExtra(CREATURE_FLAG_EXTRA_TRIGGER) ||
+                        (info->unit_flags & (UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_IMMUNE_TO_PC)))
+                        continue;
+                    ObjectSummon summon;
+                    summon.creature = entry;
+                    summon.count = uint8(count);
+                    summon.firstMs = at->first;
+                    summon.repeatMs = at->repeat;
+                    summon.onUse = at->onUse;
+                    _objectSummons[object].push_back(summon);
+                }
+            }
+        }
+    }
+
+    // ... and the factions creatures' own scripts give them (a creature of a friendly or neutral faction that its script
+    // turns into a monster counts as hostile where a use brings it).
+    _scriptFactions.clear();
+    if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT entryorguid, action_param1 FROM smart_scripts WHERE "
+        "source_type = 0 AND entryorguid > 0 AND action_type = 2 AND action_param1 > 0"))
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            _scriptFactions[uint32(fields[0].Get<int32>())].push_back(fields[1].Get<uint32>());
+        } while (result->NextRow());
+    }
+
     uint32 patrolPoints = 0;
     for (auto const& [entry, spawns] : _creatureSpawns)
     {
@@ -1367,8 +1513,9 @@ void WorldIndex::IndexMobs()
     }
     LOG_INFO("module", "mod-guild-adventure: world index: {} points of patrol paths for the risk model", patrolPoints);
     LOG_INFO("module", "mod-guild-adventure: world index: {} kinds of creature summon a minion or add by their script (counted "
-        "beside them by the risk model), {} bring a hostile creature at their death, {} summon one in a fight", _minions.size(),
-        _deathSummons.size(), _combatSummons.size());
+        "beside them by the risk model), {} bring a hostile creature at their death, {} summon one in a fight; {} kinds of game "
+        "object summon creatures by their script", _minions.size(), _deathSummons.size(), _combatSummons.size(),
+        _objectSummons.size());
 }
 
 void WorldIndex::IndexTransports()
@@ -1662,7 +1809,7 @@ bool WorldIndex::IsRegionBeyondCap(Region region) const
 }
 
 TravelLink const* WorldIndex::NextTravelLink(Region from, Region to, TeamId team, uint32 mapId, float x, float y,
-    uint32 destMap, float destX, float destY, uint8 level) const
+    uint32 destMap, float destX, float destY, uint8 level, ArrivalCheck const& arrivalOk) const
 {
     int32 const total = CountTravelLegs(from, to, team, level);
     if (total <= 0)
@@ -1670,8 +1817,7 @@ TravelLink const* WorldIndex::NextTravelLink(Region from, Region to, TeamId team
 
     // The first leg is one after which the rest of the way is one leg shorter; of those, the one with the shortest
     // walk to the dock plus, for the last leg, from the arrival dock to the destination.
-    TravelLink const* best = nullptr;
-    float bestDistance = 0.0f;
+    std::vector<std::pair<float, TravelLink const*>> candidates;
     for (TravelLink const& link : _links)
     {
         if (link.fromRegion != from || link.toRegion == Region::None || link.toRegion == from)
@@ -1717,13 +1863,21 @@ TravelLink const* WorldIndex::NextTravelLink(Region from, Region to, TeamId team
             }
             distance += next;
         }
-        if (!best || distance < bestDistance)
-        {
-            best = &link;
-            bestDistance = distance;
-        }
+        candidates.emplace_back(distance, &link);
     }
-    return best;
+    if (candidates.empty())
+        return nullptr;
+    std::stable_sort(candidates.begin(), candidates.end(),
+        [](std::pair<float, TravelLink const*> const& a, std::pair<float, TravelLink const*> const& b) { return a.first < b.first; });
+    // The straight lines say nothing of the way on from an arrival: a Horde bot took the Portal to Blasted Lands for a
+    // ground in the Badlands, and every way north from the Dark Portal passes Nethergarde Keep (L15). With a check, the
+    // last leg is the nearest link whose arrival it lets through.
+    if (!arrivalOk || total != 1)
+        return candidates.front().second;
+    for (std::pair<float, TravelLink const*> const& candidate : candidates)
+        if (arrivalOk(*candidate.second))
+            return candidate.second;
+    return nullptr;
 }
 
 void WorldIndex::ComputeHubs()
@@ -2240,4 +2394,18 @@ std::pair<uint32, uint8> WorldIndex::CombatSummonOf(uint32 creatureEntry) const
 {
     auto itr = _combatSummons.find(creatureEntry);
     return itr == _combatSummons.end() ? std::pair<uint32, uint8>{ 0, 0 } : itr->second;
+}
+
+std::vector<ObjectSummon> const& WorldIndex::ObjectSummonsOf(uint32 gameObjectEntry) const
+{
+    static std::vector<ObjectSummon> const none;
+    auto itr = _objectSummons.find(gameObjectEntry);
+    return itr == _objectSummons.end() ? none : itr->second;
+}
+
+std::vector<uint32> const& WorldIndex::ScriptFactionsOf(uint32 creatureEntry) const
+{
+    static std::vector<uint32> const none;
+    auto itr = _scriptFactions.find(creatureEntry);
+    return itr == _scriptFactions.end() ? none : itr->second;
 }

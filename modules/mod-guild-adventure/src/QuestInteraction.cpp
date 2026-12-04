@@ -19,13 +19,16 @@
 #include "QuestDef.h"
 #include "SmartScriptMgr.h"
 #include "Spell.h"
+#include "SpellAuraEffects.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "StringFormat.h"
+#include "TemporarySummon.h"
 #include "WorldIndex.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include <algorithm>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -65,7 +68,14 @@ namespace
     std::unordered_map<uint32, std::vector<uint32>> _creditSources;      // credit entry -> creatures whose kill gives it
     // credit entry -> (creature, spell): the credit comes when that spell hits that creature (SMART_EVENT_SPELLHIT)
     std::unordered_map<uint32, std::vector<std::pair<uint32, uint32>>> _spellHitCredits;
+    // credit entry -> (creature, aura): the creature's death gives the credit only while it has that aura (a death event
+    // whose condition is an aura on the creature: the crocolisks of "The Grimtotem Weapon" near the Captured Totem)
+    std::unordered_map<uint32, std::vector<std::pair<uint32, uint32>>> _gatedCredits;
+    // credit entries whose death or summon credit comes only with another condition the planner does not read
+    std::unordered_set<uint32> _conditionedCredits;
     bool _creditLoaded = false;
+    // (creature entry << 32 | credit) -> its spawns whose own script gives the credit (QuestInteraction::CreditSpawns)
+    std::unordered_map<uint64, std::vector<uint32>> _spawnCredits;
     std::unordered_map<uint32, std::vector<uint32>> _keyObjects;         // key item -> game objects whose lock it opens
     bool _keysLoaded = false;
     std::unordered_map<uint32, std::vector<uint32>> _gooberSummons;      // summoned creature -> goober game objects whose event summons it
@@ -76,14 +86,20 @@ namespace
     // (spell 42489, spell_ooze_zap) works only with the aura Energized!, which a Zeppelin Power Core (23832, its periodic
     // spell_energize_aoe) gives every player with the quest within 40 yd, for 3 s at a time. Out of it the use does nothing
     // and the core's check of the cast beforehand still says yes.
+    // The act range: the item's spell reaches 30 yd, but it starts a 5 s channel (Ooze Channel) whose end (range 30)
+    // gives the credit, and the core drops the channel when its target is more than 33 yd away; an ooze wanders at
+    // 2.5 yd/s, so one zapped from 22 yd walks out of it (bug triage #21: live 3 of 3 uses from 12.9-15.1 yd credited,
+    // 3 of 3 from 21.7-22.8 yd did not; on a test instance the one use that failed began at 25.6 yd and ended at 35).
+    // From 15 yd an ooze that walks away for the whole channel ends 27.5 yd off.
     struct NearRule
     {
         uint32 spellId;
         uint32 creature;
         float range;
-        uint32 aura;    // what the creature gives the caster (the use waits for it)
+        uint32 aura;      // what the creature gives the caster (the use waits for it)
+        float actRange;   // the most the bot acts from (0 = the item's range)
     };
-    NearRule const NearRules[] = { { 42489, 23832, 40.0f, 42490 } };
+    NearRule const NearRules[] = { { 42489, 23832, 40.0f, 42490, 15.0f } };
     std::vector<std::pair<uint32, uint32>> const NoCreators;
 
     template <typename T>
@@ -152,6 +168,56 @@ namespace
         }
     }
 
+    // What a death event's conditions ask (the core checks the root event's own conditions only, ConditionMgr's smart
+    // event conditions): nothing or a quest of the killer's (Always), an aura on the creature itself and nothing else in one
+    // of its else groups (Aura), anything else (Other).
+    enum class EventGate : uint8 { Always, Aura, Other };
+
+    EventGate GateOf(SmartScriptHolder const& holder, uint32& aura)
+    {
+        aura = 0;
+        ConditionList const conditions = sConditionMgr->GetConditionsForSmartEvent(holder.entryOrGuid, holder.event_id,
+            uint32(holder.source_type));
+        if (conditions.empty())
+            return EventGate::Always;
+        struct Group
+        {
+            uint32 aura = 0;
+            bool other = false;
+        };
+        std::map<uint32, Group> groups;
+        for (Condition const* condition : conditions)
+        {
+            Group& group = groups[condition->ElseGroup];
+            if (condition->ReferenceId)
+            {
+                group.other = true;
+                continue;
+            }
+            if (!condition->NegativeCondition && condition->ConditionTarget == 0 &&
+                (condition->ConditionType == CONDITION_QUESTTAKEN ||
+                 (condition->ConditionType == CONDITION_QUESTSTATE && (condition->ConditionValue2 & (1 << QUEST_STATUS_INCOMPLETE)))))
+                continue;
+            if (!condition->NegativeCondition && condition->ConditionTarget == 1 && condition->ConditionType == CONDITION_AURA &&
+                condition->ConditionValue1 && !group.aura)
+            {
+                group.aura = condition->ConditionValue1;
+                continue;
+            }
+            group.other = true;
+        }
+        for (auto const& [elseGroup, group] : groups)
+            if (!group.other && !group.aura)
+                return EventGate::Always;
+        for (auto const& [elseGroup, group] : groups)
+            if (!group.other && group.aura)
+            {
+                aura = group.aura;
+                return EventGate::Aura;
+            }
+        return EventGate::Other;
+    }
+
     // Creatures whose kill gives another entry's credit: creature_template KillCredit1/2, and SmartAI scripts that give a
     // kill credit when the creature dies (the event or the events linked to it), or summon a friendly gossip creature
     // whose Gossip Hello gives kill credit for itself (e.g. Darrowshire Spirit 11064 in "Defenders of Darrowshire").
@@ -194,16 +260,34 @@ namespace
                 }
                 if (holder.GetEventType() != SMART_EVENT_DEATH)
                     continue;
+                // Its conditions (GateOf): a kill objective only for a credit that comes with every kill (or a quest of
+                // the killer's); an aura on the creature makes a gated kill (PlanGated); anything else no kill objective.
+                // Before, the crocolisks of "The Grimtotem Weapon" were a kill objective and were killed for hours
+                // without credit (the observer's G2, 2026-12-03).
+                uint32 gateAura = 0;
+                EventGate const gate = GateOf(holder, gateAura);
                 // The death event and the chain of events linked to it (SMART_EVENT_LINK).
                 SmartScriptHolder const* step = &holder;
                 for (int depth = 0; step && depth < 8; ++depth)
                 {
                     if (uint32 const credit = DeathCredit(*step))
                         if (credit != entry)
-                            AddUnique(_creditSources[credit], entry);
+                        {
+                            if (gate == EventGate::Always)
+                                AddUnique(_creditSources[credit], entry);
+                            else if (gate == EventGate::Aura)
+                                AddUnique(_gatedCredits[credit], std::make_pair(entry, gateAura));
+                            else
+                                _conditionedCredits.insert(credit);
+                        }
                     if (uint32 const summoned = DeathSummon(*step))
                         if (summoned != entry && gossipHelloCredits.count(summoned))
-                            AddUnique(_creditSources[summoned], entry);
+                        {
+                            if (gate == EventGate::Always)
+                                AddUnique(_creditSources[summoned], entry);
+                            else
+                                _conditionedCredits.insert(summoned);
+                        }
                     if (!step->link)
                         break;
                     SmartScriptHolder const* next = nullptr;
@@ -627,10 +711,81 @@ namespace
         return std::nullopt;
     }
 
+    // A gated kill: the objective's credit comes when creatures die with an aura on them (a death event whose condition is
+    // an aura on the creature, _gatedCredits), and a quest item summons a creature whose addon aura puts that aura on the
+    // creatures around it. "The Grimtotem Weapon" (11169): the Captured Totem (item 33101, spell 42452) plants a Captured
+    // Totem (23811) for 90 s, its aura 42464 casts 42454 every 2 s on the crocolisks within 20 yd, and only a crocolisk
+    // that dies with 42454 on it gives the credit. As a kill objective at the crocolisks the bots killed them for hours
+    // without credit (the Alliance test guild spent 6139 s of half an hour on it, the observer's G2, 2026-12-03).
+    std::optional<InteractionPlan> PlanGated(Quest const* quest, uint32 entry)
+    {
+        auto const gated = _gatedCredits.find(entry);
+        if (gated == _gatedCredits.end())
+            return std::nullopt;
+        for (uint32 itemId : QuestItems(quest))
+        {
+            uint32 const spellId = UseSpellOf(itemId);
+            SpellInfo const* spell = spellId ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+            if (!spell)
+                continue;
+            for (SpellEffectInfo const& summon : spell->Effects)
+            {
+                if (summon.Effect != SPELL_EFFECT_SUMMON || summon.MiscValue <= 0)
+                    continue;
+                uint32 const totem = uint32(summon.MiscValue);
+                CreatureAddon const* addon = sObjectMgr->GetCreatureTemplateAddon(totem);
+                if (!addon)
+                    continue;
+                for (uint32 auraId : addon->auras)
+                {
+                    SpellInfo const* aura = sSpellMgr->GetSpellInfo(auraId);
+                    if (!aura)
+                        continue;
+                    for (SpellEffectInfo const& periodic : aura->Effects)
+                    {
+                        if (periodic.Effect != SPELL_EFFECT_APPLY_AURA || periodic.ApplyAuraName != SPELL_AURA_PERIODIC_TRIGGER_SPELL ||
+                            !periodic.TriggerSpell)
+                            continue;
+                        InteractionPlan plan;
+                        for (auto const& [creature, gateAura] : gated->second)
+                            if (gateAura == periodic.TriggerSpell)
+                                AddUnique(plan.gateKill, creature);
+                        if (plan.gateKill.empty())
+                            continue;
+                        float radius = 0.0f;
+                        if (SpellInfo const* trigger = sSpellMgr->GetSpellInfo(periodic.TriggerSpell))
+                            for (SpellEffectInfo const& effect : trigger->Effects)
+                                if (effect.Effect && effect.HasRadius())
+                                    radius = std::max(radius, effect.CalcRadius());
+                        plan.kind = InteractionKind::UseItem;
+                        plan.itemId = itemId;
+                        plan.spellId = spellId;
+                        plan.target = InteractionTarget::None;
+                        plan.range = ObjectUseRange;
+                        plan.gateTotem = totem;
+                        plan.gateAura = periodic.TriggerSpell;
+                        plan.gateRange = std::max(10.0f, radius > 0.0f ? radius : 20.0f);
+                        plan.describe = Acore::StringFormat("plant {} beside {} and kill them within {:.0f} yd of it", ItemName(itemId),
+                            CreatureName(plan.gateKill.front()), plan.gateRange);
+                        return plan;
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
     std::optional<InteractionPlan> PlanCreatureObjective(Player* player, Quest const* quest, uint32 entry)
     {
         if (std::optional<InteractionPlan> released = PlanReleaseObject(entry))
             return released;
+        // A credit that comes only with a condition on its sources' deaths: a gated kill where a quest item makes it
+        // (PlanGated); otherwise no item plan that brings the creature and no kill objective (it would never credit).
+        LoadCreditSources();
+        if (!_creditSources.count(entry))
+            if (std::optional<InteractionPlan> gatedPlan = PlanGated(quest, entry))
+                return gatedPlan;
+        bool const conditioned = _gatedCredits.count(entry) || _conditionedCredits.count(entry);
         // A quest item whose spell is meant for this objective.
         for (uint32 itemId : QuestItems(quest))
         {
@@ -657,7 +812,7 @@ namespace
             bool const isQuestProvidedOrDrop = itemId == quest->GetSrcItemId() ||
                 std::find(std::begin(quest->ItemDrop), std::end(quest->ItemDrop), itemId) != std::end(quest->ItemDrop);
             if (!related && isQuestProvidedOrDrop && sWorldIndex.GetCreatureSpawns(entry).empty() && !NeedsUnitTarget(spell) &&
-                !_creditSources.count(entry))
+                !_creditSources.count(entry) && !conditioned)
             {
                 bool sendsOrSummons = HasEffect(spell, SPELL_EFFECT_SUMMON, int32(entry));
                 for (SpellEffectInfo const& effect : spell->Effects)
@@ -675,7 +830,7 @@ namespace
                     if (effect.Effect == SPELL_EFFECT_OPEN_LOCK)
                     {
                         related = true;
-                        bringsCreature = sWorldIndex.GetCreatureSpawns(entry).empty() && !_creditSources.count(entry);
+                        bringsCreature = sWorldIndex.GetCreatureSpawns(entry).empty() && !_creditSources.count(entry) && !conditioned;
                         break;
                     }
             if (!related)
@@ -746,6 +901,8 @@ namespace
                     plan.nearCreature = rule.creature;
                     plan.nearRange = rule.range;
                     plan.nearAura = rule.aura;
+                    if (rule.actRange > 0.0f)
+                        plan.range = std::min(plan.range, rule.actRange);
                 }
             plan.describe = Acore::StringFormat("use {} on {}{}{}", ItemName(itemId), plan.target == InteractionTarget::Creature ?
                 CreatureName(plan.targetEntries.front()) : plan.target == InteractionTarget::GameObject ?
@@ -829,6 +986,11 @@ namespace
                 }
             }
         }
+
+        // A credit that comes only with a condition the planner does not meet (a gated one without an item that makes it):
+        // no help-with-spells plan for its credit creature either.
+        if (conditioned)
+            return std::nullopt;
 
         // A friendly creature that killing cannot credit: a scripted NPC that wants the bot's help (heal, buff).
         CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(entry);
@@ -1255,8 +1417,56 @@ InteractionPlan const* QuestInteraction::Usable(Player* player, InteractionPlan 
     return nullptr;
 }
 
+uint32 QuestInteraction::LackedKey(Player* player, Quest const* quest, int32 objective)
+{
+    if (!player || !quest || objective < 0 || objective >= QUEST_OBJECTIVES_COUNT + QUEST_ITEM_OBJECTIVES_COUNT)
+        return 0;
+    if (objective < QUEST_OBJECTIVES_COUNT)
+    {
+        uint32 const need = quest->RequiredNpcOrGoCount[objective];
+        if (!quest->RequiredNpcOrGo[objective] || !need)
+            return 0;
+        uint16 const slot = player->FindQuestSlot(quest->GetQuestId());
+        if (slot >= MAX_QUEST_LOG_SIZE || player->GetQuestSlotCounter(slot, uint8(objective)) >= need)
+            return 0;
+    }
+    else
+    {
+        uint8 const i = uint8(objective - QUEST_OBJECTIVES_COUNT);
+        if (!quest->RequiredItemId[i] || !quest->RequiredItemCount[i] ||
+            player->GetItemCount(quest->RequiredItemId[i], true) >= quest->RequiredItemCount[i])
+            return 0;
+    }
+    InteractionPlan const* plan = Resolve(player, quest, objective);
+    if (!plan || Usable(player, *plan))
+        return 0;
+    // (As the quest planner fetches it: the item of a use on the objective's creature, a chest's key, a spell's reagent.)
+    if (objective < QUEST_OBJECTIVES_COUNT)
+        return plan->kind == InteractionKind::UseItem && plan->itemId && !player->HasItemCount(plan->itemId, 1) ? plan->itemId : 0;
+    if (plan->kind == InteractionKind::UseObject && plan->itemId && !player->HasItemCount(plan->itemId, 1))
+        return plan->itemId;
+    if (plan->kind == InteractionKind::UseItem && plan->spellId && player->HasItemCount(plan->itemId, 1))
+        if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(plan->spellId))
+        {
+            uint32 first = 0;
+            for (uint8 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+                if (spell->Reagent[r] > 0 && spell->ReagentCount[r] &&
+                    !player->HasItemCount(uint32(spell->Reagent[r]), spell->ReagentCount[r]))
+                {
+                    if (!sWorldIndex.GetItemSourceCreatures(uint32(spell->Reagent[r])).empty())
+                        return uint32(spell->Reagent[r]);
+                    if (!first)
+                        first = uint32(spell->Reagent[r]);
+                }
+            return first;
+        }
+    return 0;
+}
+
 std::vector<uint32> const& QuestInteraction::SpotCreatures(InteractionPlan const& plan)
 {
+    if (!plan.gateKill.empty())
+        return plan.gateKill;
     if (!plan.beatEntries.empty())
         return plan.beatEntries;
     return plan.target == InteractionTarget::Creature ? plan.targetEntries : NoEntries;
@@ -1306,12 +1516,31 @@ std::vector<uint32> QuestInteraction::HelpfulSpells(Player* player)
     return heals;
 }
 
+bool QuestInteraction::LeaveFormFor(Player* player, SpellInfo const* spell)
+{
+    // Two feral druids used the Grimtotem Key and the brazier's water in Cat Form 21 times (cast result 68,
+    // SPELL_FAILED_NOT_SHAPESHIFT): their fight profile casts Cat Form first, and the use came seconds after the fight.
+    // Every use counted as an act without progress; one ended in the A21 failure that abandoned "Prisoners of the
+    // Grimtotems" at 1 of 5 (L12). The mount, fishing and crafting leave the form; the quest item's use did not.
+    if (!player || !spell || player->GetShapeshiftForm() == FORM_NONE)
+        return false;
+    for (AuraEffect const* ignore : player->GetAuraEffectsByType(SPELL_AURA_MOD_IGNORE_SHAPESHIFT))
+        if (ignore->IsAffectedOnSpell(spell))
+            return false;
+    if (spell->CheckShapeshift(player->GetShapeshiftForm()) != SPELL_FAILED_NOT_SHAPESHIFT ||
+        spell->CheckShapeshift(FORM_NONE) != SPELL_CAST_OK)
+        return false;
+    player->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
+    return true;
+}
+
 uint32 QuestInteraction::UseItem(Player* player, uint32 itemId, uint32 spellId, WorldObject* target)
 {
     Item* item = player->GetItemByEntry(itemId);
     SpellInfo const* spellInfo = spellId ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
     if (!item || !spellInfo)
         return 0xFFFF;
+    LeaveFormFor(player, spellInfo);
 
     WorldPacket packet(CMSG_USE_ITEM, 1 + 1 + 1 + 4 + 8 + 4 + 1 + 4 + 9);
     packet << uint8(item->GetBagSlot()) << uint8(item->GetSlot()) << uint8(1) << uint32(spellId) << item->GetGUID()
@@ -1452,6 +1681,29 @@ bool QuestInteraction::NeedsAid(Creature* follower)
     return follower->GetMotionMaster()->GetCurrentMovementGeneratorType() != FOLLOW_MOTION_TYPE;
 }
 
+std::vector<uint32> const& QuestInteraction::CreditSpawns(uint32 creatureEntry, uint32 credit)
+{
+    uint64 const key = (uint64(creatureEntry) << 32) | credit;
+    if (auto const found = _spawnCredits.find(key); found != _spawnCredits.end())
+        return found->second;
+    std::vector<uint32>& spawns = _spawnCredits[key];
+    auto givesCredit = [credit](SmartAIEventList const& script)
+    {
+        return std::any_of(script.begin(), script.end(), [credit](SmartScriptHolder const& holder)
+        {
+            return DeathCredit(holder) == credit;
+        });
+    };
+    // The bots took the nearest thermometer and spent up to four tasks of a walk among Living Blazes, one use and 45 s
+    // of waiting each on the four that only speak (2026-12-03). The entry's own script giving the credit: every spawn.
+    if (!credit || givesCredit(sSmartScriptMgr->GetScript(int32(creatureEntry), SMART_SCRIPT_TYPE_CREATURE)))
+        return spawns;
+    for (SpawnPoint const& spawn : sWorldIndex.GetCreatureSpawns(creatureEntry))
+        if (givesCredit(sSmartScriptMgr->GetScript(-int32(spawn.spawnId), SMART_SCRIPT_TYPE_CREATURE)))
+            spawns.push_back(spawn.spawnId);
+    return spawns;
+}
+
 std::vector<uint32> const& QuestInteraction::CreditSources(uint32 creditEntry)
 {
     LoadCreditSources();
@@ -1459,9 +1711,105 @@ std::vector<uint32> const& QuestInteraction::CreditSources(uint32 creditEntry)
     return itr != _creditSources.end() ? itr->second : NoEntries;
 }
 
+Creature* QuestInteraction::OwnTotem(Player* player, InteractionPlan const& plan)
+{
+    if (!player || !plan.gateTotem)
+        return nullptr;
+    std::list<Creature*> list;
+    player->GetCreatureListWithEntryInGrid(list, plan.gateTotem, 60.0f);
+    Creature* best = nullptr;
+    float bestDistance = 0.0f;
+    for (Creature* creature : list)
+    {
+        if (!creature || !creature->IsAlive() || !creature->IsInWorld())
+            continue;
+        TempSummon const* summon = creature->ToTempSummon();
+        if (!summon || summon->GetSummonerGUID() != player->GetGUID())
+            continue;
+        float const distance = player->GetDistance(creature);
+        if (!best || distance < bestDistance)
+        {
+            best = creature;
+            bestDistance = distance;
+        }
+    }
+    return best;
+}
+
+bool QuestInteraction::NearOwnTotem(Player* player, InteractionPlan const& plan, Unit const* creature)
+{
+    if (!player || !creature)
+        return false;
+    if (plan.gateAura && creature->HasAura(plan.gateAura))
+        return true;
+    Creature const* totem = OwnTotem(player, plan);
+    return totem && totem->GetExactDist2d(creature) <= std::max(4.0f, plan.gateRange - 2.0f);
+}
+
+bool QuestInteraction::PlanCreature(InteractionPlan const& plan, uint32 creatureEntry)
+{
+    if (!creatureEntry)
+        return false;
+    auto const in = [creatureEntry](std::vector<uint32> const& list)
+    {
+        return std::find(list.begin(), list.end(), creatureEntry) != list.end();
+    };
+    return in(plan.gateKill) || in(plan.beatEntries) || plan.brought == creatureEntry || plan.nearCreature == creatureEntry ||
+        (plan.target == InteractionTarget::Creature && in(plan.targetEntries));
+}
+
+bool QuestInteraction::SpellAreaBound(uint32 spellId)
+{
+    SpellInfo const* spell = spellId ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+    if (!spell)
+        return false;
+    if (spell->AreaGroupId > 0)
+        return true;
+    SpellAreaMapBounds const bounds = sSpellMgr->GetSpellAreaMapBounds(spellId);
+    return bounds.first != bounds.second;
+}
+
+bool QuestInteraction::SpellWorksIn(Player* player, uint32 spellId, uint32 mapId, uint32 zone, uint32 area)
+{
+    SpellInfo const* spell = spellId ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+    if (!spell || (!zone && !area))
+        return true;
+    return spell->CheckLocation(mapId, zone, area, player) == SPELL_CAST_OK;
+}
+
+std::string QuestInteraction::SpellAreaNames(uint32 spellId)
+{
+    std::string names;
+    SpellInfo const* spell = spellId ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+    if (!spell || spell->AreaGroupId <= 0)
+        return names;
+    // Groups chain through nextGroup (as SpellInfo::CheckLocation walks them); a chain that loops ends at the first repeat.
+    std::vector<uint32> seen;
+    for (AreaGroupEntry const* group = sAreaGroupStore.LookupEntry(uint32(spell->AreaGroupId));
+        group && std::find(seen.begin(), seen.end(), group->AreaGroupId) == seen.end();
+        group = group->nextGroup ? sAreaGroupStore.LookupEntry(group->nextGroup) : nullptr)
+    {
+        seen.push_back(group->AreaGroupId);
+        for (uint8 i = 0; i < MAX_GROUP_AREA_IDS; ++i)
+        {
+            std::string const name = group->AreaId[i] ? GuildAdventure::GetAreaName(group->AreaId[i]) : std::string();
+            if (name.empty())
+                continue;
+            if (!names.empty())
+                names += ", ";
+            names += name;
+        }
+    }
+    return names;
+}
+
 void QuestInteraction::ClearCache()
 {
     _creditSources.clear();
+    _spellHitCredits.clear();
+    _spawnCredits.clear();
+    _gatedCredits.clear();
+    _conditionedCredits.clear();
     _keyObjects.clear();
     _keysLoaded = false;
     _gooberSummons.clear();

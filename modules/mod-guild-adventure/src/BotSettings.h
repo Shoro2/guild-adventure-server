@@ -93,6 +93,9 @@ namespace GuildAdventure
         SquadsCatchUpFallback = 313,
         TravelAvoidMobsMounted = 314,
         TravelAvoidMobsOnFoot = 315,
+        QuestsRepeatableWorkers = 316,
+        QuestsActiveZoneWeight = 317,
+        QuestsSkipReputation = 318,
         // Vendors and provisions (400s)
         ProvisionsMinMoney = 401,
         ProvisionsBudgetPercent = 402,
@@ -170,6 +173,7 @@ namespace GuildAdventure
         ProfessionsCraftOrderAutoSupply = 925,
         ProfessionsSkipIndoorNodes = 926,
         ProfessionsSkipGreyNodes = 927,
+        ProfessionsGatherBandFactor = 928,
         // Guild chat (700s)
         BotGuildChatMinSeconds = 701,
         BotGuildChatMaxSeconds = 702,
@@ -197,11 +201,16 @@ namespace GuildAdventure
         StorageDarkmoonCards = 1016,
         StorageReputationTurnIns = 1017,
         AuctionSellUnsold = 1018,
+        LootWornStorageGear = 1019,
         // Farm orders (1100s)
         FarmLevelsBelow = 1101,
         FarmGroundRadius = 1102,
         FarmMinSpawns = 1103,
         FarmMaxDistance = 1104,
+        FarmGuildLevellingReach = 1105,
+        FarmGuildGiveBackFailures = 1106,
+        FarmPoorGroundShare = 1107,
+        FarmMinDropChance = 1108,
         // Dungeon runs (1200s, package PW)
         DungeonsEngageMargin = 1201,
         DungeonsBigPullAt = 1202,

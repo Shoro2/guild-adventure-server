@@ -3404,8 +3404,21 @@ namespace
                             foes[i]->GetName());
                         break;
                     }
-        verdict.need = FightNeed(player, foes, CostOf(rt, player->GetLevel()), &weights, &rt);
+        // (L18) Four or more at once scatter and hit together, whatever the two-foe share says: the pull counts them as
+        // the spot verdict and the look on the way do (Escape::CrowdTail: up to twice from three foes to four), and
+        // for such a crowd the confident limit holds no more than Risk.MaxFightCostPercent itself. Thanegrim, a
+        // level-45 warrior, began a pull of seven Bloodsail foes four and five levels below it eleven seconds after
+        // the check had refused the same camp by two points and died; Stonehorn, a level-60 warrior, pulled five
+        // Tortured Sentinels three levels below it and died with six on it. Own pulls that ended with five or more at
+        // once: 47 fights over two days, 10 deaths and 16 potions (2026-12-03).
+        float crowd = 0.0f;
+        for (std::size_t i = 0; i < foes.size() && i < weights.size(); ++i)
+            if (int32(foes[i]->GetLevel()) + Escape::GroupLevelsBelow >= int32(player->GetLevel()))
+                crowd += weights[i];
+        verdict.need = FightNeed(player, foes, CostOf(rt, player->GetLevel()), &weights, &rt) * Escape::CrowdTail(crowd);
         verdict.limit = Risk::EffectiveFightCostLimit(player);
+        if (crowd > 3.0f && !Risk::IsStruggling(player))
+            verdict.limit = std::min(verdict.limit, sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent));
         verdict.budget = PullBudget(player);
         verdict.together = sSquadService.CountTogether(player, SquadPartnerYards);
         uint32 serious = 0;
@@ -3426,7 +3439,8 @@ namespace
             std::vector<float> moreWeights = weights;
             more.push_back(target);
             moreWeights.push_back(1.0f);
-            float const reserve = FightNeed(player, more, CostOf(rt, player->GetLevel()), &moreWeights, &rt);
+            float const reserve = FightNeed(player, more, CostOf(rt, player->GetLevel()), &moreWeights, &rt) *
+                Escape::CrowdTail(crowd + 1.0f);
             if (reserve > verdict.budget * verdict.limit)
             {
                 verdict.need = reserve;
@@ -3899,6 +3913,16 @@ static bool QuestWants(Player* player, Creature const* target, BotRuntime const*
                 if (std::find(sources.begin(), sources.end(), entry) != sources.end())
                     return true;
             }
+        // The droppers of what an objective's interaction lacks (a key, a reagent): the quest planner sends the bot to
+        // them first, and the check before a pull let them go beside the way (Thalindra left Grimtotem Breakers lying
+        // four times on its way to the cages of "Prisoners of the Grimtotems", L12 C, 2026-12-03).
+        for (int32 o = 0; o < QUEST_OBJECTIVES_COUNT + QUEST_ITEM_OBJECTIVES_COUNT; ++o)
+            if (uint32 const key = QuestInteraction::LackedKey(player, quest, o))
+            {
+                std::vector<uint32> const sources = sWorldIndex.GetItemSourceCreatures(key);
+                if (std::find(sources.begin(), sources.end(), entry) != sources.end())
+                    return true;
+            }
     }
     // Also recognize creatures needed for transitive provider sub-quests (including QuestMethod == 0 direct turn-in
     // sub-quests that never enter player->getQuestStatusMap()).
@@ -3965,6 +3989,20 @@ static bool OffItsWork(Player* player, BotRuntime& rt, Creature* target)
     // Never drop a target that the planner is actively pulling or peeling as an outer camp guard for the current task (F-96).
     if (rt.pull.active && rt.pull.target == target->GetGUID())
         return false;
+    // A gated kill (the crocolisks of "The Grimtotem Weapon"): only a creature within the reach of the bot's own totem is
+    // its work; one elsewhere gives no credit (StepGatedKill plants the totem first, then turns the bot to them).
+    // (Also the one it walks up to to plant the totem beside, and while the totem stands those near it that it pulls to
+    // it: the check before a pull let go of the crocolisk Ravenhoof went for, 29 yd away, and of those it pulled,
+    // G2b addendum, 2026-12-03.)
+    if (rt.task.kind == TaskKind::Interact && !rt.task.plan.gateKill.empty() &&
+        std::find(rt.task.plan.gateKill.begin(), rt.task.plan.gateKill.end(), target->GetEntry()) != rt.task.plan.gateKill.end())
+    {
+        if (QuestInteraction::NearOwnTotem(player, rt.task.plan, target))
+            return false;
+        if (Creature const* totem = QuestInteraction::OwnTotem(player, rt.task.plan))
+            return target->GetExactDist2d(totem) > rt.task.plan.gateRange + 15.0f;
+        return rt.task.approachTarget != target->GetGUID();
+    }
     if (!rt.task.spot.gameObject && rt.task.spot.entry && target->GetEntry() == rt.task.spot.entry)
         return false;
     // (A creature that does not attack by itself, a neutral one, stands in nobody's way however near it is: a level-1
@@ -4028,7 +4066,12 @@ static bool IsBystander(Player* player, Creature* target)
     // came at the bot all the same, and a grind spot with it "counted as empty" after a minute of no fight, round 231.)
     FactionTemplateEntry const* faction = target->GetFactionTemplateEntry();
     bool const serves = (target->GetNpcFlags() & Services) && faction && !faction->IsHostileToPlayers();
-    if (!civilian && !serves)
+    // (L34) The civilian flag alone does not make a plain beast a bystander: an ordinary beast without a service is
+    // fought like any other creature. Goretusks (level 14-15, skinnable) carry the flag in the world database; a Skinning
+    // catch-up in Westfall chose them, the check before a pull let every one go, and four grinds in a row ended "no fight
+    // comes of its targets" (Fizzwhirl, 2026-12-03). 142 kinds of beast up to level 60 carry it.
+    bool const plainBeast = target->GetCreatureType() == CREATURE_TYPE_BEAST && !target->GetNpcFlags() && !target->isElite();
+    if ((!civilian || plainBeast) && !serves)
         return false;
     return !QuestWants(player, target);
 }

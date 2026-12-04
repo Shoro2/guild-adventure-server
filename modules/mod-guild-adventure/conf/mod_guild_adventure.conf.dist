@@ -370,6 +370,19 @@ GuildAdventure.Storage.UnwornBound = 1
 GuildAdventure.LootFilter.WornGear = 1
 
 #
+#    GuildAdventure.LootFilter.WornStorageGear
+#        Description: A weapon or armour piece a guild character took out of the guild storage, has worn (so it is
+#                     soulbound and the storage cannot take it back) and will not wear again goes the way
+#                     GuildAdventure.LootFilter.WornGear says too (disenchanted or sold). Off, such pieces stay in its
+#                     bags for good, and the bags of a bot that takes much gear out of the storage fill up with them.
+#                     Bot setting LootFilter.WornStorageGear (the design log section 7 WG2, docs/storage.md "Gear it has
+#                     worn").
+#        Default:     1 - (Disenchant or sell them like other worn gear; the owner, 2026-12-03)
+#                     0 - (Keep them in the bags)
+
+GuildAdventure.LootFilter.WornStorageGear = 1
+
+#
 #    GuildAdventure.LootFilter.SpareQuestItems
 #        Description: A grey or white quest item in the bags of an AI-played guild character that no quest in its log
 #                     uses and no quest it can still do for experience asks for is sold at its next vendor visit, or
@@ -749,6 +762,27 @@ GuildAdventure.Travel.AvoidMobsMounted = 1
 GuildAdventure.Travel.AvoidMobsOnFoot = 0
 
 #
+#    GuildAdventure.Quests.RepeatableWorkers
+#        Description: At most this many of a guild's characters in one zone collect the items of the same
+#                     repeatable quest at a time (the Argent Dawn's turn-ins). The others take other work; what
+#                     they loot of it goes to the guild storage for the ones whose quest asks for it. Besides,
+#                     a spawn another guild character works at (within 40 yd) is not chosen by a second one.
+#                     Bot setting, per guild. 0 = no limit.
+#        Default:     3
+
+GuildAdventure.Quests.RepeatableWorkers = 3
+
+#
+#    GuildAdventure.Quests.ActiveZoneWeight
+#        Description: When a bot picks its next zone, a zone of its side where quests of its log wait (yellow or
+#                     green ones, or hand-ins) comes first while its way per quest is at most this many times that
+#                     of the best other zone; a zone much nearer or with many more quests wins otherwise. 1.0 = no
+#                     preference. Bot setting, per guild and per character.
+#        Default:     2.0
+
+GuildAdventure.Quests.ActiveZoneWeight = 2.0
+
+#
 #    GuildAdventure.Grind.Enable
 #        Description: A bot whose zone has no quest work for it grinds until it has (it never grinds while there is).
 #                     0: it waits instead.
@@ -801,6 +835,48 @@ GuildAdventure.Farm.MinSpawns = 4
 GuildAdventure.Farm.MaxDistance = 0
 
 #
+#    GuildAdventure.Farm.GuildLevellingReach
+#        Description: Guild farm orders (docs/orders.md "Farm orders"): a bot that levels (on the autopilot below the
+#                     level cap) is taken for such an order only when a creature it could farm the item from stands
+#                     within this many yards of it. Bots that do not level (idle, or at the level cap) come first,
+#                     the nearest first. 0: never a levelling bot. Bot setting, guild-wide.
+#        Default:     1500
+
+GuildAdventure.Farm.GuildLevellingReach = 1500
+
+#
+#    GuildAdventure.Farm.GuildGiveBackFailures
+#        Description: A worker gives a guild farm order back, and goes back to its own order, after this many of its
+#                     farm tasks in a row ended for what stood in the way or with no way to the hunting ground (that
+#                     ground is set aside for 20 minutes the first time, doubling with each further failure there up
+#                     to 160 minutes), and at once when it finds nothing it can farm the item from. The order does not
+#                     take that bot again for 30 minutes. Bot setting, guild-wide.
+#        Default:     3
+
+GuildAdventure.Farm.GuildGiveBackFailures = 3
+
+#
+#    GuildAdventure.Farm.PoorGroundShare
+#        Description: A hunting ground that yields less than this share (percent) of the best ground for the item on
+#                     the bot's land mass is not chosen, also while that best ground is set aside or emptied: the bot
+#                     waits for it (or a guild farm order is given back) instead of hunting where the item hardly
+#                     drops. An item every creature drops rarely (a world drop) still has its best ground. 0: any
+#                     ground. Bot setting.
+#        Default:     10
+
+GuildAdventure.Farm.PoorGroundShare = 10
+
+#
+#    GuildAdventure.Farm.MinDropChance
+#        Description: What a craft order of the guild lacks becomes a guild farm order only when a creature of the open
+#                     world gives it at least this often per kill (percent; skins count as they come). A material
+#                     creatures drop more rarely (Solid Stone at 0.02 %) is not farmed: the craft order waits for it.
+#                     0: any drop. Bot setting, guild-wide.
+#        Default:     1
+
+GuildAdventure.Farm.MinDropChance = 1
+
+#
 #    GuildAdventure.Vendor.Trips
 #        Description: When a bot goes to a vendor (selling, repairing, food and drink).
 #                     0 - hub:  at a hub, right after it handed in a quest there (a vendor within 200 yards), and at
@@ -832,6 +908,18 @@ GuildAdventure.Quests.ItemsFromGuild = 1
 #        Default:     1 - (Enabled)
 
 GuildAdventure.Quests.AbandonGrey = 1
+
+#
+#    GuildAdventure.Quests.SkipReputation
+#        Description: An AI-played guild character neither takes nor works the reputation turn-ins (repeatable,
+#                     daily or weekly quests that give reputation for items, such as the Argent Dawn's scourgestones)
+#                     and the cloth donations (wool, silk, mageweave or runecloth for reputation at a cloth
+#                     quartermaster), and gives such a quest back when it has one. The items they ask for are not
+#                     kept for them either. Also a bot setting (per guild and per bot). The design log section 7 L17.
+#        Default:     1 - (Leave them alone; the owner, 2026-12-03)
+#                     0 - (Work them like any quest)
+
+GuildAdventure.Quests.SkipReputation = 1
 
 #
 #    GuildAdventure.Professions.LearnInPlace
@@ -894,6 +982,18 @@ GuildAdventure.Professions.CatchUpGathering = 1
 #        Default:     25
 
 GuildAdventure.Professions.CatchUpMinGap = 25
+
+#
+#    GuildAdventure.Professions.GatherBandFactor
+#        Description: A gathering round (a catch-up of Mining or Herbalism, the profession mode) goes to the nearest
+#                     node of the best colour the skill gains a point from: orange (every time on this server), then
+#                     yellow (three times in four); green only when neither is on the bot's land mass. The nearest
+#                     orange node is taken only when it is at most this many times as far as the nearest yellow one;
+#                     else the yellow one. 0: orange at any distance on the land mass. A bot setting, per guild and
+#                     per bot.
+#        Default:     2.0
+
+GuildAdventure.Professions.GatherBandFactor = 2.0
 
 #
 #    GuildAdventure.Professions.FocusBehind

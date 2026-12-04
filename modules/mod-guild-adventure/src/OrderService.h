@@ -176,6 +176,11 @@ namespace GuildAdventure
         float blockedX = 0.0f, blockedY = 0.0f;
         bool straightTried = false;    // Objective: the road map's way was far around, the path finder was asked for a straight one
         float walkX = 0.0f, walkY = 0.0f; // where WalkTo last sent NewRpg (a route point or the destination)
+        // WalkTo's last destination: the navmesh is asked for it when the ground check keeps refusing the steps of a
+        // walk (OpenWayAfterRefusal, L13).
+        bool walkDestSet = false;
+        uint32 walkDestMap = 0;
+        float walkDestX = 0.0f, walkDestY = 0.0f, walkDestZ = 0.0f;
         // A walk NewRpg does not get on with is walked by the planner itself (OrderService::OwnStep).
         bool ownSteps = false;
         uint32 stallSince = 0;         // getMSTime() since WalkTo has seen the bot at (stallX, stallY)
@@ -223,6 +228,27 @@ namespace GuildAdventure
             ++openTries;
             openTriedX = x;
             openTriedY = y;
+            return true;
+        }
+        // The short-walk shortcut's own tries (WalkTo: a short walk the road map takes a long way round asks the whole
+        // navmesh for a shorter one), by the same rule as OpenTryDue and counted apart from it: a way the shortcut
+        // refuses is no answer for a target on another level, and the ways out of a dead end (SetAsideOtherLevel,
+        // CutOffWayOut, OpenWayAfterRefusal, the planner's own steps) need their tries. (Zalinja, 56, in Tanaris: two
+        // shortcut questions on the way to Andormu, 219 yd under the desert in the Caverns of Time, refused the
+        // navmesh's 2141 yd for being longer than 1916 and 1600 yd, without a line, and the set-aside of Andormu found
+        // no try left and asked nothing, L25, 2026-12-03.)
+        float shortcutTriedX = 0.0f, shortcutTriedY = 0.0f;
+        uint8 shortcutTries = 0;
+        bool ShortcutTryDue(float x, float y)
+        {
+            constexpr float AgainYards = 40.0f;
+            constexpr uint8 MaxTries = 3;
+            if (openWay || (shortcutTries && (shortcutTries >= MaxTries ||
+                    (x - shortcutTriedX) * (x - shortcutTriedX) + (y - shortcutTriedY) * (y - shortcutTriedY) < AgainYards * AgainYards)))
+                return false;
+            ++shortcutTries;
+            shortcutTriedX = x;
+            shortcutTriedY = y;
             return true;
         }
         uint8 openRefusals = 0;     // refused steps let pass while it walks the navmesh's way (SetAsideOtherLevel)
@@ -403,6 +429,7 @@ namespace GuildAdventure
         // Escort
         uint32 escortEntry = 0;        // the NPC to stay with
         bool escortMoved = false;      // the NPC has left its spot (the escort runs)
+        uint32 escortWalkUntil = 0;    // (L20) getMSTime() until which the bot walks after the NPC by its own walks
         uint32 escortSeenAt = 0;       // getMSTime() the NPC was last in sight
 
         // Interact (docs/orders.md "Quest interactions")
@@ -416,7 +443,16 @@ namespace GuildAdventure
         uint8 spellIndex = 0;          // CastSpells: the next of `spells` to try on the current target
         std::vector<uint32> spells;
         ObjectGuid actTarget;          // the creature or game object acted on last
+        bool actChanneled = false;     // Interact: the last act started a channel (its credit comes at its end)
         std::vector<ObjectGuid> usedTargets; // acted on without progress, or done (not chosen again by this task)
+        // Interact: the last act failed for something the bot fixes itself (moving, mounted, a shapeshift form, sitting):
+        // no miss and the target stays; from the fourth such act in a row it counts as a miss again (L12).
+        bool lastActFixable = false;
+        uint8 fixableFails = 0;
+        bool holdGain = false;         // Interact: progress came while an object its item put down still stood (L16)
+        bool holdSaid = false;         // Interact: the wait for that object is in the log
+        bool cooldownSaid = false;     // Interact: the wait for the item's cooldown is in the log
+        std::vector<ObjectGuid> retriedTargets; // Interact: given back once after a channel without credit (#21)
         // A follower's aid (AidFollower, any task that leads an NPC)
         uint32 aidAt = 0;              // getMSTime() of the last use of the aid or the last opening of its chest
         uint32 aidNeedSince = 0;       // getMSTime() since the follower needs the aid, 0 = it does not
@@ -425,6 +461,18 @@ namespace GuildAdventure
         bool leading = false;          // Interact: NewRpg walks at the spot (Travel profile): Provoke's lead, a target far above or below
         ObjectGuid approachTarget;     // Interact: the creature or object the last yards go to ...
         uint32 approachSince = 0;      // ... since getMSTime(), 0 = none
+        // A gated kill (StepGatedKill): fights against the plan's creatures since the last progress, the fight counter and
+        // the count seen at the last step, since when no creature of the plan was in reach, when the item was last used
+        uint32 gateFights = 0;
+        uint32 gateFightsSeen = 0;
+        uint32 gateHave = 0;
+        uint32 gateLookSince = 0;
+        uint32 gatePlantedAt = 0;
+        uint8 gateFailures = 0;        // uses of the item the core refused in a row (not its cooldown)
+        uint32 gateNextTry = 0;        // getMSTime() before which the item is not used again after a refusal
+        uint32 gateStepAt = 0;         // StepGatedKillFight: the last step towards a foe to plant beside ...
+        ObjectGuid gateStepFoe;        // ... that foe ...
+        uint8 gateSteps = 0;           // ... and the steps towards it
 
         // Voyage
         TravelLink link;
@@ -536,6 +584,7 @@ namespace GuildAdventure
         uint32 strayLiftSince = 0;     // getMSTime(): a passenger of a lift without a ride of its own since then (StepStrayLiftPassenger)
         uint32 strayLiftStillSince = 0; // .. its platform has stood at one height since then (at a stop)
         float strayLiftZ = 0.0f;       // .. the platform's height at the last look
+        float strayLiftStayZ = 0.0f;   // .. the height of the last stop it stayed on at (no walk leads from it)
         ObjectGuid letGoOf;            // the last creature its AI was made to let go of (no way to it on the ground)
         ObjectGuid reachLooked;        // the last target the check before a pull found a way on the ground to (CheckPull)
         uint32 letGoAt = 0;            // getMSTime() of that
@@ -584,10 +633,12 @@ namespace GuildAdventure
         {
             uint8 count = 0;
             uint32 at = 0;             // getMSTime() of the first of them
+            uint8 noWay = 0;           // (L7) how many of them ended "no way to its level"
         };
         std::unordered_map<uint32, QuestMiss> questMisses;
         uint32 missQuest = 0;          // the quest of the task that last ended that way (PlanQuests looks at it), 0 = none
         uint32 missMark = 0;           // how far that quest was when the task began
+        bool missNoWay = false;        // (L7) that task ended "no way to its level"
         uint32 taskQuestMark = 0;      // how far the running task's quest was when the task began
         // Travels begun again and again without getting nearer (a pack or a fight on the way each time).
         uint8 errandTravelStarts = 0;
@@ -615,6 +666,11 @@ namespace GuildAdventure
         // Each time the zone rests twice as long; a level-up starts the count anew.
         std::unordered_map<uint32, std::pair<uint8, uint8>> zoneStrikes;
         uint32 lastCrossingAt = 0;     // getMSTime() when the bot last went ashore from a ship or zeppelin (0 = never)
+        // When the bot last went ashore from a ship or zeppelin at all (a shore leave included), and that transport's
+        // entry: aboard the same one again soon after, without a voyage of its own, the task it was on leads back aboard
+        // (OrderService::UpdateBot, L8).
+        uint32 ashoreAt = 0;           // getMSTime() (0 = not lately)
+        uint32 ashoreFrom = 0;         // the transport's entry
         uint32 lastTramAbortAt = 0;    // getMSTime() when a Deeprun Tram attempt aborted (brief cooldown against ping-pong)
         // A bot that has gone ashore stays on that side of the sea for an hour, whatever the other side seems to offer.
         static constexpr uint32 SeaCrossRestMs = 60 * 60 * 1000;
@@ -810,6 +866,15 @@ namespace GuildAdventure
         uint8 travelStuckCount = 0;
         std::unordered_map<uint32, uint32> unreachableZones; // zone -> getMSTime() until which it is set aside
         [[nodiscard]] bool IsZoneUnreachable(uint32 zoneId) const;
+        // (L30) The rests among them that the bot set for "nothing in the zone it can safely get to" or two deaths there:
+        // they hold across the clears that drop what it waits with (the hearthstone's landing, the no-zone hold, the idle
+        // way out). A warlock of 53 hearthed out of the Blasted Lands after "nothing it can safely get to" and picked the
+        // Blasted Lands again from its inn 2.5 minutes later, 27 minutes back among the same creatures (2026-12-03).
+        std::unordered_map<uint32, uint32> safeRestZones; // zone -> getMSTime() until which its rest holds
+        void SetSafeRest(uint32 zoneId, uint32 until);
+        // Puts the safe rests that are not over back into unreachableZones (only that of `onlyZone` when it is not 0)
+        // and returns how many.
+        uint32 KeepSafeRests(uint32 now, uint32 onlyZone = 0);
 
         // Active quest commitment: once a bot starts working on a quest's objectives, it finishes that quest before
         // moving on to another quest, only leaving it after multiple flees/blocks/deaths or if no spawn is available
@@ -1599,6 +1664,9 @@ namespace GuildAdventure
             uint32 objectStillSince = 0;   // getMSTime() of that (wall clock: a group that is busy all the time never moved its clock)
             uint32 objectHopFor = 0;       // the object (entry) the group was put beside already
             uint32 objectsUsed = 0;
+            // run.boss + 1 of the boss whose object phase began: it goes on wherever the walk to an object leads, until
+            // the boss is woken or given up (bug triage #22)
+            uint32 objectPhaseBoss = 0;
             uint32 eventRouteSteps = 0; // steps towards that point (it is put there when it does not get to it)
             bool eventRouteBegun = false;
             uint32 eventHops = 0;
@@ -1774,6 +1842,7 @@ namespace GuildAdventure
             uint8 noticeLevel = 0;     // ... at which level of the bot
             uint32 looted = 0;         // items of the order looted since it began (or since the bot entered the world)
             uint32 nextStockLook = 0;  // getMSTime(): when the stock is next counted for the order's target stock
+            uint8 failures = 0;        // farm tasks in a row that ended for what stood in their way or with no way (ClearTask)
             // Grounds it has emptied: not chosen again before their creatures are back.
             struct Emptied
             {
@@ -1788,6 +1857,16 @@ namespace GuildAdventure
             uint32 corpseSince = 0;    // getMSTime()
             uint32 corpseAssert = 0;   // getMSTime() of the last walk command to it
             std::vector<ObjectGuid> corpsesLeft; // corpses it did not get to: not tried again
+            // Grounds where a farm task ended with no way there, blocked or stuck: each further failure at one doubles how
+            // long it is set aside (20, 40, 80, 160 min), so a ground it cannot get to is not tried after every journey.
+            struct Unreached
+            {
+                uint32 mapId = 0;
+                float x = 0.0f;
+                float y = 0.0f;
+                uint8 count = 0;
+            };
+            std::vector<Unreached> unreached;
         };
         Farm farm;
 
@@ -1816,6 +1895,7 @@ namespace GuildAdventure
             ObjectGuid quietOnWay;     // member in a dungeon run: a creature in no fight its way to its leader passes
             std::string quietName;     // ... its name and level, for the log
             bool waitsForFetch = false; // member: it waits where it is while its leader comes back for it (it holds)
+            std::unordered_map<ObjectGuid, uint32> foeActiveAt; // leader in a dungeon run: when a member's fight last did something
             uint32 nextQuests = 0;     // member: when it next looks at its leader's quests
             std::unordered_set<uint32> shared;             // member: quests it took because its leader took them
             std::unordered_map<uint32, uint32> skipShare;  // quest -> getMSTime() until which it is not tried again
@@ -1825,6 +1905,10 @@ namespace GuildAdventure
             uint32 farmOrder = 0;       // guild farm order id when in a temporary elite farm group (0 = none)
             bool meeting = false;
             bool meetFailed = false;
+            // A quest partner's meeting walks that ended for what stood in its way (a pack, a refused way); after two it
+            // waits where it stands and its leader comes to fetch it (partnerWaits; StepPartnerMeet, UpdateSquad, L32).
+            uint8 meetBlocked = 0;
+            bool partnerWaits = false;
             // A member on another level than its leader with no way on foot to it (the leader rode a lift): it walks to
             // it along the roads, as a quest partner does (meeting set too); not again before rejoinPauseUntil after a
             // walk that found no way either.
@@ -2062,6 +2146,10 @@ public:
     // Whether the risk model lets this character fight `count` creatures of up to `level` at once (true for a character
     // the planner does not play). For `.ga admin route`: the route a bot's walk would take.
     [[nodiscard]] bool CanTakeGroup(Player const* player, uint8 level, uint8 count) const;
+    // A check for WorldIndex::NextTravelLink: whether the bot could go on from a crossing's arrival to the place
+    // (ReachableFromArrival). For a far place other code chooses (a farm ground or vendor across the sea).
+    [[nodiscard]] WorldIndex::ArrivalCheck ArrivalCheckFor(Player const* player, GuildAdventure::BotRuntime const& rt, uint32 destMap,
+        float destX, float destY, float destZ, uint32 destZone = 0) const;
 
     // Master policy for GuildBotHolder: only bots that follow get a playerbots master (a leader without an order
     // always has one).
@@ -2193,6 +2281,18 @@ private:
     // sailed to Theramore for Thousand Needles, which lies behind a marsh ten levels above it, and stood on the pier.
     bool ReachableFromLanding(Player* player, GuildAdventure::BotRuntime const& rt, GuildAdventure::TravelLink const& link,
         GuildAdventure::ZoneTemplate const& zone) const;
+    // The same for any place (destMap, destX, destY, destZ; arriving in `destZone` is enough): on foot from the arrival,
+    // or by a flight master there and one within 1500 yd of the place (or in its zone). Judged once in ten minutes per
+    // bot. A level-60 tauren took the Portal to Blasted Lands for a ground in the Badlands, and from the Dark Portal every
+    // way north passes Nethergarde Keep, with no flight master of the Horde there (L15).
+    bool ReachableFromArrival(Player const* player, GuildAdventure::BotRuntime const& rt, GuildAdventure::TravelLink const& link,
+        uint32 destMap, float destX, float destY, float destZ, uint32 destZone = 0) const;
+    // The next ship, zeppelin or portal towards a place on another land mass: the nearest (WorldIndex::NextTravelLink),
+    // or, when the bot could not go on from its arrival to the place, the nearest one from whose arrival it could; with
+    // none of those the nearest when `orStraight` (the voyage's own rules judge the rest there), else nullptr.
+    GuildAdventure::TravelLink const* CrossingTowards(Player const* player, GuildAdventure::BotRuntime const& rt,
+        GuildAdventure::Region from, GuildAdventure::Region to, uint32 destMap, float destX, float destY, float destZ,
+        uint32 destZone, uint8 level, bool orStraight) const;
     // A journey waits for a strong creature on its next stretch to pass (Escape::RoamerOnLeg); true: it waits, the
     // task's own step is skipped. `PauseForRoamer` begins such a wait (false: the task has waited long enough).
     bool StepRoamerWait(Player* player, GuildAdventure::BotRuntime& rt);
@@ -2244,6 +2344,12 @@ private:
     // An item for a weakened creature ("capture a raptor" below 20 % health): the fight down to the line, then the item.
     // Also called in a fight, where the planner does not run the task (true: it acted or waits on the fight).
     bool StepWeaken(Player* player, GuildAdventure::BotRuntime& rt);
+    // A gated kill (InteractionPlan::gateKill, OrderInteraction.cpp): plant the item's creature beside the creatures to
+    // kill, kill them within its reach while it stands, plant it again when it is gone.
+    bool StepGatedKill(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::BotRuntime& rt, uint32 have, uint32 need);
+    // The same in a fight (StepFast, four times a second): no totem stands and a creature of the plan fights the bot or
+    // its pet: the totem beside the fight, a few steps towards the foe first when it stands too far (true: it acted).
+    bool StepGatedKillFight(Player* player, GuildAdventure::BotRuntime& rt);
     bool StepProvoke(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::BotRuntime& rt);
     // Long walks: fly instead when the bot knows a flight path that saves most of the way.
     // `anyWalkShare`: also when the walks to the master and from the landing are most of the way (the way on foot was
@@ -2372,6 +2478,10 @@ private:
     // A bot cut off from every road where it stands: the way it came first (StartTrailOut), what led it there set aside,
     // the rescue only when it has no trail to walk back.
     bool CutOffWayOut(Player* player, GuildAdventure::BotRuntime& rt, char const* what);
+    // The ground check keeps refusing a walk's steps: the whole navmesh is asked once per task for WalkTo's destination
+    // (or the task's spot) before the task ends for "no way on foot" or its target is set aside; a way of up to 4000 yd
+    // it judges safe is walked as an open way (L13).
+    bool OpenWayAfterRefusal(Player* player, GuildAdventure::BotRuntime& rt);
     // A bot cut off from every road on a patch of walkable ground the path finder joins to nothing (a rock top a fight
     // carried it onto): one straight step down off its edge onto ground from which the path finder walks to a road, the
     // step probed for the ground first. False when it has no such step.
@@ -2380,7 +2490,8 @@ private:
     bool LiftOutOfGround(Player* player, GuildAdventure::BotRuntime& rt, std::string const& why);
     // True when the bot stands where the navmesh does not reach (a slope it slid onto in a fight, a roof, a ledge): the
     // core then has only straight lines for it, to the two nearest nodes of the road map as well.
-    bool IsOffNavmesh(Player* player) const;
+    // why: when it says no, the test that said so (for the log lines of the ways out).
+    bool IsOffNavmesh(Player* player, std::string* why = nullptr) const;
     // The bot stands on the path finder's ground: a short path from its feet starts on a polygon of the navmesh.
     bool StandsOnNavmesh(Player* player) const;
     // Quest items from the guild (QuestSupply.cpp): what an open quest of the bot asks for comes out of the guild

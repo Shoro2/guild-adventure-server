@@ -3,6 +3,8 @@
  */
 
 #include "PathProbe.h"
+#include "DatabaseEnv.h"
+#include "DetourCommon.h"
 #include "DetourNavMesh.h"
 #include "DetourNavMeshQuery.h"
 #include "GuildAdventureSettings.h"
@@ -18,11 +20,14 @@
 #include "Unit.h"
 #include "WorldSession.h"
 #include <algorithm>
+#include <array>
+#include <cfloat>
 #include <cmath>
 #include <functional>
 #include <limits>
 #include <mutex>
 #include <queue>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -230,10 +235,144 @@ namespace
     {
         std::unordered_set<dtTileRef> seenTiles;
         bool loggedStockFallback = false;
+        uint32 waysGeneration = 0;  // the generation of sSteepWays the loaded tiles were made walkable for
     };
     std::mutex sSteepNavMutex;
     std::unordered_map<dtNavMesh const*, SteepNavState> sSteepNavByMesh;
     std::unordered_map<Map const*, uint32> sSteepNavLastScanMs;
+
+    // Ways along which steep ground is walkable (ga_nav_steep_way); under sSteepNavMutex.
+    struct SteepWay
+    {
+        uint32 mapId = 0;
+        float radius = 0.0f;
+        std::vector<std::array<float, 3>> points;  // Detour's axes: (y, z, x) of the world
+        float lo[3] = { 0.0f, 0.0f, 0.0f };
+        float hi[3] = { 0.0f, 0.0f, 0.0f };
+    };
+    std::vector<SteepWay> sSteepWays;
+    uint32 sSteepWaysGeneration = 1;
+    constexpr float SteepWayHeight = 5.0f;  // a polygon this far above or below a stretch of the way does not count
+
+    // Whether a polygon lies within the way's radius of one of its stretches (across: Detour's x and z) and within
+    // SteepWayHeight of its height. The same test as tools/navpath's PolyNearWay, which the generator walks with.
+    bool PolyNearSteepWay(dtMeshTile const* tile, dtPoly const& poly, SteepWay const& way)
+    {
+        float verts[DT_VERTS_PER_POLYGON * 3];
+        float lo[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+        float hi[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+        int const n = poly.vertCount;
+        for (int i = 0; i < n; ++i)
+        {
+            dtVcopy(&verts[i * 3], &tile->verts[poly.verts[i] * 3]);
+            dtVmin(lo, &verts[i * 3]);
+            dtVmax(hi, &verts[i * 3]);
+        }
+        float const r = way.radius;
+        if (hi[0] < way.lo[0] - r || lo[0] > way.hi[0] + r || hi[2] < way.lo[2] - r || lo[2] > way.hi[2] + r ||
+            hi[1] < way.lo[1] - SteepWayHeight || lo[1] > way.hi[1] + SteepWayHeight)
+            return false;
+        float const r2 = r * r;
+        for (std::size_t s = 1; s < way.points.size(); ++s)
+        {
+            float const* a = way.points[s - 1].data();
+            float const* b = way.points[s].data();
+            if (hi[1] < std::min(a[1], b[1]) - SteepWayHeight || lo[1] > std::max(a[1], b[1]) + SteepWayHeight)
+                continue;
+            if (std::max(a[0], b[0]) < lo[0] - r || std::min(a[0], b[0]) > hi[0] + r ||
+                std::max(a[2], b[2]) < lo[2] - r || std::min(a[2], b[2]) > hi[2] + r)
+                continue;
+            if (dtPointInPolygon(a, verts, n) || dtPointInPolygon(b, verts, n))
+                return true;
+            for (int i = 0, j = n - 1; i < n; j = i++)
+            {
+                float const* p = &verts[j * 3];
+                float const* q = &verts[i * 3];
+                float sp = 0.0f, tq = 0.0f, t = 0.0f;
+                if (dtIntersectSegSeg2D(a, b, p, q, sp, tq) && sp >= 0.0f && sp <= 1.0f && tq >= 0.0f && tq <= 1.0f)
+                    return true;
+                if (dtDistancePtSegSqr2D(p, a, b, t) <= r2 || dtDistancePtSegSqr2D(a, p, q, t) <= r2 ||
+                    dtDistancePtSegSqr2D(b, p, q, t) <= r2)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    // The steep polygons of a tile along the ways of its map become walkable ground. Under sSteepNavMutex.
+    uint32 WalkableSteepTileLocked(dtNavMesh* navMesh, dtMeshTile const* tile, uint32 mapId)
+    {
+        if (sSteepWays.empty() || !navMesh || !tile || !tile->header || !tile->polys || !tile->verts)
+            return 0;
+        float const* tlo = tile->header->bmin;
+        float const* thi = tile->header->bmax;
+        dtPolyRef const base = navMesh->getPolyRefBase(tile);
+        uint32 cleared = 0;
+        for (SteepWay const& way : sSteepWays)
+        {
+            float const r = way.radius;
+            if (way.mapId != mapId || thi[0] < way.lo[0] - r || tlo[0] > way.hi[0] + r || thi[2] < way.lo[2] - r ||
+                tlo[2] > way.hi[2] + r)
+                continue;
+            for (int p = 0; p < tile->header->polyCount; ++p)
+            {
+                dtPoly const& poly = tile->polys[p];
+                if (poly.getType() != DT_POLYTYPE_GROUND || poly.flags != NAV_GROUND_STEEP || poly.vertCount < 3)
+                    continue;
+                if (!PolyNearSteepWay(tile, poly, way))
+                    continue;
+                dtPolyRef const ref = base | dtPolyRef(p);
+                navMesh->setPolyFlags(ref, NAV_GROUND);
+                navMesh->setPolyArea(ref, NAV_GROUND);
+                ++cleared;
+            }
+        }
+        return cleared;
+    }
+}
+
+void GuildAdventure::LoadWalkableSteepWays()
+{
+    std::vector<SteepWay> ways;
+    if (QueryResult result = WorldDatabase.Query("SELECT map_id, radius, points FROM ga_nav_steep_way"))
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            SteepWay way;
+            way.mapId = fields[0].Get<uint32>();
+            way.radius = fields[1].Get<float>();
+            std::istringstream points(fields[2].Get<std::string>());
+            std::string point;
+            while (std::getline(points, point, ';'))
+            {
+                std::istringstream xyz(point);
+                float x = 0.0f, y = 0.0f, z = 0.0f;
+                if (xyz >> x >> y >> z)
+                    way.points.push_back({ y, z, x });
+            }
+            if (way.points.size() < 2 || way.radius <= 0.0f)
+                continue;
+            dtVcopy(way.lo, way.points[0].data());
+            dtVcopy(way.hi, way.points[0].data());
+            for (auto const& p : way.points)
+            {
+                dtVmin(way.lo, p.data());
+                dtVmax(way.hi, p.data());
+            }
+            ways.push_back(std::move(way));
+        } while (result->NextRow());
+    }
+    std::lock_guard<std::mutex> guard(sSteepNavMutex);
+    sSteepWays = std::move(ways);
+    ++sSteepWaysGeneration;
+    LOG_INFO("module", "mod-guild-adventure: {} ways with walkable steep ground (ga_nav_steep_way)", sSteepWays.size());
+}
+
+uint32 GuildAdventure::WalkableSteepTile(dtNavMesh* navMesh, dtMeshTile const* tile, uint32 mapId)
+{
+    std::lock_guard<std::mutex> guard(sSteepNavMutex);
+    return WalkableSteepTileLocked(navMesh, tile, mapId);
 }
 
 uint32 GuildAdventure::TagStockSteepTile(dtNavMesh* navMesh, dtMeshTile const* tile)
@@ -337,24 +476,33 @@ void GuildAdventure::EnsureSteepPolyTags(Map* map, bool force)
     }
 
     SteepNavState& state = sSteepNavByMesh[navMesh.get()];
+    // Ways read (again) since the last scan: the tiles loaded before them are made walkable along them too.
+    bool const waysChanged = state.waysGeneration != sSteepWaysGeneration;
+    state.waysGeneration = sSteepWaysGeneration;
     dtNavMesh const* constMesh = navMesh.get();
     int const maxTiles = constMesh->getMaxTiles();
     uint32 newlyTagged = 0;
     uint32 newlyTaggedTiles = 0;
+    uint32 madeWalkable = 0;
     for (int i = 0; i < maxTiles; ++i)
     {
         dtMeshTile const* tile = constMesh->getTile(i);
         if (!tile || !tile->header)
             continue;
         dtTileRef const ref = constMesh->getTileRef(tile);
-        if (!state.seenTiles.insert(ref).second)
-            continue;
-        if (uint32 const n = TagStockSteepTile(navMesh.get(), tile))
-        {
-            newlyTagged += n;
-            ++newlyTaggedTiles;
-        }
+        bool const fresh = state.seenTiles.insert(ref).second;
+        if (fresh)
+            if (uint32 const n = TagStockSteepTile(navMesh.get(), tile))
+            {
+                newlyTagged += n;
+                ++newlyTaggedTiles;
+            }
+        if (fresh || waysChanged)
+            madeWalkable += WalkableSteepTileLocked(navMesh.get(), tile, map->GetId());
     }
+    if (madeWalkable > 0)
+        LOG_INFO("module", "mod-guild-adventure: map {}: {} steep polygons along the ways with walkable steep ground "
+            "(ga_nav_steep_way) are walkable ground", map->GetId(), madeWalkable);
     if (newlyTagged > 0 && !state.loggedStockFallback)
     {
         state.loggedStockFallback = true;
@@ -602,6 +750,19 @@ bool ComputeWalkReaches(WorldObject const* source, float x, float y, float z, fl
         Movement::PointsArray const& points = path.GetPath();
         if ((type & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_SHORTCUT)) || points.size() < 2)
             return false;
+        // A start far from the navmesh: the path begins with a stretch from the start to the nearest polygon, through
+        // whatever lies between (bug triage L3: a mage on a cave floor of Tanaris' Gaping Chasm, 35 yd under the surface,
+        // "reached" road node 3158 92 yd away by a path whose first leg ran 35 yd up through the rock, so IsCutOff never
+        // saw it cut off, for 34 minutes). Its first stretch has to be one the ground guard lets a bot walk.
+        if (type & PATHFIND_FARFROMPOLY_START)
+        {
+            constexpr std::size_t HeadPoints = 12;
+            Movement::PointsArray head(points.begin(), points.begin() + std::min(points.size(), HeadPoints));
+            PathReport headReport;
+            Sample(source, head, 0.0f, headReport);
+            if (headReport.LeavesTheGround())
+                return false;
+        }
         float hopLength = 0.0f;
         for (std::size_t i = 1; i < points.size(); ++i)
             hopLength += (points[i] - points[i - 1]).length();

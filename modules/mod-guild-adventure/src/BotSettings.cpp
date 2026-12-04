@@ -175,6 +175,10 @@ namespace
             GA_BOOL(questsAbandonGrey),
             "Abandon grey quests",
             "A bot abandons a quest as soon as it is grey for it (far below its level). A finished grey quest is still handed in when its ender is close by; otherwise it is abandoned too." },
+        { Setting::QuestsSkipReputation, "Quests.SkipReputation", "quests", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
+            GA_BOOL(questsSkipReputation),
+            "Leave reputation and cloth quests alone",
+            "A bot neither takes nor works the reputation turn-ins (repeatable quests that give reputation for items) and the cloth donations (cloth for reputation at a quartermaster), and gives them back when it has one. Off: they are worked like any quest." },
         { Setting::SquadsQuestPartners, "Squads.QuestPartners", "quests", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(squadsQuestPartners),
             "Quest partners for hard quests",
@@ -221,6 +225,14 @@ namespace
             GA_BOOL(travelAvoidMobsOnFoot),
             "Steer around creatures on foot",
             "While traveling on foot, a bot also makes a small detour around single hostile creatures on its path instead of walking into them." },
+        { Setting::QuestsRepeatableWorkers, "Quests.RepeatableWorkers", "quests", SettingType::Int, 0, 20, 1, 1, "bots", false, false, "",
+            GA_INT(questsRepeatableWorkers),
+            "Bots on one repeatable gathering quest",
+            "At most this many of the guild's characters in one zone collect the items of the same repeatable quest at a time (the Argent Dawn's turn-ins); the others take other work, and what they loot of it goes to the guild storage for the ones that need it. 0 = no limit." },
+        { Setting::QuestsActiveZoneWeight, "Quests.ActiveZoneWeight", "quests", SettingType::Decimal, 100, 1000, 25, 100, "", true, true, "",
+            GA_FLOAT(questsActiveZoneWeight, 100),
+            "Finish quests in the log first, up to",
+            "When a bot picks its next zone, a zone where quests of its log wait is chosen first while its way per quest is at most this many times that of the best other zone; a zone much nearer or with many more quests wins otherwise, and the quests in the log are done when the bot passes there. 1.00 = no preference." },
 
         // --- Grinding -------------------------------------------------------------------------------------------
         { Setting::GrindEnable, "Grind.Enable", "grind", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
@@ -257,6 +269,30 @@ namespace
             GA_FLOAT(farmMaxDistance, 1),
             "Farm only this near",
             "Hunting grounds are looked for at most this far from the bot. 0: anywhere on its land mass." },
+        { Setting::FarmGuildLevellingReach, "Farm.GuildLevellingReach", "farm", SettingType::Int, 0, 20000, 250, 1, "yd", false, false, "",
+            GA_INT(farmGuildLevellingReach),
+            "Guild farm orders: levelling bots only this near",
+            "A guild farm order takes a bot that levels (on the autopilot below the level cap) only when a creature it could farm "
+            "the item from is this near. Bots that do not level (idle, or at the level cap) come first wherever they are. "
+            "0: never a levelling bot." },
+        { Setting::FarmGuildGiveBackFailures, "Farm.GuildGiveBackFailures", "farm", SettingType::Int, 1, 10, 1, 1, "", false, false, "",
+            GA_INT(farmGuildGiveBackFailures),
+            "Guild farm orders: give back after this many failures",
+            "A bot gives a guild farm order back and goes back to its own order after this many of its farm tasks in a row "
+            "ended for what stood in the way or with no way to the hunting ground, and at once when it finds nothing it can "
+            "farm the item from. That order does not take it again for 30 minutes." },
+        { Setting::FarmPoorGroundShare, "Farm.PoorGroundShare", "farm", SettingType::Int, 0, 100, 5, 1, "%", true, true, "",
+            GA_INT(farmPoorGroundShare),
+            "Skip hunting grounds that yield little",
+            "A hunting ground that yields less than this share of the best ground for the item on the bot's land mass (set "
+            "aside or emptied ones included) is not chosen: the bot waits for the good ground, or gives a guild farm order "
+            "back. 0: any ground." },
+        { Setting::FarmMinDropChance, "Farm.MinDropChance", "farm", SettingType::Int, 0, 100, 1, 1, "%", false, true, "",
+            GA_INT(farmMinDropChance),
+            "Craft orders: farm only real drops",
+            "What a craft order of the guild lacks becomes a guild farm order only when a creature of the open world gives it "
+            "at least this often per kill (skins count as they come). A material creatures drop more rarely is not farmed: "
+            "the craft order waits for it. 0: any drop." },
 
         // --- Dungeon runs (package PW: the value of the bot that leads the run counts) ------------------------------
         { Setting::DungeonsEngageMargin, "Dungeons.EngageMargin", "dungeons", SettingType::Int, 0, 30, 1, 1, "yd", false, false, "",
@@ -493,6 +529,10 @@ namespace
             GA_INT(professionsCatchUpMinGap),
             "... only when it is this far behind",
             "A catch-up is a journey to where the skill can gather: it only begins when the skill is at least this many points below what the zone's lowest node asks for. 0 = for any gap." },
+        { Setting::ProfessionsGatherBandFactor, "Professions.GatherBandFactor", "professions", SettingType::Decimal, 0, 1000, 25, 100, "", true, false, "",
+            GA_FLOAT(professionsGatherBandFactor, 100),
+            "Gathering: orange only up to this times the way to yellow",
+            "A gathering round (a catch-up, the profession mode) goes to the nearest node of the best colour it gains from. It takes the nearest orange node only when that is at most this many times as far as the nearest yellow one; else the yellow one. Green only when neither is on its land mass. 2.00 = orange up to twice as far; 0 = orange at any distance." },
         { Setting::ProfessionsFocusBehind, "Professions.FocusBehind", "professions", SettingType::Int, 0, 300, 5, 1, "points", true, false, "",
             GA_INT(professionsFocusBehind),
             "Profession mode: a profession this far behind first",
@@ -639,6 +679,10 @@ namespace
             GA_BOOL(storageReserveForDungeons),
             "Dungeon runs may use the reserves",
             "The reserve of an item in the guild storage is what the bots leave there while they level. On: a dungeon run may use it (what its bots use at the start and after a wipe). Off: a dungeon run leaves the reserves too." },
+        { Setting::LootWornStorageGear, "LootFilter.WornStorageGear", "loot", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
+            GA_BOOL(lootWornStorageGear),
+            "Also worn gear that came out of the guild storage",
+            "A weapon or armour piece the bot took out of the guild storage, has worn (so it is soulbound and the guild storage cannot take it back) and will not wear again goes the way LootFilter.WornGear says too: disenchanted by the bot or sold at its next vendor visit. Off: such pieces stay in its bags, and its bags can fill up with them." },
         { Setting::LootSpareQuestItems, "LootFilter.SpareQuestItems", "loot", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(lootSpareQuestItems),
             "Quest items no quest needs any more",

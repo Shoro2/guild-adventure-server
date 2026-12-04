@@ -159,6 +159,7 @@ char const* GuildAdventure::ToString(QuestVerdict verdict)
         case QuestVerdict::Listed:        return "listed";
         case QuestVerdict::ScriptedEvent: return "scripted event";
         case QuestVerdict::Learned:       return "learned";
+        case QuestVerdict::BeyondCap:     return "beyond the level cap";
     }
     return "supported";
 }
@@ -202,6 +203,29 @@ void QuestSupport::Load()
             entries[questId] = { QuestVerdict::Listed, fields[1].Get<std::string>() };
             ++listed;
         } while (result->NextRow());
+    }
+
+    // (1b) Quests of content beyond the level cap: a quest whose zone lies in a region the level cap closes (Outland and
+    // Northrend at a cap of 60, WorldIndex::IsRegionBeyondCap) is given in classic zones too, and it sends the character
+    // there. "Through the Dark Portal" (9407, its Alliance twin 10119) is taken from the heralds in the Blasted Lands at
+    // level 58, and its ender stands in Hellfire Peninsula, behind the Dark Portal (the owner: classic content only,
+    // 2026-12-03). Only while the zones are held to the level cap and some are loaded (the region's test asks them).
+    uint32 beyondCap = 0;
+    if (GetSettings().zonesWithinLevelCap && !sGuildAdventureMgr.GetZones().empty())
+    {
+        for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+        {
+            if (entries.count(questId) || quest->GetZoneOrSort() <= 0)
+                continue;
+            AreaTableEntry const* area = sAreaTableStore.LookupEntry(uint32(quest->GetZoneOrSort()));
+            if (!area)
+                continue;
+            Region const region = GetRegion(area->mapid, area->zone ? area->zone : area->ID);
+            if (!sWorldIndex.IsRegionBeyondCap(region))
+                continue;
+            entries[questId] = { QuestVerdict::BeyondCap, Acore::StringFormat("content beyond the level cap ({})", ToString(region)) };
+            ++beyondCap;
+        }
     }
 
     // (2) Quests that complete through a script event: the "exploration or event" flag without an area trigger to walk
@@ -318,10 +342,10 @@ void QuestSupport::Load()
         std::shared_lock lock(_lock);
         escortCount = _escorts.size();
     }
-    LOG_INFO("module", "mod-guild-adventure: quest support: {} listed ({} more wait for their setting), {} scripted events, "
-        "{} learned quests are left alone by AI-played characters{}; {} escort quests are followed, {} event quests are played "
-        "({} ms)", listed, inactive, scripted, learned, GetSettings().questsFilter ? "" : " (filter off)", escortCount, played,
-        GetMSTimeDiffToNow(start));
+    LOG_INFO("module", "mod-guild-adventure: quest support: {} listed ({} more wait for their setting), {} beyond the level cap, "
+        "{} scripted events, {} learned quests are left alone by AI-played characters{}; {} escort quests are followed, {} event "
+        "quests are played ({} ms)", listed, inactive, beyondCap, scripted, learned, GetSettings().questsFilter ? "" : " (filter off)",
+        escortCount, played, GetMSTimeDiffToNow(start));
 }
 
 QuestVerdict QuestSupport::GetVerdict(uint32 questId) const
@@ -617,9 +641,63 @@ bool QuestSupport::IsNeededAsProviderSubQuest(Player* player, uint32 questId)
     return std::find(subQuests.begin(), subQuests.end(), questId) != subQuests.end();
 }
 
+bool QuestSupport::IsReputationQuest(Quest const* quest)
+{
+    static std::once_flag once;
+    static std::unordered_set<uint32> quests;
+    std::call_once(once, []()
+    {
+        for (auto const& [id, q] : sObjectMgr->GetQuestTemplates())
+        {
+            bool reputation = false;
+            for (uint8 i = 0; i < QUEST_REPUTATIONS_COUNT; ++i)
+                if (q->RewardFactionId[i] && (q->RewardFactionValueId[i] > 0 || q->RewardFactionValueIdOverride[i] > 0))
+                    reputation = true;
+            if (!reputation)
+                continue;
+            // Items only: no creature, object, player kill or exploration to it.
+            bool itemsOnly = q->GetReqItemsCount() > 0 && !q->GetPlayersSlain() &&
+                !q->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT);
+            for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT && itemsOnly; ++i)
+                if (q->RequiredNpcOrGo[i])
+                    itemsOnly = false;
+            if (!itemsOnly)
+                continue;
+            bool turnIn = q->IsRepeatable() || q->IsDailyOrWeekly();
+            if (!turnIn)
+            {
+                // A cloth donation: cloth only, and nothing but reputation (and money) for it.
+                bool cloth = true;
+                for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT && cloth; ++i)
+                    if (q->RequiredItemId[i])
+                    {
+                        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(q->RequiredItemId[i]);
+                        cloth = proto && proto->Class == ITEM_CLASS_TRADE_GOODS && proto->SubClass == ITEM_SUBCLASS_CLOTH;
+                    }
+                for (uint8 i = 0; i < QUEST_REWARDS_COUNT && cloth; ++i)
+                    if (q->RewardItemId[i])
+                        cloth = false;
+                for (uint8 i = 0; i < QUEST_REWARD_CHOICES_COUNT && cloth; ++i)
+                    if (q->RewardChoiceItemId[i])
+                        cloth = false;
+                turnIn = cloth;
+            }
+            if (turnIn)
+                quests.insert(id);
+        }
+        LOG_INFO("module", "mod-guild-adventure: {} reputation turn-ins and cloth donations are left alone while Quests.SkipReputation "
+            "is on", quests.size());
+    });
+    return quest && quests.count(quest->GetQuestId()) != 0;
+}
+
 bool QuestSupport::IsLeftAlone(Player const* player, uint32 questId) const
 {
     if (GetVerdict(questId) != QuestVerdict::Supported)
+        return true;
+    // (L17) Reputation turn-ins and cloth donations (the owner, 2026-12-03: [quote left out]): a level-60 bot farmed "A Donation of Wool" from creatures 30 levels below it for 37 minutes of tasks
+    // and ten lift rides, the guild storage feeding it a piece at a time.
+    if (sBotSettings.IsOn(player, Setting::QuestsSkipReputation) && IsReputationQuest(sObjectMgr->GetQuestTemplate(questId)))
         return true;
     // Escort and event quests are known whatever the conf says; the guild leader's settings decide per character
     // (GuildAdventure.Quests.Escorts / .Events are their defaults, docs/bot-settings.md).
@@ -719,7 +797,7 @@ std::vector<std::string> QuestSupport::Describe() const
     std::vector<std::string> lines;
     std::shared_lock lock(_lock);
 
-    uint32 listed = 0, scripted = 0, learned = 0;
+    uint32 listed = 0, scripted = 0, learned = 0, beyondCap = 0;
     std::vector<uint32> learnedIds;
     for (auto const& [questId, entry] : _entries)
     {
@@ -728,11 +806,13 @@ std::vector<std::string> QuestSupport::Describe() const
             case QuestVerdict::Listed:        ++listed; break;
             case QuestVerdict::ScriptedEvent: ++scripted; break;
             case QuestVerdict::Learned:       ++learned; learnedIds.push_back(questId); break;
+            case QuestVerdict::BeyondCap:     ++beyondCap; break;
             default: break;
         }
     }
-    lines.push_back(Acore::StringFormat("Quests AI-played characters leave alone: {} listed (ga_quest_block_template), {} scripted "
-        "events, {} learned; filter {}", listed, scripted, learned, GetSettings().questsFilter ? "on" : "off"));
+    lines.push_back(Acore::StringFormat("Quests AI-played characters leave alone: {} listed (ga_quest_block_template), {} beyond "
+        "the level cap, {} scripted events, {} learned; filter {}", listed, beyondCap, scripted, learned,
+        GetSettings().questsFilter ? "on" : "off"));
 
     std::sort(learnedIds.begin(), learnedIds.end());
     for (uint32 questId : learnedIds)

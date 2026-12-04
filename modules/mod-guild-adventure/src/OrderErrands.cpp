@@ -276,6 +276,15 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
             return std::nullopt;
         }
 
+        // Not into content beyond the level cap: the Dark Portal leads to the ender of "Through the Dark Portal" in
+        // Hellfire Peninsula (a region beyond the cap is a route's end, WorldIndex::CountTravelLegs). Classic content
+        // only (the owner, 2026-12-03); QuestSupport leaves such quests alone and CareForStaleQuests gives them up.
+        if (sWorldIndex.IsRegionBeyondCap(there))
+        {
+            reason = "its hand-in lies beyond the level cap's content";
+            return std::nullopt;
+        }
+
         if (here == there)
         {
             if (spot.mapId != player->GetMapId())
@@ -324,11 +333,17 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
             reason = "the way to the ship was refused from here a moment ago";
             return std::nullopt;
         }
-        TravelLink const* link = sWorldIndex.NextTravelLink(here, there, team, player->GetMapId(), player->GetPositionX(),
-            player->GetPositionY(), spot.mapId, spot.x, spot.y, player->GetLevel());
+        TravelLink const* link = CrossingTowards(player, rt, here, there, spot.mapId, spot.x, spot.y, spot.z, 0, player->GetLevel(),
+            true);
         if (!link || link->from.mapId != player->GetMapId())
         {
             reason = "no ship, zeppelin or portal goes there";
+            return std::nullopt;
+        }
+        // (Not across the sea to an arrival from which it could not go on to the ender: L15.)
+        if (link->toRegion == there && !ReachableFromArrival(player, rt, *link, spot.mapId, spot.x, spot.y, spot.z))
+        {
+            reason = "it could not go on to the ender from where its ships, zeppelins and portals land";
             return std::nullopt;
         }
 
@@ -552,8 +567,8 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
     Region const there = sWorldIndex.GetSpawnRegion(rt.errandSpot);
     if (here != there)
     {
-        TravelLink const* link = sWorldIndex.NextTravelLink(here, there, team, player->GetMapId(), player->GetPositionX(),
-            player->GetPositionY(), rt.errandSpot.mapId, rt.errandSpot.x, rt.errandSpot.y, player->GetLevel());
+        TravelLink const* link = CrossingTowards(player, rt, here, there, rt.errandSpot.mapId, rt.errandSpot.x, rt.errandSpot.y,
+            rt.errandSpot.z, 0, player->GetLevel(), true);
         if (!link)
         {
             DropErrand(bot, rt, "no ship, zeppelin or portal goes there from here");
@@ -958,8 +973,7 @@ void OrderService::RunDungeonQuests(AdventureGuild& guild, GuildBot& bot, Player
         int32 const legs = sWorldIndex.CountTravelLegs(here, there, team, level);
         if (legs < 1 || legs > ErrandMaxLegs)
             return std::nullopt;
-        if (!sWorldIndex.NextTravelLink(here, there, team, player->GetMapId(), player->GetPositionX(), player->GetPositionY(),
-                spot.mapId, spot.x, spot.y, level))
+        if (!CrossingTowards(player, rt, here, there, spot.mapId, spot.x, spot.y, spot.z, 0, level, false))
             return std::nullopt;
         return float(legs) * ErrandLegCost;
     };
@@ -987,8 +1001,7 @@ void OrderService::RunDungeonQuests(AdventureGuild& guild, GuildBot& bot, Player
         Region const there = sWorldIndex.GetSpawnRegion(spot);
         if (here != there)
         {
-            if (TravelLink const* link = sWorldIndex.NextTravelLink(here, there, team, player->GetMapId(),
-                    player->GetPositionX(), player->GetPositionY(), spot.mapId, spot.x, spot.y, level))
+            if (TravelLink const* link = CrossingTowards(player, rt, here, there, spot.mapId, spot.x, spot.y, spot.z, 0, level, true))
             {
                 StartVoyage(player, rt, *link);
                 rt.why = Acore::StringFormat("{}: {} ({} -> {})", plan->name, reasonText, link->fromName, link->toName);

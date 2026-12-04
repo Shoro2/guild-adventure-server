@@ -16,7 +16,8 @@ free, as its level allows, and gets the tools it needs (a mining pick, a skinnin
 A bot on the Autopilot raises its professions on the way:
 
 - **Gathering:** it mines, picks herbs and skins its kills as it passes them. If its gathering skill falls well behind
-  what its zone has (25 points or more), it first catches up where its skill can gather, on the nodes that give skill,
+  what its zone has (25 points or more), it first catches up where its skill can gather, on the nodes that give skill
+  (orange nodes first, unless a yellow node is less than half as far away),
   and then goes back to its quests. Miners also smelt ore at a forge to catch up. Bot settings let you skip indoor/cave
   nodes and skip grey nodes for the guild or individual bots.
 - **Crafting:** after it hands in quests at a hub it makes what still gives skill, from its bags and the guild storage:

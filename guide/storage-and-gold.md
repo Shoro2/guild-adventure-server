@@ -45,7 +45,8 @@ a skeleton key, opens them, one every couple of minutes. A rogue's lockpicking r
 ### Gear and items nobody needs
 
 - A green or blue piece a bot wore and replaced is disenchanted by the bot when it can enchant, otherwise sold at its
-  next vendor visit (bot setting **LootFilter.WornGear**).
+  next vendor visit (bot setting **LootFilter.WornGear**). This holds for pieces that came out of the guild storage
+  too once a bot has worn them (**LootFilter.WornStorageGear**).
 - Quest items no quest needs any more are sold or thrown away (**LootFilter.SpareQuestItems**).
 - Enchanters disenchant crafted gear the guild has more of than it wears.
 

@@ -126,7 +126,10 @@ float OrderService::WalkLength(Player* player, uint32 mapId, float x, float y, f
     {
         RoadRoute const route = sRoadMap.FindRoute(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z,
             player->GetTeamId(), player->GetLevel(), LegCheckFor(player));
-        if (route.found)
+        // (A route whose end is a guess, no node near the place with a walk to it, counts only when the navmesh has a way
+        // from its last point there: Grimwing on Acherus, 300 yd above Light's Hope, was 328 yd from the chapel's inn
+        // by such a route, the straight line, and Bramhorn walked into the cliff below him for 15 minutes, L21.)
+        if (route.found && (!route.endGuessed || sRoadMap.GuessedEndReaches(route, x, y, z)))
             return std::max(route.length, direct);
     }
     if (direct > sBotSettings.GetFloat(player, Setting::RoadsMinDistance) &&
@@ -1714,6 +1717,7 @@ bool OrderService::StepStrayLiftPassenger(Player* player, BotRuntime& rt, Transp
         rt.strayLiftSince = now;
         rt.strayLiftStillSince = now;
         rt.strayLiftZ = platform->GetPositionZ();
+        rt.strayLiftStayZ = -100000.0f;
         LOG_INFO(ActivityLog, "activity: {} is a passenger of the lift {} without a ride of its own at ({:.0f}, {:.0f}, {:.0f}) (task {}): "
             "it gets off at the platform's next stop", player->GetName(), platform->GetName(), x, y, z, ToString(rt.task.kind));
     }
@@ -1752,6 +1756,21 @@ bool OrderService::StepStrayLiftPassenger(Player* player, BotRuntime& rt, Transp
     rt.why = Acore::StringFormat("Riding the lift {}", platform->GetName());
     if (now - rt.strayLiftStillSince < StillMs || player->IsBeingTeleported())
         return true;
+
+    // A stop no walk leads from is no place to get off: the Scaffold Cars of the Searing Gorge stop at height 193 beside a
+    // ledge no way leaves, and Caelithra, on the car after a restart, was put there and rescued (2026-12-03, L2). It
+    // rides on to the next stop (the two minutes above still hold).
+    float const stopZ = std::fabs(z - platform->GetPositionZ()) > 4.0f ? platform->GetPositionZ() : z;
+    if (sRoadMap.IsLiftStopWithoutWalk(player->GetMapId(), platform->GetPositionX(), platform->GetPositionY(), stopZ))
+    {
+        if (std::fabs(rt.strayLiftStayZ - platform->GetPositionZ()) > 1.0f)
+        {
+            rt.strayLiftStayZ = platform->GetPositionZ();
+            LOG_INFO(ActivityLog, "activity: {} stays on the lift {} at its stop at height {:.0f}: no walk leads from that stop",
+                player->GetName(), platform->GetName(), platform->GetPositionZ());
+        }
+        return true;
+    }
 
     // At a stop: onto the landing beside it, at the height the platform carries it at (its own position is not its
     // floor: the lifts of Thunder Bluff have it 8 yd above), else at the platform's (Ashmire was carried 24 yd under the
@@ -2623,6 +2642,12 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
 {
     uint32 const now = getMSTime();
     BotTask& task = rt.task;
+    // Kept for the refusal reaction, which asks the whole navmesh for it (OpenWayAfterRefusal, L13).
+    task.walkDestSet = true;
+    task.walkDestMap = mapId;
+    task.walkDestX = x;
+    task.walkDestY = y;
+    task.walkDestZ = z;
     // Never interrupt an active mount cast with a new GoTo/MovePoint assertion.
     if (Spell const* curSpell = player->GetCurrentSpell(CURRENT_GENERIC_SPELL))
         if (SpellInfo const* info = curSpell->GetSpellInfo(); info && info->HasAura(SPELL_AURA_MOUNTED))
@@ -3212,9 +3237,9 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                 task.route.found = false;
                 return WalkTo(player, rt, mapId, x, y, z);
             }
-            // The whole navmesh first, once per task (run BEFORE the short-walk detour check below so short walks
-            // with a guessed start node get the full 4000 yd navmesh budget instead of burning OpenTryDue first):
-            // off a mesa or isolated shack across a river, the path finder does not see the way onto the road.
+            // The whole navmesh first, once per task (before the short-walk detour check below, so that a short walk
+            // with a guessed start node is asked with the full 4000 yd): off a mesa or an isolated shack across a
+            // river, the path finder does not see the way onto the road.
             bool navDeadEnd = false;
             if (task.route.found && task.route.startGuessed && !player->GetMap()->Instanceable() &&
                 task.OpenTryDue(player->GetPositionX(), player->GetPositionY()))
@@ -3248,6 +3273,10 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                         task.targetName.empty() ? std::string("its target") : task.targetName, length, player->GetExactDist(x, y, z));
                     return WalkTo(player, rt, mapId, x, y, z);
                 }
+                else
+                    LOG_INFO(ActivityLog, "activity: {} finds no walk from ({:.0f}, {:.0f}, {:.0f}) to the road ({}) towards {}, and the navmesh's "
+                        "way is {:.0f} yd", player->GetName(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+                        task.route.via, task.targetName.empty() ? std::string("its target") : task.targetName, length);
             }
             // Exiting a disconnected district/island (e.g. Stormwind Park) onto a road route whose first node lies on
             // the main city navmesh: cross the hand-listed archway first before attempting the road (F-78).
@@ -3266,9 +3295,10 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
             // whose travel nodes sit in a few hubs while the streets between districts have direct navmesh paths): ask
             // the whole navmesh before taking the detour or climbing up to a single hub node like Stormwind's flight
             // master roost.
+            // (Tries of its own, ShortcutTryDue: what it refuses is no answer for the ways out of a dead end, L25.)
             bool const singleNodeShort = shortNoPath && task.route.nodes <= 1;
             if (task.route.found && direct < ShortWalk && (task.route.length > direct * ShortWalkDetour || singleNodeShort) &&
-                !player->GetMap()->Instanceable() && task.OpenTryDue(player->GetPositionX(), player->GetPositionY()))
+                !player->GetMap()->Instanceable() && task.ShortcutTryDue(player->GetPositionX(), player->GetPositionY()))
             {
                 float length = 0.0f;
                 std::string navWhy;
@@ -3283,10 +3313,15 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                     ? sDungeonNav.FindDryWay(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z, corners, &length)
                     : sDungeonNav.FindWay(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), x, y, z, &corners, &length,
                           player->GetMap(), &navWhy);
-                if (foundNav &&
-                    (singleNodeShort || length + 60.0f < task.route.length) &&
-                    length <= std::min(2500.0f, direct * 4.0f + 200.0f) &&
-                    NavWayIsSafe(player, rt, corners, unsafe))
+                float const maxLength = std::min(2500.0f, direct * 4.0f + 200.0f);
+                std::string refusal;
+                if (foundNav && !singleNodeShort && length + 60.0f >= task.route.length)
+                    refusal = "it is not shorter than the road";
+                else if (foundNav && length > maxLength)
+                    refusal = Acore::StringFormat("it is longer than {:.0f} yd", maxLength);
+                else if (foundNav && !NavWayIsSafe(player, rt, corners, unsafe))
+                    refusal = unsafe;
+                if (foundNav && refusal.empty())
                 {
                     task.openWay = true;
                     task.navActive = false;
@@ -3296,6 +3331,11 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                         task.route.via, task.route.length);
                     return WalkTo(player, rt, mapId, x, y, z);
                 }
+                // (A way it refuses says why: two such refusals left no line on the way to Andormu, L25.)
+                if (foundNav)
+                    LOG_INFO(ActivityLog, "activity: {} does not take the navmesh's way ({:.0f} yd, {:.0f} yd straight) towards {} instead of "
+                        "the road ({}, {:.0f} yd): {}", player->GetName(), length, direct,
+                        task.targetName.empty() ? std::string("its target") : task.targetName, task.route.via, task.route.length, refusal);
                 // Entering or exiting a disconnected city district (e.g. Stormwind Park, Stormwind Keep Library): if
                 // FindWay found no direct navmesh path and a hand-listed bridge joins our island to the target, walk
                 // straight across the archway instead of detouring backwards to Stormwind City innkeeper (F-78).
@@ -3361,6 +3401,11 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                         if (StepSwim(player, task, x, y, z))
                             return;
                     }
+                    // The whole navmesh before the walk counts as having none, once per task (L13b): with the road
+                    // map's links out of Booty Bay cut, Thanegrim's walks out of the town found "no route" and ended at
+                    // once, again and again, while the navmesh had ways of 509 and 740 yd (2026-12-03, round 5).
+                    if (mapId == player->GetMapId() && OpenWayAfterRefusal(player, rt))
+                        return;
                     task.noWay = true;
                     LOG_INFO(ActivityLog, "activity: {} finds no way to walk to ({:.0f}, {:.0f}): no route of the road map for {:.0f} yd, "
                         "and the path finder has no whole way there", player->GetName(), x, y, direct);
@@ -3404,6 +3449,11 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
         float chain = 0.0f;
         if (!ChainReaches(player, x, y, z, chain))
         {
+            // The whole navmesh first, once per task (L13b): the path finder sees 148 polygons of the loaded grids. Thanegrim
+            // (45) left its route out of Booty Bay twice for a straight step through the cliff, and both tasks ended at once
+            // ("no route, and it has not moved since") while the cut lines named navmesh ways of 740 and 509 yd.
+            if (OpenWayAfterRefusal(player, rt))
+                return;
             task.noWay = true;
             LOG_INFO(ActivityLog, "activity: {} has no way on the ground to ({:.0f}, {:.0f}) once it left its route: the path finder "
                 "has no whole way there either ({:.0f} yd)", player->GetName(), x, y, direct);
@@ -3676,7 +3726,8 @@ namespace
         return false;
     }
 
-    bool IsCampGuard(Player const* player, Creature const* creature, Quest const* quest, TaskKind kind, SpawnPoint const& spot)
+    bool IsCampGuard(Player const* player, Creature const* creature, Quest const* quest, TaskKind kind, SpawnPoint const& spot,
+        InteractionPlan const* plan = nullptr)
     {
         if (!creature || !creature->IsAlive() || creature->IsPet() || creature->IsTotem() || creature->IsCritter() ||
             creature->IsCivilian() || creature->IsInEvadeMode())
@@ -3692,6 +3743,10 @@ namespace
         if (kind == TaskKind::Objective && !spot.gameObject)
             if ((spot.entry && creature->GetEntry() == spot.entry) || IsQuestKillEntry(quest, creature->GetEntry()))
                 return false;
+        // Nor for an interaction the creatures of its plan (to act on, to kill beside its totem, ...): the bot flanked and
+        // killed the oozes of "Corrosion Prevention" as camp guards (the bug triage's #21).
+        if (kind == TaskKind::Interact && plan && QuestInteraction::PlanCreature(*plan, creature->GetEntry()))
+            return false;
         return true;
     }
 
@@ -3704,10 +3759,11 @@ namespace
         float cx, cy, cz;
         float radius;
         float maxDz;
+        InteractionPlan const* plan = nullptr;
 
         bool operator()(Creature* c) const
         {
-            if (!IsCampGuard(player, c, quest, kind, spot))
+            if (!IsCampGuard(player, c, quest, kind, spot, plan))
                 return false;
             if (std::fabs(c->GetPositionZ() - cz) > maxDz)
                 return false;
@@ -3755,6 +3811,24 @@ void OrderService::StepCaveWay(Player* player, BotRuntime& rt, float& x, float& 
         if (isCapitalOrSanctuary(destArea) || (destArea->zone && isCapitalOrSanctuary(sAreaTableStore.LookupEntry(destArea->zone))))
             return;
 
+    // A call with one of the cave route's own waypoints as its destination is the same walk: the route rewrites the
+    // destination to its next waypoint at the end of this function, and what WalkTo does with that point afterwards
+    // (the straight way, the navmesh's way, a route planned to it) comes back here with it. Such a call is judged by
+    // the destination the cave route was found for. (Zalinja, 56, in Tanaris: the route through the tunnel of the
+    // Caverns of Time to Andormu, 219 yd under the desert, was found, the straight-way recursion came back with the
+    // tunnel's mouth as its destination, 675 yd from Andormu, the reset below took that for a new target and dropped
+    // the route, and the road map led onto the desert above Andormu, which was set aside for two hours, L25,
+    // 2026-12-03.)
+    if (task.caveLooked)
+        for (RoutePoint const& wp : task.caveWay)
+            if (std::fabs(wp.x - x) < 0.5f && std::fabs(wp.y - y) < 0.5f && std::fabs(wp.z - z) < 0.5f)
+            {
+                x = task.caveForX;
+                y = task.caveForY;
+                z = task.caveForZ;
+                break;
+            }
+
     // Reset cached cave route when the task destination moves materially.
     if (task.caveLooked && (Dist2d(x, y, task.caveForX, task.caveForY) > 8.0f || std::fabs(z - task.caveForZ) > 4.0f))
     {
@@ -3767,10 +3841,26 @@ void OrderService::StepCaveWay(Player* player, BotRuntime& rt, float& x, float& 
     // Do not hijack long cross-city or cross-zone walks before RoadMap gets the bot near the destination, nor
     // intermediate RoadMap waypoints inside mountain pass tunnels (e.g. Dun Morogh's North Gate Pass) where the bot is
     // simply following the road straight through rather than entering a wild cave destination.
-    if (task.route.found && Dist2d(x, y, task.routeDestX, task.routeDestY) > 120.0f)
+    // (Not a route planned to one of the cave route's own waypoints: the walk to the cave's mouth is routed as any walk,
+    // and that route's destination is the mouth, not the task's target. This guard took it for a long walk's road and
+    // ended the cave guidance on the next tick, L25.)
+    auto routeForCave = [&task]()
+    {
+        if (!task.caveActive)
+            return false;
+        for (RoutePoint const& wp : task.caveWay)
+            if (Dist2d(wp.x, wp.y, task.routeDestX, task.routeDestY) <= 40.0f)
+                return true;
+        return false;
+    };
+    if (task.route.found && Dist2d(x, y, task.routeDestX, task.routeDestY) > 120.0f && !routeForCave())
     {
         if (task.caveActive)
+        {
             task.caveActive = false;
+            LOG_INFO(ActivityLog, "activity: {} leaves its way through the cave to ({:.0f}, {:.0f}, {:.0f}): it follows the road map's route "
+                "to ({:.0f}, {:.0f}) first", player->GetName(), x, y, z, task.routeDestX, task.routeDestY);
+        }
         return;
     }
     float const d2 = Dist2d(player, x, y);
@@ -3910,7 +4000,8 @@ bool OrderService::StepCampApproach(Player* player, BotRuntime& rt, float fx, fl
 
         Quest const* quest = task.questId ? sObjectMgr->GetQuestTemplate(task.questId) : nullptr;
         std::list<Creature*> guards;
-        CampAreaGuardCheck check{ player, quest, task.kind, task.spot, fx, fy, fz, 70.0f, 16.0f };
+        CampAreaGuardCheck check{ player, quest, task.kind, task.spot, fx, fy, fz, 70.0f, 16.0f,
+            task.kind == TaskKind::Interact ? &task.plan : nullptr };
         Acore::CreatureListSearcher<CampAreaGuardCheck> searcher(player, guards, check);
         Cell::VisitObjects(player, searcher, 170.0f);
 
@@ -4147,7 +4238,7 @@ Creature* OrderService::FindCampGuardToPeel(Player* player, BotRuntime const& rt
         float const dHero = player->GetExactDist2d(c);
         if (dHero > 34.0f || std::fabs(c->GetPositionZ() - player->GetPositionZ()) > 10.0f)
             continue;
-        if (!IsCampGuard(player, c, quest, task.kind, task.spot))
+        if (!IsCampGuard(player, c, quest, task.kind, task.spot, task.kind == TaskKind::Interact ? &task.plan : nullptr))
             continue;
         if (auto itr = rt.undyingFoes.find(c->GetGUID()); itr != rt.undyingFoes.end() && now < itr->second)
             continue;

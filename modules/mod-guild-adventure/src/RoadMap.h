@@ -58,6 +58,10 @@ namespace GuildAdventure
         bool camp = false;
         // No node near the start had a walk the path finder proves: the walk to the first node is a guess (FindRoute).
         bool startGuessed = false;
+        // The same at the destination: no node near it had a walk the path finder proves to it (with a leg check), or
+        // every node near it stands far above or below it (without one). The walk from the last node is a guess, which
+        // RoadMap::GuessedEndReaches asks the navmesh about.
+        bool endGuessed = false;
         uint32 nodes = 0;                  // nodes it passes
         std::string via;                   // their names, for log lines
         // Rides on a lift (an elevator, a static transport the travel node graph rides): the route point the bot boards
@@ -68,6 +72,10 @@ namespace GuildAdventure
             uint32 entry = 0;
         };
         std::vector<Lift> lifts;
+        // The link each point belongs to (an index into the road map's links; NoLink for the first node): which link a
+        // refused step was on (RoadMap::JudgeRefusedStep).
+        std::vector<uint32> pointLinks;
+        static constexpr uint32 NoLink = 0xFFFFFFFFu;
     };
 }
 
@@ -93,6 +101,10 @@ public:
     [[nodiscard]] GuildAdventure::RoadRoute FindRoute(uint32 mapId, float fromX, float fromY, float fromZ, float toX, float toY,
         float toZ, TeamId team, uint8 level, LegCheck const& legWalkable = {}, AvoidCheck const& avoided = {},
         CrowdCheck const& canTake = {}, float startStretch = CrowdStartStretch) const;
+    // For a route whose end is a guess (RoadRoute::endGuessed): whether the map's whole navmesh has a walk from the
+    // route's last point to the destination (DungeonNav::FindWay). True when that cannot be judged (no points, the last
+    // point off the navmesh). The answers are remembered per thread.
+    [[nodiscard]] bool GuessedEndReaches(GuildAdventure::RoadRoute const& route, float toX, float toY, float toZ) const;
     // The stretch at the start of a walk whose groups do not count against it (the walker stands among them).
     static constexpr float CrowdStartStretch = 120.0f;
     // ... for a walker that stands outside the reach of every group there (FindRoute).
@@ -153,6 +165,10 @@ public:
     [[nodiscard]] uint8 NodeGuard(uint32 mapId, float x, float y, TeamId team) const;
     // Whether the node of a ship or zeppelin lies within `yards` of a point (the point is on its pier, or near it).
     [[nodiscard]] bool IsNearTransportNode(uint32 mapId, float x, float y, float yards) const;
+    // Whether a lift's stop at a position is one no walk leads from: a stop of the road map's lifts there (within 10 yd
+    // across and 4 yd of height) whose links are all rides, as the Scaffold Cars' stop at height 193 in the Searing Gorge
+    // beside a ledge no way leaves. No place to get off a lift (L2).
+    [[nodiscard]] bool IsLiftStopWithoutWalk(uint32 mapId, float x, float y, float z) const;
     // Whether that creature counts for a walker: it is not more than GuardLevelsBelow under it.
     static constexpr int32 GuardLevelsBelow = 2;
     [[nodiscard]] static bool GuardCounts(uint8 guard, uint8 level) { return guard && int32(guard) >= int32(level) - GuardLevelsBelow; }
@@ -165,11 +181,23 @@ public:
         return CrowdAt(mapId, x, y, z, team, level);
     }
 
-    // Takes the nodes within `radius` of a spot out of the graph until the next Load: the ground guard refused the walk
-    // to one of them (a node the navmesh does not reach). Returns their names, empty when there was none.
-    // Only nodes within `heightYards` of `z` (a lift's stops stand one above the other: a refused step to the stop on a
-    // rim must not take the one on the floor below out).
-    std::string BlockNodesNear(uint32 mapId, float x, float y, float z, float radius, float heightYards = 12.0f);
+    // The ground guard refused a step of a route: from where the walker stands (`from`) towards a point of it (`to`,
+    // the point of `routeIndex` or one after it). Until 2026-12-03 every node within 25 yd of `to` went out of the graph
+    // for good (ga_road_block), from one refused step: the hinge of Booty Bay's road north (the Cape of Stranglethorn's
+    // spirit healer), Cenarion Hold's inn and Undercity's city node were out for days, and the bots behind them were
+    // boxed in or sailed away. Now the navmesh judges the step:
+    // - it has a way from `from` to `to` (no drop on it, at most StepWayFactor times the straight line and
+    //   StepWaySlack yd): the core's path finder failed (it sees 148 polygons and loaded grids only); nothing changes;
+    // - it has none (or no ground at `to`): the walked path of the link the point lies on crosses what nobody walks (a
+    //   cliff, a lift's shaft, the sea): that link is cut in both directions until the next Load, and a node within
+    //   25 yd of `to` (and 12 yd of its height) that no walking neighbour reaches on the navmesh (NodeReachable) goes out
+    //   of the graph for good. A node a neighbour reaches stays: other links lead there.
+    // - the navmesh has nothing at `from` (the walker stands off it): it says nothing about the route; nothing changes.
+    // Returns what it did, for the log line ("" when nothing).
+    std::string JudgeRefusedStep(GuildAdventure::RoadRoute const& route, uint32 routeIndex, float fromX, float fromY,
+        float fromZ, float toX, float toY, float toZ);
+    static constexpr float StepWayFactor = 2.5f;
+    static constexpr float StepWaySlack = 50.0f;
 
     [[nodiscard]] std::size_t GetNodeCount() const { return _nodes.size(); }
     [[nodiscard]] std::size_t GetLinkCount() const { return _links.size(); }
@@ -195,7 +223,7 @@ private:
         bool liftTop = false;
         // On an island of a few nodes that no walking link leaves (Acherus above the Eastern Plaguelands): the same.
         bool island = false;
-        bool liftStop = false;             // a stop of a lift: the platform's place (BlockNodesNear leaves it)
+        bool liftStop = false;             // a stop of a lift: the platform's place (JudgeRefusedStep leaves it)
         // By team: the camp the node lies in the middle of (Risk::CampAtPoint) holds for walkers up to this level
         // (0: none), how many creatures make it, their middle level.
         uint8 campWalker[2] = { 0, 0 };
@@ -221,6 +249,8 @@ private:
         float campY[2] = { 0.0f, 0.0f };
         uint32 firstPoint = 0, pointCount = 0; // into _points
         uint32 lift = 0;                   // a ride on a lift: its game object's entry (the two points are its stops)
+        bool cut = false;                  // a refused step along its path had no way on the navmesh either: not for
+                                           // routes until the next Load (JudgeRefusedStep)
         float roadWeight = 1.0f;           // < 1.0 along paved roads (friendly/neutral humanoid patrol paths), > 1.0 off-road
     };
     struct Hostile
@@ -253,6 +283,9 @@ private:
     // Dagger Hills, where a rescue put a level-17 character among elite miners), the open parts of Maraudon or Dire
     // Maul. By the name of its zone or area, which is the dungeon's. Not for routes, not for rescues.
     [[nodiscard]] bool OnDungeonGround(Node const& node) const;
+    // Whether a walking neighbour of the node reaches it on the navmesh (the bots' filter, no drop on the way) with a
+    // walk of at most three times its link and 100 yd. `how`: the neighbour and the walk's yards, or why not.
+    [[nodiscard]] bool NodeReachable(std::size_t index, std::string* how = nullptr) const;
 
     std::vector<Node> _nodes;
     std::vector<Link> _links;

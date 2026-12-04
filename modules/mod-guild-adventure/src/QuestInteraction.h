@@ -29,6 +29,8 @@ class Creature;
 class GameObject;
 class Player;
 class Quest;
+class SpellInfo;
+class Unit;
 class WorldObject;
 
 namespace GuildAdventure
@@ -81,6 +83,10 @@ namespace GuildAdventure
         std::vector<uint32> beatEntries;         // UseObject: the objective's creature, brought below beatBelow % health
         uint8 beatBelow = 0;                     // first; at that line its script makes the object usable, and the object's
                                                  // spell kills it for the credit (the Stones of Binding of 2681)
+        std::vector<uint32> gateKill;            // UseItem: kill these creatures within gateRange of the creature the item
+        uint32 gateTotem = 0;                    // plants (gateTotem): their death gives the credit only with its aura on
+        float gateRange = 0.0f;                  // them ("The Grimtotem Weapon": the Captured Totem, 20 yd)
+        uint32 gateAura = 0;                     // ... that aura (42454)
         uint32 areaTrigger = 0;                  // Explore
         uint32 gossipMenu = 0;                   // Provoke: the menu and option whose choice starts it
         uint32 gossipOption = 0;
@@ -117,10 +123,34 @@ namespace GuildAdventure
         // Creatures whose kill gives this entry's credit: creature_template KillCredit1/2 and SmartAI scripts that give the
         // credit on their death (a spell with a kill credit effect, SMART_ACTION_CALL_KILLEDMONSTER). Static data, cached.
         std::vector<uint32> const& CreditSources(uint32 creditEntry);
+        // A gated kill (InteractionPlan::gateKill): the bot's own live summon of plan.gateTotem in sight (nullptr if none).
+        Creature* OwnTotem(Player* player, InteractionPlan const& plan);
+        // The creature stands where its death gives the gated credit: it has the gate's aura, or it is within the range of
+        // the bot's own totem (2 yd less).
+        bool NearOwnTotem(Player* player, InteractionPlan const& plan, Unit const* creature);
+        // A creature of the plan (to act on, to beat down, to kill near its totem, brought by it, to stand near): no camp
+        // guard for the plan's own task (OrderRoutes, IsCampGuard).
+        bool PlanCreature(InteractionPlan const& plan, uint32 creatureEntry);
+        // The spawns of a creature whose own script (smart_scripts entryorguid -guid) gives a credit while the
+        // creature's entry script gives none: of the five Krakle's Thermometers of "Finding the Source" only spawn 23716
+        // gives the credit when the Temperature Reading hits it (the observer's Q974). Empty: every spawn counts.
+        std::vector<uint32> const& CreditSpawns(uint32 creatureEntry, uint32 credit);
+        // An item's spell that works only in some areas (Spell.dbc AreaGroupId, or rows of spell_area): the Captured Totem
+        // of "The Grimtotem Weapon" only in The Quagmire of Dustwallow Marsh.
+        bool SpellAreaBound(uint32 spellId);
+        // The core lets the spell be cast at a place of that map, zone and area (SpellInfo::CheckLocation); a place whose
+        // zone and area are not known (both 0) counts as fine.
+        bool SpellWorksIn(Player* player, uint32 spellId, uint32 mapId, uint32 zone, uint32 area);
+        // The names of the areas a spell's AreaGroup names ("The Quagmire"), for the log; empty when it names none.
+        std::string SpellAreaNames(uint32 spellId);
         // The bot can do it now: it carries the item and the spell's reagents; for CastSpells it knows a helpful spell.
         bool HasMeans(Player* player, InteractionPlan const& plan);
         // The plan or the first of its alternatives the bot has the means for (nullptr if none).
         InteractionPlan const* Usable(Player* player, InteractionPlan const& plan);
+        // The item an objective's interaction lacks, which the quest planner fetches first (OrderService: the Grimtotem
+        // Key of a cage, the key of a locked chest, the reagent of a quest item's spell); 0 when the objective is done,
+        // needs no interaction or the bot has what it needs. Of several reagents one that creatures drop comes first.
+        uint32 LackedKey(Player* player, Quest const* quest, int32 objective);
         // Creatures, game objects or spell foci to walk to, by entry (for the planner's spot search).
         std::vector<uint32> const& SpotCreatures(InteractionPlan const& plan);
         std::vector<uint32> const& SpotGameObjects(InteractionPlan const& plan);
@@ -138,6 +168,9 @@ namespace GuildAdventure
         // the core's check of the cast beforehand (SpellCastResult, 255 = SPELL_CAST_OK; the use is sent either way, the
         // core refuses it itself), or 0xFFFF when the bot has no such item or the item no spell.
         uint32 UseItem(Player* player, uint32 itemId, uint32 spellId, WorldObject* target);
+        // Leaves a shapeshift form the spell cannot be cast in (a druid's forms, a shaman's Ghost Wolf); true when it left
+        // one. A form the spell needs (SPELL_FAILED_ONLY_SHAPESHIFT) and a form an aura lets it be cast in stay (L12).
+        bool LeaveFormFor(Player* player, SpellInfo const* spell);
         // Uses the game object like the client does: a locked one with the character's open-lock spell for its lock type
         // ("Opening", the loot window opens), any other with CMSG_GAMEOBJ_USE.
         // Returns what it did, for the activity log ("open-lock spell 6478 (result 255), loot window yes").

@@ -3,10 +3,13 @@
  */
 
 #include "RoadMap.h"
+#include "DungeonNav.h"
+#include "PathProbe.h"
 #include "RiskModel.h"
 #include "GuildAdventureSettings.h"
 #include "GuildAdventureUtil.h"
 #include "Creature.h"
+#include "CreatureGroups.h"
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
 #include "Log.h"
@@ -87,6 +90,11 @@ namespace
     constexpr float PatrolStep = 20.0f;
     constexpr float PatrolRound = 500.0f;
     constexpr uint32 PatrolMaxDiscount = 6;
+    // (L24) A creature that walks a round this long on its own (no formation) is not on the danger map at all: it is at
+    // one place of its round at a time, and the roamer rules meet it where it is (keep away, walk around, wait for it to
+    // pass). On the map its whole round was a wall: Somnus, a lone elite whose round rings the Pool of Tears, closed the
+    // south shore of the Swamp of Sorrows to every travel of a level-46 bot (L24, 2026-12-03).
+    constexpr float LonePatrolRound = 400.0f;
     // Elites count this many levels higher, bosses more. Nine (four until 2026-11-21, three until 2026-11-14): every
     // elite down to five levels below the walker reaches the four levels from which a way is walked around or refused
     // (the owner: [quote left out]; with
@@ -226,6 +234,7 @@ void RoadMap::IndexHostiles()
 
     float const aggro = AggroYards * std::clamp(sWorld->getRate(RATE_CREATURE_AGGRO), AggroRateMin, AggroRateMax);
     uint32 swimmers = 0;
+    uint32 lonePatrols = 0;
     struct Folk
     {
         uint32 mapId;
@@ -296,19 +305,35 @@ void RoadMap::IndexHostiles()
         hostile.wander = data.movementType == RANDOM_MOTION_TYPE ? std::clamp(data.wander_distance, 0.0f, MaxWander) * WanderShare : 0.0f;
         hostile.reach = aggro + ReachSlack + hostile.wander;
         hostile.faction = cinfo->faction;
-        _hostiles[CellKey(data.mapid, data.posX, data.posY)].push_back(hostile);
 
         // A creature on patrol is a danger wherever it walks, not only where it spawns (Emogg the Crusher walks from
         // the Mo'grosh camp down to the road and killed two bots there).
-        if (data.movementType != WAYPOINT_MOTION_TYPE)
-            continue;
-        CreatureAddon const* addon = sObjectMgr->GetCreatureAddon(spawnId);
+        CreatureAddon const* addon = data.movementType == WAYPOINT_MOTION_TYPE ? sObjectMgr->GetCreatureAddon(spawnId) : nullptr;
         WaypointPath const* path = addon && addon->path_id ? sWaypointMgr->GetPath(addon->path_id) : nullptr;
+        float round = 0.0f;
+        if (path)
+            for (std::size_t i = 1; i < path->Nodes.size(); ++i)
+                round += Dist2d(path->Nodes[i - 1].X, path->Nodes[i - 1].Y, path->Nodes[i].X, path->Nodes[i].Y);
+        bool const lone = path && !hostile.water && round >= LonePatrolRound &&
+            !sFormationMgr->CreatureGroupMap.count(spawnId) && !sFormationMgr->CreatureGroupMembers.count(spawnId);
+        if (!lone)
+            _hostiles[CellKey(data.mapid, data.posX, data.posY)].push_back(hostile);
         if (!path)
             continue;
-        float round = 0.0f;
-        for (std::size_t i = 1; i < path->Nodes.size(); ++i)
-            round += Dist2d(path->Nodes[i - 1].X, path->Nodes[i - 1].Y, path->Nodes[i].X, path->Nodes[i].Y);
+        if (lone)
+        {
+            ++lonePatrols;
+            // Its way still carries a camp it walks through (below), at its reach.
+            PatrolWay way;
+            way.mapId = data.mapid;
+            way.teams = hostile.teams;
+            way.reach = aggro + ReachSlack;
+            way.points.push_back({ data.posX, data.posY, data.posZ });
+            for (WaypointNode const& node : path->Nodes)
+                way.points.push_back({ node.X, node.Y, node.Z });
+            _patrolWays.push_back(std::move(way));
+            continue;
+        }
         uint32 const discount = std::min<uint32>(PatrolMaxDiscount, uint32(round / PatrolRound));
         hostile.level = uint8(hostile.level > discount ? hostile.level - discount : 1);
         hostile.patrol = true;
@@ -346,6 +371,8 @@ void RoadMap::IndexHostiles()
     }
 
     LOG_INFO("module", "mod-guild-adventure: road map: {} hostile creatures only swim and count for ways in the water only", swimmers);
+    LOG_INFO("module", "mod-guild-adventure: road map: {} hostile creatures walk a round of {:.0f} yd or more on their own: not on the "
+        "danger map, met where they are", lonePatrols, LonePatrolRound);
 
     // Towns of the other side. Two bots died in one live window after a rescue had put them "back on the ground" at
     // the nearest road node: the Horde's flight master in Hammerfall (21 level-50 guardians) and the inn of Shadowprey
@@ -650,6 +677,22 @@ uint8 RoadMap::NodeGuard(uint32 mapId, float x, float y, TeamId team) const
     return 0;
 }
 
+bool RoadMap::IsLiftStopWithoutWalk(uint32 mapId, float x, float y, float z) const
+{
+    for (Node const& node : _nodes)
+    {
+        if (!node.liftStop || node.mapId != mapId || Dist2d(x, y, node.x, node.y) > 10.0f || std::fabs(node.z - z) > 4.0f)
+            continue;
+        bool const walk = std::any_of(node.links.begin(), node.links.end(), [this](uint32 index)
+        {
+            return !_links[index].lift && !_links[index].cut;
+        });
+        if (!walk)
+            return true;
+    }
+    return false;
+}
+
 uint8 RoadMap::DangerAt(uint32 mapId, float x, float y, TeamId team, float z, float waterZ) const
 {
     if (InHostileTown(mapId, x, y, team))
@@ -714,6 +757,8 @@ uint8 RoadMap::DangerAlong(uint32 mapId, float fromX, float fromY, float toX, fl
 void RoadMap::Load()
 {
     uint32 const start = getMSTime();
+    // Before any walk is asked: the ways along which steep ground is walkable (the Timbermaw Hold tunnel).
+    LoadWalkableSteepWays();
     _nodes.clear();
     _links.clear();
     _points.clear();
@@ -1031,6 +1076,52 @@ void RoadMap::Load()
     if (lifts)
         LOG_INFO("module", "mod-guild-adventure: road map: {} rides on lifts between stops one above the other", lifts);
 
+    // A lift with more than two stops is joined in the graph by rides between neighbouring stops only: the Scaffold Cars
+    // of the Searing Gorge stop at 178, 193, 213 and 240, and a route down from the top took the rides 240 -> 193 -> 178,
+    // a change of rides at the stop at 193, which has no landing. The bot got off there (the first ride's end), was put on
+    // the shaft's floor 15 yd below, and its next point hung in the air: the travel ended "stuck" on every ride down
+    // (2026-12-02, L2). Every two stops of one lift are one ride: the platform passes the stops between them, and one
+    // ride costs less than two, so a route never changes rides on a lift.
+    {
+        std::vector<std::pair<uint32, uint32>> stops; // (node index, lift entry)
+        std::unordered_set<uint64> rides;             // (from << 32) | to
+        for (Link const& link : _links)
+        {
+            if (!link.lift)
+                continue;
+            rides.insert((uint64(link.from) << 32) | link.to);
+            for (uint32 index : { link.from, link.to })
+                if (std::find(stops.begin(), stops.end(), std::make_pair(index, link.lift)) == stops.end())
+                    stops.emplace_back(index, link.lift);
+        }
+        uint32 joined = 0;
+        for (auto const& [a, entryA] : stops)
+            for (auto const& [b, entryB] : stops)
+            {
+                if (a == b || entryA != entryB || rides.count((uint64(a) << 32) | b))
+                    continue;
+                Node const& na = _nodes[a];
+                Node const& nb = _nodes[b];
+                if (na.mapId != nb.mapId || Dist2d(na.x, na.y, nb.x, nb.y) > LiftStopYards || std::fabs(na.z - nb.z) < LiftMinRise)
+                    continue;
+                Link link;
+                link.from = a;
+                link.to = b;
+                link.distance = std::fabs(na.z - nb.z) + LiftWaitYards;
+                link.lift = entryA;
+                link.firstPoint = uint32(_points.size());
+                link.pointCount = 2;
+                _points.push_back({ na.x, na.y, na.z });
+                _points.push_back({ nb.x, nb.y, nb.z });
+                _links.push_back(link);
+                rides.insert((uint64(a) << 32) | b);
+                ++joined;
+            }
+        if (joined)
+            LOG_INFO("module", "mod-guild-adventure: road map: {} rides between stops of a lift that are not neighbours (one ride, no "
+                "change of rides at a stop between)", joined);
+    }
+
     // Walking links (type 1) between two nodes of the same open-world map.
     std::unordered_map<uint64, uint32> linkIndex; // (from id, to id) -> index
     uint32 leftOut = 0;
@@ -1139,7 +1230,7 @@ void RoadMap::Load()
             "where no character can walk (ga_road_unlink)", leftOut);
 
     // Links without a path are of no use; the rest get their danger and join their node.
-    uint32 usable = 0, broken = 0, sea = 0, swims = 0;
+    uint32 usable = 0, broken = 0, sea = 0, swims = 0, stopClimbs = 0;
     for (uint32 i = 0; i < _links.size(); ++i)
     {
         Link& link = _links[i];
@@ -1199,6 +1290,29 @@ void RoadMap::Load()
         {
             ++broken;
             continue;
+        }
+        // A walk onto or off a lift's stop whose step at the stop climbs where nobody walks (bug triage L1: the link from
+        // "Heroic Training Dummy" on the Undercity's lower level to the Undervator's lower stop on the ring above runs on
+        // the lower level, passes under the shaft and climbs 16 yd over 12 yd in its last step; a route that ended there
+        // walked a bot to the foot of that step, where every walk was refused for 27 minutes). tools/gen_road_links.py
+        // does not look at links with an end at a lift's stop, so the road map leaves such a link out itself: the step
+        // at the stop rises StopClimbYards or more, and more than it runs.
+        if (!link.lift && (_nodes[link.from].liftStop || _nodes[link.to].liftStop))
+        {
+            constexpr float StopClimbYards = 10.0f;
+            auto const climbs = [&](uint32 a, uint32 b)
+            {
+                RoutePoint const& p = _points[link.firstPoint + a];
+                RoutePoint const& q = _points[link.firstPoint + b];
+                float const rise = std::fabs(q.z - p.z);
+                return rise >= StopClimbYards && rise > Dist2d(p.x, p.y, q.x, q.y);
+            };
+            if ((_nodes[link.to].liftStop && climbs(link.pointCount - 2, link.pointCount - 1)) ||
+                (_nodes[link.from].liftStop && climbs(0, 1)))
+            {
+                ++stopClimbs;
+                continue;
+            }
         }
         uint32 const mapId = _nodes[link.from].mapId;
         // (A link to a ship's node ends in the water beside the pier, at the water's height: its points count as on
@@ -1468,10 +1582,38 @@ void RoadMap::Load()
         }
     }
 
+    // The remembered blocks (ga_road_block) judged by the navmesh: a node a walking neighbour reaches is given back. One
+    // refused step took nodes out for good until 2026-12-03, among them the hinge of Booty Bay's road north and the city
+    // node of Undercity (JudgeRefusedStep).
+    {
+        uint32 back = 0;
+        std::string names;
+        for (std::size_t index : fromTable)
+        {
+            Node& node = _nodes[index];
+            if (!node.blocked)
+                continue;
+            std::string how;
+            if (!NodeReachable(index, &how))
+            {
+                LOG_INFO("module", "mod-guild-adventure: road map: {} stays out (blocked {}): {}", node.name, node.id, how);
+                continue;
+            }
+            node.blocked = false;
+            --remembered;
+            ++back;
+            names += (names.empty() ? "" : ", ") + node.name + " (" + how + ")";
+            WorldDatabase.Execute("DELETE FROM ga_road_block WHERE node_id = {}", node.id);
+        }
+        if (back)
+            LOG_INFO("module", "mod-guild-adventure: road map: {} blocked nodes given back, the navmesh reaches them: {}", back, names);
+    }
+
     LOG_INFO("module", "mod-guild-adventure: road map: {} nodes ({} left out because a bot could not walk to them), {} walking "
-        "links ({} paved-road) with {} path points, {} links with holes in their path and {} across the open sea left out, {} "
-        "more count as swims, {} points of patrols on the danger map ({} ms)",
-        _nodes.size(), remembered, usable, pavedLinks, _points.size(), broken, sea, swims, _patrolPoints, GetMSTimeDiffToNow(start));
+        "links ({} paved-road) with {} path points, {} links with holes in their path, {} across the open sea and {} that climb "
+        "onto or off a lift's stop where nobody walks left out, {} more count as swims, {} points of patrols on the danger map ({} ms)",
+        _nodes.size(), remembered, usable, pavedLinks, _points.size(), broken, sea, stopClimbs, swims, _patrolPoints,
+        GetMSTimeDiffToNow(start));
 }
 
 bool RoadMap::OnDungeonGround(Node const& node) const
@@ -1554,25 +1696,162 @@ bool RoadMap::IsNodeAmongGroups(uint32 mapId, float x, float y, TeamId team, uin
     return false;
 }
 
-std::string RoadMap::BlockNodesNear(uint32 mapId, float x, float y, float z, float radius, float heightYards)
+bool RoadMap::NodeReachable(std::size_t index, std::string* how) const
 {
-    std::string names;
-    for (Node& node : _nodes)
+    Node const& node = _nodes[index];
+    if (node.links.empty())
     {
-        // (Not a lift's stop: a step to it is refused while the platform is at the other one, over the empty shaft. One
-        // such step at Freewind Post took both lower stops of its lifts out, and the guild leader on the mesa had no way
-        // down for the rest of the session, 2026-11-25.)
-        if (node.mapId != mapId || node.blocked || node.liftStop || Dist2d(x, y, node.x, node.y) > radius ||
-            std::fabs(node.z - z) > heightYards)
+        if (how)
+            *how = "it has no walking links";
+        return false;
+    }
+    constexpr uint32 MaxTries = 8;
+    uint32 tries = 0;
+    std::string last = "no walking neighbour";
+    for (Link const& link : _links)
+    {
+        if (link.to != index || link.lift || link.cut || link.pointCount < 2)
+            continue;
+        Node const& from = _nodes[link.from];
+        if (from.blocked || from.mapId != node.mapId)
+            continue;
+        if (++tries > MaxTries)
+            break;
+        std::vector<NavPoint> corners;
+        float length = 0.0f;
+        std::string why;
+        bool const found = sDungeonNav.FindWay(node.mapId, from.x, from.y, from.z, node.x, node.y, node.z, &corners, &length,
+            nullptr, &why);
+        bool const drop = std::any_of(corners.begin(), corners.end(), [](NavPoint const& c) { return c.drop; });
+        float const limit = 3.0f * link.distance + 100.0f;
+        if (found && !drop && length <= limit)
+        {
+            if (how)
+                *how = Acore::StringFormat("{} reaches it, {:.0f} yd on the navmesh", from.name, length);
+            return true;
+        }
+        last = found ? Acore::StringFormat("from {}: {:.0f} yd on the navmesh{} (limit {:.0f})", from.name, length,
+            drop ? " with a drop" : "", limit) : Acore::StringFormat("from {}: {}", from.name, why.empty() ? "no way" : why);
+    }
+    if (how)
+        *how = last;
+    return false;
+}
+
+bool RoadMap::GuessedEndReaches(RoadRoute const& route, float toX, float toY, float toZ) const
+{
+    if (!route.found || route.points.empty())
+        return true;
+    RoutePoint const& last = route.points.back();
+    // (Per thread: the planner asks it of the same few places again and again. Keyed by the map and both ends to 4 yd.)
+    constexpr float KeyYards = 4.0f;
+    constexpr std::size_t MaxRemembered = 2048;
+    auto cell = [](float v) { return uint64(int64(std::floor(v / KeyYards)) & 0xFFFF); };
+    uint64 const keyFrom = (uint64(route.mapId & 0xFFF) << 48) | (cell(last.x) << 32) | (cell(last.y) << 16) | cell(last.z);
+    uint64 const keyTo = (cell(toX) << 32) | (cell(toY) << 16) | cell(toZ);
+    thread_local std::unordered_map<uint64, std::unordered_map<uint64, bool>> remembered;
+    thread_local std::size_t rememberedCount = 0;
+    if (auto const from = remembered.find(keyFrom); from != remembered.end())
+        if (auto const it = from->second.find(keyTo); it != from->second.end())
+            return it->second;
+    std::string why;
+    bool reaches = sDungeonNav.FindWay(route.mapId, last.x, last.y, last.z, toX, toY, toZ, nullptr, nullptr, nullptr, &why);
+    if (!reaches && why.find("at the start") != std::string::npos)
+        reaches = true; // (the last point stands off the navmesh: nothing to judge)
+    if (rememberedCount >= MaxRemembered)
+    {
+        remembered.clear();
+        rememberedCount = 0;
+    }
+    remembered[keyFrom][keyTo] = reaches;
+    ++rememberedCount;
+    return reaches;
+}
+
+std::string RoadMap::JudgeRefusedStep(RoadRoute const& route, uint32 routeIndex, float fromX, float fromY, float fromZ,
+    float toX, float toY, float toZ)
+{
+    if (!route.found || route.points.empty())
+        return std::string();
+    uint32 const mapId = route.mapId;
+    std::vector<NavPoint> corners;
+    float length = 0.0f;
+    std::string why;
+    bool const found = sDungeonNav.FindWay(mapId, fromX, fromY, fromZ, toX, toY, toZ, &corners, &length, nullptr, &why);
+    if (!found && why.find("at the start") != std::string::npos)
+        return std::string(); // the walker stands off the navmesh: nothing about the route
+    float const straight = std::sqrt((toX - fromX) * (toX - fromX) + (toY - fromY) * (toY - fromY) + (toZ - fromZ) * (toZ - fromZ));
+    bool const drop = std::any_of(corners.begin(), corners.end(), [](NavPoint const& c) { return c.drop; });
+    if (found && !drop && length <= straight * StepWayFactor + StepWaySlack)
+        return Acore::StringFormat("the navmesh has a way there ({:.0f} yd for {:.0f} yd straight): the road map keeps it", length,
+            straight);
+
+    // The link the point lies on: the route's point nearest to `to` from the step's point on.
+    uint32 best = RoadRoute::NoLink;
+    float bestDistance = 0.0f;
+    for (uint32 i = routeIndex ? routeIndex - 1 : 0; i < route.points.size() && i < route.pointLinks.size(); ++i)
+    {
+        GuildAdventure::RoutePoint const& point = route.points[i];
+        float const d = Dist2d(point.x, point.y, toX, toY) + std::fabs(point.z - toZ) * 0.5f;
+        if (best == RoadRoute::NoLink || d < bestDistance)
+        {
+            best = i;
+            bestDistance = d;
+        }
+    }
+    std::string done;
+    std::string const navmesh = found ? Acore::StringFormat("the navmesh's way there is {:.0f} yd for {:.0f} yd straight{}", length,
+        straight, drop ? " with a drop" : "") : "the navmesh has no way there" + (why.empty() ? std::string() : " (" + why + ")");
+    if (best != RoadRoute::NoLink && route.pointLinks[best] != RoadRoute::NoLink && route.pointLinks[best] < _links.size())
+    {
+        Link& link = _links[route.pointLinks[best]];
+        if (!link.cut && !link.lift)
+        {
+            // A link whose own ends the navmesh joins about as far as the link goes stays (L13b): only its recorded path
+            // is wrong there (a straight stretch through the cliff out of Booty Bay), and the walk that left the route
+            // asks the navmesh for its way. Cut, both links out of Booty Bay were gone for every bot until the next start.
+            Node const& a = _nodes[link.from];
+            Node const& b = _nodes[link.to];
+            std::vector<NavPoint> ends;
+            float endsLength = 0.0f;
+            bool const joined = a.mapId == b.mapId && sDungeonNav.FindWay(a.mapId, a.x, a.y, a.z, b.x, b.y, b.z, &ends,
+                &endsLength, nullptr, nullptr) && std::none_of(ends.begin(), ends.end(), [](NavPoint const& c) { return c.drop; }) &&
+                endsLength <= 3.0f * link.distance + 100.0f;
+            if (joined)
+                done = Acore::StringFormat("the link {} > {} stays: its ends are joined on the navmesh ({:.0f} yd for a link of "
+                    "{:.0f} yd; {})", a.name, b.name, endsLength, link.distance, navmesh);
+            else
+            {
+                link.cut = true;
+                for (uint32 back : _nodes[link.to].links)
+                    if (_links[back].to == link.from && !_links[back].lift)
+                        _links[back].cut = true;
+                done = Acore::StringFormat("the link {} > {} is cut until the next start ({})", a.name, b.name, navmesh);
+            }
+        }
+    }
+    // A node at that point that no neighbour reaches on the navmesh goes out of the graph for good; one that is reached
+    // stays (other links lead there).
+    constexpr float NodeRadius = 25.0f, NodeHeight = 12.0f;
+    for (std::size_t i = 0; i < _nodes.size(); ++i)
+    {
+        Node& node = _nodes[i];
+        if (node.mapId != mapId || node.blocked || node.liftStop || node.transport || Dist2d(toX, toY, node.x, node.y) > NodeRadius ||
+            std::fabs(node.z - toZ) > NodeHeight)
+            continue;
+        std::string how;
+        if (NodeReachable(i, &how))
             continue;
         node.blocked = true;
-        names += (names.empty() ? "" : ", ") + node.name;
-        // Remembered across restarts (ga_road_block).
         std::string name = node.name;
         WorldDatabase.EscapeString(name);
         WorldDatabase.Execute("REPLACE INTO ga_road_block (node_id, name, blocked_at) VALUES ({}, '{}', UNIX_TIMESTAMP())", node.id, name);
+        done += (done.empty() ? "" : "; ") + Acore::StringFormat("{} out of the road map: no walking neighbour reaches it on the navmesh ({})",
+            node.name, how);
     }
-    return names;
+    if (done.empty())
+        done = navmesh + "; the link of the step is cut already or a lift's";
+    return done;
 }
 
 RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ, float toX, float toY, float toZ, TeamId team,
@@ -1687,7 +1966,7 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
 
     // The nodes nearest to the start and to the destination.
     Map* baseMap = sMapMgr->FindBaseMap(mapId);
-    auto nearest = [&](float x, float y, float z, bool start, bool checked = true)
+    auto nearest = [&](float x, float y, float z, bool start, bool checked = true, bool* steep = nullptr)
     {
         // For submerged destinations (underwater quest mobs/clams at z = -13..-35), measure vertical grade against
         // the water surface so nearby coastal road nodes are not rejected in favor of distant low-lying nodes.
@@ -1709,6 +1988,11 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
             // at the top of a tower, and a route to a quest's creatures 423 yd beyond Grom'gol ended at the Iron Eagle's
             // node 50 yd up beside the tower, the walk from it judged through the air, the step up refused below it.)
             if (node.transport && distance > DeckNear)
+                continue;
+            // (Nor a ship's node as the start of a walk: it lies in the water at the ship's stop, and its walk links lead
+            // into the sea beside the pier; a bot that went ashore 12 yd from the stop of The Maiden's Fancy began its
+            // route there and its first step into the water was refused, L8. A zeppelin's node stays a start: its tower.)
+            if (start && node.transport && node.name.starts_with("Ship"))
                 continue;
             // (Not a node far above or below it, steeper than any slope a walker takes: the stops of a lift stand one
             // above the other, and from the Barrens' rim beside the Great Lift a mage's route began at the stop 129 yd
@@ -1743,6 +2027,8 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
             }
             if (!graded.empty())
                 found = std::move(graded);
+            else if (steep && !found.empty())
+                *steep = true; // (every node near it stands far above or below it: the walk from one is a guess)
             if (found.size() > MaxEndNodes)
                 found.resize(MaxEndNodes);
             return found;
@@ -1765,7 +2051,8 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         return usable;
     };
     std::vector<std::pair<float, uint32>> starts = nearest(fromX, fromY, fromZ, true);
-    std::vector<std::pair<float, uint32>> ends = nearest(toX, toY, toZ, false);
+    bool endSteep = false;
+    std::vector<std::pair<float, uint32>> ends = nearest(toX, toY, toZ, false, true, &endSteep);
     // No node with a proven walk from the start or to the destination (the walker stands where the path finder has no
     // path from: beside a vendor on a platform; the destination is a waterfall up a river): the route uses the nearest
     // nodes anyway, and that stretch is the path finder's. Without a route the whole way would be (a hunter 1131 yd
@@ -1776,8 +2063,18 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         starts = nearest(fromX, fromY, fromZ, true, false);
         startGuessed = true;
     }
+    // The same at the destination, and there the end is marked as a guess (RoadRoute::endGuessed), also without a leg
+    // check when every node near it stands far above or below it. Grimwing stands on Acherus, 300 yd above Light's
+    // Hope Chapel, on a part of the navmesh no walk joins to the chapel; the road map's route to him was a straight line
+    // of 328 yd from the chapel's inn node, and it made him Bramhorn's flight master four times in 15 minutes, every
+    // step towards him refused by the ground guard (L21). The callers that measure a walk by a route
+    // (OrderService::WalkLength, NearestService) ask the navmesh about such an end (GuessedEndReaches).
+    bool endGuessed = !legWalkable && endSteep;
     if (ends.empty() && legWalkable)
+    {
         ends = nearest(toX, toY, toZ, false, false);
+        endGuessed = true;
+    }
     if (starts.empty() || ends.empty())
         return route;
 
@@ -1936,10 +2233,18 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
                 bestTotal = nodeCost + end->second;
                 bestEnd = int32(node);
             }
+            // A ship's or zeppelin's node is the end of a walk to its pier (and a zeppelin's the start of one off its
+            // tower), never a node a walk passes: its links lead into the water beside the pier (the stop of The Maiden's
+            // Fancy at Booty Bay has walk links to six places of the coast, the Wild Shore 987 yd off among them). A route
+            // from Booty Bay to the
+            // Bloodsail Correspondence went through it and the sea, its step off the pier was refused, and the bot stood
+            // on its landing spot until the docked ship's hull took it aboard again, 333 times in a night (L8).
+            if (_nodes[node].transport && viaLink[node] >= 0)
+                continue;
             for (uint32 linkId : _nodes[node].links)
             {
                 Link const& link = _links[linkId];
-                if (_nodes[link.to].blocked || nodeInCamp(_nodes[link.to]))
+                if (link.cut || _nodes[link.to].blocked || nodeInCamp(_nodes[link.to]))
                     continue;
                 // (A group standing on the link costs only when the walker cannot take it. On paved main highways with
                 // only moderate roadside mobs (<= level + 3 and not a camp), use a moderate 4x deterrent instead of
@@ -2011,6 +2316,7 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
 
     route.found = true;
     route.startGuessed = startGuessed;
+    route.endGuessed = endGuessed;
     route.danger = std::max(startDanger[first], endDanger[uint32(bestEnd)]);
     route.dangerBefore = std::max(startDanger[first], (_nodes[uint32(bestEnd)].transport && (toZ > WaterSlack ||
         Dist2d(_nodes[uint32(bestEnd)].x, _nodes[uint32(bestEnd)].y, toX, toY) <= DeckNear)) ?
@@ -2047,6 +2353,7 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         takeCamp(camp->second.first, camp->second.second, Dist2d(fromX, fromY, toX, toY));
     route.via = _nodes[first].name;
     route.points.push_back({ _nodes[first].x, _nodes[first].y, _nodes[first].z });
+    route.pointLinks.push_back(RoadRoute::NoLink);
     for (uint32 linkId : chain)
     {
         Link const& link = _links[linkId];
@@ -2082,7 +2389,10 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         if (link.lift)
             route.lifts.push_back({ uint32(route.points.size()), link.lift });
         for (uint32 p = 0; p < link.pointCount; ++p)
+        {
             route.points.push_back(_points[link.firstPoint + p]);
+            route.pointLinks.push_back(linkId);
+        }
         if (route.nodes <= 12)
             route.via += (link.lift ? " > (lift) " : " > ") + _nodes[link.to].name;
     }

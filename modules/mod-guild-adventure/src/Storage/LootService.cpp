@@ -1071,7 +1071,10 @@ char const* LootService::WornGearKeeps(Player* player, Item* item) const
     // out of the guild storage (the owner, 2026-11-26, WG1: the worn copies of an Aquamarine Signet stayed in the bags for
     // good and kept mod-playerbots from putting the better copy on). Soulbound and not marked never-worn, it was worn.
     bool const uniqueEquipped = !proto->MaxCount && proto->HasFlag(ITEM_FLAG_UNIQUE_EQUIPPABLE);
-    if (!uniqueEquipped && sStorageService.CameFromStorage(item))
+    // (L31, WG2) With LootFilter.WornStorageGear on, a piece that came out of the guild storage goes too once it was
+    // worn (soulbound and not marked never-worn, so the storage cannot take it back): Saelanya, a level-56 test bot,
+    // stood at 0 free bag slots with 43 such pieces among its 44 green and blue ones and could not loot its quest item.
+    if (!uniqueEquipped && sStorageService.CameFromStorage(item) && !sBotSettings.IsOn(player, Setting::LootWornStorageGear))
         return "it came out of the guild storage";
     if (proto->MaxCount)
         return "unique";

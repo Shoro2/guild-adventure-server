@@ -72,6 +72,10 @@ You can farm items either on one bot (in the bot's **Orders** sub-tab) or as a *
 
 When nothing drops the item within the bot's reach, you get a message that says why, and the bot waits at an inn.
 
+A guild farm order takes the bots nearest to a source first and prefers bots that are not levelling; a levelling bot
+is only taken for a source near it. A bot that keeps failing at its ground (packs in the way, no way there) gives the
+order back and returns to its own order, and grounds that yield almost nothing are not chosen.
+
 ## Squads
 
 Two to five bots can level together as a **squad**: one leads and plays its order, the others follow it. In a bot's

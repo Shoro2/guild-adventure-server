@@ -2009,10 +2009,26 @@ guild who is in the world knows a recipe for it (Enchanting)").
      is met); reversible essence conversions (e.g. Greater -> Lesser) are only ordered when the source essence is already in storage.
   2. Missing inscription pigments trigger on-demand guild milling (`Professions::MillStored`) by the guild's best scribe.
   3. Missing craftable materials that a guild member in the world knows how to make automatically create a sub-craft order
-     (cycle-checked across up to 4 waves; long-cooldown transmutes are skipped for directly farmable items like Essences).
-  4. Missing vendor-only materials are added to (or raised on) the guild's Shopping List.
-  5. Missing non-craftable materials that drop/skin in the open world automatically create a guild farm order (respecting
-     elite suggested bot counts). Manually removed orders are remembered as dismissed until a new craft order is placed.
+     of exactly what is short, and its own reagents are looked at below it (up to five steps deep; a material is never
+     made from one of the materials above it in the chain; long-cooldown transmutes are skipped for directly farmable
+     items like Essences).
+  4. Missing vendor-only materials are added to (or raised on) the guild's Shopping List (its minimum at most 500).
+  5. Missing non-craftable materials that drop/skin in the open world automatically create a guild farm order of exactly
+     what is short (respecting elite suggested bot counts). Manually removed orders are remembered as dismissed until a
+     new craft order is placed.
+
+  *The need tree (2026-12-03, the observer's finding "G1": a craftable intermediate had become a farm order, farm
+  orders of 200 stood where a craft order needed 6, and four workers walked to unreachable grounds for 1100-1360 s of
+  every half hour).* The roots of the tree are the guild's own open craft orders (the leader's and those for quest
+  items), never an order the resolver made. Each root's remaining casts ask for reagents; what the guild storage holds
+  is handed to one need only (the plan keeps its own count of the storage), and what is short is classified once: a
+  material a guild character in the world can make is a craft order (never a farm order), a disenchant product is
+  converted or disenchanted, a pigment milled, a vendor-only material goes on the shopping list, and only a material
+  creatures drop and nobody makes is a farm order. The craft and farm orders the resolver makes are its own
+  (`ga_supply_order`, db-characters): at every pass they follow the remaining demand (a craft order asks for what it
+  made plus what is still short, a farm order ends at what its workers got plus what is still short) and are taken
+  away when no root needs them any more (a craft order not while a bot works on it). While the crafter of a root is
+  not in the world, nothing is lowered or taken away (what that root needs is not known then).
 - **What a bot makes goes into the guild storage** (the owner, 2026-11-13: [quote left out]). Whatever a character the AI plays makes with a recipe (crafting for skill at a hub, the profession
   mode, the bot detail's Crafting sub-tab, a quest item for another member, smelting) leaves its bags for the guild
   storage when its crafting has ended (`CraftOrders::StoreCrafted`, fed by `OnPlayerCreateItem`): `<bot> put what it
@@ -2212,6 +2228,23 @@ Storage → *Farm orders* sub-tab):
   Workers temporarily pause their saved order without overwriting `ga_bot_order` and resume `AUTO`/`IDLE` automatically
   once `progress >= target_stock` or the order is removed. Skinning-only orders prioritize bots with sufficient
   `SKILL_SKINNING`; vendor items assign 1 bot.
+- **Who works an order (2026-12-03, `Farming::UpdateGuildOrders`, `Farming::SourceDistance`):** the bots are weighed by
+  the way to the nearest source of the item they may farm (the level rules of the ground search: ordinary creatures
+  `Farm.LevelsBelow` below the bot, elites as for a group; on the continent it stands on by the straight line, on
+  another one 20000 yd): a tenth of a point per yard, up to 20000 yd. A bot that does not level (at the level cap, or on another
+  order than the autopilot) gets 2000 points more; a bot that levels on the autopilot is taken only for a source within
+  `Farm.GuildLevellingReach` (1500 yd, guild-wide; 0 = never), so no levelling bot is pulled across a continent for a
+  farm order. Outland and Northrend are no sources while the level cap keeps them closed.
+- **Giving an order back (2026-12-03, `Farming::GiveBack`):** a worker whose farm tasks end for what stood in their way
+  (a pack, a pull it cannot afford, a fight it left, a refused or missing way, stuck, no fight from its targets)
+  `Farm.GuildGiveBackFailures` times in a row (3, guild-wide; a looted piece starts the count anew) gives the order
+  back and goes back to its own order; so does a worker that finds nothing it may farm the item from, or no vendor or
+  source it can get to. Each such ground or vendor is set aside for the bot for 20 minutes, so its next look takes
+  another one. The order does not take that bot again for 30 minutes and waits 1 minute before it takes the next bot,
+  15 minutes after three give-backs without a looted piece; its status line names who gave it back and why. A guild
+  order sends no `FARM` event per bot that tried it.
+- **Emptied spots:** a farm worker leaves a spot it emptied 8 s after its last fight once its corpses are looted (was
+  20 s at every spot).
 - **Temporary elite farm squads (`SquadService` `farmOrder`):** When `>= 2` bots work an elite open-world item (the UI
   auto-suggests `3` bots for elite-only items), they automatically form a temporary in-memory farm squad (never stored
   in `ga_bot_squad`, up to 5 bots, no level-gap cap). Followers travel by road/flight/voyage (`StepRejoinTravel`) to
@@ -7003,6 +7036,10 @@ recipes. So: the enchanter makes the scroll, it goes into the guild storage, the
 
 ### Gathering skills keep up with the zone (2026-11-13)
 
+*Mounted on a catch-up (2026-12-03, the bug triage's #20):* the mount rule is the autopilot's, and the autopilot does not
+run while a catch-up goes on, so the rule of the tick the catch-up began held (mostly "walk the last yards"): Hordeboss
+walked an hour of gathering on foot. The catch-up's own step sets the mount rule again every tick.
+
 the owner: [quote left out].
 
 `OrderService::CatchUpGathering` (bot setting `Professions.CatchUpGathering`, on; per guild and per bot):
@@ -7297,6 +7334,24 @@ test guild's leader had walked about the Barrens for five minutes for it fourtee
 **An aura on the target** (2026-11-24, thread "Testgilde spielen"): a spell's conditions can ask for an aura on its target. The Foreman's Blackjack of "Lazy Peons" (5441) wakes a Lazy Peon only while it sleeps (condition: aura 17743 on the target); the bot took the nearest peon, awake or not, its use failed with `SPELL_FAILED_BAD_TARGETS` (check 12), and the test guild's druid needed nine minutes and six ended tasks ("nothing left to act on here") for five peons. The plan keeps the auras the target must have and must not have (`InteractionPlan::targetAuras / targetNoAuras`, from `CONDITION_AURA` with condition target 1), and the bot takes only a creature that fits.
 
 **A creature an object releases** (2026-11-14, the maintainers: death knights stood in undying fights in the Blasted Lands): "The Stones That Bind Us" (2681) counts the Servants of Razelikh, Grol, Allistarj and Sevine. Each is invincible at 1 HP; its SmartAI makes the Stone of Binding of its master selectable within 40 yd when it falls to 5 % (`SMART_EVENT_HEALTH_PCT`, `SMART_ACTION_REMOVE_GO_FLAG` `GO_FLAG_NOT_SELECTABLE` on `SMART_TARGET_GAMEOBJECT_DISTANCE`), and the Stone's own script kills the Servant when used, the credit to the bot that fights it. The bots fought each Servant down to 1 HP and stood there. The plan comes from those script rows, not a hand list (`QuestInteraction::PlanReleaseObject`, `InteractionPlan::beatEntries` and `beatBelow`): out of a fight the bot attacks the nearest free Servant of the objective within sight (the line `attacks <servant> to bring <servant> below 5% health and use Stone of Binding`, 30 s per Servant), a chase that stands still (a bot on a ledge above its Servant, out of its sight) becomes a walk to the Servant's own place after 4 s; in the fight (`StepWeaken`, from the fight branch and the 250 ms loop) a Servant of the plan within 40 yd at or below its line makes the bot stop attacking, walk to the nearest Stone of that entry within 40 yd of the Servant and use it (`uses Stone of Binding on <servant> at 1 health`). The behaviour thread's rule for undying fights (a foe held at 1 HP for 15 s ends the fight) must leave such a Servant alone while the bot's task is that interaction.
+
+**Kills that count only beside a totem** (2026-12-03, the observer's diagnosis G2: the Alliance test guild spent 6139 s of
+half an hour on "The Grimtotem Weapon" without credit). A death event whose script gives a kill credit is read with its
+conditions (`ConditionMgr`'s smart event conditions; the core checks the root event's own): no condition or a quest of
+the killer's makes the creature a credit source as before; an aura on the creature itself and nothing else in one else
+group makes it a *gated* source (`_gatedCredits`); anything else gives no kill objective at all (`_conditionedCredits`).
+For a gated credit the planner looks for a quest item that summons a creature whose addon aura puts that aura on the
+creatures around it (`QuestInteraction::PlanGated`): 11169's Captured Totem (item 33101, spell 42452) plants a Captured
+Totem (23811) for 90 s, its aura 42464 casts 42454 on the crocolisks within 20 yd every 2 s, and only a crocolisk that
+dies with 42454 on it gives the credit. The plan "plant Captured Totem beside Mottled Drywallow Crocolisk and kill them
+within 20 yd of it" (`InteractionPlan::gateKill`, `OrderService::StepGatedKill`): next to a living crocolisk the bot
+plants the totem (its item cooldown is the totem's 90 s), kills the crocolisks within its reach, pulls those within
+35 yd of it to it, waits beside it, and plants again when it is gone; the AI's own targets are only crocolisks within the
+totem's reach (`OffItsWork`), and neither the camp rules nor the peel take the plan's creatures for guards
+(`IsCampGuard`). Ten fights against them without progress set the quest aside for half an hour; after 12 minutes the
+task ends and the planner takes it up again (the interaction's own 15 minutes would give the quest back).
+*Safety net:* a kill objective worked at its credit's sources (`CreditSources`) that brought no credit in ten fights sets
+its quest aside for half an hour (`kills without credit`), for a condition the planner does not read.
 
 ### Grey and failed quests (2026-11-13)
 
@@ -10020,6 +10075,97 @@ from before the counters it reports those lines alone.
   `GameObjectAI::GossipHello(player, false)` before `GameObject::Use(player)` (matching client
   `HandleGameObjectUseOpcode`), and `ga_dungeon_events.sql` registers the Lyceum Shadowforge Braziers (`174744,174745`)
   for Magmus (`9938`) in BRD Upper City (`276`).
+
+### The fixes of release 0.2.3 (2026-12-02 and 2026-12-03)
+
+Found by the observer of the two test guilds (diagnoses G1-G3, L1-L34, Q974, Q6624) and by the triage of player bug
+reports of v0.2.2 (#02, #09, #20-#23); each fix with a proven cause, one rolling PR (#73). The owner's rulings of
+2026-12-03 are G3 (the reach for a better colour), L17 (reputation and cloth quests) and WG2 (worn gear out of the
+guild storage).
+
+**Ways and the navmesh**
+- *Road map blocks by the navmesh (G3, L8):* a refused step of a route is judged on the navmesh: a way there keeps the
+  road map, without one only that link is cut until the next start, and a node goes out only when no walking neighbour
+  reaches it; remembered blocks are judged again at every start. A link whose end nodes the navmesh joins stays; only
+  its recorded path was wrong (L13b).
+- *The navmesh before a walk gives up (L13, L13b, L21, L25):* a walk with no route and no whole path, a walk that left
+  its route, and a refused walk ask the whole navmesh once per task (`OpenWayAfterRefusal`) before they count as
+  having no way; a route whose end is only a guess counts for a service's walk only with a navmesh way
+  (`RoadRoute::endGuessed`, `RoadMap::GuessedEndReaches`); a cave route holds until its target.
+- *Crossings of navmesh gaps* (`ga_path_bridge`): Gringer's deck in Booty Bay (L19), the town end of Booty Bay's land
+  tunnel (L29); a crossing's landing needs a way on to the place (L15, `ReachableFromArrival`).
+- *Lifts (L2, L1, L3):* any two stops of one lift are one ride; a passenger stays on at a stop no walk leads from; a
+  link whose step at a lift's stop climbs where nobody walks is left out; a stuck task counts for the boxed-in rule;
+  bots under the Undervator and on a cave floor walk out before any rescue.
+- *Steep ground of the Timbermaw Hold tunnel (L9):* world table `ga_nav_steep_way` (written by
+  `tools/gen_road_links.py`): the steep flag is cleared along the two tunnel walks, so Moonglade and Winterspring reach
+  Felwood again.
+- *No forced last stretch through a wall (L10):* the ground guard refuses the straight end the core puts in place of a
+  path's last point when it runs through a wall or ends on a pocket of the navmesh.
+- *Ships (L8, L11):* the landing spot is moved off the docked ship's hull (no 333 times aboard again); no hearthstone
+  home bound at an errand's ender; the hour on one side of the sea yields when nothing is left on this side.
+- *A walk to a portal looks for a flight first (L14).*
+- *Teleporters (L27):* no teleporter into a room a walk leads into (Andromath); the navmesh's way is walked.
+- *Lone patrols (L24):* a creature that walks a round of 400 yd or more alone is met where it is, not drawn as a wall
+  along its whole round.
+- *Above and below:* the other-level lines name the right side.
+
+**Quests**
+- *Gated kills (G2, G2b, L28, Q974):* death events are read with their conditions; a credit that comes only with an
+  aura on the creature (the crocolisks of "The Grimtotem Weapon") is worked beside the planted totem; an item that
+  works only in some areas is used only there; the spawns whose own script gives an interaction's credit are the only
+  targets ("Finding the Source"). A kill objective at its credit's sources without credit in ten fights rests half an
+  hour.
+- *Oozes (#21):* "Corrosion Prevention" is zapped from 15 yd on the line from the power core; a channel without credit
+  is tried again once; an attacking ooze is zapped.
+- *What an object summons (L16):* objects a quest item puts down are judged with their own summon scripts; no second
+  use while one stands.
+- *Shapeshift forms (L12 A):* a quest item or helpful spell leaves a form it cannot be cast in.
+- *Creatures others took (L12 B), key droppers (L12 C)* are no targets of the nudge, and droppers of what an
+  interaction lacks count as wanted.
+- *No quests, errands or vendors beyond the level cap's content* ("Through the Dark Portal").
+- *A sub-quest's spot counts as reached only with a walk there* (the owner's report of a bot under a ziggurat).
+- *Escorts (L20):* an escort's follow movement that would leave the ground is stopped; the bot walks after the NPC.
+- *Greetings (L23):* three greetings without progress rest the quest 15 minutes.
+- *Hand rows:* 5151 (Hypercapacitor Gizmo, L22), 3520 (Screecher Spirits), 6622 and 6624 (Triage).
+- *No way to its level (L7):* a quest whose tasks keep ending so rests an hour.
+- *A cautious or grey retry level (#09):* a quest rests 15 minutes instead of "until level N".
+- *Reputation and cloth quests (L17, the owner):* neither taken nor worked by AI-played characters, given back from the log
+  (`Quests.SkipReputation`, 318, on).
+- *Repeatable gathering quests (L33):* a spawn another guild character works at is not chosen; at most
+  `Quests.RepeatableWorkers` (316, 3) of a zone on one repeatable quest.
+- *Zone pick (L26):* a zone with quests in the log wins only within `Quests.ActiveZoneWeight` (317, 2.0) times the best
+  general zone.
+- *A hand-in whose reward does not fit (L31):* the bags are swept, else a line, the ender waits 15 minutes and the bot
+  goes to a vendor.
+
+**Fights and squads**
+- *Pull check (L18):* a crowd of four or more is judged with the crowd tail, as the spot verdict does; a fight won at
+  15 % health or with a potion counts as a struggle.
+- *Civilian beasts (L34):* an ordinary beast with the civilian flag (goretusks) is fought; service NPCs stay bystanders.
+- *Blink:* never onto ground without navmesh (player report of v0.2.2).
+- *Fight profiles:* a rule's spell waits until the bot can pay for it (no Battle Shout every two seconds without rage).
+- *Quest partners (L32):* no pairing in flight, on a ship or on a travel; a blocked meeting walk is fetched by the
+  leader.
+- *Hearthstone (L30):* a zone set aside for its creatures keeps its rest across the hearthstone.
+- *Dungeons (#02, #22):* a tank walks the dungeon's way to a creature on a member it does not see; a fight in which
+  nothing happens for 8 s holds no leader; the object phase of a sleeping boss holds wherever the walk to an object
+  leads (Sunken Temple).
+
+**Professions, farming, storage**
+- *Gathering rounds (G3, the owner):* by colour band and distance; the nearest orange node only when it is at most
+  `Professions.GatherBandFactor` (928, 2.0) times as far as the nearest yellow one; a catch-up rides (#20).
+- *Farm orders (G1, G1b):* the supply resolver is a need tree of the guild's own craft orders (`ga_supply_order`);
+  workers by the way to a source, levelling bots only within `Farm.GuildLevellingReach` (1500 yd); a worker that keeps
+  failing gives the order back (`Farm.GuildGiveBackFailures`, 3); grounds below `Farm.PoorGroundShare` (10 %) of the
+  best are not chosen; a craft order farms a material only at `Farm.MinDropChance` (1 %).
+- *Worn gear out of the guild storage (WG2, the owner):* disenchanted or sold like other worn gear
+  (`LootFilter.WornStorageGear`, 1019, on).
+- *Hearthstone binds (#23):* at a point from which the navmesh walks into the town (Mudsprocket, Gadgetzan, Everlook).
+
+Not done (causes not proven or rulings needed): the Duskwither Spire orbs as local portals and the doorway crossing
+there, a camp of the target's own kinds in Eversong, "Whitebark's Memory" (an ender an item brings), the escorts 6523,
+4245 and 6482.
 
 ## Playerbots settings
 

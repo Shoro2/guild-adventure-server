@@ -26,6 +26,7 @@
 
 #include "ObjectGuid.h"
 #include "SharedDefines.h"
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -155,6 +156,17 @@ namespace GuildAdventure
         float z = 0.0f;
         std::string name;          // the NPC the hub was found at, for "why" lines
     };
+
+    // A creature a game object's own SmartAI script summons (L16): on a timer while the object stands, or when it is
+    // used (its gossip, a change of its state, a spell on it). A Ghost Magnet brings a Magrami Spectre every 7 s.
+    struct ObjectSummon
+    {
+        uint32 creature = 0;
+        uint8 count = 1;           // how many one summon brings
+        uint32 firstMs = 0;        // after the object's creation (or its use)
+        uint32 repeatMs = 0;       // and again this often (0: once)
+        bool onUse = false;        // it comes when the object is used, not by itself
+    };
 }
 
 class WorldIndex
@@ -247,6 +259,13 @@ public:
     // many stand by it at a time, whatever its type: a Centipaar Swarmer of Tanaris casts Silithid Swarm every one to
     // three seconds of a fight (creatures of no type, which MinionOf leaves out). {0, 0} for none.
     [[nodiscard]] std::pair<uint32, uint8> CombatSummonOf(uint32 creatureEntry) const;
+    // The creatures a game object's own SmartAI script summons (L16): on its timers while it stands, or when it is used.
+    // The Crate of Ghost Magnets of "Ghost-o-plasm Round Up" puts down a Ghost Magnet for 180 s that brings a Magrami
+    // Spectre every 7 s. Empty for none.
+    [[nodiscard]] std::vector<GuildAdventure::ObjectSummon> const& ObjectSummonsOf(uint32 gameObjectEntry) const;
+    // The factions a creature's own SmartAI script gives it (SMART_ACTION_SET_FACTION): a Magrami Spectre is of a faction
+    // no player is hostile to until its script makes it a monster at the magnet.
+    [[nodiscard]] std::vector<uint32> const& ScriptFactionsOf(uint32 creatureEntry) const;
     // The quests that reward an item other quests ask for (RewardItem1-4).
     [[nodiscard]] std::vector<uint32> const& GetQuestsRewarding(uint32 itemId) const;
 
@@ -270,12 +289,17 @@ public:
     // (MobSpawn::patrol; spawn.spawnId says whose). A spot can be far from every spawn and on a patrol's way.
     [[nodiscard]] std::vector<GuildAdventure::MobSpawn> const& GetPatrolPoints(uint32 mapId) const;
 
+    // Whether the bot could go on from a crossing's arrival to the place it crosses for (OrderService::ArrivalCheckFor).
+    using ArrivalCheck = std::function<bool(GuildAdventure::TravelLink const&)>;
     // The first leg of the shortest ship / zeppelin route from one region to another the team may take, from the dock
     // nearest to (mapId, x, y) among the equally short ones; nullptr if there is none. Docks whose region is not known
     // yet (their map was not loaded) are resolved on the way.
-    // The destination (destMap, destX, destY) counts too: the arrival dock nearer to it wins.
+    // The destination (destMap, destX, destY) counts too: the arrival dock nearer to it wins. With `arrivalOk`, for the
+    // last leg a link whose arrival the check refuses is not taken: the nearest of the others is (nullptr when it refuses
+    // every one).
     [[nodiscard]] GuildAdventure::TravelLink const* NextTravelLink(GuildAdventure::Region from, GuildAdventure::Region to,
-        TeamId team, uint32 mapId, float x, float y, uint32 destMap, float destX, float destY, uint8 level = 0) const;
+        TeamId team, uint32 mapId, float x, float y, uint32 destMap, float destX, float destY, uint8 level = 0,
+        ArrivalCheck const& arrivalOk = {}) const;
     // Number of legs of that route (0 = same region, -1 = unreachable).
     [[nodiscard]] int32 CountTravelLegs(GuildAdventure::Region from, GuildAdventure::Region to, TeamId team, uint8 level = 0) const;
     // A region no zone within the server's level cap lies in (Outland and Northrend at a cap of 60): a route may end
@@ -355,6 +379,8 @@ private:
     std::unordered_map<uint32, uint32> _minions;                                            // creature -> the creature it summons
     std::unordered_map<uint32, std::pair<uint32, uint8>> _deathSummons;                  // creature -> what its death brings, how many
     std::unordered_map<uint32, std::pair<uint32, uint8>> _combatSummons;                 // creature -> what it summons in a fight
+    std::unordered_map<uint32, std::vector<GuildAdventure::ObjectSummon>> _objectSummons; // game object -> what its script summons
+    std::unordered_map<uint32, std::vector<uint32>> _scriptFactions;                      // creature -> factions its script sets
     std::unordered_map<uint32, std::vector<uint32>> _itemRewardQuests;                     // item -> quests rewarding it
     std::vector<GuildAdventure::ServicePoint> _services[GuildAdventure::ServiceTypeCount];
     std::unordered_map<uint64, GuildAdventure::ZoneHub> _hubs;                             // (zone << 1) | team

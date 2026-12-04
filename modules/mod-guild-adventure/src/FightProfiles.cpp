@@ -11,6 +11,7 @@
 #include "BotSettings.h"
 #include "CharacterCache.h"
 #include "Creature.h"
+#include "DBCStores.h"
 #include "Engine.h"
 #include "GenericSpellActions.h"
 #include "Group.h"
@@ -795,8 +796,60 @@ namespace
         std::shared_ptr<RuleCore> _core;
     };
 
+    // Whether a death knight has the runes a spell costs now, as Spell::CheckRuneCost counts them: each rune that is
+    // ready pays one of its own type, death runes pay what is left.
+    bool HasRunesFor(Player* bot, SpellInfo const* info)
+    {
+        if (!info->RuneCostID || !bot->IsClass(CLASS_DEATH_KNIGHT, CLASS_CONTEXT_ABILITY))
+            return true;
+        SpellRuneCostEntry const* src = sSpellRuneCostStore.LookupEntry(info->RuneCostID);
+        if (!src || src->NoRuneCost())
+            return true;
+        int32 runeCost[NUM_RUNE_TYPES];
+        for (uint32 i = 0; i < RUNE_DEATH; ++i)
+        {
+            runeCost[i] = src->RuneCost[i];
+            if (Player* modOwner = bot->GetSpellModOwner())
+                modOwner->ApplySpellMod(info->Id, SPELLMOD_COST, runeCost[i]);
+        }
+        runeCost[RUNE_DEATH] = MAX_RUNES;
+        for (uint8 i = 0; i < MAX_RUNES; ++i)
+        {
+            RuneType const rune = bot->GetCurrentRune(i);
+            if (bot->GetRuneCooldown(i) == 0 && runeCost[rune] > 0)
+                --runeCost[rune];
+        }
+        for (uint32 i = 0; i < RUNE_DEATH; ++i)
+            if (runeCost[i] > 0)
+                runeCost[RUNE_DEATH] += runeCost[i];
+        return runeCost[RUNE_DEATH] <= MAX_RUNES;
+    }
+
+    // Whether the bot has what a spell costs now (rage, mana, energy, runic power, runes, health), as the core checks it
+    // when the spell is cast (Spell::CheckPower). mod-playerbots' CanCastSpell leaves the cost out on purpose
+    // (TRIGGERED_IGNORE_POWER_AND_REAGENT_COST), so a rule whose cost the bot lacked was cast anyway, refused by the core
+    // ("Not enough rage", shown on a watched bot's client) and queued again on the next tick: a warrior without rage
+    // tried its Battle Shout every two seconds between fights (2026-12-02).
+    bool CanPayFor(Player* bot, uint32 spellId)
+    {
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+        if (!info)
+            return false;
+        if (bot->GetCommandStatus(CHEAT_POWER))
+            return true;
+        int32 const cost = info->CalcPowerCost(bot, info->GetSchoolMask());
+        if (info->PowerType == POWER_HEALTH)
+            return int32(bot->GetHealth()) > cost;
+        if (info->PowerType >= MAX_POWERS)
+            return true; // the core refuses an unknown power type itself
+        if (info->PowerType == POWER_RUNE && !HasRunesFor(bot, info))
+            return false;
+        return int32(bot->GetPower(Powers(info->PowerType))) >= cost;
+    }
+
     // A spell of a rule: mod-playerbots' own cast (its range, its "spell cast useful", the highest rank it knows) on the
-    // rule's target; the rule is checked again when the queue gets to it (a queued action waits up to five seconds).
+    // rule's target, possible only while the bot has what it costs; the rule is checked again when the queue gets to
+    // it (a queued action waits up to five seconds).
     class RuleSpellAction : public CastSpellAction
     {
     public:
@@ -828,7 +881,7 @@ namespace
         {
             Unit* target = GetTarget();
             uint32 const spellId = target ? HighestKnown(bot, _core->rule.ref) : 0;
-            return spellId && botAI->CanCastSpell(spellId, target);
+            return spellId && CanPayFor(bot, spellId) && botAI->CanCastSpell(spellId, target);
         }
 
         bool Execute(Event /*event*/) override

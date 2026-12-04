@@ -2,6 +2,51 @@
 
 All notable changes to Guild Adventure are documented here.
 
+## v0.2.3 (2026-12-04)
+
+### Travel and pathing
+- **Smarter way finding:** a blocked road is checked against the navmesh before it is cut, and a walk with no road asks the whole navmesh before it gives up, so bots find their way where they used to stand still or turn back.
+- **Out of tight spots:** bots walk out from under the Undercity's lifts and off cave floors instead of waiting for a rescue; cave routes hold until the target.
+- **Timbermaw Hold tunnel:** walkable again, so Moonglade and Winterspring reach Felwood on foot.
+- **Lifts:** any two stops of one lift are one ride, and a passenger stays on at a stop no walk leads from.
+- **Booty Bay:** bots reach Gringer's deck and the town end of the land tunnel; a navmesh crossing is only used when the way goes on from its landing.
+- **No walking into walls:** the last stretch of a path is refused when it runs through a wall or ends in a pocket of the navmesh; Blink never lands on ground without navmesh.
+- **Teleporters and portals:** no teleporter into a room a walk already leads into; a walk to a portal looks for a flight first.
+- **Ships and Hearthstone:** the landing spot is moved off a docked ship's hull (no endless shore-leave loop), the Hearthstone is not bound at an errand's quest ender but where the walk leaves the inn (Mudsprocket, Gadgetzan, Everlook), and a zone set aside for its creatures stays set aside across a Hearthstone trip.
+- **Lone patrols:** a creature that walks a long round alone is avoided where it is, not along its whole route.
+
+### Questing
+- **Gated kills and special items:** kills that only give credit beside a planted totem, items that work only in certain areas, and spawns with their own credit script are handled; a kill objective without credit in ten fights rests half an hour.
+- **What objects summon:** objects a quest item puts down are judged by what they summon, and no second one is used while one stands.
+- **Shapeshift forms:** a quest item or helpful spell first leaves a form it cannot be used in.
+- **Under water and sub-quests:** bots dive to objectives under water, and a sub-quest's spot only counts as reached with a real walk there.
+- **Content within the level cap:** no quests, errands or vendors beyond the level cap's content.
+- **Reputation and cloth quests:** neither taken nor worked by AI-played characters, and dropped from the log (`Quests.SkipReputation`).
+- **Repeatable gathering quests:** bots no longer crowd one spawn; at most `Quests.RepeatableWorkers` of a zone work one repeatable quest.
+- **Zone choice:** a zone with quests already in the log only wins when it is not much farther than the best other zone (`Quests.ActiveZoneWeight`).
+- **Rewards that do not fit:** a hand-in whose reward does not fit makes the bot clear its bags, say so, and visit a vendor first.
+- **Fewer loops:** quests with no way to their spots rest an hour, a cautious or grey retry rests a quarter of an hour, three greetings without progress rest the quest, and escorts walk after the NPC instead of following it off the ground.
+- **Quest partners:** never paired while flying, sailing or travelling; a blocked meeting walk is fetched by the leader.
+
+### Combat
+- **Pull check:** crowds of four or more are judged like a spot's camp, and a fight won at 15 % health or with a potion counts as a struggle.
+- **Targets:** ordinary civilian beasts (such as goretusks) are fought, service NPCs stay bystanders, and creatures other players took or that drop a needed key are left alone by the target nudge.
+- **Fight profiles:** a rule's spell waits until the bot can pay for it (no Battle Shout spam without rage).
+
+### Professions, farming and storage
+- **Gathering by colour and distance:** gathering rounds go by colour band and distance; an orange node is only chosen when it is at most `Professions.GatherBandFactor` times as far as the nearest yellow one, and a gathering catch-up rides.
+- **Supply orders follow real demand:** the guild's farm orders follow a need tree of the guild's own craft orders.
+- **Guild farm orders:** workers are picked by the way to a source, levelling bots only within `Farm.GuildLevellingReach`; a worker that keeps failing gives the order back (`Farm.GuildGiveBackFailures`); poor grounds and very rare drops are skipped (`Farm.PoorGroundShare`, `Farm.MinDropChance`).
+- **Worn storage gear:** soulbound gear that came out of the guild storage and was worn is sold or disenchanted like other worn gear (`LootFilter.WornStorageGear`).
+
+### Dungeons
+- **Group play:** the tank walks the dungeon's way to a creature that attacks a member out of its sight, and a fight in which nothing happens no longer holds the group.
+- **Event objects:** the object phase of a sleeping boss continues wherever the walk to the object leads (Sunken Temple).
+- **Corrosion Prevention:** oozes are zapped from 15 yards on the line from the power core, and a channel without credit is tried again once.
+
+### Installer (`guild-adventure-local`)
+- Updated `installer/release.json` for `v0.2.3`; installer defaults and saved rates are preserved.
+
 ## v0.2.2 (2026-12-02)
 
 ### Non-English client locale support

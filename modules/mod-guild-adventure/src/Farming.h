@@ -127,6 +127,7 @@ namespace GuildAdventure
         bool hasSkin = false;      // open-world skinning drop (normal or elite)
         bool hasElite = false;     // open-world elite creature drop or elite skin
         bool hasVendor = false;    // open-world faction-friendly vendor sells it for gold
+        float bestYield = 0.0f;    // the most a kill of one of those open-world kinds gives of it (drops or skins, items per kill)
         uint32 vendorPrice = 0;    // copper per bundle
         uint32 vendorBundle = 1;
         bool vendorUnlimited = false; // true if any friendly open-world vendor sells unlimited stock (maxcount == 0)
@@ -159,6 +160,9 @@ namespace GuildAdventure
         ObjectGuid squadLeader;            // leader of temporary elite farm group (empty when not grouped)
         bool eliteGroup = false;           // true while a temporary elite farm squad is active
         std::string statusNote;            // short live status for the UI
+        uint8 giveBacks = 0;               // workers that gave it back since its last progress (Farming::GiveBack)
+        uint32 pickPauseUntil = 0;         // getMSTime(): no new auto-picked worker before this (after a give-back)
+        std::string giveBackNote;          // who gave it back last and why (the UI's note while it waits)
     };
 
     struct GuildFarmOrderView
@@ -232,8 +236,15 @@ public:
 
     // --- Guild-wide farm orders ---
     bool AddOrder(GuildAdventure::AdventureGuild& guild, uint32 item, uint32 targetStock, uint8 botCount,
-        std::vector<ObjectGuid> const& assigned, GuildAdventure::FarmSource source, std::string& code, std::string& text);
-    bool RemoveOrder(GuildAdventure::AdventureGuild& guild, uint32 orderId, std::string& text);
+        std::vector<ObjectGuid> const& assigned, GuildAdventure::FarmSource source, std::string& code, std::string& text,
+        uint32* newId = nullptr);
+    // userInitiated: the leader took it away (CraftOrders does not make it again); false: the supply resolver did.
+    bool RemoveOrder(GuildAdventure::AdventureGuild& guild, uint32 orderId, std::string& text, bool userInitiated = true);
+    // The supply resolver keeps its own farm orders at the real remaining demand (CraftOrders::ResolveSupply).
+    bool SetOrderTarget(uint32 owner, uint32 orderId, uint32 targetStock);
+    // A worker that cannot get on with the order hands it back: it goes back to its own order, and this order does
+    // not take it again for WorkerBarMs; the order waits a little before it takes the next free bot.
+    void GiveBack(GuildAdventure::AdventureGuild& guild, uint32 orderId, ObjectGuid bot, std::string const& reason);
     std::vector<GuildAdventure::GuildFarmOrderView> DescribeOrders(GuildAdventure::AdventureGuild const& guild);
     [[nodiscard]] GuildAdventure::GuildFarmOrder const* ActiveOrderFor(ObjectGuid bot) const;
     [[nodiscard]] GuildAdventure::GuildFarmOrder const* FindOrder(uint32 orderId) const;
@@ -300,6 +311,24 @@ private:
     bool NeedsSkinnerOnly(uint32 item, TeamId team);
     bool IsEliteOnlyOpenWorld(uint32 item, TeamId team);
     void ReleaseOrderWorkers(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildFarmOrder& order);
+
+    // Where the creatures of an item stand (worker choice of guild farm orders): every open-world spawn of a kind that
+    // drops or skins it, with what FindGrounds asks of a kind.
+    struct SourceSpot
+    {
+        uint32 mapId = 0;
+        float x = 0.0f;
+        float y = 0.0f;
+        uint8 maxLevel = 0;
+        uint32 factionTemplate = 0;
+        bool elite = false;
+        bool drop = false;         // the item drops from it (else it is skinned from it)
+    };
+    std::vector<SourceSpot> const& SourceSpots(uint32 item);
+    // Straight-line yards from the bot to the nearest spawn of a kind it could farm the item from at its level (by
+    // FindGrounds' level rules; another map counts OtherMapSourceYards). Negative: none on any open-world map.
+    float SourceDistance(Player* player, uint32 item, uint32 groupSize, bool skinWaived);
+    [[nodiscard]] bool IsBarred(uint32 orderId, ObjectGuid bot, uint32 now) const;
     void SaveOrder(GuildAdventure::GuildFarmOrder const& order) const;
     void DeleteOrderRow(uint32 orderId) const;
 
@@ -329,6 +358,18 @@ private:
     // Persistent guild-wide farm orders (by owner account) + runtime throttle.
     std::unordered_map<uint32, std::vector<GuildAdventure::GuildFarmOrder>> _guildOrders;
     std::unordered_map<uint32, uint32> _nextOrderTick;
+    std::unordered_map<uint32, std::vector<SourceSpot>> _sourceSpots;  // item -> its sources (lazy)
+    struct SourceDistanceEntry
+    {
+        uint32 until = 0;       // getMSTime()
+        uint32 mapId = 0;
+        uint8 level = 0;
+        uint32 groupSize = 0;
+        bool skinWaived = false;
+        float distance = -1.0f;
+    };
+    std::unordered_map<uint64, SourceDistanceEntry> _sourceDistances;  // (item << 32 | bot counter) -> SourceDistance
+    std::unordered_map<uint64, uint32> _workerBars;  // (order id << 32 | bot counter) -> getMSTime() until it may take the bot again
     uint32 _nextOrderId = 1;
 };
 

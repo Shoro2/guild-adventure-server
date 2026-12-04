@@ -124,15 +124,24 @@ std::vector<std::string> OrderService::DescribeFarm(Player* player, uint32 item)
 void OrderService::OnFarmLoot(ObjectGuid bot, uint32 item, uint32 count)
 {
     if (BotRuntime* rt = FindRuntime(bot))
+    {
         rt->farm.looted += count;
+        if (count)
+            rt->farm.failures = 0;
+    }
     sFarming.OnWorkerAcquired(bot, item, count);
 }
 
 void OrderService::ClearGuildFarmTask(ObjectGuid bot, uint32 orderId)
 {
     if (BotRuntime* rt = FindRuntime(bot))
+    {
         if (rt->task.kind != TaskKind::None && rt->task.farmGuildOrder == orderId)
             ClearTask(*rt, 0, "guild farm order ended");
+        // Its state for that order goes with it: a later pick starts afresh (failures, emptied grounds).
+        if (rt->farm.guildOrderId == orderId)
+            rt->farm = BotRuntime::Farm();
+    }
 }
 
 void OrderService::RunFarm(AdventureGuild& guild, GuildBot& bot, Player* player, BotRuntime& rt, GuildFarmOrder const* guildOrder)
@@ -152,6 +161,16 @@ void OrderService::RunFarm(AdventureGuild& guild, GuildBot& bot, Player* player,
         // Switching onto a different farm order (even for the same item): drop any previous task cleanly.
         if (rt.task.kind != TaskKind::None && (rt.task.farmItem != item || rt.task.farmGuildOrder != guildOrderId))
             ClearTask(rt, 0, "switched to farm order");
+    }
+
+    // A worker whose farm tasks keep ending for what stood in their way, or with no way to the ground, gives a guild order
+    // back and goes back to its own order (each such ground was set aside for 20 min by ClearTask).
+    if (guildOrder && rt.farm.failures >= uint32(std::max(1, sBotSettings.GetForGuild(guild.ownerAccount, Setting::FarmGuildGiveBackFailures))))
+    {
+        uint32 const failures = rt.farm.failures;
+        sFarming.GiveBack(guild, guildOrderId, bot.guid, Acore::StringFormat("{} of its farm tasks in a row ended for what stood in "
+            "the way or with no way to the hunting ground", failures));
+        return;
     }
 
     // Personal FARM order target stock completion (guild farm orders are completed centrally by Farming::UpdateGuildOrders).
@@ -190,8 +209,39 @@ void OrderService::RunFarm(AdventureGuild& guild, GuildBot& bot, Player* player,
         SpawnPoint const spot = rt.task.spot;
         if (Dist2d(player, spot) <= FarmTravelDistance)
         {
-            ClearTask(rt, 0, rt.task.farmVendor ? "near the vendor" : "near the hunting ground");
+            BotTask const travelled = rt.task;
+            ClearTask(rt, 0, travelled.farmVendor ? "near the vendor" : "near the hunting ground");
             rt.farm.nextLook = 0;
+            // A bot that arrives at its hunting ground hunts there; it looks at the grounds again once this one is
+            // emptied or refused. A fresh look on arrival ranked them anew, and a worker that had travelled 21 minutes
+            // found the ground it had left first again (its set-aside had run out) and travelled back.
+            float const radius = std::max(10.0f, sBotSettings.GetFloat(player, Setting::FarmGroundRadius));
+            bool const emptied = std::any_of(rt.farm.emptied.begin(), rt.farm.emptied.end(), [&](BotRuntime::Farm::Emptied const& ground)
+                {
+                    return ground.mapId == spot.mapId && now < ground.until && std::hypot(ground.x - spot.x, ground.y - spot.y) <= radius;
+                });
+            if (!travelled.farmVendor && travelled.grindMax && !emptied && !rt.IsAvoided(spot) &&
+                !rt.IsInAvoidedArea(spot.mapId, spot.x, spot.y, player->GetLevel()))
+            {
+                BotTask hunt;
+                hunt.kind = TaskKind::Grind;
+                hunt.hasSpot = true;
+                hunt.spot = spot;
+                hunt.targetName = travelled.targetName;
+                hunt.farmItem = item;
+                hunt.farmElite = travelled.farmElite;
+                hunt.skinHunt = travelled.skinHunt;
+                hunt.farmGuildOrder = travelled.farmGuildOrder;
+                hunt.grindMin = travelled.grindMin;
+                hunt.grindMax = travelled.grindMax;
+                hunt.grindAround = travelled.grindAround;
+                StartTask(player, rt, hunt);
+                LOG_INFO(ActivityLog, "activity: {} (level {}) hunts {} at the hunting ground it travelled to, for {}{}", bot.name,
+                    uint32(player->GetLevel()), hunt.targetName, ItemName(item),
+                    hunt.farmGuildOrder ? Acore::StringFormat(" (guild farm order #{})", hunt.farmGuildOrder) : std::string());
+                rt.why = Acore::StringFormat("{} {}: hunting {} ({})", prefix, ItemName(item), hunt.targetName,
+                    FarmProgress(player, item, targetStock, rt, guildOrder));
+            }
             return;
         }
         if (!StepTask(guild, bot, player, rt) && rt.task.kind == TaskKind::None)
@@ -253,10 +303,15 @@ void OrderService::RunFarm(AdventureGuild& guild, GuildBot& bot, Player* player,
         return;
     }
 
-    // Nothing to farm / waiting to retry vendor: hold/inn until nextLook.
+    // Nothing to farm / waiting to retry vendor: hold/inn until nextLook (a guild order is given back instead: PlanFarm).
     if (IsNothingToFarm(rt.farm.problem) && now < rt.farm.nextLook &&
         (rt.task.kind == TaskKind::None || rt.task.kind == TaskKind::SafeSpot || rt.task.kind == TaskKind::Hold))
     {
+        if (guildOrder)
+        {
+            sFarming.GiveBack(guild, guildOrderId, bot.guid, Acore::StringFormat("it has nothing to farm {} from", ItemName(item)));
+            return;
+        }
         std::string const why = rt.why;
         RunIdle(bot, player, rt);
         rt.why = why.rfind("Farm order", 0) == 0 || why.rfind("Guild farm", 0) == 0 ? why :
@@ -326,8 +381,8 @@ bool OrderService::PlanFarm(AdventureGuild& guild, GuildBot& bot, Player* player
         if (vendor.voyage)
         {
             Region const here = GetRegion(player);
-            if (TravelLink const* link = sWorldIndex.NextTravelLink(here, vendor.voyageRegion, player->GetTeamId(), player->GetMapId(),
-                player->GetPositionX(), player->GetPositionY(), vendor.voyageSpot.mapId, vendor.voyageSpot.x, vendor.voyageSpot.y))
+            if (TravelLink const* link = CrossingTowards(player, rt, here, vendor.voyageRegion, vendor.voyageSpot.mapId,
+                vendor.voyageSpot.x, vendor.voyageSpot.y, vendor.voyageSpot.z, 0, 0, true))
             {
                 rt.farm.problem = uint8(FarmProblem::None);
                 rt.farm.noticeProblem = 0;
@@ -346,6 +401,12 @@ bool OrderService::PlanFarm(AdventureGuild& guild, GuildBot& bot, Player* player
         // cleanly instead of falling back to mob grinding.
         if (!allowWorld)
         {
+            if (guildOrder)
+            {
+                sFarming.GiveBack(guild, guildOrderId, bot.guid, vendor.reason.empty() ?
+                    Acore::StringFormat("no vendor of {} it can get to", itemName) : vendor.reason);
+                return false;
+            }
             rt.farm.problem = uint8(FarmProblem::Refused);
             rt.farm.nextLook = now + FarmRetryMs;
             RunIdle(bot, player, rt);
@@ -356,6 +417,11 @@ bool OrderService::PlanFarm(AdventureGuild& guild, GuildBot& bot, Player* player
 
     if (!allowWorld)
     {
+        if (guildOrder)
+        {
+            sFarming.GiveBack(guild, guildOrderId, bot.guid, Acore::StringFormat("no open-world source of {}", itemName));
+            return false;
+        }
         rt.farm.problem = uint8(FarmProblem::NotGrindable);
         rt.farm.nextLook = now + FarmRetryMs;
         RunIdle(bot, player, rt);
@@ -384,16 +450,12 @@ bool OrderService::PlanFarm(AdventureGuild& guild, GuildBot& bot, Player* player
         task.farmElite = ground.elite;
         task.skinHunt = ground.skin;
         task.farmGuildOrder = guildOrderId;
+        // The hunt's levels and reach ride along on a journey: on arrival the bot hunts at this ground (RunFarm).
+        task.grindMin = 1;
+        task.grindMax = std::max<uint8>(search.levelLimit, 1);
+        task.grindAround = sBotSettings.GetFloat(player, Setting::FarmGroundRadius);
         bool const travel = ground.distance > FarmTravelDistance;
-        if (travel)
-            task.kind = TaskKind::Travel;
-        else
-        {
-            task.kind = TaskKind::Grind;
-            task.grindMin = 1;
-            task.grindMax = std::max<uint8>(search.levelLimit, 1);
-            task.grindAround = sBotSettings.GetFloat(player, Setting::FarmGroundRadius);
-        }
+        task.kind = travel ? TaskKind::Travel : TaskKind::Grind;
         StartTask(player, rt, task);
         LOG_INFO(ActivityLog, "activity: {} (level {}) farms {}{}{}: {} {} in {} ({} creatures of {} kind{}, level {}-{}, about {:.2f} per round; "
             "{:.0f} yd away{})", bot.name, uint32(level), itemName, ground.elite ? " [elite]" : "", ground.skin ? " [skin]" : "",
@@ -422,8 +484,8 @@ bool OrderService::PlanFarm(AdventureGuild& guild, GuildBot& bot, Player* player
     if (search.problem == FarmProblem::Elsewhere && search.voyage)
     {
         Region const here = GetRegion(player);
-        if (TravelLink const* link = sWorldIndex.NextTravelLink(here, search.voyageRegion, player->GetTeamId(), player->GetMapId(),
-            player->GetPositionX(), player->GetPositionY(), search.voyageSpot.mapId, search.voyageSpot.x, search.voyageSpot.y))
+        if (TravelLink const* link = CrossingTowards(player, rt, here, search.voyageRegion, search.voyageSpot.mapId,
+            search.voyageSpot.x, search.voyageSpot.y, search.voyageSpot.z, 0, 0, true))
         {
             rt.farm.noticeProblem = 0;
             rt.farm.problem = uint8(FarmProblem::None);
@@ -450,12 +512,21 @@ bool OrderService::PlanFarm(AdventureGuild& guild, GuildBot& bot, Player* player
         rt.farm.noticeLevel = level;
         rt.farm.noticeAt = now;
         LOG_INFO(ActivityLog, "activity: {} (level {}) has nothing to farm {} from: {}", bot.name, uint32(level), itemName, reason);
-        RecordEvent(guild, "FARM", bot.guid, Acore::StringFormat("{} cannot farm {}: {}.", bot.name, itemName, reason), level,
-            player->GetZoneId());
+        // A guild order says it in its own status note (Farming::GiveBack); an event for each bot that tried it would
+        // fill the feed.
+        if (!guildOrder)
+            RecordEvent(guild, "FARM", bot.guid, Acore::StringFormat("{} cannot farm {}: {}.", bot.name, itemName, reason), level,
+                player->GetZoneId());
+    }
+    if (guildOrder)
+    {
+        // A guild order does not keep the bot at an inn: it goes back to its own order, another bot may do it.
+        sFarming.GiveBack(guild, guildOrderId, bot.guid, Acore::StringFormat("it has nothing to farm {} from: {}", itemName, reason));
+        return false;
     }
     rt.farm.nextLook = now + FarmRetryMs;
     RunIdle(bot, player, rt);
-    rt.why = Acore::StringFormat("{} for {}: nothing to farm: {}", guildOrder ? "Guild farm" : "Farm order", itemName, reason);
+    rt.why = Acore::StringFormat("Farm order for {}: nothing to farm: {}", itemName, reason);
     return false;
 }
 

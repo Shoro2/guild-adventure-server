@@ -347,7 +347,10 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     bool meeting = false;
     if (following && (memberQuest || memberFarm) && !sSquadService.HasMet(bot.guid))
     {
-        if (leader->GetMapId() == player->GetMapId() && player->IsWithinDistInMap(leader, PartnerMeetYards))
+        // (Not while either of the two flies: Thunderhoof counted as met in the air above its farm group's leader, and
+        // the group's hunting never started for it.)
+        if (leader->GetMapId() == player->GetMapId() && player->IsWithinDistInMap(leader, PartnerMeetYards) &&
+            !player->IsInFlight() && !leader->IsInFlight())
         {
             sSquadService.MarkMet(bot.guid);
             if (memberFarm)
@@ -473,6 +476,11 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
             leaderCatchUp ? "its squad leader catches up a profession" : "the quest partners parted");
     squad.rejoined = rejoining;
     squad.meeting = meeting;
+    if (!meeting || rejoining)
+    {
+        squad.meetBlocked = 0;
+        squad.partnerWaits = false;
+    }
     if (meeting)
     {
         if (squad.following && !rejoining)
@@ -782,8 +790,8 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
         Player* waiting = nullptr;
         BotRuntime* waitingRt = nullptr;
         for (Player* member : followers)
-            if (auto itr = _runtime.find(member->GetGUID()); itr != _runtime.end() && itr->second.squad.meetWaiting &&
-                member->GetMapId() == player->GetMapId())
+            if (auto itr = _runtime.find(member->GetGUID()); itr != _runtime.end() &&
+                (itr->second.squad.meetWaiting || itr->second.squad.partnerWaits) && member->GetMapId() == player->GetMapId())
             {
                 waiting = member;
                 waitingRt = &itr->second;
@@ -802,6 +810,7 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
                 waiting->GetName(), waitingRt->squad.meetName, FetchGiveUpMs / (MINUTE * IN_MILLISECONDS));
             waitingRt->squad.meetFailed = true;
             waitingRt->squad.meetWaiting = false;
+            waitingRt->squad.partnerWaits = false;
             squad.fetchingSince = 0;
             if (rt.task.fetchSquad)
                 ClearTask(rt, 0, "its squad member not reached");
@@ -815,8 +824,13 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
                 if (!squad.fetchingSince)
                 {
                     squad.fetchingSince = std::max<uint32>(now, 1);
-                    LOG_INFO(ActivityLog, "activity: {} goes to fetch its squad member {} at {} ({:.0f} yd away): {} found no way of its own "
-                        "to it", bot.name, waiting->GetName(), waitingRt->squad.meetName, away, waiting->GetName());
+                    if (waitingRt->squad.partnerWaits)
+                        LOG_INFO(ActivityLog, "activity: {} goes to fetch its quest partner {} where it stands ({:.0f} yd away): {}'s "
+                            "walks to it ended {} times for what stood in its way", bot.name, waiting->GetName(), away, waiting->GetName(),
+                            uint32(waitingRt->squad.meetBlocked));
+                    else
+                        LOG_INFO(ActivityLog, "activity: {} goes to fetch its squad member {} at {} ({:.0f} yd away): {} found no way of "
+                            "its own to it", bot.name, waiting->GetName(), waitingRt->squad.meetName, away, waiting->GetName());
                 }
                 squad.fetchStartedAt = std::max<uint32>(now, 1);
                 BotTask task;
@@ -877,15 +891,33 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
             }
             else if (sameMap && distance <= settings.squadsWaitYards && memberRt && memberRt->rest.active)
                 consider(3, Acore::StringFormat("{} rests", member->GetName()), member->GetGUID());
-            else if (sameMap && distance <= assistYards && member->IsInCombat() && (!dungeonRun || [member]()
+            else if (sameMap && distance <= assistYards && member->IsInCombat() && (!dungeonRun || [member, &squad, now]()
                 {
                     // (In a dungeon only a fight near it: a creature on it from 72 yd away that cannot get to it held a
                     // group for ten minutes.)
+                    // (And only a fight in which something happens: a foe at it, one that moves or casts, a member that
+                    // casts or moves, seen in the last 8 s. Maraudon, 2026-12-03: a Corruptor stood 31-37 yd from the
+                    // healer with the healer as its victim and did nothing, the healer kept 100 % health, and the leader
+                    // waited "for its squad (Grpheal fights)" for four minutes until the planner ended the empty fight.)
+                    constexpr uint32 ActiveFightMs = 8 * IN_MILLISECONDS;
+                    bool foeNear = false;
+                    bool acting = member->IsNonMeleeSpellCast(false) || member->isMoving();
+                    auto look = [&](Unit const* foe)
+                    {
+                        if (!foe || !foe->IsAlive() || !member->IsWithinDistInMap(foe, 40.0f))
+                            return;
+                        foeNear = true;
+                        acting = acting || member->IsWithinMeleeRange(foe) || foe->isMoving() || foe->IsNonMeleeSpellCast(false);
+                    };
                     for (Unit const* attacker : member->getAttackers())
-                        if (attacker->IsAlive() && member->IsWithinDistInMap(attacker, 40.0f))
-                            return true;
-                    Unit const* victim = member->GetVictim();
-                    return victim && victim->IsAlive() && member->IsWithinDistInMap(victim, 40.0f);
+                        look(attacker);
+                    look(member->GetVictim());
+                    if (!foeNear)
+                        return false;
+                    uint32& at = squad.foeActiveAt[member->GetGUID()];
+                    if (acting || !at)
+                        at = std::max<uint32>(now, 1);
+                    return getMSTimeDiff(at, now) < ActiveFightMs;
                 }()))
             {
                 consider(dungeonRun ? 5 : 2, Acore::StringFormat("{} fights", member->GetName()));
@@ -954,6 +986,10 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     if (squad.waitFor.empty() || urgency > squad.waitUrgency)
     {
         LOG_INFO(ActivityLog, "activity: {} waits for its squad: {}", bot.name, reason);
+        // (L32) Not within reach of hostile creatures while a quest partner comes: Kodahorn stood 8 min 17 yd from
+        // Jaedenar's enforcers for one. It backs out first, as it does when a pair parts.
+        if (partnerComing && urgency == 1 && squad.waitFor.empty() && !player->GetMap()->IsDungeon())
+            Escape::BackOut(player, rt, "as it waits for its quest partner");
         // (The acceptance numbers of a dungeon run: the leader waits for a member far behind.)
         if (bot.order.type == OrderType::Dungeon && rt.dungeon.id && reason.find(" catches up (") != std::string::npos)
             ++rt.dungeon.metrics.catchUps;
@@ -992,7 +1028,7 @@ bool OrderService::StepSquadWait(Player* player, BotRuntime& rt)
     // The task's clocks stand still, as in a fight.
     if (rt.task.kind != TaskKind::None)
     {
-        rt.task.startedAt += rt.stepGapMs;
+        rt.task.startedAt += std::min<uint32>(rt.stepGapMs, getMSTimeDiff(rt.task.startedAt, getMSTime())); // never past now (a task begun this step ended "after 4294967 s")
         if (rt.task.nearSince)
             rt.task.nearSince += rt.stepGapMs;
     }
@@ -1277,8 +1313,8 @@ void OrderService::StepRejoinTravel(AdventureGuild& guild, GuildBot& bot, Player
     Region const there = GetRegion(leader);
     if (here != there || leader->GetMapId() != player->GetMapId())
     {
-        TravelLink const* link = sWorldIndex.NextTravelLink(here, there, player->GetTeamId(), player->GetMapId(), player->GetPositionX(),
-            player->GetPositionY(), leader->GetMapId(), leader->GetPositionX(), leader->GetPositionY());
+        TravelLink const* link = CrossingTowards(player, rt, here, there, leader->GetMapId(), leader->GetPositionX(),
+            leader->GetPositionY(), leader->GetPositionZ(), 0, 0, true);
         if (!link)
         {
             rt.squad.meetFailed = true;
@@ -1454,6 +1490,34 @@ void OrderService::StepPartnerMeet(AdventureGuild& guild, GuildBot& bot, Player*
         Acore::StringFormat("Quest partner: walking to {} to team up for \"{}\" ({:.0f} yd)", leader->GetName(), title, distance);
     if (!player->IsAlive() || player->IsInCombat() || player->IsInFlight() || player->IsBeingTeleported())
         return;
+
+    // (L32) The meeting walk ended twice for what stood in its way (a pack, a refused way): the member waits where it
+    // stands and its leader comes to fetch it (UpdateSquad), instead of threading through the same camp again. Liriel's
+    // walk to Stonehorn through the Twilight camp of Silithus was begun again twelve times in six minutes, each ended
+    // "a pack on its way", while its partner waited (2026-12-03).
+    constexpr uint8 MeetBlockedForFetch = 2;
+    if (!rejoining && !rt.squad.farmOrder && rt.squad.meetBlocked >= MeetBlockedForFetch)
+    {
+        BotRuntime::Squad& squad = rt.squad;
+        if (!squad.partnerWaits)
+        {
+            squad.partnerWaits = true;
+            squad.meetName = "where it stands";
+            LOG_INFO(ActivityLog, "activity: {} waits where it stands for its quest partner {} to come to it ({:.0f} yd away): its walks "
+                "to it ended {} times for what stood in its way", bot.name, leader->GetName(), distance, uint32(squad.meetBlocked));
+        }
+        if (rt.task.kind != TaskKind::None)
+            ClearTask(rt, 0, "waits for its quest partner to come");
+        if (player->isMoving())
+        {
+            player->StopMoving();
+            player->GetMotionMaster()->Clear();
+        }
+        BotDriver::Rest(player);
+        rt.why = Acore::StringFormat("Quest partner: waiting where it is for {} to come to it for \"{}\" ({:.0f} yd)", leader->GetName(),
+            title, distance);
+        return;
+    }
 
     // The walk goes to where the leader stands (it waits for the member); when it has moved on (a fight, a quest giver),
     // the walk is set again.

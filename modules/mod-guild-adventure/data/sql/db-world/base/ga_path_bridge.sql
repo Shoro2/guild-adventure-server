@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS `ga_path_bridge` (
     PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Guild Adventure: crossings of gaps in the path finder''s ground';
 
-DELETE FROM `ga_path_bridge` WHERE `id` IN (1, 2, 3, 4, 5);
+DELETE FROM `ga_path_bridge` WHERE `id` IN (1, 2, 3, 4, 5, 6, 7);
 INSERT INTO `ga_path_bridge` (`id`, `map`, `x1`, `y1`, `z1`, `x2`, `y2`, `z2`, `comment`) VALUES
 -- Stormwind Keep: where the corridor to the Royal Library leaves the entrance ramp. The hall's ground ends at the
 -- first point, the library wing's begins at the second (probed with .ga admin path); a guard's patrol walks across
@@ -44,4 +44,20 @@ INSERT INTO `ga_path_bridge` (`id`, `map`, `x1`, `y1`, `z1`, `x2`, `y2`, `z2`, `
 -- path "on the ground all the way" and .ga admin navway: Side A connects to SW Innkeeper 90 yd & Flight Master 212 yd;
 -- Side B connects to Elaine Trias 28 yd & upstairs Elling Trias 50 yd path: normal). Behind it: Elling Trias ("The
 -- Missing Diplomat" Q1242/Q1243), Elaine Trias, Ben Trias, Battleground Emissaries.
-(5, 0, -8853.0, 591.5, 93.1, -8850.7, 589.5, 93.8, 'Stormwind City Trade District <-> Trias'' Cheese: front porch');
+(5, 0, -8853.0, 591.5, 93.1, -8850.7, 589.5, 93.8, 'Stormwind City Trade District <-> Trias'' Cheese: front porch'),
+-- Booty Bay: Gringer's deck (the Horde's flight master, 2858). Stock AC mmaps keep the deck a part of its own (36 polygons,
+-- z 19.8 to 30.6) beside Booty Bay's main navmesh at the same height: a Horde bot that landed there found no walk off it,
+-- had its hand-ins set aside and went home by hearthstone (L19, 2026-12-03). The deck's ground ends at the first point
+-- (a walk from Gringer ends there, .ga admin path), Booty Bay's begins at the second, 3 yd across open floor (probed both
+-- ways with .ga admin path, on the ground all the way; .ga admin navway: Side A to Gringer 2 yd, Side B to Crank
+-- Fizzlebub 67 yd and First Mate Crazz 153 yd, 0 drops).
+(6, 0, -14448.3, 503.7, 26.4, -14450.4, 501.6, 26.4, 'Booty Bay: Gringer''s deck (Horde flight master)'),
+-- Booty Bay <-> the land tunnel to the Cape of Stranglethorn (its town end, above the upper walkway). Stock AC mmaps keep
+-- the tunnel a part of its own: its polygons and the town's lie on top of each other there and are not linked, so the
+-- whole navmesh's way from the town into the tunnel is a swim of 760 yd across the harbour, and the road map's links step
+-- straight through the rock. Bots that left Booty Bay for the Cape stood on the dock or swam for minutes (L29,
+-- 2026-12-03: Sylvara, Mortrel, Tinkerspark, Corvin). A guard's patrol walks across (waypoint_data 5940, points 21 to
+-- 20; 1357120 points 9 to 10). The town's ground ends near the first point, the tunnel's begins at the second, 8 yd
+-- apart on a floor rising 1.5 yd (.ga admin path from the second to the first: a straight line on the ground all the way;
+-- .ga admin navway: the first reaches Booty Bay's walkway in 37 yd, the second the Cape's road in 100 yd, 0 drops).
+(7, 0, -14287.0, 428.9, 34.0, -14280.9, 424.5, 35.5, 'Booty Bay <-> the land tunnel to the Cape (its town end)');

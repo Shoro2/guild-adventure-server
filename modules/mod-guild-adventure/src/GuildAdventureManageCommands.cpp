@@ -974,6 +974,13 @@ public:
             "on it that {} cannot take: {} (up to level {})", route.length, route.nodes, route.points.size(), uint32(route.danger),
             player->GetName(), uint32(route.crowd), uint32(route.crowdLevel));
         handler->PSendSysMessage("via {}", route.via);
+        // Whether either end of the route is a guess (no proven walk between the node and the start or the destination):
+        // the planner asks the whole navmesh for a guessed end before it takes such a route (GuessedEndReaches).
+        if (route.startGuessed || route.endGuessed)
+            handler->PSendSysMessage("guessed: {}{}{}", route.startGuessed ? "the start (no proven walk to its first node)" : "",
+                route.startGuessed && route.endGuessed ? ", " : "",
+                route.endGuessed ? Acore::StringFormat("the end (no proven walk from its last node; the navmesh {} it)",
+                    sRoadMap.GuessedEndReaches(route, x, y, z) ? "reaches" : "does not reach") : std::string());
         // Without a look at groups, and for a walker that can take no group of three or more.
         RoadRoute const plain = sRoadMap.FindRoute(player->GetMapId(), startX, startY, startZ, x, y, z, player->GetTeamId(), walkerLevel, legs);
         if (plain.found)

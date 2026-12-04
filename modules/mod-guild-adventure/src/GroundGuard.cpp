@@ -16,6 +16,7 @@
 #include "PathGenerator.h"
 #include "PathProbe.h"
 #include "Player.h"
+#include "RoadMap.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellAuraDefines.h"
@@ -70,12 +71,198 @@ namespace
             x, y, z + ChestYards, player->GetPhaseMask(), LINEOFSIGHT_CHECK_VMAP, VMAP::ModelIgnoreFlags::M2);
     }
 
+    // Whether a walk leads from a point to the road: to one of the three nodes of the road map nearest to it within 300 yd
+    // (true when no node is that near: nothing to tell).
+    bool ReachesRoad(Player* player, float x, float y, float z)
+    {
+        constexpr float RoadYards = 300.0f;
+        constexpr uint8 NodesLooked = 3;
+        float minDistance = 0.0f;
+        bool any = false;
+        for (uint8 i = 0; i < NodesLooked; ++i)
+        {
+            RoutePoint node;
+            std::string name;
+            if (!sRoadMap.FindNearestNode(player->GetMapId(), x, y, minDistance, RoadYards, node, name))
+                break;
+            any = true;
+            if (WalkReaches(player, x, y, z, node.x, node.y, node.z))
+                return true;
+            minDistance = std::hypot(node.x - x, node.y - y) + 0.01f;
+        }
+        return !any;
+    }
+
     bool EndsOffTheNavmesh(Player* player, float x, float y, float z)
     {
         if (player->GetMap()->IsInWater(player->GetPhaseMask(), x, y, z, player->GetCollisionHeight()))
             return false;
         return !HasNavmeshAt(player, x, y, z) &&
             HasNavmeshAt(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ());
+    }
+
+    // Where a forward leap (Blink: TARGET_DEST_CASTER_FRONT_LEAP) of a character ends, worked out as the core does it
+    // (Spell::SelectImplicitDestTargets): in steps of 2 yd along its facing, each step onto the ground the map has there
+    // (terrain and models, 25 yd up or down), back 0.6 yd at a wall, the height of the shore kept over water. The core
+    // picks the place only when the spell is cast, after its check, and never asks the navmesh about it: a Blink from the
+    // top of a slope follows the slope down, and over water from a ledge it ends in the air at the ledge's height. A bot
+    // has no fall of its own: it stays there, with no way on from a place without navmesh (Discord report of v0.2.2,
+    // "Mage blink keeps blinking into mid-air and making the bot stuck"; reproduced 2026-12-03 in the Eastern
+    // Plaguelands: Probemage blinked from (1992, -4114, 81) facing east and stood at (2004, -4114, 68), 13 yd down the
+    // slope, where the navmesh has no ground).
+    void PredictFrontLeap(Player* player, float distance, float& outX, float& outY, float& outZ)
+    {
+        Map* map = player->GetMap();
+        uint32 const phasemask = player->GetPhaseMask();
+        float const collisionHeight = player->GetCollisionHeight();
+        float const startx = player->GetPositionX(), starty = player->GetPositionY(), startz = player->GetPositionZ();
+        float const orientation = player->GetOrientation();
+        float destx = startx + distance * std::cos(orientation);
+        float desty = starty + distance * std::sin(orientation);
+        float destz = startz;
+        float ground = map->GetHeight(phasemask, startx, starty, startz + GROUND_HEIGHT_TOLERANCE);
+        bool const isCasterInWater = player->IsInWater();
+        if (player->HasUnitMovementFlag(MOVEMENTFLAG_FALLING) && !(startz - ground < distance))
+        {
+            float z = startz;
+            bool const col = map->GetMapCollisionData().GetStaticTree().GetObjectHitPos(startx, starty, z, destx, desty, z, destx, desty, z, -0.5f);
+            bool const dcol = map->GetMapCollisionData().GetDynamicTree().GetObjectHitPos(phasemask, startx, starty, z, destx, desty, z, destx, desty, z, -0.5f);
+            if (col || dcol)
+            {
+                destx -= 0.6f * std::cos(orientation);
+                desty -= 0.6f * std::sin(orientation);
+            }
+            outX = destx;
+            outY = desty;
+            outZ = z;
+            return;
+        }
+
+        float tstX = 0.0f, tstY = 0.0f, tstZ = 0.0f, prevX = 0.0f, prevY = 0.0f, prevZ = 0.0f;
+        float tstZ1 = 0.0f, tstZ2 = 0.0f, tstZ3 = 0.0f, srange = 0.0f, srange1 = 0.0f, srange2 = 0.0f, srange3 = 0.0f;
+        float const maxtravelDistZ = 2.65f;
+        float overdistance = 0.0f, totalpath = 0.0f, beforewaterz = 0.0f;
+        bool inwater = false, wcol = false;
+        float const step = 2.0f;
+        uint8 const numChecks = uint8(std::ceil(std::fabs(distance / step)));
+        if (!numChecks)
+        {
+            outX = startx;
+            outY = starty;
+            outZ = startz;
+            return;
+        }
+        float const deltaX = (destx - startx) / numChecks;
+        float const deltaY = (desty - starty) / numChecks;
+        for (int j = 1; j < numChecks + 1; ++j)
+        {
+            prevX = startx + float(j - 1) * deltaX;
+            prevY = starty + float(j - 1) * deltaY;
+            tstX = startx + float(j) * deltaX;
+            tstY = starty + float(j) * deltaY;
+            prevZ = j < 2 ? startz : tstZ;
+
+            tstZ = map->GetHeight(phasemask, tstX, tstY, prevZ + maxtravelDistZ, true);
+            ground = tstZ;
+            if (!isCasterInWater)
+            {
+                if (map->IsInWater(phasemask, tstX, tstY, tstZ, collisionHeight))
+                {
+                    if (!(beforewaterz != 0.0f))
+                        beforewaterz = prevZ;
+                    tstZ = beforewaterz;
+                    srange = std::sqrt((tstY - prevY) * (tstY - prevY) + (tstX - prevX) * (tstX - prevX));
+                }
+            }
+            else if (map->IsInWater(phasemask, tstX, tstY, tstZ, collisionHeight))
+            {
+                prevZ = startz;
+                tstZ = startz;
+                srange = std::sqrt((tstY - prevY) * (tstY - prevY) + (tstX - prevX) * (tstX - prevX));
+                inwater = true;
+                if (std::fabs(tstZ - ground) < 2.0f)
+                    wcol = true;
+            }
+
+            bool const stepInWater = map->IsInWater(phasemask, tstX, tstY, tstZ, collisionHeight);
+            if ((!stepInWater && tstZ != beforewaterz) || wcol)
+            {
+                if (inwater && !stepInWater)
+                    inwater = false;
+                tstZ1 = map->GetHeight(phasemask, tstX, tstY, prevZ + maxtravelDistZ, true, 25.0f);
+                tstZ2 = map->GetHeight(phasemask, tstX, tstY, prevZ, true, 25.0f);
+                tstZ3 = map->GetHeight(phasemask, tstX, tstY, prevZ - maxtravelDistZ / 2, true, 25.0f);
+                float const flat = (tstY - prevY) * (tstY - prevY) + (tstX - prevX) * (tstX - prevX);
+                srange1 = std::sqrt(flat + (tstZ1 - prevZ) * (tstZ1 - prevZ));
+                srange2 = std::sqrt(flat + (tstZ2 - prevZ) * (tstZ2 - prevZ));
+                srange3 = std::sqrt(flat + (tstZ3 - prevZ) * (tstZ3 - prevZ));
+                if (srange1 < srange2)
+                {
+                    tstZ = tstZ1;
+                    srange = srange1;
+                }
+                else if (srange3 < srange2)
+                {
+                    tstZ = tstZ3;
+                    srange = srange3;
+                }
+                else
+                {
+                    tstZ = tstZ2;
+                    srange = srange2;
+                }
+            }
+
+            destx = tstX;
+            desty = tstY;
+            destz = tstZ;
+            totalpath += srange;
+            if (totalpath > distance)
+                overdistance = totalpath - distance;
+
+            bool const col = map->GetMapCollisionData().GetStaticTree().GetObjectHitPos(prevX, prevY, prevZ + 0.5f, tstX, tstY, tstZ + 0.5f, tstX, tstY, tstZ, -0.5f);
+            bool const dcol = map->GetMapCollisionData().GetDynamicTree().GetObjectHitPos(phasemask, prevX, prevY, prevZ + 0.5f, tstX, tstY, tstZ + 0.5f, tstX, tstY, tstZ, -0.5f);
+            if (col || dcol || (overdistance > 0.0f && !map->IsInWater(phasemask, tstX, tstY, ground, collisionHeight)) ||
+                (std::fabs(prevZ - tstZ) > maxtravelDistZ && tstZ > prevZ))
+            {
+                if (overdistance > 0.0f && overdistance < 1.0f)
+                {
+                    destx = prevX + overdistance * std::cos(orientation);
+                    desty = prevY + overdistance * std::sin(orientation);
+                }
+                else
+                {
+                    destx = tstX - 0.6f * std::cos(orientation);
+                    desty = tstY - 0.6f * std::sin(orientation);
+                }
+                float const destz1 = map->GetHeight(phasemask, destx, desty, prevZ + maxtravelDistZ, true, 25.0f);
+                float const destz2 = map->GetHeight(phasemask, destx, desty, prevZ, true, 25.0f);
+                float const destz3 = map->GetHeight(phasemask, destx, desty, prevZ - maxtravelDistZ / 2, true, 25.0f);
+                float const flat = (desty - prevY) * (desty - prevY) + (destx - prevX) * (destx - prevX);
+                srange1 = std::sqrt(flat + (destz1 - prevZ) * (destz1 - prevZ));
+                srange2 = std::sqrt(flat + (destz2 - prevZ) * (destz2 - prevZ));
+                srange3 = std::sqrt(flat + (destz3 - prevZ) * (destz3 - prevZ));
+                if (srange1 < srange2)
+                    destz = destz1;
+                else if (srange3 < srange2)
+                    destz = destz3;
+                else
+                    destz = destz2;
+                if (inwater && destz < prevZ && !wcol)
+                    destz = prevZ;
+                if ((deltaX > 0 && startx > destx) || (deltaX < 0 && startx < destx) ||
+                    (deltaY > 0 && starty > desty) || (deltaY < 0 && starty < desty))
+                {
+                    destx = startx;
+                    desty = starty;
+                    destz = startz;
+                }
+                break;
+            }
+        }
+        outX = destx;
+        outY = desty;
+        outZ = destz;
     }
     // How far under a floor a way may end: the core puts a swimmer a hair under a lake's floor (2 yd until round 183:
     // a step that ended 1.9 yd under it passed, and the bot went on into the ground from there).
@@ -242,6 +429,33 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
 
     ++_checked;
     PathReport const report = ProbeMovement(player, path, usesPath, x, y, z);
+    // The last stretch of a path whose end the core forced: the path finder's way ended short of the destination, and the
+    // core put the destination in place of its last point (PathGenerator::BuildPointPath with MovePoint's
+    // forceDestination; the path type is PATHFIND_NOT_USING_PATH, its points are kept, so it counts as a path here). That
+    // stretch is a straight line, which the wall test below did not look at (it looks at movements without a path), and it
+    // may end on ground no walk leaves. The shipwreck by Theramore is a part of the navmesh of its own, its floor 3 yd
+    // below the marsh around it, and the stretch from the marsh to the Deserter Propaganda on its floor ran through the
+    // hull: four bots of the test guild walked in, found every way out refused ("a straight line of 21 yd through a
+    // wall") and were rescued (2026-12-03, L10).
+    bool forcedWall = false, forcedPocket = false;
+    float forcedLeg = 0.0f;
+    if (!swimming && usesPath && (path.GetPathType() & PATHFIND_NOT_USING_PATH) && path.GetPath().size() >= 2)
+    {
+        G3D::Vector3 const& from = path.GetPath()[path.GetPath().size() - 2];
+        G3D::Vector3 const& to = path.GetPath().back();
+        forcedLeg = (to - from).length();
+        if (forcedLeg >= MinDistance)
+        {
+            constexpr float ChestYards = 1.5f;
+            forcedWall = !player->GetMap()->isInLineOfSight(from.x, from.y, from.z + ChestYards, to.x, to.y, to.z + ChestYards,
+                player->GetPhaseMask(), LINEOFSIGHT_CHECK_VMAP, VMAP::ModelIgnoreFlags::M2);
+            // Onto ground of another part of the navmesh that no walk joins to the road: a pocket. (Out of a pocket onto the
+            // road's ground is a way out, not in; inside a dungeon its parts are joined by drops, DungeonNav's.)
+            if (!forcedWall && !player->GetMap()->IsDungeon() && HasNavmeshAt(player, to.x, to.y, to.z) &&
+                HasNavmeshAt(player, from.x, from.y, from.z) && !WalkReaches(player, to.x, to.y, to.z, from.x, from.y, from.z))
+                forcedPocket = !ReachesRoad(player, to.x, to.y, to.z);
+        }
+    }
     // Up through the air: the air a walk may pass is a drop, a way down. A straight line that rises to a place above
     // over the air is no way at all: seven bots walked "9 to 23 yd through the air" onto a rock beside Light's Hope where
     // a plaguebat hangs, 10 yd above where they stood and off the navmesh, and were rescued from it one after the
@@ -276,7 +490,7 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
         (!swimming || !targetInWater) && ThroughWall(player, x, y, z);
     bool const swimmerLeaves = report.throughSolid > SwimmerSolid ||
         report.offGround - report.throughSolid > SwimmerAir;
-    bool const leaves = underFloor > 0.0f || throughWall || (report.valid && !intoWater &&
+    bool const leaves = underFloor > 0.0f || throughWall || forcedWall || forcedPocket || (report.valid && !intoWater &&
         (swimming ? swimmerLeaves : (report.LeavesTheGround() || climbsAir || offMesh)));
     // A drop the bot could not climb back from: the walk jumps down a ledge, and from below no way leads back to where
     // it stands. (The guild leader dropped into the Searing Gorge's Cauldron, whose floor only the scaffold lifts join
@@ -382,6 +596,12 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
         LOG_INFO(ActivityLog, "activity: {} does not walk from ({:.0f}, {:.0f}, {:.0f}) to ({:.0f}, {:.0f}, {:.0f}){}: it would climb {:.0f} yd "
             "onto ground from which no way leads back down{}", player->GetName(), player->GetPositionX(), player->GetPositionY(),
             player->GetPositionZ(), x, y, z, chase ? " (its chase in a fight)" : "", report.endZ - player->GetPositionZ(),
+            gaveUp ? "; it leaves the quest giver there alone" : "");
+    else if ((log || gaveUp) && (forcedWall || forcedPocket) && !throughWall && !report.LeavesTheGround() && !climbsAir && !offMesh)
+        LOG_INFO(ActivityLog, "activity: {} does not walk from ({:.0f}, {:.0f}, {:.0f}) to ({:.0f}, {:.0f}, {:.0f}){}: the path finder's way "
+            "ends short of it, and its last {:.0f} yd straight onto it {}{}", player->GetName(), player->GetPositionX(),
+            player->GetPositionY(), player->GetPositionZ(), x, y, z, chase ? " (its chase in a fight)" : "", forcedLeg,
+            forcedWall ? "run through a wall" : "lead onto ground no walk leaves (a part of the navmesh no walk joins to the road)",
             gaveUp ? "; it leaves the quest giver there alone" : "");
     else if ((log || gaveUp) && throughWall && !report.LeavesTheGround() && !climbsAir && !offMesh)
         LOG_INFO(ActivityLog, "activity: {} does not {} from ({:.0f}, {:.0f}, {:.0f}) to ({:.0f}, {:.0f}, {:.0f}){}: a straight line of "
@@ -781,6 +1001,21 @@ public:
                     res = SPELL_FAILED_NOPATH;
             }
         }
+        // A forward leap (Blink) has no destination yet at its check: the core picks it when the spell is cast. The guard
+        // works it out the same way and asks MayLeap about it.
+        if (res == SPELL_CAST_OK && info->HasEffect(SPELL_EFFECT_LEAP) && BotDriver::GetAI(player))
+            for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            {
+                SpellEffectInfo const& effect = info->Effects[i];
+                if (effect.Effect != SPELL_EFFECT_LEAP || (effect.TargetA.GetTarget() != TARGET_DEST_CASTER_FRONT_LEAP &&
+                    effect.TargetB.GetTarget() != TARGET_DEST_CASTER_FRONT_LEAP))
+                    continue;
+                float x = 0.0f, y = 0.0f, z = 0.0f;
+                PredictFrontLeap(player, effect.CalcRadius(player), x, y, z);
+                if (!sGroundGuard.MayLeap(player, info, x, y, z, "the place ahead"))
+                    res = SPELL_FAILED_NOPATH;
+                break;
+            }
         if (res == SPELL_CAST_OK && !sGroundGuard.MayCastOffensiveAoe(player, spell))
             res = SPELL_FAILED_BAD_TARGETS;
     }

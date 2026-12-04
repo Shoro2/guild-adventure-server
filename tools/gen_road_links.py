@@ -15,13 +15,20 @@ of parts, until no part can be joined any more.
 
 Build tools/navpath first (tools\\navpath\\build.ps1). Ids are assigned anew on every run (the table is not referenced
 by anything else). Reload: a restart of the worldserver (the road map is read at startup and with ".ga reload").
+
+The same file holds the ways along which steep ground is walkable (ga_nav_steep_way, STEEP_WAYS below): the walks
+between their nodes with steep ground allowed. The navmesh walks of this script treat the polygons along them as
+walkable ground, as the module does on the server (PathProbe.cpp WalkableSteepTile). Links the last file had and this
+run does not find are printed at the end (a regenerated navmesh can cut a part off again).
 """
 
 import argparse
 import math
 import os
+import re
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -61,12 +68,46 @@ SKIP_NODES = {128, 2890}
 CURATED_LINKS = [
     (0, 78, 2465),
 ]
+# Ways along which steep ground is walkable (ga_nav_steep_way): (map, from node, to node, radius in yards). The 50-degree
+# tagging of the server's navmesh (mod-playerbots' mmaps generator) marks stretches of a few ramps and tunnels steep
+# that every player walks; the bots' filter then has no way through them. The walk between the nodes with steep ground
+# allowed is written as the way, and the polygons within `radius` yards of it count as walkable ground for the walks of
+# this script (navpath's NAVPATH_WALKABLE_STEEP) and on the server (PathProbe.cpp WalkableSteepTile).
+#   (1, 655, 3767): Moonglade flightMaster -> Felwood Timbermaw Hold, through the Timbermaw Hold tunnel
+#   (1, 447, 3679): Winterspring spirithealer -> Felwood Talonbranch Glade, through the tunnel's Winterspring branch
+# Both were walks of the stock navmesh (ga_road_link); the regenerated one (CP-15) cut Moonglade and Winterspring off
+# from Felwood and from each other for every bot (2026-12-02, L9).
+STEEP_WAYS = [
+    (1, 655, 3767, 3.0),
+    (1, 447, 3679, 3.0),
+]
+# A row of the previous file's ga_road_link insert: (id, map, from node, to node, yards, ...
+LINK_ROW = re.compile(r"^\((\d+), (\d+), (\d+), (\d+), ([0-9.]+), '")
 
 
 def query(args, sql):
     out = subprocess.run([MYSQL, f'--defaults-extra-file={args.cnf}', '-N', '-e', sql], capture_output=True, text=True,
                          check=True).stdout
     return [line.split('\t') for line in out.splitlines() if line]
+
+
+def previous_links():
+    """The links of the file this run replaces: {(map, lower node, higher node): comment}."""
+    links = {}
+    if not os.path.exists(OUT):
+        return links
+    table = None
+    with open(OUT, encoding='utf-8') as f:
+        for line in f:
+            if line.startswith('INSERT INTO `'):
+                table = line.split('`')[1]
+                continue
+            match = LINK_ROW.match(line)
+            if table == 'ga_road_link' and match:
+                map_id, a, b = int(match.group(2)), int(match.group(3)), int(match.group(4))
+                comment = line.rstrip().rsplit(", '", 1)[-1].rstrip("');,")
+                links[(map_id, min(a, b), max(a, b))] = comment
+    return links
 
 
 def blocked(name):
@@ -104,12 +145,52 @@ def main():
         if int(map_id) in OPEN_WORLD and not blocked(name):
             nodes[int(nid)] = (name, int(map_id), float(x), float(y), float(z))
 
+    before = previous_links()
+
+    # The ways along which steep ground is walkable: walked with steep ground allowed (NAVPATH_STEEP=1).
+    steep_rows = []  # (map, from node, to node, radius, yards, points)
+    steep_walkers = {}
+    steep_env = dict(os.environ, NAVPATH_STEEP='1')
+    steep_env.pop('NAVPATH_WALKABLE_STEEP', None)
+    for map_id, a, b, radius in STEEP_WAYS:
+        if a not in nodes or b not in nodes or nodes[a][1] != map_id or nodes[b][1] != map_id:
+            print(f'steep way {a} -> {b}: a node is missing or on another map', file=sys.stderr)
+            continue
+        if map_id not in steep_walkers:
+            steep_walkers[map_id] = subprocess.Popen([args.navpath, args.data, str(map_id)], stdin=subprocess.PIPE,
+                                                     stdout=subprocess.PIPE, text=True, env=steep_env)
+        proc = steep_walkers[map_id]
+        ax, ay, az = nodes[a][2:5]
+        bx, by, bz = nodes[b][2:5]
+        proc.stdin.write(f'{ax} {ay} {az} {bx} {by} {bz}\n')
+        proc.stdin.flush()
+        answer = proc.stdout.readline().strip()
+        if not answer.startswith('OK '):
+            print(f'steep way {nodes[a][0]} -> {nodes[b][0]}: no walk even with steep ground ({answer[:60]})', file=sys.stderr)
+            continue
+        _, length, _, points = answer.split(' ', 3)
+        steep_rows.append((map_id, a, b, radius, float(length), points))
+        print(f'map {map_id}: steep way {nodes[a][0]} -> {nodes[b][0]}: {float(length):.0f} yd', file=sys.stderr)
+    for proc in steep_walkers.values():
+        proc.stdin.close()
+        proc.wait()
+    walker_env = dict(os.environ)
+    walker_env.pop('NAVPATH_STEEP', None)
+    walker_env.pop('NAVPATH_WALKABLE_STEEP', None)
+    ways_file = None
+    if steep_rows:
+        handle, ways_file = tempfile.mkstemp(prefix='ga-steep-ways-', suffix='.txt')
+        with os.fdopen(handle, 'w', encoding='utf-8', newline='\n') as ways:
+            for map_id, a, b, radius, length, points in steep_rows:
+                ways.write(f'{map_id} {radius:.1f} {points}\n')
+        walker_env['NAVPATH_WALKABLE_STEEP'] = ways_file
+
     walkers = {}
 
     def walk_points(map_id, a, b):
         if map_id not in walkers:
             walkers[map_id] = subprocess.Popen([args.navpath, args.data, str(map_id)], stdin=subprocess.PIPE,
-                                               stdout=subprocess.PIPE, text=True)
+                                               stdout=subprocess.PIPE, text=True, env=walker_env)
         proc = walkers[map_id]
         proc.stdin.write(f'{a[0]} {a[1]} {a[2]} {b[0]} {b[1]} {b[2]}\n')
         proc.stdin.flush()
@@ -245,6 +326,8 @@ def main():
     for proc in walkers.values():
         proc.stdin.close()
         proc.wait()
+    if ways_file:
+        os.remove(ways_file)
 
     def esc(text):
         return text.replace('\\', '\\\\').replace("'", "\\'")
@@ -293,8 +376,34 @@ def main():
         if unlink_rows:
             out.write('INSERT INTO `ga_road_unlink` (`from_node`, `to_node`, `comment`) VALUES\n')
             out.write(',\n'.join(f"({a}, {b}, '{esc(comment)}')" for a, b, comment in unlink_rows) + ';\n')
-    print(f'{repairs} repaired walks, {len(found) - repairs} bridges between parts, {len(unlink_rows)} links left out; written to {OUT}',
-          file=sys.stderr)
+        out.write('\n-- Ways along which steep ground is walkable: the polygons within `radius` yards of them lose the steep flag\n'
+                  '-- the 50-degree tagging gave them (PathProbe.cpp WalkableSteepTile, on the map\'s navmesh and DungeonNav\'s;\n'
+                  '-- read by RoadMap::Load). points: "x y z" of the walk from `from_node` to `to_node` with steep ground allowed.\n'
+                  'CREATE TABLE IF NOT EXISTS `ga_nav_steep_way` (\n'
+                  '    `id`        INT UNSIGNED      NOT NULL,\n'
+                  '    `map_id`    SMALLINT UNSIGNED NOT NULL,\n'
+                  '    `from_node` INT UNSIGNED      NOT NULL COMMENT \'playerbots_travelnode.id\',\n'
+                  '    `to_node`   INT UNSIGNED      NOT NULL COMMENT \'playerbots_travelnode.id\',\n'
+                  '    `radius`    FLOAT             NOT NULL COMMENT \'yards to either side of the way\',\n'
+                  '    `points`    MEDIUMTEXT        NOT NULL,\n'
+                  '    `comment`   VARCHAR(255)      NOT NULL DEFAULT \'\',\n'
+                  '    PRIMARY KEY (`id`)\n'
+                  ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT=\'Guild Adventure: ways along which steep ground is walkable\';\n\n'
+                  'DELETE FROM `ga_nav_steep_way`;\n')
+        if steep_rows:
+            out.write('INSERT INTO `ga_nav_steep_way` (`id`, `map_id`, `from_node`, `to_node`, `radius`, `points`, `comment`) VALUES\n')
+            rows = []
+            for i, (map_id, a, b, radius, length, points) in enumerate(steep_rows, 1):
+                comment = f'{nodes[a][0]} -> {nodes[b][0]} ({length:.0f} yd walked with steep ground)'
+                rows.append(f"({i}, {map_id}, {a}, {b}, {radius:.1f}, '{points}', '{esc(comment)}')")
+            out.write(',\n'.join(rows) + ';\n')
+    print(f'{repairs} repaired walks, {len(found) - repairs} bridges between parts, {len(unlink_rows)} links left out, '
+          f'{len(steep_rows)} ways with walkable steep ground; written to {OUT}', file=sys.stderr)
+    after = {(map_id, min(a, b), max(a, b)): f'{nodes[a][0]} -> {nodes[b][0]}' for map_id, a, b, *_ in found}
+    for key in sorted(set(before) - set(after)):
+        print(f'LOST: map {key[0]} {key[1]} <-> {key[2]}: {before[key]}', file=sys.stderr)
+    for key in sorted(set(after) - set(before)):
+        print(f'NEW:  map {key[0]} {key[1]} <-> {key[2]}: {after[key]}', file=sys.stderr)
 
 
 if __name__ == '__main__':

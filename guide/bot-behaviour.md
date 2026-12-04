@@ -33,7 +33,7 @@ Your bots look after themselves. This page says what they do on their own and ho
 |---|---|
 | Combat and rest | When bots rest, when they leave a fight, interrupts, self-healing, potions, fight profile defaults |
 | Danger and deaths | How careful they choose their spots, what happens after deaths |
-| Questing and travel | Which quests they take (escorts, quest events, grey quests, quest partners), roads and walks |
+| Questing and travel | Which quests they take (escorts, quest events, grey quests, quest partners, repeatable reputation and cloth quests, which they skip by default), how many share a repeatable quest, roads and walks |
 | Grinding | Whether and where they grind when no quest is left |
 | Farm orders | What a bot with a farm order hunts and where |
 | Vendors and provisions | Food, drink, ammunition and vendor trips |

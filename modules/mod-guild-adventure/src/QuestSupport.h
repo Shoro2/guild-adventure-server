@@ -40,7 +40,10 @@ namespace GuildAdventure
         Supported,
         Listed,
         ScriptedEvent,
-        Learned
+        Learned,
+        // A quest of content beyond the level cap: its zone lies in a region the cap closes (Outland and Northrend at a
+        // cap of 60, WorldIndex::IsRegionBeyondCap), although classic zones give some of them.
+        BeyondCap
     };
 
     char const* ToString(QuestVerdict verdict);
@@ -92,6 +95,9 @@ public:
     [[nodiscard]] static bool CanOpenGameObjectLock(Player* player, uint32 goEntry);
     // True for QuestMethod == 0 / IsAutoComplete direct turn-in quests that never enter player->getQuestStatusMap().
     [[nodiscard]] static bool IsDirectTurnInQuest(Quest const* quest);
+    // (L17) A reputation turn-in (a repeatable, daily or weekly quest that asks for items only and gives reputation) or a
+    // cloth donation (cloth only, for reputation, no item reward). The guild leaves them alone (Quests.SkipReputation).
+    [[nodiscard]] static bool IsReputationQuest(Quest const* quest);
     // True when `player` already carries, equips, or banks at least MaxCount of a Unique fixed RewardItemId[] of `quest`.
     [[nodiscard]] static bool OwnsUniqueQuestReward(Player const* player, Quest const* quest);
     // Full 3-arg CanRewardQuest check across reward choices (checks Unique item limits and bag space, unlike the 2-arg overload).

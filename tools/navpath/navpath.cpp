@@ -14,6 +14,8 @@
  *   OK <yards> <points> x y z;x y z;...   the corners of the walk (findStraightPath), the first and last at the ends
  *   FAIL <reason>
  * or "ISLAND x y z": the size and bounds of the part of the navmesh a walk from there reaches.
+ * NAVPATH_WALKABLE_STEEP=<file>: lines "<map> <radius> x y z;x y z;..." (the table ga_nav_steep_way): the steep polygons
+ * along those ways are walkable ground, as the module makes them on the server (PathProbe.cpp EnsureSteepPolyTags).
  * Built by tools\navpath\build.ps1 against the core checkout's deps\recastnavigation.
  */
 
@@ -21,12 +23,16 @@
 #include "DetourNavMeshQuery.h"
 #include "DetourCommon.h"
 
+#include <algorithm>
+#include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <set>
@@ -69,6 +75,124 @@ namespace
     // Every tile file of the map by the tile's own coordinates (dtMeshHeader x, y), read from the files' headers.
     std::map<std::pair<int, int>, std::filesystem::path> g_files;
     std::set<std::pair<int, int>> g_loaded;
+
+    // Ways along which steep ground is walkable on the server (ga_nav_steep_way, NAVPATH_WALKABLE_STEEP): the module
+    // clears the steep flag of the polygons along them as their tiles load, and so does this tool.
+    struct SteepWay
+    {
+        float radius = 0.0f;
+        std::vector<std::array<float, 3>> points;  // Detour's axes: (y, z, x) of the world
+        float lo[3] = { 0.0f, 0.0f, 0.0f };
+        float hi[3] = { 0.0f, 0.0f, 0.0f };
+    };
+    std::vector<SteepWay> g_steepWays;
+    constexpr float SteepWayHeight = 5.0f;  // a polygon this far above or below a stretch of the way does not count
+
+    void LoadSteepWays(char const* path)
+    {
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line))
+        {
+            std::istringstream fields(line);
+            uint32_t map = 0;
+            SteepWay way;
+            std::string rest;
+            if (!(fields >> map >> way.radius) || map != g_map || !std::getline(fields, rest))
+                continue;
+            std::istringstream points(rest);
+            std::string point;
+            while (std::getline(points, point, ';'))
+            {
+                std::istringstream xyz(point);
+                float x = 0.0f, y = 0.0f, z = 0.0f;
+                if (xyz >> x >> y >> z)
+                    way.points.push_back({ y, z, x });
+            }
+            if (way.points.size() < 2)
+                continue;
+            dtVcopy(way.lo, way.points[0].data());
+            dtVcopy(way.hi, way.points[0].data());
+            for (auto const& p : way.points)
+            {
+                dtVmin(way.lo, p.data());
+                dtVmax(way.hi, p.data());
+            }
+            g_steepWays.push_back(std::move(way));
+        }
+        std::cerr << "navpath: " << g_steepWays.size() << " ways of map " << g_map << " with walkable steep ground\n";
+    }
+
+    // Whether a polygon lies within the way's radius of one of its stretches (across: Detour's x and z) and within
+    // SteepWayHeight of its height. The same test as PathProbe.cpp's PolyNearSteepWay.
+    bool PolyNearWay(dtMeshTile const* tile, dtPoly const& poly, SteepWay const& way)
+    {
+        float verts[DT_VERTS_PER_POLYGON * 3];
+        float lo[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+        float hi[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+        int const n = poly.vertCount;
+        for (int i = 0; i < n; ++i)
+        {
+            dtVcopy(&verts[i * 3], &tile->verts[poly.verts[i] * 3]);
+            dtVmin(lo, &verts[i * 3]);
+            dtVmax(hi, &verts[i * 3]);
+        }
+        float const r = way.radius;
+        if (hi[0] < way.lo[0] - r || lo[0] > way.hi[0] + r || hi[2] < way.lo[2] - r || lo[2] > way.hi[2] + r ||
+            hi[1] < way.lo[1] - SteepWayHeight || lo[1] > way.hi[1] + SteepWayHeight)
+            return false;
+        float const r2 = r * r;
+        for (size_t s = 1; s < way.points.size(); ++s)
+        {
+            float const* a = way.points[s - 1].data();
+            float const* b = way.points[s].data();
+            if (hi[1] < std::min(a[1], b[1]) - SteepWayHeight || lo[1] > std::max(a[1], b[1]) + SteepWayHeight)
+                continue;
+            if (std::max(a[0], b[0]) < lo[0] - r || std::min(a[0], b[0]) > hi[0] + r ||
+                std::max(a[2], b[2]) < lo[2] - r || std::min(a[2], b[2]) > hi[2] + r)
+                continue;
+            if (dtPointInPolygon(a, verts, n) || dtPointInPolygon(b, verts, n))
+                return true;
+            for (int i = 0, j = n - 1; i < n; j = i++)
+            {
+                float const* p = &verts[j * 3];
+                float const* q = &verts[i * 3];
+                float sp = 0.0f, tq = 0.0f, t = 0.0f;
+                if (dtIntersectSegSeg2D(a, b, p, q, sp, tq) && sp >= 0.0f && sp <= 1.0f && tq >= 0.0f && tq <= 1.0f)
+                    return true;
+                if (dtDistancePtSegSqr2D(p, a, b, t) <= r2 || dtDistancePtSegSqr2D(a, p, q, t) <= r2 ||
+                    dtDistancePtSegSqr2D(b, p, q, t) <= r2)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    void WalkableSteepTile(dtMeshTile const* tile)
+    {
+        if (g_steepWays.empty() || !tile || !tile->header)
+            return;
+        float const* tlo = tile->header->bmin;
+        float const* thi = tile->header->bmax;
+        dtPolyRef const base = g_mesh->getPolyRefBase(tile);
+        for (SteepWay const& way : g_steepWays)
+        {
+            float const r = way.radius;
+            if (thi[0] < way.lo[0] - r || tlo[0] > way.hi[0] + r || thi[2] < way.lo[2] - r || tlo[2] > way.hi[2] + r)
+                continue;
+            for (int p = 0; p < tile->header->polyCount; ++p)
+            {
+                dtPoly const& poly = tile->polys[p];
+                if (poly.getType() != DT_POLYTYPE_GROUND || poly.flags != NavGroundSteep || poly.vertCount < 3)
+                    continue;
+                if (PolyNearWay(tile, poly, way))
+                {
+                    g_mesh->setPolyFlags(base | dtPolyRef(p), NavGround);
+                    g_mesh->setPolyArea(base | dtPolyRef(p), NavGround);
+                }
+            }
+        }
+    }
 
     bool IndexTiles()
     {
@@ -117,8 +241,11 @@ namespace
             return;
         }
         std::fclose(file);
-        if (dtStatusFailed(g_mesh->addTile(data, int(header.size), DT_TILE_FREE_DATA, 0, nullptr)))
+        dtTileRef ref = 0;
+        if (dtStatusFailed(g_mesh->addTile(data, int(header.size), DT_TILE_FREE_DATA, 0, &ref)))
             dtFree(data);
+        else
+            WalkableSteepTile(g_mesh->getTileByRef(ref));
     }
 
     // The tiles a walk between two points may touch: every tile within two of the straight line.
@@ -146,9 +273,10 @@ namespace
         LoadTilesAlong(start, end);
 
         dtQueryFilter filter;
-        filter.setIncludeFlags(NavGround | NavWater);
-        // (NAVPATH_STEEP=1: steep ground too, as the core gives creatures: where a way runs only over it.)
+        // (NAVPATH_STEEP=1: steep ground too, as the core gives creatures: where a way runs only over it. A steep
+        // polygon carries NavGroundSteep alone, so it has to be included, not only left out of the exclusion.)
         static bool const steep = std::getenv("NAVPATH_STEEP") && *std::getenv("NAVPATH_STEEP") == '1';
+        filter.setIncludeFlags(NavGround | NavWater | (steep ? NavGroundSteep : 0));
         filter.setExcludeFlags(NavMagma | NavSlime | (steep ? 0 : NavGroundSteep));
         filter.setAreaCost(NavWater, 5.0f);
 
@@ -236,8 +364,8 @@ namespace
         float const point[3] = { y, z, x };
         LoadTilesAlong(point, point);
         dtQueryFilter filter;
-        filter.setIncludeFlags(NavGround | NavWater);
         static bool const steep = std::getenv("NAVPATH_STEEP") && *std::getenv("NAVPATH_STEEP") == '1';
+        filter.setIncludeFlags(NavGround | NavWater | (steep ? NavGroundSteep : 0));
         filter.setExcludeFlags(NavMagma | NavSlime | (steep ? 0 : NavGroundSteep));
         float const extents[3] = { 3.0f, 5.0f, 3.0f };
         dtPolyRef start = 0;
@@ -355,6 +483,8 @@ int main(int argc, char** argv)
         std::cerr << "no tiles of map " << g_map << "\n";
         return 1;
     }
+    if (char const* steepWays = std::getenv("NAVPATH_WALKABLE_STEEP"); steepWays && *steepWays)
+        LoadSteepWays(steepWays);
     g_query = dtAllocNavMeshQuery();
     if (dtStatusFailed(g_query->init(g_mesh, 65535)))
     {

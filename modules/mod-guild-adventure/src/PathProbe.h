@@ -71,6 +71,17 @@ namespace GuildAdventure
     void EnsureSteepPolyTags(Map* map, bool force = false);
     void ForgetSteepPolyTags(Map const* map);
 
+    // Ways along which steep ground is walkable (world table ga_nav_steep_way, written by tools/gen_road_links.py): the
+    // 50-degree tagging of the server's navmesh (mod-playerbots' mmaps generator, and TagStockSteepTile on stock data)
+    // marks stretches of a few ramps and tunnels steep that every player walks, and the bots' filter has no way through
+    // them: the Timbermaw Hold tunnel between Felwood, Moonglade and Winterspring cut both zones off from the road map and
+    // from every walk (2026-12-02, L9). The polygons within a way's radius of it are walkable ground on every navmesh the
+    // module knows of: the map's (EnsureSteepPolyTags, also for tiles loaded before the ways were read) and DungeonNav's
+    // own (WalkableSteepTile as its tiles load). Read by RoadMap::Load (startup, ".ga reload"). A way that is taken out
+    // gives its polygons back only with the next restart.
+    void LoadWalkableSteepWays();
+    uint32 WalkableSteepTile(dtNavMesh* navMesh, dtMeshTile const* tile, uint32 mapId);
+
     // The path from (x, y, z) to (destX, destY, destZ) on the source's map, as the point movement of `source` would
     // compute it, sampled along its whole length.
     PathReport ProbePath(WorldObject const* source, float x, float y, float z, float destX, float destY, float destZ);

@@ -160,7 +160,12 @@ The rule (`LootService::HandleWornGear`, §7 WG1; the owner chose "disenchant or
 - *The developers' readings:* green and blue only (an epic stays); the disenchant needs no skill-up and gives none (as the
   guild's disenchants of storage items); pieces from before the never-worn marks of quest rewards cannot be told apart
   from worn ones and count as worn; a piece that came out of the storage before `ga_storage_origin` existed carries no
-  origin mark. Open (§7 WG2): a worn piece that came out of the storage stays in the bags for good under this guard.
+  origin mark.
+- **Worn pieces out of the guild storage** (§7 WG2, the owner, 2026-12-03: [quote left out]): bot setting `LootFilter.WornStorageGear` (1019, on): a
+  soulbound piece that came out of the storage and was worn goes the worn-gear way like any other; off keeps it in the
+  bags as before. A never-worn piece out of the storage keeps its protection.
+- **A hand-in whose reward does not fit** (L31, 2026-12-03): the bag sweep makes room if it can and the hand-in is tried
+  again; otherwise a line says so, the ender waits 15 minutes and the full bags send the bot to a vendor.
 
 ### Quest items no quest needs
 

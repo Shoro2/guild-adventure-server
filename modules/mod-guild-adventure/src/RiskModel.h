@@ -97,14 +97,22 @@ namespace GuildAdventure
         // level-47 Centipaar Tunneler out of the water hole): judged like a target at a spot, before the item is used.
         // Not usable when the creature is above the level cap, four levels or more above the bot (an elite three
         // more), or its fight would cost more than Risk.MaxFightCostPercent. Summons the bot controls (pets, totems,
-        // guardians) and creatures that are not hostile to it do not count; one level of triggered spells is followed.
+        // guardians) and creatures that are not hostile to it do not count; one level of triggered spells is followed,
+        // and what an object the spell puts down brings by its trap or its own script while it stands (L16: the Ghost
+        // Magnet, a spectre every 7 s), over a minute and a half at most.
         struct SummonVerdict
         {
             bool usable = true;
             uint8 retryLevel = 0;     // the bot's level from which it would do (0: none within eight levels)
             std::string what;         // "Centipaar Tunneler (level 48)", for a log line
         };
-        SummonVerdict JudgeSummon(Player const* player, BotRuntime const& rt, uint32 spellId);
+        // `onObject`: the game object the spell is cast on (an item used on an object): what the object's script summons
+        // when it is used or a spell hits it counts too, and its linked trap when the spell opens it.
+        SummonVerdict JudgeSummon(Player const* player, BotRuntime const& rt, uint32 spellId, uint32 onObject = 0);
+        // What using a game object brings (L16): the spell of its linked trap and what its own script summons when it is
+        // used (the Deepmoss Eggs, the Kodo Bones of "Bone Collector"): the interaction step leaves alone an object where
+        // that is too much for the bot.
+        SummonVerdict JudgeObjectUse(Player const* player, BotRuntime const& rt, uint32 objectEntry);
 
         // For ".ga admin spot": the fight at a spot spelled out (the target, who would join, what it costs, the verdict).
         std::string DescribeSpot(Player const* player, BotRuntime const& rt, SpawnPoint const& spot);

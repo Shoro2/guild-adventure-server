@@ -62,6 +62,7 @@ namespace GuildAdventure
         bool lootKeepWornGear = false;          // grey and white gear a guild character would wear is no junk
         bool storageUnwornBound = true;         // the guild storage takes never-worn bind-on-pickup loot (docs/storage.md)
         bool lootSpareQuestItems = true;        // quest items no quest needs any more are sold or deleted (QI1)
+        bool lootWornStorageGear = true;        // worn gear that came out of the guild storage goes the worn-gear way too (WG2)
         uint32 lootWornGear = 1;                // worn soulbound green/blue gear a bot will not wear: 0 keep, 1 disenchant or sell, 2 disenchant only
         bool lootOpenContainers = true;         // bots open the containers they loot (docs/storage.md "Containers")
         bool storageOpenContainers = true;      // bots take the guild storage's containers out to open them
@@ -117,6 +118,8 @@ namespace GuildAdventure
         uint32 travelHearthstone = 1;           // 0 only in an emergency, 1 to another continent or a capital, 2 whenever it shortens a travel
         bool travelAvoidMobsMounted = true;     // while mounted and traveling, make a small detour around hostile creatures on the path
         bool travelAvoidMobsOnFoot = false;     // while on foot and traveling, also make a small detour around hostile creatures on the path
+        uint32 questsRepeatableWorkers = 3;     // guild characters of a zone that work one repeatable gathering quest at a time (0 = no cap)
+        float questsActiveZoneWeight = 2.0f;    // a zone with quests in the log wins the zone pick while its score is at most this times the best zone's
         bool grindEnable = true;                // a bot without quest work in its zone grinds
         int32 grindLevelsBelow = 3;             // a grinding bot fights creatures down to this many levels below it ...
         int32 grindLevelsAbove = 0;             // ... and up to this many above
@@ -126,14 +129,20 @@ namespace GuildAdventure
         float farmGroundRadius = 80.0f;         // a hunting ground: the creatures within this many yards of its middle
         int32 farmMinSpawns = 4;                // ... of which it needs this many (unless no place has them)
         float farmMaxDistance = 0.0f;           // hunting grounds are looked for this far from the bot (yards, 0 = no limit)
+        int32 farmGuildLevellingReach = 1500;   // a guild farm order takes a levelling bot only this near a source (yards, 0 = never)
+        int32 farmGuildGiveBackFailures = 3;    // a worker gives a guild farm order back after this many failed farm tasks in a row
+        int32 farmPoorGroundShare = 10;         // a hunting ground yielding under this share (%) of the item's best ground is not chosen
+        int32 farmMinDropChance = 1;            // craft orders farm a material only when a creature gives it at this chance (%) per kill
         bool questsItemsFromGuild = true;       // a quest item the bot lacks comes from the storage, a member or a recipe
         bool questsAbandonGrey = true;          // an AI-played character abandons quests that are grey for it
+        bool questsSkipReputation = true;       // nor takes nor works reputation turn-ins and cloth donations (L17)
         bool professionsLearnInPlace = true;    // planned professions, their ranks and recipes are learned in place
         float professionsGatherDetour = 40.0f;  // a node the bot can gather this close to its way is fetched (0 = off)
         bool professionsSkipIndoorNodes = false; // ignore mining/herb nodes that are indoors or inside caves
         bool professionsSkipGreyNodes = false;  // ignore mining/herb nodes that are grey for the bot's current skill
         bool professionsCatchUpGathering = true; // AUTO: a gathering skill too low for the bot's zone is caught up before it quests on
         uint32 professionsCatchUpMinGap = 25;   // ... only when the skill is at least this many points behind (a catch-up is a journey)
+        float professionsGatherBandFactor = 2.0f; // orange only up to this times as far as the nearest yellow node (0 = any distance)
         uint32 professionsGreenMinChance = 20;  // crafting for skill: no green recipe whose chance of a point a cast is below (%)
         uint32 professionsFocusBehind = 50;     // profession mode: a profession more than this many points behind the bot's highest
                                                 // is worked on alone (0: the professions always take turns)

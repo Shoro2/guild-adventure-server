@@ -228,6 +228,14 @@ private:
     std::unordered_map<uint32, uint32> _nextSupplyCheck;                // owner -> next ResolveSupply ms
     std::unordered_map<uint32, std::set<uint32>> _dismissedCraft;       // owner -> user-removed craft items
     std::unordered_map<uint32, std::set<uint32>> _dismissedFarm;        // owner -> user-removed farm items
+    // The orders ResolveSupply made (ga_supply_order): owner -> craft order ids / guild farm order ids. Only these are
+    // kept at the remaining demand of the guild's own orders and taken away when it is met.
+    std::unordered_map<uint32, std::set<uint32>> _supplyCraft;
+    std::unordered_map<uint32, std::set<uint32>> _supplyFarm;
+    void MarkSupply(uint32 owner, uint8 kind, uint32 orderId, uint32 item);
+    void UnmarkSupply(uint32 owner, uint8 kind, uint32 orderId);
+    // Takes a supply craft order away without marking its item as dismissed by the leader.
+    void RemoveSupplyCraft(uint32 owner, uint32 orderId);
     uint32 _nextId = 1;
 };
 

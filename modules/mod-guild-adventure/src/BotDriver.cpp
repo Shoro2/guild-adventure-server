@@ -2167,7 +2167,9 @@ namespace
             UNIT_NPC_FLAG_STABLEMASTER | UNIT_NPC_FLAG_SPIRITHEALER | UNIT_NPC_FLAG_BATTLEMASTER;
         FactionTemplateEntry const* faction = creature->GetFactionTemplateEntry();
         bool const serves = (creature->GetNpcFlags() & Services) && faction && !faction->IsHostileToPlayers();
-        return civilian || serves;
+        // (L34, as Escape's IsBystander: a plain beast is no bystander by the civilian flag alone.)
+        bool const plainBeast = creature->GetCreatureType() == CREATURE_TYPE_BEAST && !creature->GetNpcFlags() && !creature->isElite();
+        return (civilian && !plainBeast) || serves;
     }
 
     bool IsHolidayCandidate(Player const* bot, Creature const* creature, bool wanted)

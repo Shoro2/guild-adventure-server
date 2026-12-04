@@ -31,6 +31,7 @@
 #include "StorageService.h"
 #include "StringFormat.h"
 #include "Timer.h"
+#include "World.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -63,6 +64,22 @@ namespace
     constexpr uint32 GuildFarmTickMs = 3 * IN_MILLISECONDS;
     // Solo bot farming an elite requires at least this many levels above the elite.
     constexpr int32 SoloEliteMarginMin = 10;
+    // Worker choice of guild farm orders: a source on another map counts this many yards away.
+    constexpr float OtherMapSourceYards = 20000.0f;
+    // SourceDistance of a bot for an item is kept this long (the worker choice asks every 3 s while an order waits).
+    constexpr uint32 SourceDistanceCacheMs = MINUTE * IN_MILLISECONDS;
+    // A worker that gave an order back is not taken for it again for this long.
+    constexpr uint32 WorkerBarMs = 30 * MINUTE * IN_MILLISECONDS;
+    // After a give-back the order waits this long before it takes the next free bot; after GiveBacksBeforePause
+    // give-backs without progress the long pause (each picked bot would only find the same nothing).
+    constexpr uint32 PickPauseShortMs = MINUTE * IN_MILLISECONDS;
+    constexpr uint32 PickPauseLongMs = 15 * MINUTE * IN_MILLISECONDS;
+    constexpr uint8 GiveBacksBeforePause = 3;
+
+    uint64 BarKey(uint32 orderId, ObjectGuid bot)
+    {
+        return (uint64(orderId) << 32) | uint64(bot.GetCounter());
+    }
 
     bool IsAttackableBy(uint32 factionTemplateId, TeamId team)
     {
@@ -197,6 +214,8 @@ void Farming::Load()
     _eliteKinds.clear();
     _vendorSources.clear();
     _yields.clear();
+    _sourceSpots.clear();
+    _sourceDistances.clear();
     _skinYields.clear();
     _searchableItems.clear();
     _dungeonIndexBuilt = false;
@@ -737,8 +756,16 @@ FarmVendor Farming::FindVendor(Player const* player, BotRuntime const& rt, uint3
         return out;
     }
 
-    // Check vendors on another reachable continent / landmass.
-    uint32 bestLegs = std::numeric_limits<uint32>::max();
+    // Check vendors on another reachable continent / landmass: the fewest legs first, and one it could walk to from where
+    // its ship, zeppelin or portal lands (L15; a few are judged).
+    constexpr std::size_t CrossingChecks = 6;
+    struct AwayVendor
+    {
+        uint32 legs = 0;
+        VendorSpawn const* vendor = nullptr;
+        Region region = Region::None;
+    };
+    std::vector<AwayVendor> away;
     for (VendorSpawn const& vs : itr->second.spawns)
     {
         if (!IsFriendlyVendorFor(vs.factionTemplate, team))
@@ -746,21 +773,45 @@ FarmVendor Farming::FindVendor(Player const* player, BotRuntime const& rt, uint3
         Region const reg = GetRegionAt(vs.spot.mapId, vs.spot.x, vs.spot.y, vs.spot.z);
         if (reg == Region::None || reg == here)
             continue;
+        // Not into content beyond the level cap: Probemage set out for Dealer Rashaad in Outland three times (a region
+        // beyond the cap is a route's end, so the Dark Portal led there). Classic content only (the owner, 2026-12-03).
+        if (sWorldIndex.IsRegionBeyondCap(reg))
+            continue;
         if (out.elsewhere.empty())
             out.elsewhere = ToString(reg);
         int32 const legs = sWorldIndex.CountTravelLegs(here, reg, team);
-        if (legs <= 0 || uint32(legs) >= bestLegs)
+        if (legs <= 0)
             continue;
-        bestLegs = uint32(legs);
+        away.push_back({ uint32(legs), &vs, reg });
+    }
+    std::stable_sort(away.begin(), away.end(), [](AwayVendor const& a, AwayVendor const& b) { return a.legs < b.legs; });
+    bool noWayOn = false;
+    std::size_t judged = 0;
+    for (AwayVendor const& candidate : away)
+    {
+        if (judged++ >= CrossingChecks)
+            break;
+        VendorSpawn const& vs = *candidate.vendor;
+        if (!sWorldIndex.NextTravelLink(here, candidate.region, team, player->GetMapId(), player->GetPositionX(),
+            player->GetPositionY(), vs.spot.mapId, vs.spot.x, vs.spot.y, 0,
+            sOrderService.ArrivalCheckFor(player, rt, vs.spot.mapId, vs.spot.x, vs.spot.y, vs.spot.z)))
+        {
+            noWayOn = true;
+            continue;
+        }
         out.voyage = true;
         out.voyageSpot = vs.spot;
-        out.voyageRegion = reg;
-        out.voyageLegs = bestLegs;
-        out.elsewhere = ToString(reg);
+        out.voyageRegion = candidate.region;
+        out.voyageLegs = candidate.legs;
+        out.elsewhere = ToString(candidate.region);
         out.name = vs.name;
+        break;
     }
     if (out.voyage)
         out.reason = Acore::StringFormat("a vendor selling it lives in {}: travelling there", out.elsewhere);
+    else if (noWayOn)
+        out.reason = Acore::StringFormat("vendors selling it live in {} (from where the ships and portals of your side land there is "
+            "no way on to them)", out.elsewhere);
     else if (!out.elsewhere.empty())
         out.reason = Acore::StringFormat("vendors selling it live in {} (no route for your side)", out.elsewhere);
     else
@@ -793,12 +844,14 @@ FarmItem Farming::InspectItem(uint32 item, TeamId team)
             info.hasNormal = true;
             uniqueKinds.insert(creature);
             lowestNormal = std::min(lowestNormal, kind->second.maxLevel);
+            info.bestYield = std::max(info.bestYield, yield);
         }
         else if (auto elite = _eliteKinds.find(creature); elite != _eliteKinds.end() && IsAttackableBy(elite->second.factionTemplate, team))
         {
             info.hasElite = true;
             uniqueKinds.insert(creature);
             lowestElite = std::min(lowestElite, elite->second.maxLevel);
+            info.bestYield = std::max(info.bestYield, yield);
         }
     }
     for (auto const& [creature, yield] : SkinYields(item))
@@ -808,6 +861,7 @@ FarmItem Farming::InspectItem(uint32 item, TeamId team)
             info.hasSkin = true;
             uniqueKinds.insert(creature);
             lowestSkin = std::min(lowestSkin, kind->second.maxLevel);
+            info.bestYield = std::max(info.bestYield, yield);
         }
         else if (auto elite = _eliteKinds.find(creature); elite != _eliteKinds.end() && IsAttackableBy(elite->second.factionTemplate, team))
         {
@@ -815,6 +869,7 @@ FarmItem Farming::InspectItem(uint32 item, TeamId team)
             info.hasElite = true;
             uniqueKinds.insert(creature);
             lowestElite = std::min(lowestElite, elite->second.maxLevel);
+            info.bestYield = std::max(info.bestYield, yield);
         }
     }
     info.kinds = uint32(uniqueKinds.size());
@@ -1149,6 +1204,7 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
     uint32 const mapId = player->GetMapId();
     Region const here = GetRegion(player);
     std::vector<Target> targets;
+    std::vector<Target> allTargets; // every spawn in reach, set aside and emptied ones too: the best ground for the item
     uint32 setAside = 0, emptied = 0, tooFar = 0;
     uint32 firstBack = 0;
 
@@ -1171,6 +1227,7 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
                 ++tooFar;
                 continue;
             }
+            allTargets.push_back({ &mob, vItr->second.yield, distance, vItr->second.elite, vItr->second.skin });
             if (rt.IsAvoided(mob.spawn) || rt.IsInAvoidedArea(mob.spawn.mapId, mob.spawn.x, mob.spawn.y, level))
             {
                 ++setAside;
@@ -1210,11 +1267,23 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
         float groundYield = 0.0f;
         std::string name;
         std::string elsewhere;
+        bool noWayOn = false; // every ground judged over there lies where it could not go on to from a landing (L15)
     };
     auto searchOtherContinents = [&]() -> CrossContinentChoice
     {
+        constexpr std::size_t GroundsPerRegion = 3; // grounds per region that lie apart
+        constexpr std::size_t CrossingChecks = 6;   // the best ones whose way on from the landing is judged
+        struct AwayGround
+        {
+            float value = 0.0f;
+            SpawnPoint spot;
+            Region region = Region::None;
+            uint32 spawns = 0;
+            uint32 legs = 0;
+            float groundYield = 0.0f;
+        };
         CrossContinentChoice choice;
-        float bestValue = 0.0f;
+        std::vector<AwayGround> grounds;
         for (uint32 otherMap : OpenWorldMaps)
         {
             std::vector<Target> away;
@@ -1229,7 +1298,9 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
             if (away.empty())
                 continue;
             uint32 const neededAway = std::min(useElites ? 1u : minSpawns, std::max<uint32>(RankGrounds(away, radius), 1));
-            std::unordered_map<uint8, Target const*> bestOf;
+            // Per region the best grounds by rank, a few that lie apart: the best one may lie where the bot could not
+            // go on to from a landing, another one of that region not (L15).
+            std::vector<std::pair<Target const*, Region>> ranked;
             for (Target const& target : away)
             {
                 if (target.spawns < neededAway)
@@ -1238,32 +1309,66 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
                 Region const region = GetRegionAt(spot.mapId, spot.x, spot.y, spot.z);
                 if (region == Region::None || region == here)
                     continue;
-                Target const*& best = bestOf[uint8(region)];
-                if (!best || target.rank > best->rank)
-                    best = &target;
+                ranked.emplace_back(&target, region);
             }
-            for (auto const& [region, target] : bestOf)
+            std::stable_sort(ranked.begin(), ranked.end(),
+                [](std::pair<Target const*, Region> const& a, std::pair<Target const*, Region> const& b) { return a.first->rank > b.first->rank; });
+            std::unordered_map<uint8, std::vector<Target const*>> picksOf;
+            for (auto const& [target, region] : ranked)
             {
+                SpawnPoint const& spot = target->mob->spawn;
+                std::vector<Target const*>& picks = picksOf[uint8(region)];
+                if (picks.size() >= GroundsPerRegion)
+                    continue;
+                bool apart = true;
+                for (Target const* pick : picks)
+                    if (std::hypot(pick->mob->spawn.x - spot.x, pick->mob->spawn.y - spot.y) < 2.0f * radius)
+                        apart = false;
+                if (!apart)
+                    continue;
+                picks.push_back(target);
                 if (choice.elsewhere.empty())
-                    choice.elsewhere = ToString(Region(region));
-                int32 const legs = sWorldIndex.CountTravelLegs(here, Region(region), player->GetTeamId());
+                    choice.elsewhere = ToString(region);
+                int32 const legs = sWorldIndex.CountTravelLegs(here, region, player->GetTeamId());
                 if (legs <= 0)
                     continue;
-                float const value = target->rank / float(legs);
-                if (value <= bestValue)
-                    continue;
-                bestValue = value;
-                choice.voyage = true;
-                choice.spot = target->mob->spawn;
-                choice.region = Region(region);
-                choice.spawns = target->spawns;
-                choice.legs = uint32(legs);
-                choice.groundYield = target->groundYield;
-                choice.elsewhere = ToString(Region(region));
-                auto const& kindMap = useElites ? _eliteKinds : _grindKinds;
-                if (auto kind = kindMap.find(target->mob->spawn.entry); kind != kindMap.end())
-                    choice.name = kind->second.name;
+                AwayGround ground;
+                ground.value = target->rank / float(legs);
+                ground.spot = spot;
+                ground.region = region;
+                ground.spawns = target->spawns;
+                ground.legs = uint32(legs);
+                ground.groundYield = target->groundYield;
+                grounds.push_back(ground);
             }
+        }
+        // The best by value from whose landing it could go on to it (for one leg NextTravelLink judges the arrival); a
+        // few are looked at.
+        std::stable_sort(grounds.begin(), grounds.end(), [](AwayGround const& a, AwayGround const& b) { return a.value > b.value; });
+        std::size_t judged = 0;
+        for (AwayGround const& ground : grounds)
+        {
+            if (judged++ >= CrossingChecks)
+                break;
+            if (!sWorldIndex.NextTravelLink(here, ground.region, player->GetTeamId(), player->GetMapId(), player->GetPositionX(),
+                player->GetPositionY(), ground.spot.mapId, ground.spot.x, ground.spot.y, 0,
+                sOrderService.ArrivalCheckFor(player, rt, ground.spot.mapId, ground.spot.x, ground.spot.y, ground.spot.z)))
+            {
+                choice.noWayOn = true;
+                continue;
+            }
+            choice.voyage = true;
+            choice.noWayOn = false;
+            choice.spot = ground.spot;
+            choice.region = ground.region;
+            choice.spawns = ground.spawns;
+            choice.legs = ground.legs;
+            choice.groundYield = ground.groundYield;
+            choice.elsewhere = ToString(ground.region);
+            auto const& kindMap = useElites ? _eliteKinds : _grindKinds;
+            if (auto kind = kindMap.find(ground.spot.entry); kind != kindMap.end())
+                choice.name = kind->second.name;
+            break;
         }
         return choice;
     };
@@ -1296,6 +1401,9 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
             maxDistance > 0.0f ?
             Acore::StringFormat("the creatures it could farm {} from live in {}, farther than its farm orders reach ({:.0f} yd)",
                 proto->Name1, choice.elsewhere, maxDistance) :
+            choice.noWayOn ?
+            Acore::StringFormat("the creatures it could farm {} from live in {}, and from where the ships, zeppelins and portals of "
+                "its side land it could not go on to them", proto->Name1, choice.elsewhere) :
             Acore::StringFormat("the creatures it could farm {} from live in {}, and no ship, zeppelin or portal for its side leads "
                 "there", proto->Name1, choice.elsewhere));
         return result;
@@ -1307,6 +1415,26 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
     for (uint32 i = 0; i < targets.size(); ++i)
         if (targets[i].spawns >= needed)
             order.push_back(i);
+
+    // What a ground yields in a round, as the rank counts it, and the best ground for the item on this land mass: grounds
+    // set aside or emptied count too. A ground under Farm.PoorGroundShare of it is not chosen: a worker of a guild farm
+    // order for Solid Stone, its 3.21-a-round ground set aside after a failed walk, travelled 21 minutes to a ground of
+    // 0.0024 a round (a 0.02 % drop) and turned back. With the good ground set aside the bot now waits for it or gives the
+    // order back; an item every creature drops rarely (a world drop) still has its best ground.
+    auto usefulOf = [](Target const& target)
+    {
+        return target.spawns ? target.groundYield * std::min(1.0f, UsefulSpawns / float(target.spawns)) : 0.0f;
+    };
+    bool const someLeftOut = allTargets.size() > targets.size();
+    if (someLeftOut)
+        RankGrounds(allTargets, radius);
+    float bestUseful = 0.0f;
+    for (Target const& target : someLeftOut ? allTargets : targets)
+        if (target.spawns >= needed)
+            bestUseful = std::max(bestUseful, usefulOf(target));
+    int32 const poorPercent = std::clamp(sBotSettings.Get(player, Setting::FarmPoorGroundShare), 0, 100);
+    float const poorBelow = bestUseful * float(poorPercent) / 100.0f;
+    uint32 poor = 0;
     std::sort(order.begin(), order.end(), [&](uint32 a, uint32 b) { return targets[a].rank > targets[b].rank; });
 
     uint32 const togetherNow = sSquadService.CountTogether(player, 45.0f);
@@ -1331,14 +1459,21 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
             continue;
         looked.push_back(&spot);
 
+        float const useful = usefulOf(target);
+        bool const poorGround = poorBelow > 0.0f && useful < poorBelow;
         ZoneTemplate const* zone = sGuildAdventureMgr.GetZone(sWorldIndex.GetSpawnZone(spot));
-        Risk::SpotVerdict const verdict = Risk::JudgeSpot(player, rt, spot, extraTogether);
-        bool usable = verdict.usable && !(zone && zone->minLevel > level);
-        // An elite farm group of 2+ bots intentionally hunts elites up to level+2; JudgeSpot adds +3 threat to elites
-        // and flags patrolling elites as roamers, so allow elite group spots when not avoided and level-appropriate.
-        if (!usable && target.elite && effectiveGroup >= 2 && !rt.IsInAvoidedArea(spot.mapId, spot.x, spot.y, level) &&
-            int32(target.mob->maxLevel) <= eliteLimit && !(zone && zone->minLevel > level + 2))
-            usable = true;
+        Risk::SpotVerdict verdict;
+        bool usable = false;
+        if (!poorGround)
+        {
+            verdict = Risk::JudgeSpot(player, rt, spot, extraTogether);
+            usable = verdict.usable && !(zone && zone->minLevel > level);
+            // An elite farm group of 2+ bots intentionally hunts elites up to level+2; JudgeSpot adds +3 threat to elites
+            // and flags patrolling elites as roamers, so allow elite group spots when not avoided and level-appropriate.
+            if (!usable && target.elite && effectiveGroup >= 2 && !rt.IsInAvoidedArea(spot.mapId, spot.x, spot.y, level) &&
+                int32(target.mob->maxLevel) <= eliteLimit && !(zone && zone->minLevel > level + 2))
+                usable = true;
+        }
 
         FarmGround ground;
         ground.spot = spot;
@@ -1348,7 +1483,10 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
         ground.usable = usable;
         ground.elite = target.elite;
         ground.skin = target.skin;
-        ground.verdict = usable ? "" : !verdict.usable ? verdict.reason : "its zone begins above the bot's level";
+        ground.verdict = usable ? "" : poorGround ?
+            Acore::StringFormat("it yields {:.3f} a round there, under {}% of the best ground for the item ({:.2f} a round)", useful,
+                poorPercent, bestUseful) :
+            !verdict.usable ? verdict.reason : "its zone begins above the bot's level";
         std::map<uint32, uint32> kinds;
         ground.minLevel = 255;
         for (Target const& other : targets)
@@ -1369,7 +1507,9 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
                 if (auto kind = kindMap.find(entry); kind != kindMap.end())
                     ground.name = kind->second.name;
             }
-        if (!usable)
+        if (poorGround)
+            ++poor;
+        else if (!usable)
             ++refused;
         if (usable && !found)
             result.grounds.insert(result.grounds.begin(), ground);
@@ -1405,7 +1545,9 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
     if (maxDistance <= 0.0f && (!emptied || refused || setAside || result.localSpawns < std::max<uint32>(minSpawns * 2, 10)))
     {
         CrossContinentChoice const choice = searchOtherContinents();
-        if (choice.voyage && (choice.spawns >= minSpawns || !emptied))
+        // Not to a ground over there that yields under the share of the best one here (the bot waits for that one).
+        float const choiceUseful = choice.spawns ? choice.groundYield * std::min(1.0f, UsefulSpawns / float(choice.spawns)) : 0.0f;
+        if (choice.voyage && (choice.spawns >= minSpawns || !emptied) && !(poorBelow > 0.0f && choiceUseful < poorBelow))
         {
             applyVoyage(choice, Acore::StringFormat("no usable hunting ground for {} is free here; better grounds live in {} ({} creatures at {}): "
                 "it travels there", proto->Name1, choice.elsewhere, choice.spawns, choice.name));
@@ -1424,6 +1566,10 @@ FarmSearch Farming::FindGrounds(Player const* player, BotRuntime const& rt, uint
     if (tooFar && !refused && !setAside)
         result.reason = Acore::StringFormat("the creatures it could farm {} from are farther away than its farm orders reach ({:.0f} yd)",
             proto->Name1, maxDistance);
+    else if (poor)
+        result.reason = Acore::StringFormat("the good hunting grounds for {} are set aside or refused right now, and the others yield "
+            "under {}% of the best one ({} refused, {} spawns at places it has set aside, {} grounds that yield too little)",
+            proto->Name1, poorPercent, refused, setAside, poor);
     else
         result.reason = Acore::StringFormat("the risk rules keep it from every place where it could farm {} right now ({} looked at, {} "
             "spawns at places it has set aside)", proto->Name1, refused, setAside);
@@ -1559,7 +1705,7 @@ void Farming::ReleaseOrderWorkers(AdventureGuild& guild, GuildFarmOrder& order)
 }
 
 bool Farming::AddOrder(AdventureGuild& guild, uint32 item, uint32 targetStock, uint8 botCount,
-    std::vector<ObjectGuid> const& assigned, FarmSource source, std::string& code, std::string& text)
+    std::vector<ObjectGuid> const& assigned, FarmSource source, std::string& code, std::string& text, uint32* newId)
 {
     std::string error;
     if (!CheckItem(item, guild.team, error, source))
@@ -1631,6 +1777,8 @@ bool Farming::AddOrder(AdventureGuild& guild, uint32 item, uint32 targetStock, u
     order.assigned = std::move(cleanAssigned);
     order.source = source;
     order.createdAt = uint32(GameTime::GetGameTime().count());
+    if (newId)
+        *newId = order.id;
     SaveOrder(order);
     list.push_back(std::move(order));
     _nextOrderTick[guild.ownerAccount] = 0;
@@ -1638,7 +1786,7 @@ bool Farming::AddOrder(AdventureGuild& guild, uint32 item, uint32 targetStock, u
     return true;
 }
 
-bool Farming::RemoveOrder(AdventureGuild& guild, uint32 orderId, std::string& text)
+bool Farming::RemoveOrder(AdventureGuild& guild, uint32 orderId, std::string& text, bool userInitiated)
 {
     auto mapItr = _guildOrders.find(guild.ownerAccount);
     if (mapItr == _guildOrders.end())
@@ -1655,12 +1803,180 @@ bool Farming::RemoveOrder(AdventureGuild& guild, uint32 orderId, std::string& te
             ReleaseOrderWorkers(guild, *itr);
             DeleteOrderRow(orderId);
             list.erase(itr);
-            sCraftOrders.NoteDismissedFarm(guild.ownerAccount, removedItem);
+            if (userInitiated)
+                sCraftOrders.NoteDismissedFarm(guild.ownerAccount, removedItem);
+            sGadvProtocol.PushFarmOrders(guild);
             return true;
         }
     }
     text = "No such guild farm order.";
     return false;
+}
+
+bool Farming::SetOrderTarget(uint32 owner, uint32 orderId, uint32 targetStock)
+{
+    auto mapItr = _guildOrders.find(owner);
+    if (mapItr == _guildOrders.end())
+        return false;
+    for (GuildFarmOrder& order : mapItr->second)
+    {
+        if (order.id != orderId)
+            continue;
+        if (order.targetStock != targetStock)
+        {
+            order.targetStock = targetStock;
+            SaveOrder(order);
+            _nextOrderTick[owner] = 0;
+        }
+        return true;
+    }
+    return false;
+}
+
+void Farming::GiveBack(AdventureGuild& guild, uint32 orderId, ObjectGuid bot, std::string const& reason)
+{
+    auto mapItr = _guildOrders.find(guild.ownerAccount);
+    if (mapItr == _guildOrders.end())
+        return;
+    for (GuildFarmOrder& order : mapItr->second)
+    {
+        if (order.id != orderId)
+            continue;
+        if (!std::erase(order.workers, bot))
+            return;
+        uint32 const now = getMSTime();
+        _workerBars[BarKey(orderId, bot)] = now + WorkerBarMs;
+        if (sSquadService.GetFarmOrder(bot) == orderId)
+        {
+            std::string err;
+            sSquadService.Set(guild, bot, ObjectGuid::Empty, err);
+        }
+        if (order.squadLeader == bot)
+        {
+            sSquadService.ClearFarmOrder(order.id);
+            order.squadLeader.Clear();
+            order.eliteGroup = false;
+        }
+        if (order.giveBacks < 255)
+            ++order.giveBacks;
+        order.pickPauseUntil = now + (order.giveBacks >= GiveBacksBeforePause ? PickPauseLongMs : PickPauseShortMs);
+        GuildBot const* worker = guild.FindBot(bot);
+        std::string const name = worker ? worker->name : std::string("a bot");
+        order.giveBackNote = Acore::StringFormat("{} gave it back: {}", name, reason);
+        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(order.item);
+        LOG_INFO(ActivityLog, "activity: {} gives guild farm order #{} for {} back and goes back to its own order: {}; the order "
+            "does not take it again for {} min{}", name, orderId, proto ? proto->Name1 : Acore::StringFormat("item {}", order.item),
+            reason, WorkerBarMs / (MINUTE * IN_MILLISECONDS), order.giveBacks >= GiveBacksBeforePause ?
+            Acore::StringFormat(", and it waits {} min before it takes another bot ({} gave it back without progress)",
+                PickPauseLongMs / (MINUTE * IN_MILLISECONDS), uint32(order.giveBacks)) : std::string());
+        sOrderService.ClearGuildFarmTask(bot, orderId);
+        _nextOrderTick[guild.ownerAccount] = 0;
+        sGadvProtocol.PushFarmOrders(guild);
+        return;
+    }
+}
+
+bool Farming::IsBarred(uint32 orderId, ObjectGuid bot, uint32 now) const
+{
+    auto itr = _workerBars.find(BarKey(orderId, bot));
+    return itr != _workerBars.end() && now < itr->second;
+}
+
+std::vector<Farming::SourceSpot> const& Farming::SourceSpots(uint32 item)
+{
+    auto cached = _sourceSpots.find(item);
+    if (cached != _sourceSpots.end())
+        return cached->second;
+    std::unordered_map<uint32, float> const drops = Yields(item);
+    std::unordered_map<uint32, float> const skins = SkinYields(item);
+    std::vector<SourceSpot>& spots = _sourceSpots[item];
+    // Outland and Northrend while the level cap keeps them closed (no bot goes there: WorldIndex::IsRegionBeyondCap).
+    bool const outlandClosed = sWorldIndex.IsRegionBeyondCap(Region::Outland);
+    bool const northrendClosed = sWorldIndex.IsRegionBeyondCap(Region::Northrend);
+    auto closed = [&](uint32 mapId, MobSpawn const& mob)
+    {
+        Region const region = GetRegionAt(mapId, mob.spawn.x, mob.spawn.y, mob.spawn.z);
+        return (region == Region::Outland && outlandClosed) || (region == Region::Northrend && northrendClosed);
+    };
+    for (uint32 mapId : OpenWorldMaps)
+    {
+        for (MobSpawn const& mob : sWorldIndex.GetMobSpawns(mapId))
+        {
+            bool const drop = drops.count(mob.spawn.entry) > 0;
+            if (!drop && !skins.count(mob.spawn.entry))
+                continue;
+            if (closed(mapId, mob))
+                continue;
+            auto kind = _grindKinds.find(mob.spawn.entry);
+            if (kind == _grindKinds.end())
+                continue;
+            spots.push_back({ mapId, mob.spawn.x, mob.spawn.y, kind->second.maxLevel, kind->second.factionTemplate, false, drop });
+        }
+        for (MobSpawn const& mob : sWorldIndex.GetStrongSpawns(mapId))
+        {
+            if (mob.patrol || !mob.elite)
+                continue;
+            bool const drop = drops.count(mob.spawn.entry) > 0;
+            if (!drop && !skins.count(mob.spawn.entry))
+                continue;
+            if (closed(mapId, mob))
+                continue;
+            auto kind = _eliteKinds.find(mob.spawn.entry);
+            if (kind == _eliteKinds.end())
+                continue;
+            spots.push_back({ mapId, mob.spawn.x, mob.spawn.y, kind->second.maxLevel, kind->second.factionTemplate, true, drop });
+        }
+    }
+    return spots;
+}
+
+float Farming::SourceDistance(Player* player, uint32 item, uint32 groupSize, bool skinWaived)
+{
+    uint32 const now = getMSTime();
+    uint64 const key = (uint64(item) << 32) | uint64(player->GetGUID().GetCounter());
+    if (auto cached = _sourceDistances.find(key); cached != _sourceDistances.end() && now < cached->second.until &&
+        cached->second.mapId == player->GetMapId() && cached->second.level == player->GetLevel() &&
+        cached->second.groupSize == groupSize && cached->second.skinWaived == skinWaived)
+        return cached->second.distance;
+    if (_sourceDistances.size() > 4096)
+        _sourceDistances.clear();
+    SourceDistanceEntry& entry = _sourceDistances[key];
+    entry.until = now + SourceDistanceCacheMs;
+    entry.mapId = player->GetMapId();
+    entry.level = uint8(player->GetLevel());
+    entry.groupSize = groupSize;
+    entry.skinWaived = skinWaived;
+    entry.distance = -1.0f;
+    std::vector<SourceSpot> const& spots = SourceSpots(item);
+    if (spots.empty())
+        return -1.0f;
+    int32 const level = player->GetLevel();
+    int32 const margin = sBotSettings.Get(player, Setting::FarmLevelsBelow);
+    int32 const normalLimit = level - margin;
+    int32 const eliteLimit = groupSize >= 2 ? level + 2 : level - std::max<int32>(margin + 6, SoloEliteMarginMin);
+    uint32 const skinSkill = player->GetSkillValue(SKILL_SKINNING);
+    std::unordered_map<uint32, bool> attackable;
+    float bestNormal = -1.0f;
+    float bestElite = -1.0f;
+    for (SourceSpot const& spot : spots)
+    {
+        if (int32(spot.maxLevel) > (spot.elite ? eliteLimit : normalLimit))
+            continue;
+        if (!spot.drop && !skinWaived && !CanSkinWithSkill(skinSkill, spot.maxLevel))
+            continue;
+        auto [aItr, fresh] = attackable.try_emplace(spot.factionTemplate, false);
+        if (fresh)
+            aItr->second = WorldIndex::IsAttackableFaction(spot.factionTemplate, player);
+        if (!aItr->second)
+            continue;
+        float const distance = spot.mapId == player->GetMapId() ? player->GetExactDist2d(spot.x, spot.y) : OtherMapSourceYards;
+        float& best = spot.elite ? bestElite : bestNormal;
+        if (best < 0.0f || distance < best)
+            best = distance;
+    }
+    // FindGrounds hunts elites only when no ordinary creature will do.
+    entry.distance = bestNormal >= 0.0f ? bestNormal : bestElite;
+    return entry.distance;
 }
 
 bool Farming::HasOpenOrder(uint32 owner, uint32 item) const
@@ -1703,6 +2019,7 @@ void Farming::OnWorkerAcquired(ObjectGuid worker, uint32 item, uint32 count)
             if (order.item == item && std::find(order.workers.begin(), order.workers.end(), worker) != order.workers.end())
             {
                 order.progress += count;
+                order.giveBacks = 0;
                 CharacterDatabase.Execute("UPDATE ga_guild_farm_order SET progress = {} WHERE id = {}", order.progress, order.id);
                 _nextOrderTick[owner] = 0;
                 if (AdventureGuild* guild = sGuildAdventureMgr.FindGuild(owner))
@@ -1806,6 +2123,9 @@ void Farming::UpdateGuildOrders(AdventureGuild& guild)
             return nullptr;
         if (claimedByOther(bot.guid, order.id))
             return nullptr;
+        // It gave this order back a short while ago (Farming::GiveBack).
+        if (IsBarred(order.id, bot.guid, now))
+            return nullptr;
         // Must not belong to a permanent or quest-partner squad.
         ObjectGuid const sqLeader = sSquadService.GetLeader(bot.guid);
         if (!sqLeader.IsEmpty() && sSquadService.GetFarmOrder(bot.guid) != order.id)
@@ -1878,8 +2198,8 @@ void Farming::UpdateGuildOrders(AdventureGuild& guild)
                 ++wItr;
         }
 
-        // 3. Fill open worker slots.
-        if (order.workers.size() < want)
+        // 3. Fill open worker slots (an auto-picked order waits a little after a worker gave it back).
+        if (order.workers.size() < want && (explicitMode || now >= order.pickPauseUntil))
         {
             if (explicitMode)
             {
@@ -1910,6 +2230,7 @@ void Farming::UpdateGuildOrders(AdventureGuild& guild)
                         hasSkinner = true;
                 }
 
+                float const levellingReach = float(sBotSettings.GetForGuild(guild.ownerAccount, Setting::FarmGuildLevellingReach));
                 while (order.workers.size() < want)
                 {
                     ObjectGuid bestGuid;
@@ -1963,8 +2284,20 @@ void Farming::UpdateGuildOrders(AdventureGuild& guild)
                         }
                         else
                         {
-                            if (bot.order.type == OrderType::Idle)
-                                score += 400; // strongly prefer idle bots over busy AUTO bots
+                            // The nearest creature it could farm the item from at its level: none, and it is not taken;
+                            // a bot that levels (the autopilot below the level cap) only when that creature is near,
+                            // so a levelling bot is not pulled across the world (Grukthar, 54, dropped its quest for
+                            // it); bots that do not level come first, the nearest first.
+                            float const source = SourceDistance(p, order.item, want, (want >= 2 && hasSkinner) || canSkin);
+                            if (source < 0.0f)
+                                continue;
+                            bool const levelling = bot.order.type == OrderType::Auto &&
+                                p->GetLevel() < sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
+                            if (levelling && (levellingReach <= 0.0f || source > levellingReach))
+                                continue;
+                            if (!levelling)
+                                score += 2000;
+                            score -= int32(std::min(source, OtherMapSourceYards) / 10.0f);
                             if (skinOnly && !hasSkinner && canSkin)
                                 score += 5000;
                             else if (info.hasSkin && canSkin)
@@ -1977,7 +2310,7 @@ void Farming::UpdateGuildOrders(AdventureGuild& guild)
                                 else if (role == DungeonRole::Healer && !hasHealer)
                                     score += 500;
                             }
-                            score += int32(lvl) * 4;
+                            score += int32(lvl) * 2;
                         }
                         if (score > bestScore)
                         {
@@ -2046,7 +2379,10 @@ void Farming::UpdateGuildOrders(AdventureGuild& guild)
         }
 
         // 5. Build clear status note for the UI.
-        if (order.workers.empty())
+        if (order.workers.empty() && !order.giveBackNote.empty() && (now < order.pickPauseUntil || explicitMode))
+            order.statusNote = now < order.pickPauseUntil ? Acore::StringFormat("{} (next bot in {} s)", order.giveBackNote,
+                (order.pickPauseUntil - now) / IN_MILLISECONDS + 1) : order.giveBackNote;
+        else if (order.workers.empty())
         {
             if (explicitMode)
                 order.statusNote = "Assigned bot(s) busy or offline";

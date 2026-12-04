@@ -27,6 +27,7 @@
 #include "StringFormat.h"
 #include "TemporarySummon.h"
 #include "Timer.h"
+#include "WorldIndex.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include <algorithm>
@@ -62,6 +63,9 @@ namespace
     // one minute; keep defending while the ward is alive up to this upper bound (matches OrderEvents StayMaxMs).
     constexpr uint32 DefendWardMaxMs = 6 * MINUTE * IN_MILLISECONDS;
     constexpr float DefendStayDistance = 10.0f;
+    // An object the item put down that brings creatures by its own script holds the next use while it stands (L16), at
+    // most this long after the use.
+    constexpr uint32 PutDownHoldMs = 4 * MINUTE * IN_MILLISECONDS;
     // This many acts in a row without progress are a failure (A21).
     constexpr uint8 InteractMaxMisses = 5;
     // Consecutive zero-progress interact tasks on the same (questId, objective) where the object stayed spawned or
@@ -115,10 +119,50 @@ namespace
     // Off the mount for a use: item spells, casts and opening a chest fail while mounted (SPELL_FAILED_NOT_MOUNTED).
     void DismountForUse(Player* player)
     {
+        // (Standing too: a use while sitting fails with SPELL_FAILED_NOT_STANDING.)
+        if (!player->IsStandState())
+            player->SetStandState(UNIT_STAND_STATE_STAND);
         if (!player->IsMounted())
             return;
         player->Dismount();
         player->RemoveAurasByType(SPELL_AURA_MOUNTED);
+    }
+
+    // A cast result the bot fixes itself before its next act: it moved, it was mounted, in a shapeshift form or sitting
+    // (L12). Such an act is no miss.
+    bool IsFixableResult(uint32 result)
+    {
+        return result == SPELL_FAILED_MOVING || result == SPELL_FAILED_NOT_MOUNTED || result == SPELL_FAILED_NOT_SHAPESHIFT ||
+            result == SPELL_FAILED_NOT_STANDING;
+    }
+
+    // An object the item's spell put down that still stands within 40 yd and brings creatures by its own script (L16):
+    // the Ghost Magnet of "Ghost-o-plasm Round Up" summons a Magrami Spectre every 7 s for three minutes, and a second use
+    // doubles the stream (Thalindra, 45, put down a second one and died with nine spectres on it, 2026-12-03). A wild
+    // object has no owner: one put down by any character counts.
+    GameObject* StandingPutDown(Player* player, uint32 spellId)
+    {
+        SpellInfo const* spell = spellId ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+        if (!spell)
+            return nullptr;
+        std::vector<uint32> entries;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            SpellEffectInfo const& effect = spell->Effects[i];
+            if ((effect.Effect == SPELL_EFFECT_SUMMON_OBJECT_WILD || (effect.Effect >= SPELL_EFFECT_SUMMON_OBJECT_SLOT1 &&
+                effect.Effect <= SPELL_EFFECT_SUMMON_OBJECT_SLOT4)) && effect.MiscValue > 0 &&
+                !sWorldIndex.ObjectSummonsOf(uint32(effect.MiscValue)).empty())
+                entries.push_back(uint32(effect.MiscValue));
+        }
+        if (entries.empty())
+            return nullptr;
+        constexpr float PutDownYards = 40.0f;
+        std::list<GameObject*> objects;
+        player->GetGameObjectListWithEntryInGrid(objects, entries, PutDownYards);
+        for (GameObject* object : objects)
+            if (object->GetSpellId() == spellId)
+                return object;
+        return nullptr;
     }
 
     // The creature an interaction's item or object brought: prefer this bot's own summon when several bots run the
@@ -160,16 +204,18 @@ namespace
         Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
         return quest ? quest->GetTitle() : Acore::StringFormat("quest {}", questId);
     }
+
+    std::string CreatureEntryName(uint32 entry)
+    {
+        CreatureTemplate const* info = entry ? sObjectMgr->GetCreatureTemplate(entry) : nullptr;
+        return info ? info->Name : Acore::StringFormat("creature {}", entry);
+    }
 }
 
 bool OrderService::TrapRefused(Player* player, BotRuntime const& rt, GameObject const* object) const
 {
-    GameObjectTemplate const* info = object ? object->GetGOInfo() : nullptr;
-    uint32 const trapId = info ? info->GetLinkedGameObjectEntry() : 0;
-    if (!trapId)
-        return false;
-    GameObjectTemplate const* trap = sObjectMgr->GetGameObjectTemplate(trapId);
-    return trap && trap->type == GAMEOBJECT_TYPE_TRAP && trap->trap.spellId && !Risk::JudgeSummon(player, rt, trap->trap.spellId).usable;
+    // What using the object brings (L16): its linked trap's spell and what its own script summons when it is used.
+    return object && !Risk::JudgeObjectUse(player, rt, object->GetEntry()).usable;
 }
 
 bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player* player, BotRuntime& rt)
@@ -232,6 +278,81 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
     Creature* brought = (plan.bringsCreature && task.actedAt && broughtEntry) ? FindBroughtCreature(player, broughtEntry) : nullptr;
     bool const friendlyWard = brought && !player->IsValidAttackTarget(brought) && !brought->IsHostileTo(player);
     uint32 const broughtWaitMs = friendlyWard ? DefendWardMaxMs : MINUTE * IN_MILLISECONDS;
+    // What the item brought is tended while its result is waited for: a hostile summon is attacked once it is there
+    // (Stonemaul Spirit); a friendly summoned ward (Infused Crystal of "Powering our Defenses") is actively defended
+    // against attackers while it lives.
+    auto tendBrought = [&]()
+    {
+        if (!brought)
+            return;
+        if (friendlyWard)
+        {
+            rt.why = Acore::StringFormat("Defending {} for \"{}\"", brought->GetName(), QuestTitle(task.questId));
+            if (task.approachTarget != brought->GetGUID())
+            {
+                task.approachTarget = brought->GetGUID();
+                task.approachSince = now;
+                LOG_INFO(ActivityLog, "activity: {} quest {}: defends {} its item brought ({:.1f} yd)", bot.name, task.questId,
+                    brought->GetName(), player->GetDistance(brought));
+            }
+            if (player->IsInCombat() && player->GetVictim() && player->GetVictim()->IsAlive())
+                return;
+            if (DefendWard(player, brought))
+                return;
+            if (player->GetDistance2d(brought) > DefendStayDistance)
+            {
+                if (now - task.lastAssert >= AssertGapMs)
+                {
+                    BotDriver::GoTo(player, brought->GetMapId(), brought->GetPositionX(), brought->GetPositionY(),
+                        brought->GetPositionZ(), false);
+                    task.lastAssert = now;
+                }
+            }
+            else if (BotDriver::GetRpgState(player) != RpgState::Rest)
+                BotDriver::Rest(player);
+        }
+        else if (!player->IsInCombat() && player->IsValidAttackTarget(brought))
+        {
+            if (task.approachTarget != brought->GetGUID())
+            {
+                task.approachTarget = brought->GetGUID();
+                task.approachSince = now;
+                LOG_INFO(ActivityLog, "activity: {} quest {}: attacks {} its item brought ({:.1f} yd)", bot.name, task.questId,
+                    brought->GetName(), player->GetDistance(brought));
+            }
+            if (!BotDriver::Attack(player, brought))
+                player->Attack(brought, true);
+            if (!player->IsWithinMeleeRange(brought) && now - task.lastAssert >= 2 * IN_MILLISECONDS)
+            {
+                player->GetMotionMaster()->MoveChase(brought);
+                task.lastAssert = now;
+            }
+        }
+    };
+
+    // An object the item put down still stands and brings its creatures by its own script (L16): no next use while it
+    // stands (at most PutDownHoldMs after the use). What comes is fought, and progress counts as it comes.
+    if (plan.kind == InteractionKind::UseItem && task.actedAt && task.lastActOk && getMSTimeDiff(task.actedAt, now) < PutDownHoldMs)
+        if (GameObject* standing = StandingPutDown(player, plan.spellId))
+        {
+            if (have > task.lastHave)
+            {
+                task.holdGain = true;
+                task.misses = 0;
+                task.anyActOk = true;
+                sZeroProgressInteract.erase(player->GetGUID().GetCounter());
+                LOG_INFO(ActivityLog, "activity: {} quest {} progress {}/{} ({})", bot.name, task.questId, have, need, plan.describe);
+                task.lastHave = have;
+            }
+            if (!task.holdSaid)
+            {
+                task.holdSaid = true;
+                LOG_INFO(ActivityLog, "activity: {} quest {}: waits with the next use: the {} it put down still stands and brings "
+                    "its creatures ({:.1f} yd)", bot.name, task.questId, standing->GetName(), player->GetDistance(standing));
+            }
+            tendBrought();
+            return true;
+        }
 
     // An item that brings the creature may be used up by its use (the Horn of Echeyakee): the wait for the creature
     // (or the defense of a friendly summoned ward) still runs.
@@ -269,6 +390,7 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             // The AI waits while it runs; the bot stands.
             if (player->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
             {
+                task.actChanneled = true;
                 BotDriver::PauseAI(player, 1500);
                 if (player->isMoving())
                     player->StopMoving();
@@ -286,66 +408,49 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
         bool const waitBrought = plan.bringsCreature && task.lastActOk;
         if (have == task.lastHave && getMSTimeDiff(task.actedAt, now) < (waitBrought ? broughtWaitMs : InteractResultMs))
         {
-            if (waitBrought && brought)
-            {
-                if (friendlyWard)
-                {
-                    rt.why = Acore::StringFormat("Defending {} for \"{}\"", brought->GetName(), QuestTitle(task.questId));
-                    if (task.approachTarget != brought->GetGUID())
-                    {
-                        task.approachTarget = brought->GetGUID();
-                        task.approachSince = now;
-                        LOG_INFO(ActivityLog, "activity: {} quest {}: defends {} its item brought ({:.1f} yd)", bot.name, task.questId,
-                            brought->GetName(), player->GetDistance(brought));
-                    }
-                    if (player->IsInCombat() && player->GetVictim() && player->GetVictim()->IsAlive())
-                        return true;
-                    if (DefendWard(player, brought))
-                        return true;
-                    if (player->GetDistance2d(brought) > DefendStayDistance)
-                    {
-                        if (now - task.lastAssert >= AssertGapMs)
-                        {
-                            BotDriver::GoTo(player, brought->GetMapId(), brought->GetPositionX(), brought->GetPositionY(),
-                                brought->GetPositionZ(), false);
-                            task.lastAssert = now;
-                        }
-                    }
-                    else if (BotDriver::GetRpgState(player) != RpgState::Rest)
-                        BotDriver::Rest(player);
-                }
-                else if (!player->IsInCombat() && player->IsValidAttackTarget(brought))
-                {
-                    if (task.approachTarget != brought->GetGUID())
-                    {
-                        task.approachTarget = brought->GetGUID();
-                        task.approachSince = now;
-                        LOG_INFO(ActivityLog, "activity: {} quest {}: attacks {} its item brought ({:.1f} yd)", bot.name, task.questId,
-                            brought->GetName(), player->GetDistance(brought));
-                    }
-                    if (!BotDriver::Attack(player, brought))
-                        player->Attack(brought, true);
-                    if (!player->IsWithinMeleeRange(brought) && now - task.lastAssert >= 2 * IN_MILLISECONDS)
-                    {
-                        player->GetMotionMaster()->MoveChase(brought);
-                        task.lastAssert = now;
-                    }
-                }
-            }
+            if (waitBrought)
+                tendBrought();
             return true;
         }
-        if (have > task.lastHave)
+        if (have > task.lastHave || task.holdGain)
         {
             task.misses = 0;
+            task.fixableFails = 0;
             task.spellIndex = 0;
             task.anyActOk = true;
             sZeroProgressInteract.erase(player->GetGUID().GetCounter());
             if (task.actTarget && std::find(task.usedTargets.begin(), task.usedTargets.end(), task.actTarget) == task.usedTargets.end())
                 task.usedTargets.push_back(task.actTarget);
-            LOG_INFO(ActivityLog, "activity: {} quest {} progress {}/{} ({})", bot.name, task.questId, have, need, plan.describe);
+            if (have > task.lastHave)
+                LOG_INFO(ActivityLog, "activity: {} quest {} progress {}/{} ({})", bot.name, task.questId, have, need, plan.describe);
+        }
+        else if (task.lastActFixable)
+        {
+            ++task.fixableFails;
+            LOG_INFO(ActivityLog, "activity: {} quest {}: its last act failed for something it fixes itself (moving, mounted, a "
+                "shapeshift form, sitting): it tries again", bot.name, task.questId);
         }
         else
+        {
             ++task.misses;
+            // A channel that ended without credit on a creature that lives on is no reason to leave the creature: the
+            // zapped ooze walked out of the channel's reach (#21), and every ooze in sight soon counted as used, the
+            // task waited 45 s and ended "nothing left to act on here". It is a target again, once per task.
+            if (task.actChanneled && task.actTarget.IsCreature() &&
+                std::find(task.retriedTargets.begin(), task.retriedTargets.end(), task.actTarget) == task.retriedTargets.end())
+                if (Creature* again = ObjectAccessor::GetCreature(*player, task.actTarget); again && again->IsAlive())
+                {
+                    task.usedTargets.erase(std::remove(task.usedTargets.begin(), task.usedTargets.end(), task.actTarget),
+                        task.usedTargets.end());
+                    task.retriedTargets.push_back(task.actTarget);
+                    LOG_INFO(ActivityLog, "activity: {} quest {}: the channel on {} ended without credit ({:.1f} yd now): it "
+                        "stays a target", bot.name, task.questId, again->GetName(), player->GetDistance(again));
+                }
+        }
+        task.actChanneled = false;
+        task.lastActFixable = false;
+        task.holdGain = false;
+        task.holdSaid = false;
         task.actedAt = 0;
         uint32 const maxMisses = plan.kind == InteractionKind::CastSpells ?
             std::max<uint32>(InteractMaxMisses, uint32(task.spells.size()) + 1) : InteractMaxMisses;
@@ -458,6 +563,10 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
     // Talk, lead, fight: its own steps (the credit comes with the kill, long after the talk).
     if (plan.kind == InteractionKind::Provoke)
         return StepProvoke(bot, player, rt);
+
+    // Plant the item's creature and kill beside it: its own steps (also between its fights).
+    if (!plan.gateKill.empty())
+        return StepGatedKill(bot, player, rt, have, need);
 
     // A creature to weaken first: its own step (also called in a fight, where the planner does not run the task).
     if (StepWeaken(player, rt))
@@ -575,10 +684,15 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
     if (plan.nearCreature)
         player->GetCreatureListWithEntryInGrid(nearOnes, plan.nearCreature, SightDistance + plan.nearRange);
     float const standFromNear = NearStandYards;
+    // The bot stands up to NearRange - 8 yd from the creature (its aura reaches 40 yd and the bot keeps a margin) and
+    // acts from within the item's range less 2 yd: the targets that far from a creature can be acted on (#21: with the
+    // Ooze Buster's act range of 15 yd an ooze up to 45 yd from a power core).
+    float const standMax = std::max(standFromNear, plan.nearRange - 8.0f);
+    float const actFrom = std::max(plan.range - 2.0f, 1.0f);
     auto nearOneOf = [&](WorldObject const* of) -> Creature*
     {
         Creature* found = nullptr;
-        float best = standFromNear + plan.range - 4.0f;
+        float best = standMax + actFrom;
         for (Creature* one : nearOnes)
             if (one->IsInWorld() && of->GetDistance(one) < best)
             {
@@ -803,7 +917,10 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             player->GetDistance(anchor) > plan.range)
             outOfReach = true;
         // Near a creature (StandNear): within its reach and within the item's range of the target, or the bot walks to a
-        // point on the line from that creature to the target (standFromNear from it, less than the range from the target).
+        // point on the line from that creature to the target: the item's range less 2 yd from the target, but at least
+        // standFromNear and at most standMax from the creature, and where the creature sees it (its aura comes by a
+        // periodic spell that wants a line of sight: the power cores lie in a wreck); stepped back towards the creature
+        // until it does (#21: the bot stood 8 yd from the core and zapped oozes 22 yd away, which walked out of the channel).
         Position standAt = anchor->GetPosition();
         if (plan.nearCreature)
         {
@@ -816,12 +933,36 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             }
             outOfReach = outOfReach || player->GetDistance(nearOne) > plan.nearRange - 4.0f;
             float const span = nearOne->GetDistance2d(anchor);
-            float const along = span > 0.1f ? std::min(standFromNear, span) / span : 0.0f;
-            float const x = nearOne->GetPositionX() + (anchor->GetPositionX() - nearOne->GetPositionX()) * along;
-            float const y = nearOne->GetPositionY() + (anchor->GetPositionY() - nearOne->GetPositionY()) * along;
-            float const z = player->GetMap()->GetHeight(player->GetPhaseMask(), x, y, std::max(anchor->GetPositionZ(),
-                nearOne->GetPositionZ()) + 10.0f);
-            standAt.Relocate(x, y, z > INVALID_HEIGHT ? z : anchor->GetPositionZ());
+            float const least = std::min(standFromNear, span);
+            float from = std::clamp(span - actFrom, least, std::max(least, standMax));
+            auto pointAt = [&](float yards, float& x, float& y, float& z)
+            {
+                float const along = span > 0.1f ? yards / span : 0.0f;
+                x = nearOne->GetPositionX() + (anchor->GetPositionX() - nearOne->GetPositionX()) * along;
+                y = nearOne->GetPositionY() + (anchor->GetPositionY() - nearOne->GetPositionY()) * along;
+                float const ground = player->GetMap()->GetHeight(player->GetPhaseMask(), x, y, std::max(anchor->GetPositionZ(),
+                    nearOne->GetPositionZ()) + 10.0f);
+                z = ground > INVALID_HEIGHT ? ground : anchor->GetPositionZ();
+            };
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+            pointAt(from, x, y, z);
+            while (from > least + 0.5f && !nearOne->IsWithinLOS(x, y, z))
+            {
+                from = std::max(least, from - 4.0f);
+                pointAt(from, x, y, z);
+            }
+            standAt.Relocate(x, y, z);
+            // From where the creature sees the bot the target is out of the act's range: not this one (another of its
+            // kind may stand better; it is looked at again in the next task).
+            if (span - from > plan.range + 1.0f)
+            {
+                LOG_INFO(ActivityLog, "activity: {} quest {}: {} is {:.0f} yd from {}, and from where that sees it the act "
+                    "would be {:.0f} yd off (at most {:.0f}): the next target", bot.name, task.questId, anchor->GetName(), span,
+                    nearOne->GetName(), span - from, plan.range);
+                if (unused(anchor->GetGUID()))
+                    task.usedTargets.push_back(anchor->GetGUID());
+                return true;
+            }
             // In reach and in range, but the creature's aura is not on it (its periodic spell checks the line of sight
             // too: the power cores lie in a wreck): up to the creature itself and a few seconds there, else the next target.
             if (!outOfReach && !blocked && plan.nearAura && !player->HasAura(plan.nearAura))
@@ -978,9 +1119,51 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             }
             // Standing next to an object (spell focus, "near" condition): every other try names the object as target, for
             // spells that want it as their target after all.
+            // The object the last use put down still stands and brings its creatures (L16): the wait above holds the next
+            // use; one put down by another character counts the same.
+            if (GameObject* standing = StandingPutDown(player, plan.spellId))
+            {
+                task.actedAt = now;
+                task.lastActOk = true;
+                task.lastHave = have;
+                if (!task.holdSaid)
+                {
+                    task.holdSaid = true;
+                    LOG_INFO(ActivityLog, "activity: {} quest {}: waits with its use: a {} put down by its item still stands "
+                        "and brings its creatures ({:.1f} yd)", bot.name, task.questId, standing->GetName(), player->GetDistance(standing));
+                }
+                return true;
+            }
+            // Not ready yet (its cooldown): no act, it waits (L16: two uses refused with check 67 counted as tries).
+            if (player->HasSpellCooldown(plan.spellId))
+            {
+                if (!task.cooldownSaid)
+                {
+                    task.cooldownSaid = true;
+                    LOG_INFO(ActivityLog, "activity: {} quest {}: its item is not ready yet (its cooldown): it waits", bot.name,
+                        task.questId);
+                }
+                return true;
+            }
             WorldObject* useOn = plan.target != InteractionTarget::None ? target : (task.acts % 2 == 1 ? anchor : nullptr);
+            // Out of a shapeshift form the item cannot be used in, the AI held a moment so it does not shift back first.
+            if (QuestInteraction::LeaveFormFor(player, sSpellMgr->GetSpellInfo(plan.spellId)))
+                BotDriver::PauseAI(player, 3000);
             uint32 const result = QuestInteraction::UseItem(player, plan.itemId, plan.spellId, useOn);
+            // Not ready (a cooldown, the global cooldown after its AI's last cast): no act and no miss, it tries again.
+            if (result == SPELL_FAILED_NOT_READY)
+            {
+                if (!task.cooldownSaid)
+                {
+                    task.cooldownSaid = true;
+                    LOG_INFO(ActivityLog, "activity: {} quest {}: its item is not ready yet (check {}): it waits", bot.name,
+                        task.questId, result);
+                }
+                return true;
+            }
+            task.cooldownSaid = false;
             task.lastActOk = (result == SPELL_CAST_OK);
+            task.lastActFixable = IsFixableResult(result) && task.fixableFails < 3;
             if (task.lastActOk)
                 task.anyActOk = true;
             else if ((result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_REQUIRES_SPELL_FOCUS) && anchor &&
@@ -988,12 +1171,14 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
                 player->GetMotionMaster()->MovePoint(0, anchor->GetPositionX(), anchor->GetPositionY(), anchor->GetPositionZ());
             // The use started a channel (the Ooze Channel): the AI waits from the first moment (see the cast check above).
             bool const channels = player->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr;
+            task.actChanneled = channels;
             if (channels)
                 BotDriver::PauseAI(player, 1500);
             done = Acore::StringFormat("used item {}{} (check {}{})", plan.itemId, useOn && !target ? " with the object as target" : "",
                 result, channels ? ", it channels" : "");
-            // One use per creature or object (it transforms, despawns or gives no second credit).
-            if (target && unused(target->GetGUID()))
+            // One use per creature or object (it transforms, despawns or gives no second credit); not after a use that
+            // failed for something the bot fixes itself.
+            if (target && !task.lastActFixable && unused(target->GetGUID()))
                 task.usedTargets.push_back(target->GetGUID());
             break;
         }
@@ -1012,8 +1197,13 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
                 return true;
             }
             uint32 const spellId = task.spells[task.spellIndex++];
+            if (QuestInteraction::LeaveFormFor(player, sSpellMgr->GetSpellInfo(spellId)))
+                BotDriver::PauseAI(player, 3000);
             SpellCastResult const result = player->CastSpell(target->ToUnit(), spellId, false);
             task.lastActOk = (result == SPELL_CAST_OK);
+            task.lastActFixable = IsFixableResult(uint32(result)) && task.fixableFails < 3;
+            if (task.lastActFixable)
+                --task.spellIndex; // the same spell again
             if (task.lastActOk)
                 task.anyActOk = true;
             done = Acore::StringFormat("cast {} (result {})", spellId, uint32(result));
@@ -1055,6 +1245,7 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             std::string const how = QuestInteraction::UseGameObject(player, object);
             uint32 const taken = object->GetGoType() == GAMEOBJECT_TYPE_CHEST ? QuestInteraction::TakeObjectLoot(player, object, needed) : 0;
             task.lastActOk = true;
+            task.lastActFixable = false;
             task.anyActOk = true;
             done = Acore::StringFormat("used object, looted {} ({})", taken, how);
             task.usedTargets.push_back(object->GetGUID());
@@ -1066,7 +1257,8 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
     }
     task.actedAt = now;
     task.lastAssert = now;
-    ++task.acts;
+    if (!task.lastActFixable)
+        ++task.acts;
     LOG_INFO(ActivityLog, "activity: {} quest {}: {} on {} ({:.1f} yd), progress before the act {}/{}", bot.name, task.questId, done,
         target ? target->GetName() : (anchor ? anchor->GetName() : std::string("the spot")),
         anchor ? player->GetDistance(anchor) : 0.0f, have, need);
@@ -1256,6 +1448,8 @@ bool OrderService::StepWeaken(Player* player, BotRuntime& rt)
     // or its first blow or step breaks the channel and the credit with it.
     if (task.kind == TaskKind::Interact && task.actedAt && player->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
     {
+        task.actedAt = std::max<uint32>(getMSTime(), 1); // its result comes after the channel's end
+        task.actChanneled = true;
         BotDriver::PauseAI(player, 1500);
         if (player->isMoving())
             player->StopMoving();
@@ -1263,6 +1457,53 @@ bool OrderService::StepWeaken(Player* player, BotRuntime& rt)
     }
     if (task.kind == TaskKind::Interact && plan.kind == InteractionKind::UseObject && !plan.beatEntries.empty())
         return player->IsAlive() && player->IsInCombat() && StepReleaseObject(player, rt);
+    // A creature of the plan that attacks the bot (an ooze that comes for it at Beezil's Wreck, #21): the item on it where
+    // the bot stands, instead of a fight to the death that takes the target away for six minutes (the zap's channel holds
+    // the bot still, and damage does not break it). Only for an item of the hand list's rule (a creature near which it
+    // works): with that creature's aura on the bot, the attacker within the act's range and in sight, not one tried
+    // already in the task, and no act's result still pending.
+    if (task.kind == TaskKind::Interact && plan.kind == InteractionKind::UseItem && plan.target == InteractionTarget::Creature &&
+        plan.nearCreature && !plan.weakenBelow && !plan.targetDead && player->IsAlive() && player->IsInCombat() &&
+        (!plan.nearAura || player->HasAura(plan.nearAura)) && !player->IsNonMeleeSpellCast(false) &&
+        (!task.actedAt || getMSTimeDiff(task.actedAt, getMSTime()) >= InteractResultMs))
+    {
+        Creature* zap = nullptr;
+        for (Unit* attacker : player->getAttackers())
+        {
+            Creature* creature = attacker ? attacker->ToCreature() : nullptr;
+            if (!creature || !creature->IsAlive() || creature->GetVictim() != player ||
+                std::find(plan.targetEntries.begin(), plan.targetEntries.end(), creature->GetEntry()) == plan.targetEntries.end() ||
+                std::find(task.usedTargets.begin(), task.usedTargets.end(), creature->GetGUID()) != task.usedTargets.end() ||
+                player->GetDistance(creature) > plan.range || !player->IsWithinLOSInMap(creature))
+                continue;
+            if (!zap || player->GetDistance(creature) < player->GetDistance(zap))
+                zap = creature;
+        }
+        if (zap)
+        {
+            uint32 const now = std::max<uint32>(getMSTime(), 1);
+            BotDriver::PauseAI(player, 1500);
+            if (player->isMoving())
+                player->StopMoving();
+            DismountForUse(player);
+            player->SetFacingToObject(zap);
+            uint32 const result = QuestInteraction::UseItem(player, plan.itemId, plan.spellId, zap);
+            bool const channels = player->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr;
+            task.lastActOk = (result == SPELL_CAST_OK);
+            if (task.lastActOk)
+                task.anyActOk = true;
+            task.actChanneled = channels;
+            task.actTarget = zap->GetGUID();
+            task.actedAt = now;
+            task.lastAssert = now;
+            ++task.acts;
+            task.usedTargets.push_back(zap->GetGUID());
+            LOG_INFO(ActivityLog, "activity: {} quest {}: used item {} on {}, which attacks it ({:.1f} yd) (check {}{})",
+                player->GetName(), task.questId, plan.itemId, zap->GetName(), player->GetDistance(zap), result,
+                channels ? ", it channels" : "");
+            return true;
+        }
+    }
     if (task.kind != TaskKind::Interact || plan.kind != InteractionKind::UseItem || !plan.weakenBelow ||
         plan.target != InteractionTarget::Creature || !player->IsAlive() || !player->IsInCombat())
         return false;
@@ -1317,6 +1558,396 @@ bool OrderService::StepWeaken(Player* player, BotRuntime& rt)
         return true;
     }
     return false;
+}
+
+// A gated kill ("The Grimtotem Weapon": plant the Captured Totem beside living crocolisks, kill crocolisks within 20 yd of
+// it while it stands (90 s), plant it again when it is gone; only a crocolisk that dies with the totem's aura on it gives
+// the credit). The fights are the AI's; this step chooses the place, plants and turns the bot to the next creature in reach.
+// Ten fights against the plan's creatures without progress set the quest aside for half an hour; before the interaction's
+// own limit (15 min, which gives the quest back) the task ends and the planner takes it up again.
+bool OrderService::StepGatedKill(GuildBot const& bot, Player* player, BotRuntime& rt, uint32 have, uint32 need)
+{
+    uint32 const now = getMSTime();
+    BotTask& task = rt.task;
+    InteractionPlan const& plan = task.plan;
+    constexpr uint32 GateNoTargetMs = 45 * IN_MILLISECONDS;
+    constexpr uint32 GateEmptyMs = 5 * IN_MILLISECONDS;
+    constexpr uint32 GateFightsWithoutCredit = 10;
+    constexpr uint32 GateTaskMs = 12 * MINUTE * IN_MILLISECONDS;
+    constexpr float GateLookYards = 60.0f;
+    constexpr float GatePlantYards = 10.0f;
+    constexpr float GateStayYards = 6.0f;
+    constexpr uint32 GateApproachMs = MINUTE * IN_MILLISECONDS;
+
+    // Progress and the fights since the last of it.
+    if (have > task.gateHave)
+    {
+        task.gateHave = have;
+        task.gateFights = 0;
+        LOG_INFO(ActivityLog, "activity: {} quest {} progress {}/{} ({})", bot.name, task.questId, have, need, plan.describe);
+    }
+    uint32 const fights = rt.total.fights + 1; // (+1: 0 is "not looked yet")
+    if (task.gateFightsSeen && fights > task.gateFightsSeen &&
+        std::find(plan.gateKill.begin(), plan.gateKill.end(), rt.lastFoeEntry) != plan.gateKill.end())
+        task.gateFights += fights - task.gateFightsSeen;
+    task.gateFightsSeen = fights;
+    if (task.gateFights >= GateFightsWithoutCredit && !player->IsInCombat())
+    {
+        constexpr uint32 AsideMs = 30 * MINUTE * IN_MILLISECONDS;
+        LOG_INFO(ActivityLog, "activity: {} sets quest {} \"{}\" aside for {} min: {} fights at {} without credit ({})", bot.name,
+            task.questId, QuestTitle(task.questId), AsideMs / (MINUTE * IN_MILLISECONDS), task.gateFights, task.targetName, plan.describe);
+        BotRuntime::Danger& danger = rt.dangerousQuests[task.questId];
+        danger.level = uint8(player->GetLevel() + 1);
+        danger.until = now + AsideMs;
+        BotDriver::Rest(player);
+        ClearTask(rt, 0, "kills without credit");
+        return false;
+    }
+    if (getMSTimeDiff(task.startedAt, now) > GateTaskMs && !player->IsInCombat())
+    {
+        ClearTask(rt, 0, "a gated kill's time is up: the next task");
+        return false;
+    }
+    // Where the item works (its spell's areas, as the core judges a cast: SpellInfo::CheckLocation). The Captured Totem
+    // works only in The Quagmire: a crocolisk elsewhere is no place to plant it (round 1: result 39 every second).
+    bool const areaBound = QuestInteraction::SpellAreaBound(plan.spellId);
+    auto worksAt = [&](WorldObject const* object) -> bool
+    {
+        if (!areaBound)
+            return true;
+        uint32 zone = 0, area = 0;
+        object->GetZoneAndAreaId(zone, area);
+        return QuestInteraction::SpellWorksIn(player, plan.spellId, object->GetMapId(), zone, area);
+    };
+
+    // The creatures of the plan in reach that nobody else fights; to plant beside, only those where the item works and
+    // that this task has not left out.
+    auto nearestLiving = [&](float x, float y, float within, bool toPlant) -> Creature*
+    {
+        std::list<Creature*> list;
+        player->GetCreatureListWithEntryInGrid(list, plan.gateKill, GateLookYards);
+        Creature* best = nullptr;
+        float bestDistance = 0.0f;
+        for (Creature* creature : list)
+        {
+            if (!creature || !creature->IsAlive() || !creature->IsInWorld() || !player->IsValidAttackTarget(creature))
+                continue;
+            if (creature->IsInCombat() && creature->GetVictim() != player)
+                continue;
+            if (toPlant && (std::find(task.usedTargets.begin(), task.usedTargets.end(), creature->GetGUID()) != task.usedTargets.end() ||
+                !worksAt(creature)))
+                continue;
+            float const fromCentre = std::hypot(creature->GetPositionX() - x, creature->GetPositionY() - y);
+            if (fromCentre > within || std::fabs(creature->GetPositionZ() - player->GetPositionZ()) > 15.0f)
+                continue;
+            float const distance = player->GetExactDist2d(creature);
+            if (!best || distance < bestDistance)
+            {
+                best = creature;
+                bestDistance = distance;
+            }
+        }
+        return best;
+    };
+
+    // The walks of a gated kill (to the next creature to plant beside, back to the totem), as the interaction's last
+    // yards go: a point movement on its level, NewRpg's walk (task.leading: the Travel profile, OrderService::Reconcile)
+    // to another level, straight down to a creature under the water it swims in. They went through NewRpg alone, which
+    // does not walk in the Hold profile an interaction has at its spot: seven bots on "The Grimtotem Weapon" planted once
+    // per task, killed one crocolisk and stood until the four-minute rule ended the task, 62 % of their time (bug triage
+    // G2b).
+    auto walkTo = [&](WorldObject const* to)
+    {
+        if (now - task.lastAssert < 2 * IN_MILLISECONDS)
+            return;
+        task.lastAssert = now;
+        float const x = to->GetPositionX(), y = to->GetPositionY(), z = to->GetPositionZ();
+        bool const dive = SwimsAbove(player, x, y, z);
+        task.leading = !dive && std::fabs(player->GetPositionZ() - z) > InteractClimb;
+        if (dive)
+            player->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_NONE, 0.0f, 0.0f, false);
+        else if (task.leading)
+            BotDriver::GoTo(player, to->GetMapId(), x, y, z, false);
+        else
+            player->GetMotionMaster()->MovePoint(0, x, y, z);
+    };
+    auto plantReady = [&]() -> bool
+    {
+        return !player->HasSpellItemCooldown(plan.spellId, plan.itemId) && !player->HasSpellCooldown(plan.spellId) &&
+            !(task.gateNextTry && int32(task.gateNextTry - now) > 0);
+    };
+
+    Creature* totem = QuestInteraction::OwnTotem(player, plan);
+    if (player->IsInCombat())
+    {
+        // It stands in its fight (the Hold profile); the clock of "no target in sight" stops.
+        task.leading = false;
+        task.gateLookSince = 0;
+        // A creature of the plan on it while no totem stands (one that came while it walked): the totem beside the
+        // fight, so the kill counts (StepGatedKillFight, which StepFast also calls); a fight without one only counts
+        // toward the ten without credit.
+        if (!totem)
+            StepGatedKillFight(player, rt);
+        rt.why = Acore::StringFormat("Fighting beside {} for \"{}\"", plan.gateTotem ? CreatureEntryName(plan.gateTotem) : "its totem",
+            QuestTitle(task.questId));
+        return true;
+    }
+    if (!totem)
+    {
+        Creature* target = nearestLiving(player->GetPositionX(), player->GetPositionY(), GateLookYards, true);
+        if (!target)
+        {
+            task.leading = false;
+            if (!task.gateLookSince)
+                task.gateLookSince = now;
+            rt.why = Acore::StringFormat("Looking for {} for \"{}\"", CreatureEntryName(plan.gateKill.front()), QuestTitle(task.questId));
+            // (After a totem of this task: 5 s. Its creatures are dead and none is in sight; the bot stood the 45 s
+            // with nothing to do, L28.)
+            if (getMSTimeDiff(task.gateLookSince, now) > (task.gatePlantedAt ? GateEmptyMs : GateNoTargetMs))
+            {
+                rt.Avoid(task.spot, RetryMs);
+                ClearTask(rt, 5 * IN_MILLISECONDS, "no target in sight");
+                return false;
+            }
+            return true;
+        }
+        // Next to it, then the item (it is not used up: its cooldown is the totem's 90 s). The clock of "no target in
+        // sight" stops only there: a creature that came and went at the edge of its sight set it back at every step, and
+        // its 45 seconds never ran out (G2b).
+        if (player->GetExactDist2d(target) > GatePlantYards)
+        {
+            // Each creature a minute to get to (one out of reach in the water or on a ledge: the next one).
+            if (task.approachTarget != target->GetGUID())
+            {
+                task.approachTarget = target->GetGUID();
+                task.approachSince = now;
+            }
+            else if (getMSTimeDiff(task.approachSince, now) > GateApproachMs)
+            {
+                LOG_INFO(ActivityLog, "activity: {} quest {}: does not get to {} ({:.1f} yd) to plant {}: the next one", bot.name,
+                    task.questId, target->GetName(), player->GetExactDist2d(target), CreatureEntryName(plan.gateTotem));
+                task.usedTargets.push_back(target->GetGUID());
+                task.approachTarget.Clear();
+                task.approachSince = 0;
+                return true;
+            }
+            walkTo(target);
+            rt.why = Acore::StringFormat("Going to {} to plant {}", target->GetName(), CreatureEntryName(plan.gateTotem));
+            return true;
+        }
+        task.leading = false;
+        task.gateLookSince = 0;
+        if (!plantReady())
+        {
+            rt.why = Acore::StringFormat("Waiting to plant {} again", CreatureEntryName(plan.gateTotem));
+            return true;
+        }
+        // Where the bot stands must be in the item's areas too: it steps up to the creature, which is; a creature it
+        // cannot plant beside even there is left out for this task.
+        if (!worksAt(player))
+        {
+            constexpr float AreaStepYards = 3.0f;
+            if (player->GetExactDist2d(target) > AreaStepYards)
+            {
+                walkTo(target);
+                rt.why = Acore::StringFormat("Going to {} to plant {} (it works only in {})", target->GetName(),
+                    CreatureEntryName(plan.gateTotem), QuestInteraction::SpellAreaNames(plan.spellId));
+                return true;
+            }
+            LOG_INFO(ActivityLog, "activity: {} quest {}: cannot plant {} beside {}: the place is outside {}", bot.name, task.questId,
+                CreatureEntryName(plan.gateTotem), target->GetName(), QuestInteraction::SpellAreaNames(plan.spellId));
+            task.usedTargets.push_back(target->GetGUID());
+            return true;
+        }
+        if (player->isMoving())
+            player->StopMoving();
+        DismountForUse(player);
+        uint32 const result = QuestInteraction::UseItem(player, plan.itemId, plan.spellId, nullptr);
+        LOG_INFO(ActivityLog, "activity: {} quest {}: plants {} beside {} ({:.1f} yd, result {})", bot.name, task.questId,
+            CreatureEntryName(plan.gateTotem), target->GetName(), player->GetExactDist2d(target), result);
+        if (result == uint32(SPELL_CAST_OK))
+        {
+            task.gatePlantedAt = now;
+            task.gateFailures = 0;
+            task.gateNextTry = 0;
+            return true;
+        }
+        // Refused (not the cooldown, checked above): the next try in 3 s, not every step; three refusals in a row end the
+        // task and set its spot aside for a while (the planner takes the quest up again elsewhere).
+        constexpr uint8 GateMaxFailures = 3;
+        ++task.gateFailures;
+        task.gateNextTry = std::max<uint32>(now + 3 * IN_MILLISECONDS, 1);
+        if (result == uint32(SPELL_FAILED_INCORRECT_AREA))
+            task.usedTargets.push_back(target->GetGUID());
+        if (task.gateFailures >= GateMaxFailures)
+        {
+            rt.Avoid(task.spot, RetryMs);
+            ClearTask(rt, 5 * IN_MILLISECONDS, "the core refuses its totem here");
+            return false;
+        }
+        return true;
+    }
+
+    // The totem stands: kill what is in its reach, pull what is near it to it, stay beside it meanwhile.
+    float const reach = std::max(4.0f, plan.gateRange - 2.0f);
+    float const fightAt[3] = { totem->GetPositionX(), totem->GetPositionY(), totem->GetPositionZ() };
+    if (Creature* inReach = nearestLiving(totem->GetPositionX(), totem->GetPositionY(), reach, false))
+    {
+        task.leading = false;
+        task.gateLookSince = 0;
+        rt.why = Acore::StringFormat("Killing {} beside {} for \"{}\"", inReach->GetName(), totem->GetName(), QuestTitle(task.questId));
+        if (!BotDriver::Attack(player, inReach))
+            player->Attack(inReach, true);
+        return true;
+    }
+    if (Creature* nearby = nearestLiving(totem->GetPositionX(), totem->GetPositionY(), plan.gateRange + 15.0f, false))
+    {
+        task.leading = false;
+        task.gateLookSince = 0;
+        rt.why = Acore::StringFormat("Pulling {} to {} for \"{}\"", nearby->GetName(), totem->GetName(), QuestTitle(task.questId));
+        if (!rt.pull.active && !Escape::BeginPull(player, rt, nearby, fightAt) && !BotDriver::Attack(player, nearby))
+            player->Attack(nearby, true);
+        return true;
+    }
+    // Farther off, in its sight: brought to the totem by a careful pull (the totem stands until its time is up, and the
+    // bot waited beside it for a creature to wander in). No fight out there without the pull: it would give no credit.
+    Creature* farther = nullptr;
+    if (!rt.pull.active)
+        if ((farther = nearestLiving(totem->GetPositionX(), totem->GetPositionY(), GateLookYards, false)))
+            Escape::BeginPull(player, rt, farther, fightAt);
+    if (rt.pull.active)
+    {
+        // The pull's: nothing else moves it meanwhile.
+        task.leading = false;
+        task.gateLookSince = 0;
+        rt.why = Acore::StringFormat("Pulling a {} to {} for \"{}\"", CreatureEntryName(plan.gateKill.front()), totem->GetName(),
+            QuestTitle(task.questId));
+        return true;
+    }
+    // Nothing of the plan within its sight: the next group, not the rest of the totem's time beside it. (The bots stood
+    // by their totem until it was gone with no crocolisk left, and then 45 s more, L28, 2026-12-03.)
+    if (!task.gateLookSince)
+        task.gateLookSince = now;
+    else if (getMSTimeDiff(task.gateLookSince, now) > GateEmptyMs)
+    {
+        if (farther)
+            LOG_INFO(ActivityLog, "activity: {} quest {}: the {} it sees {:.0f} yd from its {} cannot be pulled to it: on to the "
+                "next group", bot.name, task.questId, farther->GetName(), farther->GetExactDist2d(totem), totem->GetName());
+        else
+            LOG_INFO(ActivityLog, "activity: {} quest {}: nothing of {} is left near its {}: on to the next group", bot.name,
+                task.questId, CreatureEntryName(plan.gateKill.front()), totem->GetName());
+        rt.Avoid(task.spot, RetryMs);
+        ClearTask(rt, 0, "nothing left by its totem: the next group");
+        return false;
+    }
+    rt.why = Acore::StringFormat("Waiting beside {} for {}", totem->GetName(), CreatureEntryName(plan.gateKill.front()));
+    if (player->GetExactDist2d(totem) > GateStayYards)
+        walkTo(totem);
+    else
+        task.leading = false;
+    return true;
+}
+
+bool OrderService::StepGatedKillFight(Player* player, BotRuntime& rt)
+{
+    BotTask& task = rt.task;
+    InteractionPlan const& plan = task.plan;
+    if (task.kind != TaskKind::Interact || plan.gateKill.empty() || !plan.itemId || !plan.spellId || !player->IsInCombat() ||
+        !player->IsAlive() || QuestInteraction::OwnTotem(player, plan))
+        return false;
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    auto isGate = [&plan](Creature const* creature)
+    {
+        return creature && std::find(plan.gateKill.begin(), plan.gateKill.end(), creature->GetEntry()) != plan.gateKill.end();
+    };
+    // The foe: what the bot fights, else the nearest creature of the plan that fights the bot or its pet.
+    Creature* foe = player->GetVictim() ? player->GetVictim()->ToCreature() : nullptr;
+    if (!isGate(foe) || !foe->IsAlive())
+    {
+        foe = nullptr;
+        std::list<Creature*> list;
+        player->GetCreatureListWithEntryInGrid(list, plan.gateKill, 60.0f);
+        for (Creature* creature : list)
+        {
+            if (!creature || !creature->IsAlive() || !creature->IsInWorld())
+                continue;
+            Unit* victim = creature->GetVictim();
+            if (!victim || (victim != player && victim->GetCharmerOrOwnerGUID() != player->GetGUID()))
+                continue;
+            if (!foe || player->GetExactDist2d(creature) < player->GetExactDist2d(foe))
+                foe = creature;
+        }
+    }
+    if (!foe || !player->HasItemCount(plan.itemId, 1) || player->HasSpellItemCooldown(plan.spellId, plan.itemId) ||
+        player->HasSpellCooldown(plan.spellId) || (task.gateNextTry && int32(task.gateNextTry - now) > 0) ||
+        player->IsNonMeleeSpellCast(false, false, true))
+        return false;
+    bool const areaBound = QuestInteraction::SpellAreaBound(plan.spellId);
+    auto worksAt = [&](WorldObject const* object) -> bool
+    {
+        if (!areaBound)
+            return true;
+        uint32 zone = 0, area = 0;
+        object->GetZoneAndAreaId(zone, area);
+        return QuestInteraction::SpellWorksIn(player, plan.spellId, object->GetMapId(), zone, area);
+    };
+    if (!worksAt(foe))
+        return false;
+    Unit* holder = foe->GetVictim();
+    std::string const heldBy = holder ? holder->GetName() : std::string("nobody");
+    // The totem's reach less a margin: a foe this near to it when it dies is within the totem's aura (a hunter fights
+    // from 25 yd and more, the old rule's 10 yd it never stood within).
+    float const plantReach = std::max(10.0f, plan.gateRange - 6.0f);
+    float const distance = player->GetExactDist2d(foe);
+    if (distance <= plantReach && std::fabs(foe->GetPositionZ() - player->GetPositionZ()) <= 10.0f && worksAt(player))
+    {
+        if (player->isMoving())
+            player->StopMoving();
+        DismountForUse(player);
+        if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(plan.spellId))
+            if (uint32 const castMs = spell->CalcCastTime(player))
+                BotDriver::PauseAI(player, castMs + 500);
+        uint32 const result = QuestInteraction::UseItem(player, plan.itemId, plan.spellId, nullptr);
+        LOG_INFO(ActivityLog, "activity: {} quest {}: plants {} beside {} in its fight ({:.1f} yd, held by {}, result {})",
+            player->GetName(), task.questId, CreatureEntryName(plan.gateTotem), foe->GetName(), distance, heldBy, result);
+        if (result == uint32(SPELL_CAST_OK))
+        {
+            task.gatePlantedAt = now;
+            task.gateFailures = 0;
+            task.gateNextTry = 0;
+        }
+        else
+            task.gateNextTry = std::max<uint32>(now + 3 * IN_MILLISECONDS, 1);
+        return true;
+    }
+    // Too far: a few steps towards the foe (three per foe, one in 3 s), to within the plant's reach, or up to it when
+    // the item does not work where the bot stands.
+    constexpr uint32 StepGapMs = 3 * IN_MILLISECONDS;
+    constexpr uint8 MaxSteps = 3;
+    if (task.gateStepFoe != foe->GetGUID())
+    {
+        task.gateStepFoe = foe->GetGUID();
+        task.gateSteps = 0;
+        task.gateStepAt = 0;
+    }
+    if (task.gateSteps >= MaxSteps || (task.gateStepAt && getMSTimeDiff(task.gateStepAt, now) < StepGapMs))
+        return false;
+    float const want = worksAt(player) ? std::max(8.0f, plantReach - 3.0f) : 3.0f;
+    if (distance <= want)
+        return false;
+    float const angle = foe->GetAngle(player);
+    float x = foe->GetPositionX() + want * std::cos(angle);
+    float y = foe->GetPositionY() + want * std::sin(angle);
+    float z = foe->GetPositionZ();
+    player->UpdateAllowedPositionZ(x, y, z);
+    if (!task.gateSteps)
+        LOG_INFO(ActivityLog, "activity: {} quest {}: steps in to {:.0f} yd of {} ({:.1f} yd away, held by {}) to plant {} beside "
+            "its fight", player->GetName(), task.questId, want, foe->GetName(), distance, heldBy, CreatureEntryName(plan.gateTotem));
+    ++task.gateSteps;
+    task.gateStepAt = now;
+    BotDriver::PauseAI(player, StepGapMs - 500);
+    player->GetMotionMaster()->MovePoint(0, x, y, z);
+    return true;
 }
 
 bool OrderService::StepProvoke(GuildBot const& bot, Player* player, BotRuntime& rt)

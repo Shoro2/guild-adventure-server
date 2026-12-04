@@ -806,20 +806,72 @@ Risk::SpotVerdict Risk::JudgeSpot(Player const* player, BotRuntime const& rt, Sp
     return verdict;
 }
 
-Risk::SummonVerdict Risk::JudgeSummon(Player const* player, BotRuntime const& rt, uint32 spellId)
+// What a use brings (L16): one reader for JudgeSummon (a spell: what it summons, the events it sends, the objects it puts
+// down with their traps and their own scripts) and JudgeObjectUse (an object used: its linked trap and what its own script
+// summons when it is used).
+static Risk::SummonVerdict JudgeUse(Player const* player, BotRuntime const& rt, uint32 spellId, uint32 objectEntry, bool objectUse)
 {
-    SummonVerdict verdict;
+    Risk::SummonVerdict verdict;
     if (!sBotSettings.IsOn(player, Setting::RiskEnable))
         return verdict;
     // The creatures the spell summons (and a spell it triggers), hostile to the bot and not under its control, each with
     // the time it comes at (an event's script summons waves).
     std::vector<CreatureTemplate const*> summons;
     std::vector<uint32> comesAt; // seconds after the use
+    bool stream = false;         // an object brings more of them after the last one counted, as long as it stands
     FactionTemplateEntry const* mine = player->GetFactionTemplateEntry();
     auto hostile = [mine](uint32 faction)
     {
         FactionTemplateEntry const* theirs = sFactionTemplateStore.LookupEntry(faction);
         return theirs && mine && theirs->IsHostileTo(*mine);
+    };
+    // A creature counts as hostile when its faction is, or a faction its own script gives it (L16: a Magrami Spectre is of
+    // a faction no player is hostile to until its script makes it a monster at the Ghost Magnet).
+    auto hostileCreature = [&hostile](CreatureTemplate const* creature, uint32 faction)
+    {
+        if (hostile(faction))
+            return true;
+        std::vector<uint32> const& scripted = sWorldIndex.ScriptFactionsOf(creature->Entry);
+        return std::any_of(scripted.begin(), scripted.end(), hostile);
+    };
+    // What an object's own script summons (L16), each at its time, over a minute and a half at most (or as long as the
+    // object stands): on its timers while it stands, or when it is used.
+    constexpr uint32 StreamHorizonMs = 90 * IN_MILLISECONDS;
+    constexpr std::size_t MaxSummons = 40;
+    auto addObjectSummons = [&](uint32 entry, uint32 standsMs, bool onUse)
+    {
+        uint32 const horizon = standsMs ? std::min(standsMs, StreamHorizonMs) : StreamHorizonMs;
+        for (ObjectSummon const& summon : sWorldIndex.ObjectSummonsOf(entry))
+        {
+            if (summon.onUse != onUse)
+                continue;
+            CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(summon.creature);
+            if (!creature || !hostileCreature(creature, creature->faction))
+                continue;
+            uint32 at = summon.firstMs;
+            for (uint8 times = 0; at <= horizon && times < 12 && summons.size() < MaxSummons; ++times)
+            {
+                for (uint8 k = 0; k < summon.count && summons.size() < MaxSummons; ++k)
+                {
+                    summons.push_back(creature);
+                    comesAt.push_back(at / IN_MILLISECONDS);
+                }
+                if (!summon.repeatMs)
+                    break;
+                at += summon.repeatMs;
+            }
+            if (summon.repeatMs && (!standsMs || standsMs > horizon))
+                stream = true;
+        }
+    };
+    // The spell of an object's linked trap (it springs when the object is used or someone comes near).
+    auto linkedTrapSpell = [](GameObjectTemplate const* object) -> uint32
+    {
+        if (uint32 const trapId = object ? object->GetLinkedGameObjectEntry() : 0)
+            if (GameObjectTemplate const* trap = sObjectMgr->GetGameObjectTemplate(trapId))
+                if (trap->type == GAMEOBJECT_TYPE_TRAP)
+                    return trap->trap.spellId;
+        return 0;
     };
     auto collect = [&](uint32 id, auto& self, int depth) -> void
     {
@@ -843,7 +895,7 @@ Risk::SummonVerdict Risk::JudgeSummon(Player const* player, BotRuntime const& rt
                         if (script.command != SCRIPT_COMMAND_TEMP_SUMMON_CREATURE)
                             continue;
                         CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(script.TempSummonCreature.CreatureEntry);
-                        if (creature && hostile(creature->faction))
+                        if (creature && hostileCreature(creature, creature->faction))
                         {
                             summons.push_back(creature);
                             comesAt.push_back(delay);
@@ -851,12 +903,23 @@ Risk::SummonVerdict Risk::JudgeSummon(Player const* player, BotRuntime const& rt
                     }
                 continue;
             }
-            // An object the spell puts down whose trap casts a spell (a banner, a totem): what that spell summons.
-            if (effect.Effect == SPELL_EFFECT_SUMMON_OBJECT_WILD && effect.MiscValue > 0 && depth < 2)
+            // An object the spell puts down (a banner, a totem, a magnet): what its trap's spell summons, and what its own
+            // script summons while it stands (L16: the Ghost Magnet, a generic object, brings a Magrami Spectre every 7 s
+            // for the 180 s it stands).
+            if ((effect.Effect == SPELL_EFFECT_SUMMON_OBJECT_WILD || (effect.Effect >= SPELL_EFFECT_SUMMON_OBJECT_SLOT1 &&
+                effect.Effect <= SPELL_EFFECT_SUMMON_OBJECT_SLOT4)) && effect.MiscValue > 0)
             {
                 if (GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(uint32(effect.MiscValue)))
-                    if (object->type == GAMEOBJECT_TYPE_TRAP && object->trap.spellId)
-                        self(object->trap.spellId, self, depth + 1);
+                {
+                    if (depth < 2)
+                    {
+                        if (object->type == GAMEOBJECT_TYPE_TRAP && object->trap.spellId)
+                            self(object->trap.spellId, self, depth + 1);
+                        if (uint32 const trapSpell = linkedTrapSpell(object))
+                            self(trapSpell, self, depth + 1);
+                    }
+                    addObjectSummons(object->entry, info->GetDuration() > 0 ? uint32(info->GetDuration()) : 0, false);
+                }
                 continue;
             }
             if (effect.Effect != SPELL_EFFECT_SUMMON || effect.MiscValue <= 0)
@@ -872,13 +935,24 @@ Risk::SummonVerdict Risk::JudgeSummon(Player const* player, BotRuntime const& rt
                 if (properties->Faction)
                     faction = properties->Faction;
             }
-            if (!hostile(faction))
+            if (!hostileCreature(creature, faction))
                 continue;
             summons.push_back(creature);
             comesAt.push_back(0);
         }
     };
-    collect(spellId, collect, 0);
+    if (spellId)
+        collect(spellId, collect, 0);
+    if (objectEntry)
+        if (GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(objectEntry))
+        {
+            // Used itself (its trap springs) or opened by the spell (a key on a trapped chest): its linked trap.
+            SpellInfo const* spell = spellId ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+            if (objectUse || (spell && spell->HasEffect(SPELL_EFFECT_OPEN_LOCK)))
+                if (uint32 const trapSpell = linkedTrapSpell(object))
+                    collect(trapSpell, collect, 0);
+            addObjectSummons(objectEntry, 0, true);
+        }
     if (summons.empty())
         return verdict;
     // What the summons call in by their script comes too (the Deepmoss Eggs' trap brings two Deepmoss Hatchlings of
@@ -943,6 +1017,8 @@ Risk::SummonVerdict Risk::JudgeSummon(Player const* player, BotRuntime const& rt
             std::string(), creature->Name, uint32(creature->maxlevel));
     if (std::any_of(comesAt.begin(), comesAt.end(), [](uint32 at) { return at > 0; }))
         verdict.what += Acore::StringFormat(" in waves over {} s", *std::max_element(comesAt.begin(), comesAt.end()));
+    if (stream)
+        verdict.what += " and more while the object stands";
     constexpr uint8 LookAhead = 8;
     for (uint32 next = uint32(level) + 1; next <= uint32(level) + LookAhead && next <= 255; ++next)
         if (!tooMuch(uint8(next)))
@@ -951,6 +1027,16 @@ Risk::SummonVerdict Risk::JudgeSummon(Player const* player, BotRuntime const& rt
             break;
         }
     return verdict;
+}
+
+Risk::SummonVerdict Risk::JudgeSummon(Player const* player, BotRuntime const& rt, uint32 spellId, uint32 onObject)
+{
+    return JudgeUse(player, rt, spellId, onObject, false);
+}
+
+Risk::SummonVerdict Risk::JudgeObjectUse(Player const* player, BotRuntime const& rt, uint32 objectEntry)
+{
+    return JudgeUse(player, rt, 0, objectEntry, true);
 }
 
 std::string Risk::DescribeSpot(Player const* player, BotRuntime const& rt, SpawnPoint const& spot)

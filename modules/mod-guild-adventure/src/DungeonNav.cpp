@@ -351,6 +351,7 @@ namespace
                     continue;
                 }
                 TagStockSteepTile(nav->mesh, nav->mesh->getTileByRef(tileRef));
+                WalkableSteepTile(nav->mesh, nav->mesh->getTileByRef(tileRef), mapId);
                 ++tiles;
             }
             nav->query = tiles ? dtAllocNavMeshQuery() : nullptr;
@@ -395,6 +396,7 @@ namespace
         bool ok = false;
         std::vector<TileFile> files;
         std::size_t loaded = 0;
+        uint32 mapId = 0;
         ~OpenNav()
         {
             if (query)
@@ -418,6 +420,7 @@ namespace
             return found->second->ok ? found->second.get() : nullptr;
         // (First use, or too many tiles: a fresh mesh, the index of its files read again.)
         auto nav = std::make_unique<OpenNav>();
+        nav->mapId = mapId;
         std::filesystem::path const folder = std::filesystem::path(sWorld->GetDataPath()) / "mmaps";
         char name[16];
         std::snprintf(name, sizeof(name), "%03u.mmap", mapId);
@@ -496,6 +499,7 @@ namespace
                 continue;
             }
             TagStockSteepTile(nav.mesh, nav.mesh->getTileByRef(tileRef));
+            WalkableSteepTile(nav.mesh, nav.mesh->getTileByRef(tileRef), nav.mapId);
             ++nav.loaded;
         }
     }
