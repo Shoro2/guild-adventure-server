@@ -205,16 +205,16 @@ void OrderService::SupplyQuestItems(AdventureGuild& guild, GuildBot& bot, Player
     if (bot.order.type == OrderType::Craft || bot.order.type == OrderType::Farm || bot.order.type == OrderType::Dungeon)
         return;
     rt.nextSupplyCheck = now + SupplyCheckMs;
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     if (!owner)
         return;
 
-    // The other characters of the guild the AI plays, in the world.
+    // The other characters of the guild the AI plays, in the world (with storage access).
     std::vector<Player*> others;
     auto consider = [&](ObjectGuid guid)
     {
         Player* other = guid != player->GetGUID() ? ObjectAccessor::FindPlayer(guid) : nullptr;
-        if (other && other->IsInWorld() && other->IsAlive() && BotDriver::GetAI(other))
+        if (other && other->IsInWorld() && other->IsAlive() && BotDriver::GetAI(other) && sStorageService.HasAccess(other))
             others.push_back(other);
     };
     for (auto const& [guid, member] : guild.bots)

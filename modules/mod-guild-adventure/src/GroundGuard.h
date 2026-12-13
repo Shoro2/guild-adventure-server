@@ -69,6 +69,11 @@ public:
     // Map thread (the spell check): generic offensive AoE / chain guard for open-world AI characters. Blocks casts that
     // would hit unengaged bystanders, break damage-breakable CC on engaged foes, or whiff with no engaged foe in range.
     bool MayCastOffensiveAoe(Player* player, Spell* spell);
+    // In a raid only healers heal (the owner, 2026-12-09: [quote left out]). World thread: a raid run marks each member that is no healer for this long (0 forgets it), and renews it
+    // while the run goes on. Map thread (the spell check): false refuses a healing spell such a member casts on a raid
+    // map (not one from an item, not a triggered one, not one on its own pet).
+    void NoHealsFor(ObjectGuid guid, uint32 durationMs);
+    bool MayCastHeal(Player* player, Spell* spell);
 
     // World thread: the refusals of a character within the last `windowMs`, and forgets them when `take` is set.
     GuildAdventure::GroundRefusals GetRefusals(ObjectGuid guid, uint32 windowMs, bool take);
@@ -95,6 +100,8 @@ private:
     std::unordered_map<ObjectGuid, uint32> _freeUntil; // getMSTime()
     std::unordered_map<ObjectGuid, uint32> _leapLoggedAt; // getMSTime()
     std::unordered_map<ObjectGuid, uint32> _aoeLoggedAt; // getMSTime()
+    std::unordered_map<ObjectGuid, uint32> _noHealUntil; // getMSTime()
+    std::unordered_map<ObjectGuid, uint32> _healLoggedAt; // getMSTime()
 
     // The last movement the guard let through, per character: for the log line of a bot found under the ground.
     struct Passed

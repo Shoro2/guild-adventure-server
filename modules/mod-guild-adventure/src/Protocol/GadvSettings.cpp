@@ -103,7 +103,8 @@ void GadvProtocol::SendSettingDefs(uint32 accountId)
             .Set("adv", def.advanced)
             .Set("opt", def.options)
             .Set("n", def.label)
-            .Set("h", def.help));
+            .Set("h", def.help)
+            .Set("grp", def.group));
     SendBlock(accountId, "SETDEFS", records, Message("SETDEFS_BEGIN").Set("sv", sBotSettings.GetSchemaVersion()));
 }
 

@@ -260,6 +260,19 @@ GuildAdventure.Milestones.LastTierFactor = 2
 GuildAdventure.Storage.Enable = 1
 
 #
+#    GuildAdventure.Storage.Access
+#        Description: Default guild storage access for guild characters (bot setting Storage.Access,
+#                     per guild and per character). When enabled, characters deposit loot, crafted
+#                     items and materials into the guild storage and draw supplies, gear, quest
+#                     items, reagents, glyphs, enchantments and containers from it. When disabled
+#                     for a character, it neither deposits into nor draws/crafts from the guild
+#                     storage (keeps its loot and crafts only from its own bags).
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+
+GuildAdventure.Storage.Access = 1
+
+#
 #    GuildAdventure.Storage.Reagents
 #        Description: Spells of guild characters take the reagents their bags lack from the guild
 #                     storage (core patch CP-7): crafting from the storage, for the bots and for the
@@ -426,15 +439,31 @@ GuildAdventure.Storage.DarkmoonCards = 1
 
 #
 #    GuildAdventure.Storage.ReputationTurnIns
-#        Description: The quest items repeatable reputation quests ask for (the Argent Dawn's Core of Elements, Bone
-#                     Fragments and Scourgestones, the Darkmoon Faire's Evil Bat Eyes) an AI-played guild character
-#                     loots or carries go into the guild storage, in the category Reputation turn-ins, unless a quest in
-#                     its log asks for them (the owner, 2026-11-25; docs/storage.md "Reputation turn-ins"). Bot setting
-#                     Storage.ReputationTurnIns, guild-wide.
+#        Description: Reputation turn-ins (repeatable reputation quest items and On-Use reputation
+#                     items such as Zul'Gurub Hakkari Bijous, Coins and Honor Tokens) and raid/tier
+#                     set tokens (AQ scarabs, idols, Qiraji tokens/bindings, Primal Hakkari armor
+#                     tokens, Naxx40 Desecrated tokens and TBC/WotLK tier vendor tokens) looted or
+#                     carried by bots (and freshly looted by the leader) go into the guild storage in
+#                     their dedicated categories ("Reputation turn-ins" and "Set tokens"), unless an
+#                     open quest asks for them (the owner, 2026-11-25 & 2026-12-13; docs/storage.md). Bot
+#                     setting Storage.ReputationTurnIns, guild-wide.
 #        Default:     1 - (Enabled)
 #                     0 - (Disabled)
 
 GuildAdventure.Storage.ReputationTurnIns = 1
+
+#
+#    GuildAdventure.Storage.CollectionPages
+#        Description: Pages a quest asks for in a set (a quest that is not repeatable and asks for three or more
+#                     different unbound quest items, one of each: the pages of the Green Hills of Stranglethorn) an
+#                     AI-played guild character loots or carries go into the guild storage, in the category Collection
+#                     pages, unless a quest in its log asks for them; a bot whose log has the quest takes the pages it
+#                     lacks out of the storage (the owner, 2026-12-08; docs/storage.md "Collection pages"). Bot setting
+#                     Storage.CollectionPages, guild-wide.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+
+GuildAdventure.Storage.CollectionPages = 1
 
 #
 #    GuildAdventure.Storage.LockboxMinutes
@@ -922,6 +951,16 @@ GuildAdventure.Quests.AbandonGrey = 1
 GuildAdventure.Quests.SkipReputation = 1
 
 #
+#    GuildAdventure.Quests.AutoAcceptShared
+#        Description: An AI-played guild character automatically accepts valid quests shared with it
+#                     by party, raid or guild members (both normal quest shares and party-accept
+#                     escort prompts) whenever its quest log has room.
+#        Default:     1 - (Auto-accept shared quests)
+#                     0 - (Decline shared quests)
+
+GuildAdventure.Quests.AutoAcceptShared = 1
+
+#
 #    GuildAdventure.Professions.LearnInPlace
 #        Description: A bot learns the professions of its plan (set by the guild master in the addon), their ranks as
 #                     its level and skill allow and what their trainers teach, where it stands and free, like its
@@ -1078,6 +1117,19 @@ GuildAdventure.Professions.EnchantScrolls = 1
 #        Default:     60
 
 GuildAdventure.Professions.EnchantMinItemLevel = 60
+
+#
+#    GuildAdventure.Professions.Glyphs
+#        Description: Authentic bot glyphs under Classic Cap 60 (SKILL_INSCRIPTION <= 300). AI-played scribes run Minor
+#                     Inscription Research (61288) on its 20h cooldown to discover Classic Minor Glyphs and craft missing
+#                     or upgradeable Major and Minor glyphs for online guild members (including Dual Spec / Dungeon Role
+#                     sets) into the guild storage using real milled herbs, inks and vendor parchments. Bots draw glyphs
+#                     from the guild storage (respecting reserves) and apply them via a real 5-second cast, consuming the
+#                     item. A bot setting, per guild and per bot (off for a scribe: it neither researches nor crafts
+#                     guild glyphs; off for a bot: it sockets none).
+#        Default:     1
+
+GuildAdventure.Professions.Glyphs = 1
 
 #
 #    GuildAdventure.Professions.ProcessAbove
@@ -1292,6 +1344,27 @@ GuildAdventure.Fight.Interrupt = 1
 GuildAdventure.Fight.TemplatesByDefault = 1
 
 #
+#    GuildAdventure.Fight.PetControl
+#        Description: Centralized C++ pet management for Hunter, Warlock, Unholy Death Knight, and Frost Mage pets:
+#                     auto-taunt OFF in groups/dungeons/raids (ON solo), solo target peeling, reactive pet specials
+#                     (Spell Lock, priority Devour Magic, Consume Shadows, Gnaw, Leap, Dash/Howl), diet-aware Feed Pet,
+#                     dead-pet-corpse-gone Revive Pet recovery, and Warlock shard-safe Imp fallback with swap-back.
+#                     A bot setting (guild and bot).
+#        Default:     1
+
+GuildAdventure.Fight.PetControl = 1
+
+#
+#    GuildAdventure.Fight.Racials
+#        Description: Prioritizes CC-break/cleanse racials (Will of the Forsaken, Every Man for Himself, Escape Artist,
+#                     Stoneform, Shadowmeld) ahead of offensive/utility racials, suppresses offensive racials while
+#                     crowd-controlled, keeps Tauren Druids from shifting out for War Stomp, and uses Arcane Torrent,
+#                     Gift of the Naaru, and out-of-combat Cannibalize. A bot setting (guild and bot).
+#        Default:     1
+
+GuildAdventure.Fight.Racials = 1
+
+#
 #    GuildAdventure.Rest.Enable
 #    GuildAdventure.Rest.BelowHealth
 #    GuildAdventure.Rest.BelowMana
@@ -1440,6 +1513,25 @@ GuildAdventure.Provisions.ConjureBelow = 4
 #        Description: How near a vendor that sells a hunter's ammunition has to stand for a top-up at a hub or on a
 #                     vendor trip (yards).
 #        Default:     200
+#
+#    GuildAdventure.Ammo.Hunter.Auto
+#    GuildAdventure.Ammo.Hunter.Profession
+#    GuildAdventure.Ammo.Hunter.Dungeon
+#    GuildAdventure.Ammo.Hunter.Raid
+#        Description: Which arrows or bullets a hunter the AI plays shoots first: on the autopilot (and any order
+#                     outside a dungeon and the profession mode), in the profession mode, on a dungeon run and inside a
+#                     dungeon, inside a raid. 0 = the best kind it carries (by damage), 1 = the worst kind first (it
+#                     uses up weaker rounds, those of the guild storage too, before better ones), 2 to 25 = one kind it
+#                     keeps to (it buys that kind where a vendor sells it and takes it out of the guild storage; while
+#                     its weapon does not shoot it or it cannot use it yet, the best kind). The kinds, by item:
+#                     2 Rough Arrow, 3 Sharp Arrow, 4 Razor Arrow, 5 Precision Arrow, 6 Explosive Arrow,
+#                     7 Jagged Arrow, 8 Ice Threaded Arrow, 9 Thorium Headed Arrow, 10 Doomshot, 11 Wicked Arrow,
+#                     12 Light Shot, 13 Crafted Light Shot, 14 Heavy Shot, 15 Crafted Heavy Shot, 16 Solid Shot,
+#                     17 Crafted Solid Shot, 18 Hi-Impact Mithril Slugs, 19 Accurate Slugs, 20 Mithril Gyro-Shot,
+#                     21 Rockshard Pellets, 22 Ice Threaded Bullet, 23 Thorium Shells, 24 Impact Shot,
+#                     25 Miniature Cannon Balls. A bot setting: the guild leader sets it in game for the guild or one
+#                     hunter (Settings, Bot behaviour, Class specific, Hunter).
+#        Default:     0, 0, 0, 0
 
 GuildAdventure.Ammo.HunterStock = 2000
 GuildAdventure.Ammo.HunterStockBelow20 = 1000
@@ -1447,6 +1539,10 @@ GuildAdventure.Ammo.HunterStockBelow5 = 200
 GuildAdventure.Ammo.RestockBelow = 100
 GuildAdventure.Ammo.OthersStacks = 1
 GuildAdventure.Ammo.TopUpYards = 200
+GuildAdventure.Ammo.Hunter.Auto = 0
+GuildAdventure.Ammo.Hunter.Profession = 0
+GuildAdventure.Ammo.Hunter.Dungeon = 0
+GuildAdventure.Ammo.Hunter.Raid = 0
 GuildAdventure.Provisions.HubYards = 150
 GuildAdventure.Provisions.TripWhenLow = 0
 GuildAdventure.Provisions.MinMoney = 100
@@ -2109,3 +2205,18 @@ GuildAdventure.BugReport.ScreenshotsDir = ""
 GuildAdventure.BugReport.MaxFiles = 50
 GuildAdventure.BugReport.RecentMinutes = 10
 GuildAdventure.BugReport.CooldownSeconds = 5
+
+#
+#    GuildAdventure.RunTrace.Dir
+#    GuildAdventure.RunTrace.IntervalMs
+#    GuildAdventure.RunTrace.MaxFileMb
+#        Description: Opt-in bt-trace v1 run recorder (".ga admin trace start/stop/status"). Writes
+#                     <run_id>.jsonl and <run_id>.summary.json for offline 10-oracle scoring via
+#                     tools/trace_score.py. Zero runtime overhead while no trace is active.
+#                     Dir is relative to LogsDir unless an absolute path is given.
+#                     IntervalMs is clamped to 250-10000 ms; MaxFileMb is clamped to 1-1024 MiB.
+#        Default:     "traces", 500, 64
+
+GuildAdventure.RunTrace.Dir = "traces"
+GuildAdventure.RunTrace.IntervalMs = 500
+GuildAdventure.RunTrace.MaxFileMb = 64

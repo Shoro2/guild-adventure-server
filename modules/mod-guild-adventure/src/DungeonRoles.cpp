@@ -1459,7 +1459,7 @@ std::string RoleService::TakeFromStorage(Player* bot, uint32 owner, std::vector<
     BotRole* state = bot ? Find(bot->GetGUID()) : nullptr;
     Settings const& settings = GetSettings();
     if (!state || state->role == DungeonRole::None || state->worn || !settings.rolesEnable || !settings.rolesFromStorage ||
-        !IsQuiet(bot) || Fishing::HasPoleEquipped(bot))
+        !sStorageService.HasAccess(bot) || !IsQuiet(bot) || Fishing::HasPoleEquipped(bot))
         return "";
     AdventureGuild* guild = sGuildAdventureMgr.FindGuild(owner);
     if (!guild)

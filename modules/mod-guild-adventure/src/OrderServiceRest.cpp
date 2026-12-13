@@ -19,6 +19,7 @@
 #include "FightEscape.h"
 #include "FightProfiles.h"
 #include "Group.h"
+#include "GroundGuard.h"
 #include "MotionMaster.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
@@ -546,30 +547,76 @@ void OrderService::TrackFight(Player* player, BotRuntime& rt)
     consider(victim);
     for (Unit const* attacker : player->getAttackers())
         consider(attacker);
-    // Melee combat stall guard: if a melee bot has dealt no damage for >= 6 s while a live hostile stands right in
-    // melee reach and the bot is neither casting, moving, controlled nor fleeing, ensure it targets, faces and swings
-    // at that attacker before the 15-s unhit/20-s losing circuit breaker aborts the fight.
+    // Melee combat stall guard: if a melee bot has dealt no damage for >= 5-6 s while a live hostile stands in
+    // combat and the bot is neither casting, moving, controlled nor fleeing:
+    //  - within melee reach: ensure it targets, faces and swings at that attacker;
+    //  - out of melee reach (<= 40 yd, e.g. cave slope where mod-playerbots' ReachMelee failed): step closer via the
+    //    navmesh (WalkDungeonWay) or PathGenerator; if no walkable path approaches the mob, escalate early so the bot
+    //    does not bleed out standing still.
     constexpr uint32 MeleeNudgeAfterMs = 6 * IN_MILLISECONDS;
+    constexpr uint32 MeleeApproachAfterMs = 5 * IN_MILLISECONDS;
     constexpr uint32 MeleeNudgeCooldownMs = 3 * IN_MILLISECONDS;
     static std::unordered_map<ObjectGuid, uint32> sMeleeNudgeAt;
+    bool unreachableMelee = false;
     if (held && !foeHurt && !rt.escape.active && !player->IsInFlight() && !player->IsNonMeleeSpellCast(false) &&
-        !player->isMoving() && !player->HasUnitState(UNIT_STATE_CONTROLLED) && BotDriver::FightsInMelee(player) &&
-        !held->IsInEvadeMode() && player->IsWithinMeleeRange(held) && player->IsValidAttackTarget(held) &&
-        getMSTimeDiff(fight.foeLossAt, quietNow) >= MeleeNudgeAfterMs &&
-        (player->GetVictim() != held || !player->HasUnitState(UNIT_STATE_MELEE_ATTACKING) || !player->HasInArc(float(M_PI), held)))
+        !player->isMoving() && !player->HasUnitState(UNIT_STATE_ROOT | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED |
+            UNIT_STATE_FLEEING | UNIT_STATE_CONTROLLED) &&
+        BotDriver::FightsInMelee(player) && !held->IsInEvadeMode() && player->IsValidAttackTarget(held))
     {
-        uint32& lastNudge = sMeleeNudgeAt[player->GetGUID()];
-        if (!lastNudge || getMSTimeDiff(lastNudge, quietNow) >= MeleeNudgeCooldownMs)
+        uint32 const stalledMs = getMSTimeDiff(fight.foeLossAt, quietNow);
+        if (player->IsWithinMeleeRange(held))
         {
-            lastNudge = quietNow ? quietNow : 1;
-            Creature* meleeTarget = const_cast<Creature*>(held);
-            BotDriver::Attack(player, meleeTarget, false);
-            if (!player->HasInArc(float(M_PI), meleeTarget))
-                player->SetFacingToObject(meleeTarget);
-            if (player->GetVictim() != meleeTarget || !player->HasUnitState(UNIT_STATE_MELEE_ATTACKING))
-                player->Attack(meleeTarget, true);
+            if (stalledMs >= MeleeNudgeAfterMs &&
+                (player->GetVictim() != held || !player->HasUnitState(UNIT_STATE_MELEE_ATTACKING) || !player->HasInArc(float(M_PI), held)))
+            {
+                uint32& lastNudge = sMeleeNudgeAt[player->GetGUID()];
+                if (!lastNudge || getMSTimeDiff(lastNudge, quietNow) >= MeleeNudgeCooldownMs)
+                {
+                    lastNudge = quietNow ? quietNow : 1;
+                    Creature* meleeTarget = const_cast<Creature*>(held);
+                    BotDriver::Attack(player, meleeTarget, false);
+                    if (!player->HasInArc(float(M_PI), meleeTarget))
+                        player->SetFacingToObject(meleeTarget);
+                    if (player->GetVictim() != meleeTarget || !player->HasUnitState(UNIT_STATE_MELEE_ATTACKING))
+                        player->Attack(meleeTarget, true);
+                }
+            }
+        }
+        else if (stalledMs >= MeleeApproachAfterMs && player->GetExactDist(held) <= 40.0f)
+        {
+            uint32& lastNudge = sMeleeNudgeAt[player->GetGUID()];
+            bool moved = false;
+            if (!lastNudge || getMSTimeDiff(lastNudge, quietNow) >= MeleeNudgeCooldownMs)
+            {
+                lastNudge = quietNow ? quietNow : 1;
+                Creature* meleeTarget = const_cast<Creature*>(held);
+                BotDriver::Attack(player, meleeTarget, false);
+                moved = WalkDungeonWay(player, held->GetPositionX(), held->GetPositionY(), held->GetPositionZ(), true);
+                if (!moved)
+                {
+                    PathGenerator path(player);
+                    path.SetPathLengthLimit(60.0f);
+                    if (path.CalculatePath(held->GetPositionX(), held->GetPositionY(), held->GetPositionZ(), false) &&
+                        (path.GetPathType() & (PATHFIND_NORMAL | PATHFIND_INCOMPLETE | PATHFIND_SHORTCUT)))
+                    {
+                        G3D::Vector3 const end = path.GetEndPosition();
+                        if (held->GetExactDist(end.x, end.y, end.z) + 1.0f < player->GetExactDist(held) &&
+                            !sGroundGuard.WouldCancel(player, end.x, end.y, end.z))
+                        {
+                            player->GetMotionMaster()->Clear();
+                            player->GetMotionMaster()->MovePoint(0, end.x, end.y, end.z, FORCED_MOVEMENT_RUN);
+                            moved = true;
+                        }
+                    }
+                }
+                if (!moved && stalledMs >= 10 * IN_MILLISECONDS && fight.foeLossHealth >= health + 10)
+                    unreachableMelee = true;
+            }
+            else if (stalledMs >= 10 * IN_MILLISECONDS && fight.foeLossHealth >= health + 10)
+                unreachableMelee = true;
         }
     }
+    bool const losingNow = losing || unreachableMelee;
     bool groupFights = false;
     if (Group* group = player->GetGroup())
         for (GroupReference* ref = group->GetFirstMember(); ref && !groupFights; ref = ref->next())
@@ -580,10 +627,10 @@ void OrderService::TrackFight(Player* player, BotRuntime& rt)
         (rt.task.kind == TaskKind::Interact ? UndyingInteractMs : UndyingMs) : NoProgressMs);
     // (The bot that hurts nobody also beside its group's fight: what it fights is hurt by the others when they reach it.)
     if (held && !rt.escape.active && !player->GetMap()->IsDungeon() && !player->IsInFlight() &&
-        (((atOnePoint || !groupFights) && timedOut) || unhit || (losing && !groupFights)))
+        (((atOnePoint || !groupFights) && timedOut) || unhit || (losingNow && !groupFights)))
     {
         ObjectGuid const heldGuid = held->GetGUID();
-        if (losing && !timedOut && !unhit)
+        if (losingNow && !timedOut && !unhit)
         {
             // What the bot was at, for the cause: its target, where it stands to it, what holds its AI.
             Unit const* target = victim ? victim : ObjectAccessor::GetUnit(*player, player->GetTarget());
@@ -774,12 +821,29 @@ void OrderService::LeaveTravelForm(Player* player, BotRuntime& rt)
 
 void OrderService::StepSelfHeal(Player* player, BotRuntime& rt)
 {
-    Settings const& settings = GetSettings();
+    Settings const settings = sBotSettings.For(player);
     uint32 const now = getMSTime();
     if (!settings.selfHealBelow || !player->IsAlive() || !player->IsInCombat() || rt.escape.active || now < rt.nextSelfHeal ||
         HealthPercent(player) >= settings.selfHealBelow || player->IsNonMeleeSpellCast(false) ||
         player->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
         return;
+    // Never hijack dungeon/raid combat, tanks (Divine Shield drops aggro; stopping to cast drops block/dodge),
+    // healers (their rotation handles healing), or open-world group members with a live healer nearby.
+    if (Map const* map = player->FindMap(); map && map->IsDungeon())
+        return;
+    if (BotDriver::IsTank(player) || BotDriver::IsHeal(player))
+        return;
+    if (Group* group = player->GetGroup())
+    {
+        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+        {
+            Player* member = ref->GetSource();
+            if (member && member != player && member->IsInWorld() && member->IsAlive() &&
+                member->GetMapId() == player->GetMapId() && BotDriver::IsHeal(member) &&
+                player->IsWithinDistInMap(member, 40.0f))
+                return;
+        }
+    }
     uint32 const spell = SelfHealSpell(player, true);
     if (!spell)
         return;
@@ -788,11 +852,14 @@ void OrderService::StepSelfHeal(Player* player, BotRuntime& rt)
     // A paladin at critical health presses what it has for that: Lay on Hands, else Divine Shield (it heals under it
     // with its next looks); neither with Forbearance on it. mod-playerbots has both on its "critical health" trigger,
     // but a level-40 paladin among four murlocs went down to 9 % with both ready, and the decision to stay in such a
-    // fight counts on them (Escape: EmergencyReserve).
+    // fight counts on them (Escape: EmergencyReserve). Never cast Divine Shield in a group (drops aggro onto allies).
     constexpr uint8 CriticalHealth = 25;
     constexpr uint32 Forbearance = 25771;
     if (player->getClass() == CLASS_PALADIN && HealthPercent(player) < CriticalHealth && !player->HasAura(Forbearance))
         for (uint32 const first : { 633u /*Lay on Hands*/, 642u /*Divine Shield*/ })
+        {
+            if (first == 642u && player->GetGroup())
+                continue;
             if (uint32 const emergency = KnownRank(player, first); emergency && !player->HasSpellCooldown(emergency))
             {
                 uint8 const at = HealthPercent(player);
@@ -805,6 +872,7 @@ void OrderService::StepSelfHeal(Player* player, BotRuntime& rt)
                     ++rt.fight.selfHeals;
                 return;
             }
+        }
 
     // A paladin stuns what hits it first, so the heal is not pushed back (the heal follows with the next look).
     constexpr uint32 HammerOfJustice = 853;
@@ -848,12 +916,92 @@ void OrderService::StepPotion(Player* player, BotRuntime& rt)
     uint8 const mana = ManaPercent(player);
     bool const forHealth = settings.potionBelowHealth && health < settings.potionBelowHealth;
     // Mana: only while the fight still needs it (the rest's drink does the rest), and not into a running cast.
-    Unit* const victim = player->GetVictim();
-    bool const forMana = !forHealth && settings.potionBelowMana && UsesMana(player) && mana < settings.potionBelowMana && victim &&
-        victim->IsAlive() && victim->GetHealthPct() > TargetAbovePct && !player->IsNonMeleeSpellCast(false);
-    if ((!forHealth && !forMana) || player->GetLastPotionId() ||
-        player->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING) ||
-        (player->getClass() == CLASS_DRUID && player->GetShapeshiftForm() != FORM_NONE))
+    // Healers and dungeon/raid bots rarely hold a hostile victim directly, so check engaged foes on group members too.
+    auto fightStillLive = [&]() -> bool
+    {
+        if (Unit* const victim = player->GetVictim(); victim && victim->IsAlive() && victim->GetHealthPct() > TargetAbovePct)
+            return true;
+        if (BotDriver::IsHeal(player) || (player->GetMap() && player->GetMap()->IsDungeon()))
+        {
+            for (Unit* attacker : player->getAttackers())
+                if (attacker && attacker->IsAlive() && attacker->GetHealthPct() > TargetAbovePct)
+                    return true;
+            if (Group* group = player->GetGroup())
+            {
+                for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+                {
+                    Player* member = ref->GetSource();
+                    if (!member || !member->IsInWorld() || !member->IsAlive() || member->GetMapId() != player->GetMapId() ||
+                        !player->IsWithinDistInMap(member, 50.0f))
+                        continue;
+                    if (Unit* mv = member->GetVictim(); mv && mv->IsAlive() && mv->GetHealthPct() > TargetAbovePct)
+                        return true;
+                    for (Unit* attacker : member->getAttackers())
+                        if (attacker && attacker->IsAlive() && attacker->GetHealthPct() > TargetAbovePct)
+                            return true;
+                }
+            }
+        }
+        return false;
+    };
+    bool const forMana = !forHealth && settings.potionBelowMana && UsesMana(player) && mana < settings.potionBelowMana &&
+        !player->IsNonMeleeSpellCast(false) && fightStillLive();
+    // In 3.3.5a, potions, Healthstones, and Mana Gems have neither SPELL_ATTR0_NOT_SHAPESHIFTED nor stance locks, so
+    // druids in Bear/Cat/Moonkin/Tree form can legally use them without dropping form (only exclude flying).
+    if ((!forHealth && !forMana) || player->IsFlying() ||
+        player->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
+        return;
+
+    // Prefer conjured class consumables (Healthstone / Mana Gem) before spending the 1-per-combat potion lock.
+    auto tryBagItems = [&](uint32 const* ids, std::size_t count, bool interruptCast) -> bool
+    {
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            Item* item = player->GetItemByEntry(ids[i]);
+            if (!item || player->CanUseItem(item) != EQUIP_ERR_OK)
+                continue;
+            uint32 const useSpell = item->GetTemplate()->Spells[0].SpellId;
+            if (!useSpell || player->HasSpellCooldown(useSpell))
+                continue;
+            std::string const name = item->GetTemplate()->Name1;
+            uint32 const entry = item->GetEntry();
+            uint32 const before = player->GetItemCount(entry);
+            UseOnSelf(player, item, false, interruptCast ? 0 : 1);
+            if (player->HasSpellCooldown(useSpell) || player->GetItemCount(entry) < before)
+            {
+                if (rt.fight.active)
+                    rt.fight.potion = name;
+                LOG_DEBUG(ActivityLog, "activity: {} used {} in its fight ({} at {}%)", rt.name, name, forHealth ? "health" : "mana",
+                    uint32(forHealth ? health : mana));
+                return true;
+            }
+        }
+        return false;
+    };
+    if (forHealth)
+    {
+        // Highest-rank Healthstones first (including 1/2 and 2/2 Improved Healthstone item IDs).
+        static constexpr uint32 Healthstones[] = {
+            36894, 36893, 36892, 36891, 36890, 36889,
+            22105, 22104, 22103,
+            19013, 19012, 9421,
+            19011, 19010, 5510,
+            19009, 19008, 5509,
+            19007, 19006, 5511,
+            19005, 19004, 5512
+        };
+        if (tryBagItems(Healthstones, std::size(Healthstones), true))
+            return;
+    }
+    else if (forMana && player->getClass() == CLASS_MAGE)
+    {
+        // Highest-rank Mana Gems first (Sapphire, Emerald, Ruby, Citrine, Jade, Agate).
+        static constexpr uint32 ManaGems[] = { 33312, 22044, 8008, 8007, 5513, 5514 };
+        if (tryBagItems(ManaGems, std::size(ManaGems), false))
+            return;
+    }
+
+    if (player->GetLastPotionId())
         return;
 
     Item* const potion = StorageSupply::TakeOne(player, forHealth ? StorageSupply::Kind::HealingPotion : StorageSupply::Kind::ManaPotion,
@@ -897,9 +1045,16 @@ void OrderService::StepSelfBuff(Player* player, BotRuntime& rt)
         {
             rt.nextTotemLook = totemNow + TotemLookMs;
             if (uint8 const kept = BotDriver::KeepTotems(player))
+            {
                 LOG_INFO(ActivityLog, "activity: {} {}", rt.name, kept == 1 ?
                     "sets one Searing Totem per fight while it levels (the four totems of its talents cost it about a third of its "
                     "mana every time)" : "sets the totems of its talents again (it is in a dungeon)");
+                if (kept == 2)
+                {
+                    BotDriver::GuardConsumables(player);
+                    FightProfiles::Keep(player, player->GetMap()->IsDungeon());
+                }
+            }
         }
         return;
     }
@@ -1000,8 +1155,12 @@ void OrderService::StepWand(Player* player, BotRuntime& rt)
     if ((cls != CLASS_PRIEST && cls != CLASS_MAGE && cls != CLASS_WARLOCK) || !player->IsAlive() || !player->IsInCombat() ||
         rt.escape.active || HealthPercent(player) < MinHealth || player->GetShapeshiftForm() == FORM_SHADOW)
         return;
+    // Never hijack dungeon/raid casters or healers (StepDungeonHealer + FightProfiles handle them).
+    if ((player->FindMap() && player->FindMap()->IsDungeon()) || BotDriver::IsHeal(player))
+        return;
     // If the bot's active fight profile has its own explicit Shoot (Wand) rule, let that rule govern wand usage.
-    if (FightProfiles::Played const* active = FightProfiles::Active(player, 0); active && active->hasOwnWand)
+    FightProfiles::Played const* active = FightProfiles::Active(player, 0);
+    if (active && active->hasOwnWand)
         return;
     Item const* wand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
     if (!wand || wand->GetTemplate()->Class != ITEM_CLASS_WEAPON || wand->GetTemplate()->SubClass != ITEM_SUBCLASS_WEAPON_WAND)
@@ -1047,6 +1206,9 @@ void OrderService::StepWand(Player* player, BotRuntime& rt)
         return;
     if (Spell const* spell = player->GetCurrentSpell(CURRENT_GENERIC_SPELL))
     {
+        // Under an active FightProfile, never forcibly cancel a running cast to start wanding.
+        if (active)
+            return;
         uint32 const first = sSpellMgr->GetFirstSpellInChain(spell->GetSpellInfo()->Id);
         if (std::find(std::begin(Fillers), std::end(Fillers), first) == std::end(Fillers))
             return; // a Mind Blast, a heal, a shield: it lands
@@ -1058,8 +1220,10 @@ void OrderService::StepWand(Player* player, BotRuntime& rt)
         if (player->CastSpell(target, ShootSpell, false) != SPELL_CAST_OK)
             return;
     }
-    // mod-playerbots would start the next Smite within a moment.
-    BotDriver::PauseAI(player, 1300);
+    // Without a FightProfile, hold mod-playerbots briefly so it does not immediately overwrite the wand with Smite.
+    // Under an active FightProfile, never stall the entire AI engine for 1.3 s.
+    if (!active)
+        BotDriver::PauseAI(player, 1300);
     if (rt.fight.active)
         rt.fight.wand = true;
 }
@@ -1097,7 +1261,7 @@ void OrderService::EndFight(Player* player, BotRuntime& rt, bool died)
     // (L18) A fight won at 15 % health or less, or with a healing potion, is a struggle like a run that got away: the
     // confident limits (Risk::EffectiveFightCostLimit) do not hold for the next pull. Thanegrim won a pull of five at
     // 6 % with a Superior Healing Potion, stayed confident, and died in its next pull seven minutes later (2026-12-03).
-    if (!died && !left && !fight.stale)
+    if (!died && !left && !fight.stale && !(player->GetMap() && player->GetMap()->Instanceable()))
     {
         uint8 const low = std::min(fight.healthLow, healthEnd);
         constexpr uint8 NearDeathPct = 15;
@@ -1514,7 +1678,9 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
         if (!otherReason && !conjureDue)
             return false;
         // Not while it walks back the way it came (StartTrailOut): it rests at the end of that walk, not halfway.
-        if (!rt.trailOut.empty() && !needsAir)
+        // Never let a stale open-world trailOut block drinking inside a dungeon, in a squad, or after a map change.
+        if (!rt.trailOut.empty() && !needsAir && !player->GetMap()->IsDungeon() && !rt.squad.following &&
+            rt.trailOut.front().mapId == player->GetMapId())
             return false;
         // Not in a hostile ground effect: the step out of it comes first (StepGroundEffect). The owner's rogue began a rest in
         // the Clouds of Disease of three Diseased Ghouls in Scholomance once a second, each ended by the cloud, and went
@@ -1877,8 +2043,37 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                         // give = 0 and refused to share anything; F-65).
                         uint32 const totalDrinks = CountUsable(mage, DrinkSpellCategory);
                         uint32 const spareTotal = totalDrinks > MageKeeps ? totalDrinks - MageKeeps : 0;
+                        auto requestConjure = [&]() -> bool
+                        {
+                            // Proactive Mage water conjuring for a thirsty groupmate (DUN-5): if the nearby OOC mage
+                            // has no spare up-to-date water to hand out, have it conjure fresh water so the next rest
+                            // tick delivers a stack instead of passively regenerating mana for 60+ seconds.
+                            static std::unordered_map<ObjectGuid, uint32> sMageConjureAt;
+                            if (mage->IsInCombat() || mage->IsNonMeleeSpellCast(false) || mage->isMoving() ||
+                                mage->GetMaxPower(POWER_MANA) == 0 ||
+                                uint64(mage->GetPower(POWER_MANA)) * 100 < uint64(mage->GetMaxPower(POWER_MANA)) * 30)
+                                return false;
+                            uint32 const conjure = KnownRank(mage, 5504);
+                            if (!conjure || mage->HasSpellCooldown(conjure))
+                                return false;
+                            auto& askedAt = sMageConjureAt[mage->GetGUID()];
+                            if (askedAt && getMSTimeDiff(askedAt, now) < 8 * IN_MILLISECONDS)
+                                return false;
+                            if (!mage->IsStandState())
+                                mage->SetStandState(UNIT_STAND_STATE_STAND);
+                            if (mage->CastSpell(mage, conjure, false) != SPELL_CAST_OK)
+                                return false;
+                            askedAt = now;
+                            LOG_INFO(ActivityLog, "activity: {} asks {}, the mage of its group, to conjure fresh water",
+                                rt.name, mage->GetName());
+                            return true;
+                        };
                         if (!spareTotal)
+                        {
+                            if (requestConjure())
+                                return true;
                             continue;
+                        }
                         // Its best drink that the thirsty one can use: what it conjured first, else what it bought (it
                         // conjures its own again when it runs low). Skip drinks that are themselves 2+ tiers behind or
                         // not meaningfully better than a stale drink already carried in bags.
@@ -1909,7 +2104,11 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                                 for (uint32 slot = 0; slot < bag->GetBagSize(); ++slot)
                                     consider(bag->GetItemByPos(uint8(slot)));
                         if (!best)
+                        {
+                            if (requestConjure())
+                                return true;
                             continue;
+                        }
                         uint32 const entry = best->GetEntry();
                         std::string const name = best->GetTemplate()->Name1;
                         uint32 const has = mage->GetItemCount(entry);

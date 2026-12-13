@@ -91,17 +91,16 @@ perks** on the **Perks** tab to clear purchased perks and refund their spent gui
 
 | Perk | Cost | Effect |
 |---|---|---|
-| Material Haulers | 100 | Loot goes into the guild storage by itself (see [Storage and gold](storage-and-gold.md)) |
 | Gills | 100 | Breathe under water |
 | Feather Light | 100 | No fall damage |
-| Reagent-Free | 150 | Class spells need no reagents |
+| Reagent-Free | 150 | Class spells need no reagents; the bots then buff with the big versions only (Arcane Brilliance, Gift of the Wild, the prayers, the greater blessings) |
 | Shared Maps | 150 | A flight path one character of the guild discovers is known by all guild members of its faction |
 | Cartographers | 250 | Every flight path of your faction is known |
 | Instant Flights | 400 | Flights from a flight master land at once |
 
 Some servers give every flight path and instant flights to everybody anyway; the last two perks change nothing there.
 
-**Material Haulers is the first perk to buy**: without it, what your bots loot stays in their bags.
+The guild storage itself is unlocked permanently from the start (no perk needed; see [Storage and gold](storage-and-gold.md)).
 
 ## Daily bounties
 

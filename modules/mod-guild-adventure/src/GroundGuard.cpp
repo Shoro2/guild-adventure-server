@@ -703,6 +703,65 @@ bool GroundGuard::MayLeap(Player* player, SpellInfo const* spell, float x, float
     return true;
 }
 
+void GroundGuard::NoHealsFor(ObjectGuid guid, uint32 durationMs)
+{
+    std::lock_guard<std::mutex> guard(_lock);
+    if (!durationMs)
+    {
+        _noHealUntil.erase(guid);
+        return;
+    }
+    _noHealUntil[guid] = std::max<uint32>(getMSTime() + durationMs, 1);
+}
+
+bool GroundGuard::MayCastHeal(Player* player, Spell* spell)
+{
+    if (!player || !spell || spell->IsTriggered() || spell->m_CastItem || !player->IsInWorld())
+        return true;
+    Map const* map = player->FindMap();
+    if (!map || !map->IsRaid() || !BotDriver::GetAI(player))
+        return true;
+    SpellInfo const* info = spell->GetSpellInfo();
+    if (!info || info->IsPassive())
+        return true;
+    // A healing spell: an effect that heals, or an aura that heals over time, on somebody other than its own pet (Mend
+    // Pet, Health Funnel stay), and no effect that deals damage (Holy Nova, Drain Life are no heals here).
+    bool heals = false;
+    for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+    {
+        SpellEffectInfo const& effect = info->Effects[i];
+        if (!effect.Effect)
+            continue;
+        if (effect.Effect == SPELL_EFFECT_SCHOOL_DAMAGE || effect.Effect == SPELL_EFFECT_WEAPON_DAMAGE ||
+            effect.Effect == SPELL_EFFECT_WEAPON_DAMAGE_NOSCHOOL || effect.Effect == SPELL_EFFECT_WEAPON_PERCENT_DAMAGE ||
+            effect.Effect == SPELL_EFFECT_NORMALIZED_WEAPON_DMG || effect.Effect == SPELL_EFFECT_HEALTH_LEECH ||
+            (effect.Effect == SPELL_EFFECT_APPLY_AURA && (effect.ApplyAuraName == SPELL_AURA_PERIODIC_DAMAGE ||
+                effect.ApplyAuraName == SPELL_AURA_PERIODIC_LEECH)))
+            return true;
+        if (effect.TargetA.GetTarget() == TARGET_UNIT_PET)
+            continue;
+        if (effect.Effect == SPELL_EFFECT_HEAL || effect.Effect == SPELL_EFFECT_HEAL_PCT || effect.Effect == SPELL_EFFECT_HEAL_MAX_HEALTH ||
+            effect.Effect == SPELL_EFFECT_HEAL_MECHANICAL ||
+            (effect.Effect == SPELL_EFFECT_APPLY_AURA && effect.ApplyAuraName == SPELL_AURA_PERIODIC_HEAL))
+            heals = true;
+    }
+    if (!heals)
+        return true;
+    uint32 const now = getMSTime();
+    std::lock_guard<std::mutex> guard(_lock);
+    auto itr = _noHealUntil.find(player->GetGUID());
+    if (itr == _noHealUntil.end() || int32(itr->second - now) <= 0)
+        return true;
+    uint32& logged = _healLoggedAt[player->GetGUID()];
+    if (!logged || getMSTimeDiff(logged, now) >= 5 * MINUTE * IN_MILLISECONDS)
+    {
+        logged = std::max<uint32>(now, 1);
+        LOG_INFO("module.ga.activity", "activity: {} does not cast {} in {}: in a raid only its healers heal", player->GetName(),
+            GuildAdventure::DbcText(info->SpellName), map->GetMapName());
+    }
+    return false;
+}
+
 bool GroundGuard::MayCastOffensiveAoe(Player* player, Spell* spell)
 {
     if (!player || !spell || !player->IsInWorld() || !player->IsAlive() || !BotDriver::GetAI(player))
@@ -934,6 +993,8 @@ void GroundGuard::Forget(ObjectGuid guid)
     _freeUntil.erase(guid);
     _leapLoggedAt.erase(guid);
     _aoeLoggedAt.erase(guid);
+    _noHealUntil.erase(guid);
+    _healLoggedAt.erase(guid);
 }
 
 void GroundGuard::FreeFor(ObjectGuid guid, uint32 durationMs)
@@ -1018,6 +1079,8 @@ public:
             }
         if (res == SPELL_CAST_OK && !sGroundGuard.MayCastOffensiveAoe(player, spell))
             res = SPELL_FAILED_BAD_TARGETS;
+        if (res == SPELL_CAST_OK && !sGroundGuard.MayCastHeal(player, spell))
+            res = SPELL_FAILED_DONT_REPORT;
     }
 };
 

@@ -478,11 +478,17 @@ bool QuestSupport::CanOpenGameObjectLock(Player* player, uint32 goEntry)
                  lockType == LOCKTYPE_QUICK_OPEN || lockType == LOCKTYPE_SLOW_OPEN ||
                  lockType == LOCKTYPE_OPEN_KNEELING) && reqSkill == 0)
                 return true;
-            if (lockType == LOCKTYPE_PICKLOCK && player->GetSkillValue(SKILL_LOCKPICKING) >= reqSkill)
+            // (The skill itself first: a node of skill 0 asks for none, and GetSkillValue is 0 for a skill the
+            // character does not have. Copper Veins (lock 38, Mining 0) counted as openable without Mining, and a
+            // level-22 warrior without it walked to the veins of Rethban Caverns for "Rethban Ore" while the Redridge
+            // Drudgers there drop it too; a player's report, 2026-12-06.)
+            if (lockType == LOCKTYPE_PICKLOCK && player->HasSkill(SKILL_LOCKPICKING) &&
+                player->GetSkillValue(SKILL_LOCKPICKING) >= reqSkill)
                 return true;
-            if (lockType == LOCKTYPE_MINING && player->GetSkillValue(SKILL_MINING) >= reqSkill)
+            if (lockType == LOCKTYPE_MINING && player->HasSkill(SKILL_MINING) && player->GetSkillValue(SKILL_MINING) >= reqSkill)
                 return true;
-            if (lockType == LOCKTYPE_HERBALISM && player->GetSkillValue(SKILL_HERBALISM) >= reqSkill)
+            if (lockType == LOCKTYPE_HERBALISM && player->HasSkill(SKILL_HERBALISM) &&
+                player->GetSkillValue(SKILL_HERBALISM) >= reqSkill)
                 return true;
         }
     }

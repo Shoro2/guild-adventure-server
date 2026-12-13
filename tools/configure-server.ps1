@@ -170,8 +170,10 @@ Write-Conf (Join-Path $modConfigs 'playerbots.conf.dist') (Join-Path $modConfigs
     'Playerbots.SummonWhenGroup'                  = '0'
     'Playerbots.EnableFishingWithMaster'          = '0'
     # The module spends the guild bots' talent points along their talent templates (docs/specs.md); with 1
-    # mod-playerbots would spend them first with its premade specs.
+    # mod-playerbots would spend them first with its premade specs. Likewise disable playerbots' cheat glyph
+    # maintenance: mod-guild-adventure's GlyphService handles authentic Inscription research, crafting and socketing.
     'Playerbots.AutoPickTalentsForPlayerControlledBots' = '0'
+    'Playerbots.AltMaintenanceGlyphs'                   = '0'
     # No chat replies (2026-11-12): with it on, a guild bot answers a guild line that names it every time and any
     # other with a 1 in 5 chance, without a pause between its answers, and the answers name the bot they answer. A few
     # guild bots kept each other talking until the map threads did nothing else (two world stalls of 104 s and 387 s

@@ -28,6 +28,7 @@ CREATE TABLE `ga_dungeon_event_template` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Guild Adventure: dungeon bosses that an event brings';
 
 INSERT INTO `ga_dungeon_event_template` (`dungeon_id`, `before_boss`, `npc_entry`, `gossip_option`, `boss_entry`, `follow`, `timeout_s`, `go_entries`, `area_trigger`, `comment`) VALUES
+(10, 0, 0, 0, 4829, 0, 0, '21118,21119,21120,21121', 0, 'Blackfathom Deeps: light the four Fires of Aku''mai in Kelris''s chamber one by one and clear their waves to open the Portal of Aku''Mai'),
 (22, 0, 0, 0, 2748, 0, 0, '130511,133234', 0, 'Uldaman: the Altar of the Keepers opens the door to Archaedas, the Altar of Archaedas wakes him'),
 (44, 0, 0, 0, 9816, 0, 0, '175706', 0, 'Upper Blackrock Spire: the Blackrock Altar wakes Pyroguard Emberseer (its spell sends event 4884), and the Blackhand Incarcerators around him fight first'),
 (44, 0, 0, 0, 10429, 0, 900, '', 2026, 'Upper Blackrock Spire: area trigger 2026 (at_blackrock_stadium) starts the waves of the stadium; Warchief Rend Blackhand comes down on Gyth at the end'),

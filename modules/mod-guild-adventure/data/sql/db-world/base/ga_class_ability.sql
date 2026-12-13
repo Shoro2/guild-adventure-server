@@ -51,6 +51,9 @@ INSERT INTO `ga_class_ability` (`id`, `class`, `race`, `min_level`, `spell_id`, 
 (320, 3, 0, 60, 0, 0,  9696, 'good pet at 60: Bloodaxe Worg (a wolf)'),
 (321, 3, 0, 60, 0, 0,  6498, 'exotic pet of a beast master: Devilsaur'),
 -- (pet_kind of the two rows above is set below the insert)
+-- Death Knight: Cap-60 tank taunt unlock (Q3 / FC15: Dark Command unlocked at Lv 57 alongside Frost Presence;
+-- all other >Lv-60 DK abilities remain locked).
+(600, 6, 0, 57, 56222, 0, 0, 'Dark Command (Cap-60 tank taunt)'),
 -- Shaman: the totem of each element (every totem spell needs it) and the first totem spell of its quest
 (700, 7, 0,  4,  8071, 0, 0, 'Stoneskin Totem (Call of Earth)'),
 (701, 7, 0,  4,     0, 5175, 0, 'Earth Totem'),
@@ -74,3 +77,5 @@ INSERT INTO `ga_class_ability` (`id`, `class`, `race`, `min_level`, `spell_id`, 
 
 UPDATE `ga_class_ability` SET `pet_kind` = 1 WHERE `id` = 320;
 UPDATE `ga_class_ability` SET `pet_kind` = 2 WHERE `id` = 321;
+-- Allow DK players and bot autolearn to train Dark Command (56222) at level 57 (matching Frost Presence).
+UPDATE `trainer_spell` SET `ReqLevel` = 57 WHERE `TrainerId` = 13 AND `SpellId` = 56222;

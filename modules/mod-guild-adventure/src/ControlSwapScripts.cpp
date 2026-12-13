@@ -13,12 +13,20 @@
  *                  bots share one bot account, a logout must not mark the others offline)
  */
 
+#include "BotSettings.h"
 #include "ClientChannel.h"
 #include "ControlSwapService.h"
+#include "GossipDef.h"
+#include "Group.h"
 #include "GuildAdventureConfig.h"
 #include "GuildBotHolder.h"
+#include "ItemTemplate.h"
+#include "Log.h"
+#include "ObjectAccessor.h"
+#include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Player.h"
+#include "QuestDef.h"
 #include "ScriptMgr.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
@@ -50,8 +58,107 @@ class GuildAdventureServerScript : public ServerScript
 {
 public:
     GuildAdventureServerScript() : ServerScript("GuildAdventureServerScript", {
-        SERVERHOOK_CAN_PACKET_RECEIVE
+        SERVERHOOK_CAN_PACKET_RECEIVE,
+        SERVERHOOK_ON_PACKET_SENT
     }) { }
+
+    void OnPacketSent(WorldSession* session, WorldPacket const& packet) override
+    {
+        uint16 const opcode = packet.GetOpcode();
+        if (opcode != SMSG_QUESTGIVER_QUEST_DETAILS && opcode != SMSG_QUEST_CONFIRM_ACCEPT)
+            return;
+        if (!session || !GuildAdventure::IsModuleEnabled())
+            return;
+        Player* bot = session->GetPlayer();
+        if (!bot || !bot->IsInWorld())
+            return;
+        // Only act on AI-driven guild bots (headless or watched); real hand-played clients get the normal popup.
+        if (!session->IsHeadless() && !sGuildBotHolder.IsWatchedAnyThread(bot->GetGUID()))
+            return;
+        // A non-empty Divider uniquely marks a party quest share / party-accept prompt (vs normal NPC gossip).
+        ObjectGuid const dividerGuid = bot->GetDivider();
+        if (!dividerGuid)
+            return;
+
+        uint32 questId = 0;
+        WorldPacket copy(packet);
+        copy.rpos(0);
+        if (opcode == SMSG_QUESTGIVER_QUEST_DETAILS)
+        {
+            if (copy.size() < 20)
+            {
+                bot->SetDivider();
+                return;
+            }
+            ObjectGuid npcGuid, pktDivider;
+            copy >> npcGuid >> pktDivider >> questId;
+        }
+        else // SMSG_QUEST_CONFIRM_ACCEPT
+        {
+            if (copy.size() < 4)
+            {
+                bot->SetDivider();
+                return;
+            }
+            copy >> questId;
+        }
+
+        // Always clear Divider so the bot never stays stuck on QUEST_PARTY_MSG_BUSY ("is busy") for future shares.
+        bot->SetDivider();
+        if (bot->PlayerTalkClass)
+            bot->PlayerTalkClass->SendCloseGossip();
+
+        Player* sharer = ObjectAccessor::GetPlayer(*bot, dividerGuid);
+        if (!sharer)
+            sharer = ObjectAccessor::FindConnectedPlayer(dividerGuid);
+        if (!sharer || sharer == bot)
+            return;
+
+        // Require shared group membership (standard party/raid/squad/dungeon share).
+        if (!bot->GetGroup() || sharer->GetGroup() != bot->GetGroup())
+            return;
+
+        if (!sBotSettings.IsOn(bot, GuildAdventure::Setting::QuestsAutoAcceptShared))
+        {
+            sharer->SendPushToPartyResponse(bot, QUEST_PARTY_MSG_DECLINE_QUEST);
+            return;
+        }
+
+        Quest const* quest = questId ? sObjectMgr->GetQuestTemplate(questId) : nullptr;
+        if (!quest)
+            return;
+        if (opcode == SMSG_QUESTGIVER_QUEST_DETAILS && !sharer->CanShareQuest(questId))
+            return;
+        if (opcode == SMSG_QUEST_CONFIRM_ACCEPT && !quest->HasFlag(QUEST_FLAGS_PARTY_ACCEPT))
+            return;
+
+        // Mirror QuestHandler.cpp exploit guard: never accept a shared quest whose source item has a vendor sell price.
+        if (uint32 const srcItemId = quest->GetSrcItemId())
+            if (ItemTemplate const* srcItem = sObjectMgr->GetItemTemplate(srcItemId))
+                if (srcItem->SellPrice > 0)
+                {
+                    sharer->SendPushToPartyResponse(bot, QUEST_PARTY_MSG_CANT_TAKE_QUEST);
+                    return;
+                }
+
+        if (!bot->CanTakeQuest(quest, false))
+        {
+            sharer->SendPushToPartyResponse(bot, QUEST_PARTY_MSG_CANT_TAKE_QUEST);
+            return;
+        }
+        if (!bot->CanAddQuest(quest, false))
+        {
+            sharer->SendPushToPartyResponse(bot, QUEST_PARTY_MSG_LOG_FULL);
+            return;
+        }
+
+        sharer->SendPushToPartyResponse(bot, QUEST_PARTY_MSG_ACCEPT_QUEST);
+        bot->AddQuestAndCheckCompletion(quest, sharer);
+        if (quest->GetSrcSpell() > 0)
+            bot->CastSpell(bot, quest->GetSrcSpell(), true);
+        LOG_INFO("module.ga.activity", "activity: {} accepted shared quest {} \"{}\" from {}",
+            bot->GetName(), questId, quest->GetTitle(), sharer->GetName());
+    }
 
     bool CanPacketReceive(WorldSession* session, WorldPacket const& packet) override
     {

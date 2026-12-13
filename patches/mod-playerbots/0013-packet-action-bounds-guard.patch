@@ -1,0 +1,88 @@
+diff --git a/src/Ai/Base/Actions/QuestAction.cpp b/src/Ai/Base/Actions/QuestAction.cpp
+index 0ba41181..42955431 100644
+--- a/src/Ai/Base/Actions/QuestAction.cpp
++++ b/src/Ai/Base/Actions/QuestAction.cpp
+@@ -285,6 +285,9 @@ bool QuestUpdateCompleteAction::Execute(Event event)
+ {
+     // the action can hardly be triggered
+     WorldPacket p(event.getPacket());
++    // GuildAdventure: guard short/empty packets against uncaught ByteBufferException on map threads.
++    if (p.size() < sizeof(uint32))
++        return false;
+     p.rpos(0);
+ 
+     uint32 questId = 0;
+@@ -321,6 +324,9 @@ bool QuestUpdateCompleteAction::Execute(Event event)
+ bool QuestUpdateAddKillAction::Execute(Event event)
+ {
+     WorldPacket p(event.getPacket());
++    // GuildAdventure: guard short/empty packets against uncaught ByteBufferException on map threads.
++    if (p.size() < 4 * sizeof(uint32))
++        return false;
+     p.rpos(0);
+ 
+     uint32 entry, questId, available, required;
+@@ -364,6 +370,9 @@ bool QuestUpdateAddKillAction::Execute(Event event)
+ bool QuestUpdateAddItemAction::Execute(Event event)
+ {
+     WorldPacket p(event.getPacket());
++    // GuildAdventure: guard short/empty packets against uncaught ByteBufferException on map threads.
++    if (p.size() < 2 * sizeof(uint32))
++        return false;
+     p.rpos(0);
+ 
+     uint32 itemId, count;
+@@ -398,6 +407,12 @@ bool QuestUpdateAddItemAction::Execute(Event event)
+ bool QuestItemPushResultAction::Execute(Event event)
+ {
+     WorldPacket packet = event.getPacket();
++    // GuildAdventure: SMSG_ITEM_PUSH_RESULT holds 8 + 4 + 4 + 4 + 1 + 4 + 4 + 4 + 4 + 4 + 4 = 45 bytes;
++    // reading past a short copy or without rpos(0) threw uncaught ByteBufferException and crashed worldserver.
++    constexpr std::size_t MinPushPacketSize = sizeof(uint64) + 3 * sizeof(uint32) + sizeof(uint8) + 6 * sizeof(uint32);
++    if (packet.size() < MinPushPacketSize)
++        return false;
++    packet.rpos(0);
+     ObjectGuid guid;
+     uint32 received, created, sendChatMessage, itemSlot, itemEntry, itemSuffixFactory, count, itemCount;
+     uint8 bagSlot;
+@@ -457,6 +472,9 @@ bool QuestUpdateFailedAction::Execute(Event /*event*/)
+ bool QuestUpdateFailedTimerAction::Execute(Event event)
+ {
+     WorldPacket p(event.getPacket());
++    // GuildAdventure: guard short/empty packets against uncaught ByteBufferException on map threads.
++    if (p.size() < sizeof(uint32))
++        return false;
+     p.rpos(0);
+ 
+     uint32 questId;
+diff --git a/src/Bot/Engine/Engine.cpp b/src/Bot/Engine/Engine.cpp
+--- a/src/Bot/Engine/Engine.cpp
++++ b/src/Bot/Engine/Engine.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "Engine.h"
+ #include "Action.h"
++#include "ByteBuffer.h"
+ #include "Event.h"
+ #include "PerfMonitor.h"
+ #include "Playerbots.h"
+@@ -617,7 +618,18 @@ bool Engine::ListenAndExecute(Action* action, Event event)
+ 
+     if (actionExecutionListeners.Before(action, event))
+     {
+-        actionExecuted = actionExecutionListeners.AllowExecution(action, event) ? action->Execute(event) : true;
++        // GuildAdventure: catch ByteBufferException from any packet-driven action so a short/malformed
++        // event packet never crashes the worldserver map thread.
++        try
++        {
++            actionExecuted = actionExecutionListeners.AllowExecution(action, event) ? action->Execute(event) : true;
++        }
++        catch (ByteBufferException const& e)
++        {
++            LOG_ERROR("playerbots", "ByteBufferException in action '{}' (source '{}', packet size {}): {}",
++                action->getName(), event.GetSource(), event.getPacket().size(), e.what());
++            actionExecuted = false;
++        }
+     }
+ 
+     if (botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT))

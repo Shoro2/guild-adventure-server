@@ -120,9 +120,9 @@ bool SquadService::Set(AdventureGuild& guild, ObjectGuid member, ObjectGuid lead
 {
     Settings const& settings = GetSettings();
     GuildBot const* memberBot = guild.FindBot(member);
-    // (The guild leader's own character only as a member of a dungeon group, OrderService::StartDungeonGroup; it can
-    // always leave.)
-    if (!memberBot && member == guild.leader && (_anyLevel || leader.IsEmpty()))
+    // (The guild leader's own character only as a member of a dungeon group, OrderService::StartDungeonGroup, or of a
+    // quest pair, QuestPartners.cpp; it can always leave.)
+    if (!memberBot && member == guild.leader && (_anyLevel || leader.IsEmpty() || quest != 0))
         memberBot = guild.FindMember(member);
     if (!memberBot)
     {

@@ -3,6 +3,7 @@
  */
 
 #include "BotSettings.h"
+#include "Ammunition.h"
 #include "DatabaseEnv.h"
 #include "GameTime.h"
 #include "GuildAdventureMgr.h"
@@ -87,10 +88,6 @@ namespace
             GA_INT(potionBelowMana),
             "Mana potion in a fight below mana",
             "For mana users: in a fight below this mana, while its target still has more than a quarter of its health, a bot drinks the best mana potion it carries or the guild storage has. 0 = never." },
-        { Setting::FightConsecrationMinFoes, "Fight.ConsecrationMinFoes", "combat", SettingType::Int, 1, 10, 1, 1, "", true, false, "",
-            GA_INT(consecrationMinFoes),
-            "Paladin: Consecration from foes",
-            "A paladin casts Consecration only when at least this many foes in a fight stand within its eight yards, in the open world and in dungeons, whatever its talents. 1 = whenever its rotation would." },
         { Setting::FightInterrupt, "Fight.Interrupt", "combat", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(fightInterrupt),
             "Interrupt enemy spellcasts",
@@ -98,7 +95,15 @@ namespace
         { Setting::FightTemplatesByDefault, "Fight.TemplatesByDefault", "combat", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(fightTemplatesByDefault),
             "Fight by the template of its spec",
-            "A bot whose fight profile slot is empty plays the fight profile template of its class, talent tree and role (the wowbot335 templates and the module's own for tanks and healers) instead of mod-playerbots' rotation. In a dungeon or raid group a tank plays the tank template, a healer the healer template. Off: mod-playerbots' rotation, as before." },
+            "A bot whose fight profile slot is empty plays the built-in fight profile template of its class, talent tree and role instead of mod-playerbots' rotation. In a dungeon or raid group a tank plays the tank template, a healer the healer template, and a damage dealer the group DPS template. Off: mod-playerbots' rotation, as before." },
+        { Setting::FightPetControl, "Fight.PetControl", "combat", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
+            GA_BOOL(fightPetControl),
+            "Manage hunter, warlock and DK pets",
+            "Automatically manages pet autocasts (taunts on solo, off in groups/dungeons/raids), solo target peeling, reactive pet specials (Spell Lock, priority Devour Magic, Consume Shadows, Gnaw, Leap, Dash/Howl), diet-aware pet feeding, dead-pet recovery, and shard-safe Imp fallback with swap-back." },
+        { Setting::FightRacials, "Fight.Racials", "combat", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
+            GA_BOOL(fightRacials),
+            "Use combat racial abilities",
+            "Prioritizes CC-break and cleanse racials (Will of the Forsaken, Every Man for Himself, Escape Artist, Stoneform, Shadowmeld) over offensive/utility racials, suppresses offensive racials while crowd-controlled, and uses Arcane Torrent, War Stomp (unshifted), Gift of the Naaru, and out-of-combat Cannibalize." },
         { Setting::PullCareful, "Pull.Careful", "combat", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(pullCareful),
             "Pull creatures out of their group",
@@ -179,6 +184,10 @@ namespace
             GA_BOOL(questsSkipReputation),
             "Leave reputation and cloth quests alone",
             "A bot neither takes nor works the reputation turn-ins (repeatable quests that give reputation for items) and the cloth donations (cloth for reputation at a quartermaster), and gives them back when it has one. Off: they are worked like any quest." },
+        { Setting::QuestsAutoAcceptShared, "Quests.AutoAcceptShared", "quests", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
+            GA_BOOL(questsAutoAcceptShared),
+            "Auto-accept shared quests",
+            "A bot automatically accepts valid quests shared with it by a party, raid or guild member (including party-accept escort prompts) when its quest log has room." },
         { Setting::SquadsQuestPartners, "Squads.QuestPartners", "quests", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(squadsQuestPartners),
             "Quest partners for hard quests",
@@ -329,7 +338,9 @@ namespace
         { Setting::ProvisionsStack, "Provisions.Stack", "upkeep", SettingType::Int, 2, 200, 2, 1, "pieces", true, false, "",
             GA_INT(provisionsStack),
             "Food and drink it carries",
-            "A bot stocks up to this many pieces of food, and of drink, and buys again below half of it." },        { Setting::ProvisionsMinMoney, "Provisions.MinMoney", "upkeep", SettingType::Money, 0, 1000000, 100, 1, "", true, false, "",
+            "A bot stocks up to this many pieces of food, and of drink, and buys again below half of it. A value set here wins over "
+            "the limits by bag size (without one a bot with small bags carries 10 to 20)." },
+        { Setting::ProvisionsMinMoney, "Provisions.MinMoney", "upkeep", SettingType::Money, 0, 1000000, 100, 1, "", true, false, "",
             GA_INT(provisionsMinMoney),
             "Buy food and drink from",
             "A bot buys food and drink only when it has at least this much money." },
@@ -359,30 +370,10 @@ namespace
             "... to a vendor within",
             "How far a bot out of drink goes for it at most. 0: as far as it takes. A vendor further away waits until the bot comes "
             "to a hub." },
-        { Setting::AmmoHunterStock, "Ammo.HunterStock", "upkeep", SettingType::Int, 200, 20000, 200, 1, "rounds", true, false, "",
-            GA_INT(ammoHunterStock),
-            "A hunter's ammunition",
-            "A hunter stocks up to this many arrows or bullets at a vendor and never carries more: what is over it is sold at vendor price, the worst kind first. Ammunition never goes into the guild storage from a character's bags; only what a guild character made does." },
-        { Setting::AmmoHunterStockBelow20, "Ammo.HunterStockBelow20", "upkeep", SettingType::Int, 200, 20000, 200, 1, "rounds", true, false, "",
-            GA_INT(ammoHunterStockBelow20),
-            "... below level 20",
-            "The stock of a hunter below level 20." },
-        { Setting::AmmoHunterStockBelow5, "Ammo.HunterStockBelow5", "upkeep", SettingType::Int, 200, 20000, 200, 1, "rounds", true, false, "",
-            GA_INT(ammoHunterStockBelow5),
-            "... below level 5",
-            "The stock of a hunter below level 5." },
-        { Setting::AmmoRestockBelow, "Ammo.RestockBelow", "upkeep", SettingType::Int, 0, 5000, 50, 1, "rounds", true, false, "",
-            GA_INT(ammoRestockBelow),
-            "Walk to a vendor for ammunition below",
-            "A hunter with fewer rounds than this walks to the nearest vendor that sells its ammunition, from wherever it is. Above it a hunter tops up at a vendor it visits anyway, or one near a hub after a hand-in. No trip and no purchase while the guild storage holds ammunition for it." },
         { Setting::AmmoOthersStacks, "Ammo.OthersStacks", "upkeep", SettingType::Int, 1, 10, 1, 1, "stacks", true, false, "",
             GA_INT(ammoOthersStacks),
             "Ammunition of other classes",
             "A warrior, rogue or any other class with a bow, crossbow or gun carries at most this many stacks." },
-        { Setting::AmmoTopUpYards, "Ammo.TopUpYards", "upkeep", SettingType::Int, 0, 3000, 10, 1, "yd", true, true, "",
-            GA_FLOAT(ammoTopUpYards, 1),
-            "A hub's ammunition vendor within",
-            "A hunter below its stock visits a vendor that sells its ammunition this near when it has come to a hub or is on a vendor trip." },
         { Setting::StorageSupplyProvisions, "Storage.Supply.Provisions", "upkeep", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(storageSupplyProvisions),
             "Food and drink from the guild storage",
@@ -468,41 +459,116 @@ namespace
         { Setting::AutoLearnClassSpells, "AutoLearnClassSpells", "class", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(autoLearnClassSpells),
             "Learn class spells where they are",
-            "A bot learns its class trainer's new spells on every level where it stands, for free. Off: it walks to its trainer and pays." },
+            "A bot learns its class trainer's new spells on every level where it stands, for free. Off: it walks to its trainer and pays." ,
+            "All classes" },
         { Setting::ClassAbilitiesEnable, "ClassAbilities.Enable", "class", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(classAbilitiesEnable),
             "Abilities of the class quests",
-            "A bot gets what only class quests teach (stances, totems, demons, bear form ...) when it reaches the level." },
+            "A bot gets what only class quests teach (stances, totems, demons, bear form ...) when it reaches the level." ,
+            "All classes" },
         { Setting::ClassAbilitiesHunterPet, "ClassAbilities.HunterPet", "class", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(classAbilitiesHunterPet),
             "Hunter pets",
-            "A hunter gets a first pet at level 10 and a good one at 60 (exotic for a beast master)." },
+            "A hunter gets a first pet at level 10 and a good one at 60 (exotic for a beast master)." ,
+            "Hunter" },
         { Setting::ClassAbilitiesPetTalents, "ClassAbilities.PetTalents", "class", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(classAbilitiesPetTalents),
             "Hunter pet talents",
-            "A hunter's pet spends its talent points along a fixed build of its tree: Ferocity and Cunning for damage, Tenacity for tanking. A pet whose talents the owner chose himself is left alone." },
+            "A hunter's pet spends its talent points along a fixed build of its tree: Ferocity and Cunning for damage, Tenacity for tanking. A pet whose talents the owner chose himself is left alone." ,
+            "Hunter" },
+        { Setting::AmmoHunterAuto, "Ammo.Hunter.Auto", "class", SettingType::Enum, 0, int32(Ammo::PreferenceMax), 1, 1, "", true, false,
+            Ammo::PreferenceOptions,
+            GA_INT(ammoHunterAuto),
+            "Ammunition on the autopilot",
+            "Which arrows or bullets a hunter shoots while it levels on the autopilot (and on any order outside a dungeon and the profession mode): the best kind it carries (by damage), the worst kind first (it uses up "
+            "weaker rounds, those of the guild storage too, before better ones), or one kind it keeps to (it buys that kind where a "
+            "vendor sells it and takes it out of the guild storage; while its weapon does not shoot it or it cannot use it yet, "
+            "the best kind).",
+            "Hunter" },
+        { Setting::AmmoHunterProfession, "Ammo.Hunter.Profession", "class", SettingType::Enum, 0, int32(Ammo::PreferenceMax), 1, 1, "", true, false,
+            Ammo::PreferenceOptions,
+            GA_INT(ammoHunterProfession),
+            "Ammunition in the profession mode",
+            "Which arrows or bullets a hunter shoots while it is in the profession mode: the best kind it carries (by damage), the worst kind first (it uses up "
+            "weaker rounds, those of the guild storage too, before better ones), or one kind it keeps to (it buys that kind where a "
+            "vendor sells it and takes it out of the guild storage; while its weapon does not shoot it or it cannot use it yet, "
+            "the best kind).",
+            "Hunter" },
+        { Setting::AmmoHunterDungeon, "Ammo.Hunter.Dungeon", "class", SettingType::Enum, 0, int32(Ammo::PreferenceMax), 1, 1, "", true, false,
+            Ammo::PreferenceOptions,
+            GA_INT(ammoHunterDungeon),
+            "Ammunition in a dungeon",
+            "Which arrows or bullets a hunter shoots on a dungeon run and inside a dungeon: the best kind it carries (by damage), the worst kind first (it uses up "
+            "weaker rounds, those of the guild storage too, before better ones), or one kind it keeps to (it buys that kind where a "
+            "vendor sells it and takes it out of the guild storage; while its weapon does not shoot it or it cannot use it yet, "
+            "the best kind).",
+            "Hunter" },
+        { Setting::AmmoHunterRaid, "Ammo.Hunter.Raid", "class", SettingType::Enum, 0, int32(Ammo::PreferenceMax), 1, 1, "", true, false,
+            Ammo::PreferenceOptions,
+            GA_INT(ammoHunterRaid),
+            "Ammunition in a raid",
+            "Which arrows or bullets a hunter shoots inside a raid: the best kind it carries (by damage), the worst kind first (it uses up "
+            "weaker rounds, those of the guild storage too, before better ones), or one kind it keeps to (it buys that kind where a "
+            "vendor sells it and takes it out of the guild storage; while its weapon does not shoot it or it cannot use it yet, "
+            "the best kind).",
+            "Hunter" },
+        { Setting::AmmoHunterStock, "Ammo.HunterStock", "class", SettingType::Int, 200, 20000, 200, 1, "rounds", true, false, "",
+            GA_INT(ammoHunterStock),
+            "A hunter's ammunition",
+            "A hunter stocks up to this many arrows or bullets at a vendor and never carries more: what is over it is sold at vendor price, the worst kind first. Ammunition never goes into the guild storage from a character's bags; only what a guild character made does." ,
+            "Hunter" },
+        { Setting::AmmoHunterStockBelow20, "Ammo.HunterStockBelow20", "class", SettingType::Int, 200, 20000, 200, 1, "rounds", true, false, "",
+            GA_INT(ammoHunterStockBelow20),
+            "... below level 20",
+            "The stock of a hunter below level 20." ,
+            "Hunter" },
+        { Setting::AmmoHunterStockBelow5, "Ammo.HunterStockBelow5", "class", SettingType::Int, 200, 20000, 200, 1, "rounds", true, false, "",
+            GA_INT(ammoHunterStockBelow5),
+            "... below level 5",
+            "The stock of a hunter below level 5." ,
+            "Hunter" },
+        { Setting::AmmoRestockBelow, "Ammo.RestockBelow", "class", SettingType::Int, 0, 5000, 50, 1, "rounds", true, false, "",
+            GA_INT(ammoRestockBelow),
+            "Walk to a vendor for ammunition below",
+            "A hunter with fewer rounds than this walks to the nearest vendor that sells its ammunition, from wherever it is. Above it a hunter tops up at a vendor it visits anyway, or one near a hub after a hand-in. No trip and no purchase while the guild storage holds ammunition for it." ,
+            "Hunter" },
+        { Setting::AmmoTopUpYards, "Ammo.TopUpYards", "class", SettingType::Int, 0, 3000, 10, 1, "yd", true, true, "",
+            GA_FLOAT(ammoTopUpYards, 1),
+            "A hub's ammunition vendor within",
+            "A hunter below its stock visits a vendor that sells its ammunition this near when it has come to a hub or is on a vendor trip." ,
+            "Hunter" },
+        { Setting::FightConsecrationMinFoes, "Fight.ConsecrationMinFoes", "class", SettingType::Int, 1, 10, 1, 1, "", true, false, "",
+            GA_INT(consecrationMinFoes),
+            "Paladin: Consecration from foes",
+            "A paladin casts Consecration only when at least this many foes in a fight stand within its eight yards, in the open world and in dungeons, whatever its talents. 1 = whenever its rotation would." ,
+            "Paladin" },
         { Setting::PoisonsEnable, "Poisons.Enable", "class", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(poisonsEnable),
             "Rogue poisons",
-            "From level 20 a rogue keeps a stock of poisons for its weapons: out of the guild storage first, else bought at a poison vendor at a hub after a hand-in or at a vendor it visits anyway. It puts them on by itself." },
+            "From level 20 a rogue keeps a stock of poisons for its weapons: out of the guild storage first, else bought at a poison vendor at a hub after a hand-in or at a vendor it visits anyway. It puts them on by itself." ,
+            "Rogue" },
         { Setting::PoisonsStock, "Poisons.Stock", "class", SettingType::Int, 0, 40, 1, 1, "", true, true, "",
             GA_INT(poisonsStock),
             "Poison doses per hand",
-            "How many doses a rogue keeps for each weapon hand (one dose lasts an hour). It tops up at a hub when it has less than half of it." },
+            "How many doses a rogue keeps for each weapon hand (one dose lasts an hour). It tops up at a hub when it has less than half of it." ,
+            "Rogue" },
         { Setting::PoisonsPair, "Poisons.Pair", "class", SettingType::Enum, 0, 2, 1, 1, "", true, false,
             "split=Instant on the main hand, Deadly on the off hand;instant=Instant on both hands;deadly=Deadly on both hands",
             GA_INT(poisonsPair),
             "Poisons on the weapons",
-            "Which poisons a rogue keeps. Deadly Poison comes at level 30; before that it is Instant Poison on both hands." },
+            "Which poisons a rogue keeps. Deadly Poison comes at level 30; before that it is Instant Poison on both hands." ,
+            "Rogue" },
         { Setting::ClassAbilitiesRuneforging, "ClassAbilities.Runeforging", "class", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(classAbilitiesRuneforging),
             "Death knight runes",
-            "A death knight puts the best rune it knows on a weapon that has no enchantment (as at a runeforge, where it stands): for a tank Stoneskin Gargoyle or Swordshattering, else Fallen Crusader, Razorice or Cinderglacier. A weapon that has any enchantment is left alone." },
+            "A death knight puts the best rune it knows on a weapon that has no enchantment (as at a runeforge, where it stands): for a tank Stoneskin Gargoyle or Swordshattering, else Fallen Crusader, Razorice or Cinderglacier. A weapon that has any enchantment is left alone." ,
+            "Death Knight" },
         { Setting::DeathKnightsSkipStart, "DeathKnights.SkipStart", "class", SettingType::Enum, 0, 2, 1, 1, "", false, false,
             "acherus=In Acherus (the starting area);rewards=In the capital, with the campaign's rewards;outfit=In the capital, with the starting gear only",
             GA_INT(deathKnightsSkipStart),
             "Death knight recruits start",
-            "Where a death knight you recruit begins. In the capital: at the core's death knight level (55) in Stormwind or Orgrimmar with its hearthstone bound there, the starting campaign counted as done (Death Gate, its mount, runeforging, reputation; no experience, no gold) and ready to level like any guild bot; with the campaign's rewards it also gets the campaign's item rewards (blue, item level 65-70) and wears what is better for it. In Acherus: the bot stands in the starting area, which the bots do not play." },
+            "Where a death knight you recruit begins. In the capital: at the core's death knight level (55) in Stormwind or Orgrimmar with its hearthstone bound there, the starting campaign counted as done (Death Gate, its mount, runeforging, reputation; no experience, no gold) and ready to level like any guild bot; with the campaign's rewards it also gets the campaign's item rewards (blue, item level 65-70) and wears what is better for it. In Acherus: the bot stands in the starting area, which the bots do not play." ,
+            "Death Knight" },
 
         // --- Professions ----------------------------------------------------------------------------------------
         { Setting::ProfessionsLearnInPlace, "Professions.LearnInPlace", "professions", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
@@ -565,6 +631,10 @@ namespace
             GA_INT(professionsEnchantMinItemLevel),
             "Guild enchantments from this item level",
             "The enchantments the guild's enchanters write for the guild's gear (Professions.EnchantScrolls) go on pieces of blue quality or better from this item level on." },
+        { Setting::ProfessionsGlyphs, "Professions.Glyphs", "professions", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
+            GA_BOOL(professionsGlyphs),
+            "Glyphs for the guild",
+            "Scribes run Minor Inscription Research on its 20-hour cooldown and craft missing Major and Minor glyphs for guild members into the guild storage from milled herbs, inks and parchment; bots draw glyphs above storage reserves and socket them with a real cast. Off for a scribe: it makes no guild glyphs; off for a bot: it sockets none." },
         { Setting::ProfessionsProcessAbove, "Professions.ProcessAbove", "professions", SettingType::Int, 0, 100000, 100, 1, "pieces", true, false, "",
             GA_INT(professionsProcessAbove),
             "Materials are processed above this many in the storage",
@@ -629,6 +699,10 @@ namespace
             "The longest pause between two guild chat lines of the bots." },
 
         // --- Loot ------------------------------------------------------------------------------------------------
+        { Setting::StorageAccess, "Storage.Access", "loot", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
+            GA_BOOL(storageAccess),
+            "Access to the guild storage",
+            "Allows this character to deposit loot, crafted items and materials into the guild storage and to draw supplies, gear, quest items, reagents, glyphs, enchantments and containers from it. Off: this character does not use the guild storage (keeps its loot and crafts only from its own bags)." },
         { Setting::LootSellJunk, "LootFilter.SellJunk", "loot", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(lootSellJunk),
             "Sell junk at once",
@@ -665,12 +739,16 @@ namespace
             "The Darkmoon Faire cards (Ace through Eight of a set) and decks a bot loots or carries go into the guild storage, in a category of their own. Quest items to the game, they are never sold as junk. Off: they stay in its bags." },
         { Setting::StorageReputationTurnIns, "Storage.ReputationTurnIns", "loot", SettingType::Bool, 0, 1, 1, 1, "", false, false, "",
             GA_BOOL(storageReputationTurnIns),
-            "Reputation turn-ins into the guild storage",
-            "The quest items repeatable reputation quests ask for (the Argent Dawn's Core of Elements, Bone Fragments and Scourgestones, the Darkmoon Faire's Evil Bat Eyes) a bot loots or carries go into the guild storage, in a category of their own, unless a quest in its log asks for them. Off: they stay in its bags." },
+            "Reputation turn-ins & set tokens into the guild storage",
+            "Reputation turn-ins (ZG coins and bijous, Argent Dawn Scourgestones and badges) and raid/tier set tokens (AQ bindings, scarabs, idols, Qiraji tokens, Primal Hakkari armor tokens, tier tokens) a bot loots or carries, or you loot yourself, go into the guild storage in their own categories (Reputation turn-ins and Set tokens) unless an open quest asks for them. Off: they stay in the bags." },
+        { Setting::StorageCollectionPages, "Storage.CollectionPages", "loot", SettingType::Bool, 0, 1, 1, 1, "", false, false, "",
+            GA_BOOL(storageCollectionPages),
+            "Collection pages into the guild storage",
+            "Pages a quest asks for in a set (the pages of the Green Hills of Stranglethorn) a bot loots or carries go into the guild storage, in a category of their own, unless a quest in its log asks for them; a bot whose log has the chapter takes the pages it lacks out of the storage. Off: they stay in its bags." },
         { Setting::AuctionSellUnsold, "Auction.SellUnsold", "loot", SettingType::Bool, 0, 1, 1, 1, "", false, false, "",
             GA_BOOL(auctionSellUnsold),
             "Sell what the auction house sends back",
-            "What the guild storage put up in the auction house and did not sell is sold at the vendor price when it comes back, the copper into the guild bank; only what the item's auction rule or its reserve keeps goes back into the storage. Never tools, Darkmoon cards or reputation turn-ins, nor what no vendor buys. Off: it all goes back into the storage and is put up again." },
+            "What the guild storage put up in the auction house and did not sell is sold at the vendor price when it comes back, the copper into the guild bank; only what the item's auction rule or its reserve keeps goes back into the storage. Never tools, Darkmoon cards, set tokens or reputation turn-ins, nor what no vendor buys. Off: it all goes back into the storage and is put up again." },
         { Setting::StorageLockboxMinutes, "Storage.LockboxMinutes", "loot", SettingType::Int, 0, 1440, 5, 1, "min", false, true, "",
             GA_INT(storageLockboxMinutes),
             "A lockbox from the storage every",
@@ -715,9 +793,9 @@ namespace
         { "upkeep", "Vendors and provisions", "Food, drink and vendor trips." },
         { "gear", "Gear and guild gold", "Where bots get gear and how much of the guild's gold they may spend." },
         { "professions", "Professions", "Gathering and crafting by the bots' profession plans." },
-        { "class", "Class and training", "Spells and abilities bots get on their own." },
+        { "class", "Class specific", "Settings of single classes, and what bots get on their own." },
         { "chat", "Guild chat", "How often the bots' guild chat reaches you." },
-        { "loot", "Loot", "What happens to what the bots loot before it reaches the guild storage." },
+        { "loot", "Loot and storage", "Guild storage access and what happens to what the bots loot." },
         { "dungeons", "Dungeon runs", "How a dungeon group goes its way, pulls and waits before a boss." },
     };
 
@@ -953,6 +1031,7 @@ uint32 BotSettings::ComputeSchemaVersion() const
             def.options, Default(def)));
         Hash(hash, def.label);
         Hash(hash, def.help);
+        Hash(hash, def.group);
     }
     return hash ? hash : 1;
 }
@@ -976,6 +1055,27 @@ uint32 BotSettings::OwnerOf(ObjectGuid character) const
 {
     auto itr = _owners.find(character);
     return itr == _owners.end() ? 0 : itr->second;
+}
+
+uint32 BotSettings::GetOwner(ObjectGuid character) const
+{
+    std::shared_lock<std::shared_mutex> lock(_lock);
+    return OwnerOf(character);
+}
+
+bool BotSettings::IsSet(ObjectGuid character, Setting id) const
+{
+    SettingDef const* def = Find(id);
+    if (!def || character.IsEmpty())
+        return false;
+    std::shared_lock lock(_lock);
+    if (def->perCharacter)
+        if (auto own = _characterValues.find(character); own != _characterValues.end() && own->second.count(uint16(id)))
+            return true;
+    if (uint32 const owner = OwnerOf(character))
+        if (auto guild = _guildValues.find(owner); guild != _guildValues.end() && guild->second.count(uint16(id)))
+            return true;
+    return false;
 }
 
 int32 BotSettings::Get(ObjectGuid character, Setting id) const

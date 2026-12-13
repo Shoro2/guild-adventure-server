@@ -254,7 +254,7 @@ All intents accept an optional `r` (int). Defaults apply to keys that are missin
 | `CRAFT` | `s` int recipe spell id · `n` int how often (1-100) · `g` int guild bot (default: the character the client plays) · `stop` bool — end the bot's running queue instead | `NOTICE` ("X crafts n x Y."), `ACK`, a `NOTICE` when the queue ends; or `ERROR CRAFT_REFUSED` with `reason` = `UNKNOWN_SPELL` \| `NOT_A_RECIPE` \| `NOT_KNOWN` \| `DEAD` \| `BUSY` \| `REAGENTS`; `UNKNOWN_BOT` for a `g` that is not a guild bot in the world |
 | `AUCTION_RULE_SET` | `e` int item · `rp` int random property · `keep` int stays in the storage · `stack` int items per auction (0 = up to 20, at most the item's stack size) · `price` int copper per item (0 = the default price) · `on` bool | the `AUCTION_RULES` block, `ACK`; or `ERROR AUCTION_REFUSED` with `reason` = `NOT_AUCTIONABLE` \| `INVALID` \| `LIMIT` |
 | `AUCTION_RULE_DEL` | `e` int · `rp` int | the same (`reason` `NOT_FOUND`) |
-| `AUCTION_CAT_SET` | `cat` str a storage category (`cloth`, `leather`, `metal`, `herb`, `meat`, `elemental`, `enchanting`, `gems`, `trade`, `recipes`, `consumables`, `weapons`, `armor`, `bags`, `darkmoon`, `other`) · `keep` int per kind · `stack` int (0 = up to 20) · `on` bool | the auction blocks (§7.14), `ACK`; or `ERROR AUCTION_REFUSED` with `reason` = `CATEGORY` \| `INVALID` \| `LIMIT` |
+| `AUCTION_CAT_SET` | `cat` str a storage category (`cloth`, `leather`, `metal`, `herb`, `meat`, `elemental`, `enchanting`, `gems`, `trade`, `recipes`, `glyphs`, `consumables`, `weapons`, `armor`, `bags`, `tokens`, `reputation`, `collection`, `darkmoon`, `other`) · `keep` int per kind · `stack` int (0 = up to 20) · `on` bool | the auction blocks (§7.14), `ACK`; or `ERROR AUCTION_REFUSED` with `reason` = `CATEGORY` \| `INVALID` \| `LIMIT` |
 | `AUCTION_CAT_DEL` | `cat` str | the same (`reason` `NOT_FOUND`) |
 | `PERK_BUY` | `id` int a perk (§7.15) · optional `gold` bool | `STATE` (the points), the `PERKS` block, an `EVENT` `PERK`, `ACK`; or `ERROR` `UNKNOWN_PERK` \| `NOT_AVAILABLE` (needs core patch CP-8) \| `MAX_RANK` \| `NO_POINTS` \| `NOT_ENOUGH_GOLD` |
 | `PERK_RESET` | — | clears all unlocked perks (keeping GM-granted bonus points), refunds spent guild points and any gold spent on perks to the guild bank, then `STATE`, `PERKS`, an `EVENT` `PERK`, `ACK`; or `ERROR` `NOTHING_TO_RESET` |
@@ -263,8 +263,8 @@ All intents accept an optional `r` (int). Defaults apply to keys that are missin
 | `SQUAD_SET` | `g` int guild bot · `l` int the guild bot it follows as a squad member, `0` = out of its squad | the `BOT` deltas of the bot, its new and its old leader (`sq`, `sqs`, `sqm`), `ACK`; or `ERROR SQUAD_INVALID` (`msg`: the leader follows someone, the bot leads a squad itself, the squad is full, too many levels apart, squads switched off). Applied at once (docs/orders.md "Squads") |
 | `FIGHT_ASSIGN` | `g` int guild bot · `slot` int `0` solo, `1` group · `id` int a fight profile of the guild of its class, `0` = the default; or instead `to` intlist guild bots of its class ("Copy to bots": they get its two slots and its own option values) | the bot's `BOT` delta (`fp`, `fpg`), block `FPROFILES`, `ACK`; or `ERROR NOT_OWNER` \| `BAD_REQUEST` \| `FIGHT_INVALID` (`msg`: no profile of its class with that id, nobody to copy to). Docs: docs/fight-profiles.md, §7.26 |
 | `FIGHT_OPTION` | `g` int guild bot · `id` int a fight profile · `k` str an option's key · `v` str a number, or `def` bool back to the profile's value | blocks `FPROFILE` and `FOPTS` of that profile, `ACK`; or `ERROR FIGHT_INVALID` (no such option, outside its range) \| `BAD_REQUEST` |
-| `FIGHT_COPY` | `g` int guild bot in the world · `n` str a name (optional) · `from` int a profile of the guild of its class (optional; the bot then need not be in the world, the name defaults to "<name> copy") | a new fight profile of the guild from the bot's template (its class and talent tree) or a copy of `from` (a wowbot335 template too), block `FPROFILES`, `ACK`; or `ERROR FIGHT_INVALID` (not in the world, 20 profiles of its class already, no such profile) |
-| `FIGHT_SAVE` | `g` int guild bot · `id` int a fight profile of the guild of its class · `n` str its name · `note` str · `rng` int pull range in yards (`0` = default by class/spec, `5`-`40` = approach on pull only, no kiting; optional) · `rc` int the rules, `r1`..`rN` str each a rule (§7.26) · `oc` int the options, `o1`..`oN` str each an option (§7.26) | the whole profile replaced as the editor has it: the bots on it get their `BOT` delta, blocks `FPROFILES`, `FPROFILE` and `FOPTS` of that profile, `ACK`; or `ERROR FIGHT_INVALID` (`msg` "Not saved: ..." with up to four reasons, a rule named as `rule i` counted over list 0 and then list 1 from 0; more than 60 rules or 12 options; "Not saved: a template is read-only ..." for a wowbot335 template) |
+| `FIGHT_COPY` | `g` int guild bot in the world · `n` str a name (optional) · `from` int a profile of the guild of its class (optional; the bot then need not be in the world, the name defaults to "<name> copy") · `tab` int talent tree `0`–`2` (optional; overrides the copied source's tree) | a new fight profile of the guild from the bot's template (its class and talent tree) or a copy of `from` (a template too), block `FPROFILES`, `ACK`; or `ERROR FIGHT_INVALID` (not in the world, 20 profiles of its class already, no such profile) |
+| `FIGHT_SAVE` | `g` int guild bot · `id` int a fight profile of the guild of its class · `n` str its name · `note` str · `tab` int talent tree `0`–`2` (optional; re-tags a copied profile to another tree) · `rng` int pull range in yards (`0` = default by class/spec, `5`-`40` = approach on pull only, no kiting; optional) · `rc` int the rules, `r1`..`rN` str each a rule (§7.26) · `oc` int the options, `o1`..`oN` str each an option (§7.26) | the whole profile replaced as the editor has it: the bots on it get their `BOT` delta, blocks `FPROFILES`, `FPROFILE` and `FOPTS` of that profile, `ACK`; or `ERROR FIGHT_INVALID` (`msg` "Not saved: ..." with up to four reasons, a rule named as `rule i` counted over list 0 and then list 1 from 0; more than 60 rules or 12 options; "Not saved: a template is read-only ..." for a template) |
 | `FIGHT_DEL` | `g` int guild bot · `id` int a fight profile of the guild (not a template) | the profile is deleted, the bots on it play the default again (their `BOT` delta) and lose their own values of its options, block `FPROFILES`, `ACK`; or `ERROR FIGHT_INVALID` \| `BAD_REQUEST` |
 | `ROLE_SET` | `g` int guild bot · `role` str `none` \| `tank` \| `heal` · `t` int the talent template of the role, `0` = the default of its class for it | the bot's `BOT` delta (`dr`, `drt`, `drn`, `drp`), `ACK`; or `ERROR ROLE_INVALID` (`msg`: its class cannot fill the role, no such template, the bot wears its dungeon set right now). Docs: docs/dungeon-roles.md, §7.22 |
 | `SPEC_DEL` | `t` int a template of the guild | the `SPECS` block, `BOT` deltas of the bots that played by it (back to the class default), `ACK`; or `ERROR SPEC_INVALID` |
@@ -455,8 +455,11 @@ table can; an older server sends five fields, the addon takes 0 and -1 then). `i
 sends seven fields and the addon takes the slot from the client's item cache then. `res` (2026-11-13) is the kind's
 reserve: how many the bots leave in the storage (docs/storage.md "Reserves"; 0 none, also from an older server).
 `cat` (2026-11-25, only when it is there) names the kind's category where its class does not say it: `darkmoon` for
-the Darkmoon Faire cards and decks (class 12, quest; docs/storage.md "Darkmoon cards"), `reputation` for the
-reputation turn-ins (docs/storage.md "Reputation turn-ins"). `qi` (2026-11-25) holds one
+the Darkmoon Faire cards and decks (class 12, quest; docs/storage.md "Darkmoon cards"), `tokens` (2026-12-13) for
+raid and tier set tokens (AQ bindings/scarabs/idols/Qiraji tokens, ZG Primal Hakkari armour tokens, Naxx40 T3 tokens,
+TBC/WotLK Tier 4–10 vendor tokens; docs/storage.md "Reputation turn-ins and set tokens"), `reputation` for the
+reputation turn-ins (docs/storage.md "Reputation turn-ins and set tokens"), `collection` (2026-12-08) for the pages of a collection
+such as the Green Hills of Stranglethorn (docs/storage.md "Collection pages"). `qi` (2026-11-25) holds one
 `quality:itemLevel` per tuple of `it`, in the same order (a list beside the tuples, so an older addon, which reads the
 tenth field of a tuple as its category, is not disturbed); the Storage tab filters by quality and sorts by both, and
 takes them from the client's item cache when an older server sends no `qi`. `ench` / `enchn` on `STORAGE_BEGIN` and
@@ -554,8 +557,8 @@ PERKS_END
 ```
 
 Per perk: `id` int · `key` str what it does (`move_speed`, `experience`, `gold`, `extra_material`, `kill_regen`,
-`no_reagents`, `instant_flight`, `all_flight_paths`, `materials_storage`, `drop_chance`, `craft_speed`, `gather_speed`,
-`water_breathing`, `no_fall_damage`) · `n` str name · `rank` int bought ranks (0 = none) · `max` int (1 for a single
+`no_reagents`, `instant_flight`, `all_flight_paths`, `drop_chance`, `craft_speed`, `gather_speed`, `water_breathing`,
+`no_fall_damage`, `shared_flight_paths`; id 9 `materials_storage` retired on 2026-12-13) · `n` str name · `rank` int bought ranks (0 = none) · `max` int (1 for a single
 unlock) · `cost` int guild points of the next rank (0 at the highest) · `unit` str (`%` or empty) · `desc` str the effect
 now (empty at rank 0) · `next` str the effect of the next rank · `avail` bool offered on this server (the movement,
 crafting, gathering, breathing and falling perks need core patch CP-8). Sent with the sync (after `UNLOCKS`), on
@@ -646,21 +649,28 @@ storage holds of the item now (both 0 under any other order). The picker asks wi
 
 ```
 FARM_ITEMS_BEGIN^q=<text>^g=<bot>^n=<count>
-FARM_ITEM^item^n^q^il^cls^ms^k^lv^need^ok^src^mb^el^sk^vn^vp^vb^vu^vs^vm^vl^di^dn^dr^ds^sb^farm
+FARM_ITEM^item^n^q^il^cls^ms^k^lv^need^ok^src^mb^el^sk^vn^vp^vb^vu^vs^vm^vl^di^dn^dr^ds^sb^farm^nd^nsk^nrq^fi^fsk^ct^low
 FARM_ITEMS_END
 ```
 
-One record per matching item across open-world creature drops, skinning drops, open-world elites, faction-friendly
-vendors, and dungeon/raid drops (prefix matches first, at most 30): `item` int · `n` str · `q` int quality · `il` int
+One record per matching item across open-world creature drops, skinning drops, open-world elites, mining veins and
+herbs, fishing waters, containers, faction-friendly vendors, and dungeon/raid drops (prefix matches first, at most 30):
+`item` int · `n` str · `q` int quality · `il` int
 item level · `cls` int item class · `ms` int max stack size · `k` int open-world creature kinds · `lv` int lowest
-open-world creature level · `need` int level needed solo (`1` for vendor-only items) · `ok` bool ready for bot `g` ·
-`src` str comma-separated source tags (`mob`, `skin`, `elite`, `vendor`, `dungeon`, `raid`) · `mb` bool normal open-world
+open-world creature level · `need` int level needed solo (`1` for items with no creature source) · `ok` bool ready for
+bot `g` (its level for creature sources; for veins, herbs and fishing the profession and skill it has, never taught) ·
+`src` str comma-separated source tags (`mob`, `skin`, `elite`, `ore`, `herb`, `fish`, `container`, `vendor`, `dungeon`,
+`raid`) · `mb` bool normal open-world
 mob drop · `el` bool elite source · `sk` bool skinning source · `vn` bool vendor source · `vp` int vendor price
 (copper) · `vb` int vendor bundle size · `vu` bool unlimited vendor stock (`maxcount == 0`) · `vs` int live available
 stock across friendly vendors when limited · `vm` int max stock capacity when limited · `vl` str vendor name/zone label ·
 `di` int best dungeon/raid plan id (0 = none) · `dn` str dungeon/raid name · `dr` bool raid · `ds` bool dungeon run
 supported · `sb` int suggested bot count (`3` for elite-only open-world items, else `1`) · `farm` bool open-world
-farmable/buyable (`false` for dungeon/raid-only drops).
+farmable/buyable (`false` for dungeon/raid-only drops) · `nd` bool gathered from a node (2026-12-11) · `nsk` int the
+node's skill line (186 Mining, 182 Herbalism) · `nrq` int the lowest skill a node of it needs · `fi` bool fished ·
+`fsk` int the lowest Fishing skill a water of it needs · `ct` str the container it comes out of, empty when none · `low`
+bool every source gives it rarely (no source at or above the guild's `Farm.MinDropChance`, the yield is estimated).
+A creature source below `Farm.MinDropChance` (1 %) is left out when a better source of the item exists (FQ3).
 
 #### Guild-wide farm orders (2026-11-29)
 
@@ -673,9 +683,9 @@ farmable/buyable (`false` for dungeon/raid-only drops).
   `id` int · `item` int · `n` str · `q` int · `have` int stored + worker bag count · `tgt` int target stock (0 =
   unlimited) · `cnt` int auto bot count (1–5) · `asgn` str comma-separated assigned bot guids (empty = auto) · `asgnn`
   str assigned bot names · `act` str active worker names · `src` str source tags · `mode` str active acquisition mode
-  (`world` or `vendor`) · `grp` bool temporary elite farm group active · `di`/`dn`/`dr` dungeon/raid link · `note` str
+  (`world`, `vendor`, `mobs`, `nodes`, or `fish`) · `grp` bool temporary elite farm group active · `di`/`dn`/`dr` dungeon/raid link · `note` str
   live status. Pushed automatically when workers, status, or completion change.
-- `FARM_ORDER_ADD^item=<id>^tgt=<target>^cnt=<1..5>[^bots=<csv>][^src=auto|world|vendor]` — creates a new guild farm
+- `FARM_ORDER_ADD^item=<id>^tgt=<target>^cnt=<1..5>[^bots=<csv>][^src=auto|world|vendor|mobs|nodes|fish]` — creates a new guild farm
   order for `item` (multiple concurrent orders for the same item — e.g. vendor buy + open-world farm — are allowed up
   to 20 total orders; pending limited-stock vendor claims are subtracted so two vendor orders never over-claim the same
   limited stock) and sends `FARM_ORDERS` + `ACK` (refuses unsupported source, sold-out limited stock, or dungeon-only
@@ -716,6 +726,8 @@ Intents:
 | `DUNGEON_STOP` | `g` int the bot that leads the run · `now` bool: the run ends at once and the group leaves; else the run that is going is the order's last | block `DRUNS`, `ACK`; `ERROR DUNGEON_INVALID` |
 | `GET` with `what` = `dungeonruns` | | block `DRUNS` |
 | `GET` with `what` = `dungeonprep` | | block `DPREP` |
+| `GET` with `what` = `drunhist` | `d` int optional dungeon id filter (0 = all) | block `DHIST` |
+| `GET` with `what` = `drundetail` | `id` int run id from `DHIST_ROW` or `DRUN^rid` | block `DRDET` |
 
 Block `DRUNS` (replaces; in the sync, after `DUNGEON_START` / `DUNGEON_STOP`, and pushed whenever a run changes: its
 phase, a boss, a wipe, the runs left, its group, the leader's why line):
@@ -738,6 +750,7 @@ DRUNS_END
 | `min` | int | minutes of the run that is going (not counted as a change of the block) |
 | `m` | intlist | the other bots of the group |
 | `why` | str | the leader's why line |
+| `rid` | int | optional: persistent `ga_dungeon_run_history.run_id` of this active run once inside |
 | `fi`, `fin` | int, str | optional: target item id and name for a targeted dungeon item farm run |
 | `fd`, `ft` | int, int | optional: target bosses/mobs cleared so far and total targets in this wing (when `fi` > 0) |
 
@@ -771,6 +784,31 @@ DPREP_END
 | `lvl` | int | the level the item asks for |
 
 The talents of the preparation step are the dungeon role of each bot (`ROLE_SET`, section 7.22).
+
+#### Dungeon & raid run history (`DHIST`, `DRDET`)
+
+Block `DHIST` (replaces; on `GET^what=drunhist`): live runs first, then recent completed/wiped/stopped runs (up to 50):
+
+```
+DHIST_BEGIN^n^d
+DHIST_ROW^id^d^dn^raid^lg^ln^st^et^dur^out^ot^bk^bt^tk^dt^wt^gc^lc^rc
+DHIST_END
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | int | run id (`ga_dungeon_run_history.run_id`) |
+| `d`, `dn`, `raid` | int, str, bool | dungeon/raid id, name, and raid flag |
+| `lg`, `ln` | int, str | group leader guid and name |
+| `st`, `et`, `dur` | int | start unix time, end unix time (`0` = running), duration in seconds |
+| `out`, `ot` | int, str | outcome (`0` running, `1` completed, `2` wiped, `3` stopped, `4` failed) and reason text |
+| `bk`, `bt`, `tk` | int | bosses killed, bosses total, trash mobs killed |
+| `dt`, `wt`, `gc`, `lc`, `rc` | int | total deaths, total wipes, looted gold in copper, loot entry count, roster player count |
+
+Block `DRDET` (replaces; on `GET^what=drundetail^id=<runId>`): summary fields + `found` bool + `ros` str (`Name:classId:role,...`) in `DRDET_BEGIN`, followed by typed detail records:
+- `DRBOSS`: `ord` int, `e` int boss entry, `n` str boss name, `t` int offset seconds from run start (timeline marker), `w` int wipes before kill.
+- `DRLOOT`: `t` int offset seconds, `e` int item entry, `n` str item name, `q` int quality, `c` int count, `dp` int disposition (`0` won, `1` guild storage, `2` disenchanted, `3` sold, `4` deleted), `rt` int roll kind (`0` loot, `1` need, `2` greed, `3` disenchant), `wg`/`wn`/`wc` winner guid/name/class, `src` str source mob/boss/chest name.
+- `DRDEATH`: `t` int offset seconds, `w` bool (`true` = group/raid wipe, `false` = single death), `vn`/`vc` victim name/class, `ke`/`kn` killer creature entry/name, `sp` str killing spell or `Melee`.
 
 ### 7.25 The shopping list (docs/storage.md section 12; 2026-11-14)
 
@@ -881,9 +919,9 @@ FOPTS_END
 | `l` | int | the list: `0` the fight, `1` between fights |
 | `k`, `ref` | int, int | the kind of rule: `0` a row of mod-playerbots (`ref` the spell its action casts, for the icon: the longest spell name the action begins with, among the spells the bot knows, then those its class can learn; 0 when none), `1` an action of mod-playerbots, `2` a spell (`ref` its first rank), `3` an item (`ref` its entry), `4` a trinket slot (`ref` 1 or 2) |
 | `a`, `tg` | str | the action's and the trigger's names (mod-playerbots' names; the trigger empty for a default action) |
-| `tgt` | int | the target: `0` its target, `1` itself, `2` its pet, `3` the member with the least health, `4` the tank, `5` an enemy that meets the conditions |
+| `tgt` | int | the target: `0` its target, `1` itself, `2` its pet, `3` the member with the least effective health meeting conditions, `4` the tank, `5` an enemy that meets the conditions, `6` best cluster (ally or enemy with most valid units in AoE radius) |
 | `rel` | str | the relevance, a decimal (mod-playerbots' bands: emergency 90, raid 60, dispel 50, interrupt 40, critical heals and movement 30, high 20, normal 10, rotation below) |
-| `en`, `fl`, `iv` | bool, int, int | switched on; flags (`1` once per target, `2` not twice in a row); at most every `iv` seconds |
+| `en`, `fl`, `iv` | bool, int, int | switched on; flags (`1` once per target, `2` not twice in a row, `4` force cast: may interrupt own active cast); at most every `iv` seconds |
 | `c`, `d` | str | the conditions as text (`[!]key[:param][op value]`, joined by `;`) and in words |
 | `src`, `nd` | str, int | the template's strategy the row comes from, and its row's node there (a row of mod-playerbots is found again by them) |
 | `kn`, `lv` | bool, int | a rule with a spell (`ref`), while the bot is in the world: whether it knows the spell, and when not from which level (absent otherwise) |
@@ -913,8 +951,8 @@ FTRIGS_END
 | `k`, `n`, `grp` (FCOND) | str | a condition's key, its label, its group (`me`, `target`, `around`, `pet`, `group`, `other`) |
 | `vk`, `pk` | int, int | what it compares (`0` nothing: it holds or not, `1` a number, `2` a percent) and its parameter (`0` none, `1` a spell, `2` an item, `3` yards, `4` a number, `5` a trigger of mod-playerbots, `6` an option's key) |
 | `min`, `max`, `tg` | str, str, bool | the range of its value; whether it is asked of the rule's target |
-| `id`, `hi`, `n` (FSP) | int, int, str | a spell of the bot's class it knows (not passive), by its first rank; the highest rank it knows; its name, plus built-in class basic attacks (`6603` Auto Attack, `5019` Shoot Wand, `75` Auto Shot, `3018` Shoot Bow/Gun/Crossbow, `2764` Throw). Only while the bot is in the world (`live`), at most 250 |
-| `tab` (FSP) | str | the tab of the spellbook it stands on: `"Basic attacks"` for built-in basic attacks, the class skill line it is learned under ("Enhancement", "Elemental Combat"), else "General" |
+| `id`, `hi`, `n` (FSP) | int, int, str | an active (non-passive) spell learnable by the bot's class up to the level cap (trainer + all three talent trees, including `SPELLFAMILY_GENERIC` class abilities such as `Vigilance`, `Redemption`, totem calls, `Call Pet`, `Inferno`) plus the bot's known active racials and profession combat skills (e.g. `Lifeblood`) and built-in class basic attacks (`6603` Auto Attack, `5019` Shoot Wand, `75` Auto Shot, `3018` Shoot Bow/Gun/Crossbow, `2764` Throw); `id` is the first rank, `hi` is the highest rank the bot knows (`0` when not yet learned). Only while the bot is in the world (`live`), at most 250 |
+| `tab` (FSP) | str | the tab of the spellbook it stands on: `"Basic attacks"` for built-in basic attacks, the class skill line it is learned under ("Enhancement", "Elemental Combat"), `"Racials & Professions"` for active racials and profession combat skills, else `"General"` |
 | `n`, `t` (FTRIG) | str | a trigger of mod-playerbots its class has (by name) and what it checks in plain language (`src/FightTriggerTexts.h`, generated from mod-playerbots' source; the values of playerbots.conf filled in); `t` is empty where there is no text |
 | `e`, `n` (FIT) | int, str | a usable item the bot carries that a rule may use (not a potion, food, drink, bandage, elixir or scroll: the guild's own rules use those), at most 60 |
 
@@ -996,7 +1034,7 @@ What the guild leader sets for how the bots play. The server owns the list; the 
 ```
 SETDEFS_BEGIN^n^sv
 SETCAT^k^n^h^o                                         (one per category, in display order)
-SETDEF^id^k^cat^t^min^max^st^sc^u^def^pc^adv^opt^n^h   (one per setting, in display order)
+SETDEF^id^k^cat^t^min^max^st^sc^u^def^pc^adv^opt^n^h^grp   (one per setting, in display order)
 SETDEFS_END
 SETVALS_BEGIN^n
 SETVAL^g^v                                             (one per scope that has values; g = 0 always comes)
@@ -1013,7 +1051,8 @@ SETVALS_END
   of a `dec` (1 otherwise) · `u` str unit of an `int` (`%`, `s`, `min`, `yd`, `levels` ...) · `def` int the
   server's default (the conf value) · `pc` bool a guild character may have a value of its own · `adv` bool a
   finer setting (the addon shows it with "Show all options") · `opt` str an `enum`'s options `token=Label;token=Label`
-  · `n` str label · `h` str help.
+  · `n` str label · `h` str help · `grp` str a heading within the category the setting stands under ("Hunter";
+  empty = none; since 2026-12-08, an older addon ignores it).
 - `SETVAL`: `g` int scope (0 = the guild, else a guild character's guid) · `v` tuples `id:value`, every value
   of the scope (a missing id has none). Inside `SETVALS` the block replaces all scopes; on its own (after
   `SETTING_SET` or a `.ga setting` command) it replaces that one scope.
@@ -1222,6 +1261,16 @@ The addon renders a persistent `"Report a Bug"` button at the top of the screen 
    - The server validates rate limits (`GuildAdventure.BugReport.CooldownSeconds`) and sends `ACK^r=<r>` immediately (or `ERROR^code=BUG_REFUSED`).
    - A background worker thread slices the server logs (last `GuildAdventure.BugReport.RecentMinutes` minutes for `now`, or the chosen date/time window for `past`), redacts OS user home paths and secrets, on localhost with `GuildAdventure.BugReport.ScreenshotsDir` either packs the matching `WoWScrnShot_*` file as `screenshot.<ext>` (when `incshot=1`) or deletes it (when `incshot=0` & `delshot=1`), writes a single compressed `.zip` (`SUMMARY.md`, `report.json`, optional `screenshot.<ext>`, `logs/*.log`) into `GuildAdventure.BugReport.Dir` (default `<LogsDir>/../bugreports`), prunes old archives beyond `GuildAdventure.BugReport.MaxFiles`, and pushes `BUG_SAVED` (`ok`, `id`, `file`, `path`, `kb`, `logs`, `local`, `shotInc`, `shotDel`, `err`).
 3. **Discard screenshot (`BUG_DISCARD_SHOT`):** `shotAt` (unix epoch). Sent if the player unchecked `"Include screenshot"` and closed the dialog without submitting; deletes the matching local auto-screenshot when `GuildAdventure.BugReport.ScreenshotsDir` is configured on localhost, replies `ACK^r=<r>`.
+
+---
+
+## 11d. Configurable gear stat weights and glyph storage category (2026-12-13)
+
+- **Configurable stat weights (`StatWeights.h`, `Protocol/GadvStatWeights.cpp`, `UI/StatWeights.lua`):**
+  - `GET^what=swsummary` -> block `SWSUM` (`SWSUM_BEGIN^n=<count>`, records `SWSUM^cls=<1..11>^tab=<0..2>^var=<0|1>^ph=<0|1>^cnt=<guildOverrides>`, `SWSUM_END`).
+  - `GET^what=swvals^cls=<c>^tab=<t>^var=<v>^ph=<p>` (guild scope) or `GET^what=swvals^g=<botGuid>` (optional `tab`, `var`, `ph` for bot scope) -> block `SWVALS` (`SWVALS_BEGIN^g=<0|botGuid>^cls=<c>^tab=<t>^var=<v>^ph=<p>^n=<19>`, records `SWVAL^st=<1..19>^k=<STAT_KEY>^n=<label>^grp=<0|1|2>^def=<scaled>^gv=<scaled>^hg=<0|1>^bv=<scaled>^hb=<0|1>^eff=<scaled>^src=<0 default|1 guild|2 bot>`, `SWVALS_END`). All weights are scaled by `100` (`-500..2000` = `-5.00..20.00`).
+  - Client intent `SW_SET`: `g=<0|botGuid>`, `cls`, `tab`, `var`, `ph`, `set=<st=scaled;...>`, `clr=<st,st,...>`, `reset=<0|1>` (reset spec or bot), `resetAll=<0|1>` (reset all guild overrides). Validates range (`[-5.00, 20.00]`, refusing with `ERROR^code=SW_INVALID`), persists to `ga_guild_stat_weight` / `ga_character_stat_weight`, invalidates `StorageSupply` gear memory + `LootService` worn-gear cache, re-triggers `EquipUpgrades`, and pushes refreshed `SWSUM` + `SWVALS` + `ACK^r=<r>`.
+- **Storage category `glyphs`:** `StorageCategory()` maps `ITEM_CLASS_GLYPH` (`16`) to `"glyphs"` (subtype labels map `SubClass` `1..11` to class names).
 
 ---
 

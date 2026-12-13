@@ -62,6 +62,8 @@ namespace GuildAdventure
         FightConsecrationMinFoes = 134,
         FightInterrupt = 135,
         FightTemplatesByDefault = 136,
+        FightPetControl = 137,
+        FightRacials = 138,
         EscapeEnable = 121,
         EscapeMargin = 122,
         EscapeMaxFoes = 123,
@@ -96,6 +98,7 @@ namespace GuildAdventure
         QuestsRepeatableWorkers = 316,
         QuestsActiveZoneWeight = 317,
         QuestsSkipReputation = 318,
+        QuestsAutoAcceptShared = 319,
         // Vendors and provisions (400s)
         ProvisionsMinMoney = 401,
         ProvisionsBudgetPercent = 402,
@@ -145,6 +148,10 @@ namespace GuildAdventure
         PoisonsPair = 607,
         ClassAbilitiesRuneforging = 608,
         DeathKnightsSkipStart = 609,
+        AmmoHunterAuto = 610,
+        AmmoHunterProfession = 611,
+        AmmoHunterDungeon = 612,
+        AmmoHunterRaid = 613,
         // Professions (900s)
         ProfessionsLearnInPlace = 901,
         ProfessionsGatherDetour = 902,
@@ -174,6 +181,7 @@ namespace GuildAdventure
         ProfessionsSkipIndoorNodes = 926,
         ProfessionsSkipGreyNodes = 927,
         ProfessionsGatherBandFactor = 928,
+        ProfessionsGlyphs = 929,
         // Guild chat (700s)
         BotGuildChatMinSeconds = 701,
         BotGuildChatMaxSeconds = 702,
@@ -202,6 +210,8 @@ namespace GuildAdventure
         StorageReputationTurnIns = 1017,
         AuctionSellUnsold = 1018,
         LootWornStorageGear = 1019,
+        StorageCollectionPages = 1020,
+        StorageAccess = 1021,
         // Farm orders (1100s)
         FarmLevelsBelow = 1101,
         FarmGroundRadius = 1102,
@@ -248,6 +258,7 @@ namespace GuildAdventure
         void (*toSettings)(Settings&, int32); // writes a value into the conf field (BotSettings::For)
         char const* label;         // English, shown by the addon and the commands
         char const* help;          // one or two sentences
+        char const* group = "";    // a heading within the category ("Hunter"; "" = none)
     };
 
     struct SettingCategory
@@ -287,12 +298,16 @@ public:
     bool IsOn(Player const* character, GuildAdventure::Setting id) const { return Get(character, id) != 0; }
     float GetFloat(ObjectGuid character, GuildAdventure::Setting id) const;
     float GetFloat(Player const* character, GuildAdventure::Setting id) const;
+    // Whether the guild leader set a value for the setting (for the character or its guild), as against the conf default.
+    bool IsSet(ObjectGuid character, GuildAdventure::Setting id) const;
     // The whole conf settings struct as it counts for one guild character: every bot setting replaced by the value that
     // counts for it, the rest as in the conf. For code that reads many fields: Settings const s = sBotSettings.For(bot);.
     GuildAdventure::Settings For(ObjectGuid character) const;
     GuildAdventure::Settings For(Player const* character) const;
     // What a guild's characters get when they have no own value (the guild's value or the conf default).
     int32 GetForGuild(uint32 ownerAccount, GuildAdventure::Setting id) const;
+    // Owner account of a guild character (0 if unknown); thread-safe (world and map threads).
+    uint32 GetOwner(ObjectGuid character) const;
     // The conf default.
     static int32 Default(GuildAdventure::SettingDef const& def);
     static int32 Default(GuildAdventure::Setting id);

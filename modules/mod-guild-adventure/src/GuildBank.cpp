@@ -7,6 +7,7 @@
 #include "BotSettings.h"
 #include "CharacterCache.h"
 #include "DatabaseEnv.h"
+#include "DungeonHistory.h"
 #include "GadvProtocol.h"
 #include "GameTime.h"
 #include "Guild.h"
@@ -16,6 +17,7 @@
 #include "GuildMgr.h"
 #include "Log.h"
 #include "Mail.h"
+#include "Map.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
@@ -41,6 +43,7 @@ namespace
 
     thread_local int t_noTax = 0;
     thread_local char const* t_source = nullptr;
+    thread_local bool t_lootedCoin = false;
 
     // What a hook said about the next gain of one character (quest reward, vendor sale, guild bank withdrawal).
     struct Hint
@@ -324,14 +327,17 @@ GuildBank::NoTax::~NoTax()
     --t_noTax;
 }
 
-GuildBank::IncomeSource::IncomeSource(char const* what) : _previous(t_source)
+GuildBank::IncomeSource::IncomeSource(char const* what, bool lootedCoin)
+    : _previous(t_source), _previousLootedCoin(t_lootedCoin)
 {
     t_source = what;
+    t_lootedCoin = lootedCoin;
 }
 
 GuildBank::IncomeSource::~IncomeSource()
 {
     t_source = _previous;
+    t_lootedCoin = _previousLootedCoin;
 }
 
 void GuildBank::OnQuestReward(Player* player, uint32 questId)
@@ -411,6 +417,20 @@ void GuildBank::OnMoneyChanged(Player* player, int32& amount)
             return "looted coin";
         return "income";
     };
+
+    // Track gross looted coin inside active dungeon/raid runs (include both manual CMSG_LOOT_MONEY and AutoLoot
+    // corpse/container coin via t_lootedCoin; exclude trades, mail, vendor sales, quest rewards, guild bank).
+    if (player->GetMap() && player->GetMap()->IsDungeon() && (t_lootedCoin || (!t_source && hint.what.empty())))
+    {
+        if (t_lootedCoin)
+            sDungeonHistory.OnGoldLooted(player, uint32(amount));
+        else
+        {
+            ensureTransfer();
+            if (!transfer)
+                sDungeonHistory.OnGoldLooted(player, uint32(amount));
+        }
+    }
 
     // The guild leader (the guild master of the WoW guild) pays no tax, whoever plays it (the owner, 2026-11-14: [quote left out]).
     if (player->GetRank() != GR_GUILDMASTER)

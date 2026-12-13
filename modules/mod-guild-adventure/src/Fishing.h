@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 
+class GameObject;
 class Item;
 struct ItemTemplate;
 class Player;
@@ -56,6 +57,11 @@ namespace GuildAdventure
         // ahead in the direction `orientation`.
         // `fromPlace`: the place is far from the character: the spot nearest to the place, reachable from the place.
         bool FindShore(Player* player, float x, float y, float z, float reach, SpawnPoint& stand, float& orientation, bool fromPlace = false);
+        // A dry, quiet, walkable spot 12 to 18 yd from a spawned fishing school, facing directly into it so the
+        // bobber lands within its fishinghole.radius (FA-4).
+        bool FindShoreForSchool(Player* player, GameObject const* school, SpawnPoint& stand, float& orientation);
+        // A live spawned GAMEOBJECT_TYPE_FISHINGHOLE near `spot` (matching `spot.entry` when set).
+        GameObject* FindLiveSchool(Player* player, SpawnPoint const& spot, float range = 45.0f);
         // Water the character's skill is enough for when none is near and no school of fish marks any: the shore next to
         // an inn or a flight master on its land mass, in a zone whose water its skill reaches (the nearest such). A
         // journey: a character with Fishing 1 in a zone of level 20 to 30 catches nothing there and has to start at

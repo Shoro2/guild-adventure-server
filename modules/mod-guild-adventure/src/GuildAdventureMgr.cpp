@@ -4,6 +4,7 @@
 
 #include "GuildAdventureMgr.h"
 #include "BotDriver.h"
+#include "Glyphs.h"
 #include "GuildBudget.h"
 #include "OrderService.h"
 #include "RiskModel.h"
@@ -306,6 +307,8 @@ void GuildAdventureMgr::LoadTemplates()
     sSpecService.Load();
     // The stat weights items are judged by, from the wowbot335 research (ga_stat_weight; mod-playerbots patch 0002).
     BotDriver::LoadStatWeights();
+    // Classic-60 authentic bot glyphs (GlyphProperties.dbc, Inscription recipes, Minor Research discoveries).
+    sGlyphs.Load();
     // Planner-directed GoCamp walks skip in-passing quest-giver detours and random fallback nudges (patch 0003).
     BotDriver::ConfigureNewRpg();
     // The guilds' fight profiles, the bots' assignments and their own option values (ga_fight_*).

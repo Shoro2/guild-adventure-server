@@ -52,7 +52,7 @@ bool CraftService::IsCraftRecipe(SpellInfo const* spell)
 
 uint32 CraftService::CraftableCount(Player* player, SpellInfo const* spell)
 {
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     uint32 count = MaxCount;
     for (uint8 i = 0; i < MAX_SPELL_REAGENTS; ++i)
     {
@@ -132,7 +132,7 @@ bool CraftService::Start(Player* player, uint32 spellId, uint32 count, std::stri
     Job job;
     job.spellId = spellId;
     job.total = std::clamp<uint32>(count, 1, std::min(craftable, MaxCount));
-    job.owner = sStorageService.GetOwnerOf(player);
+    job.owner = sStorageService.GetStorageOwnerOf(player);
 
     // A bot stands still while it crafts; the order planner leaves it alone until the queue ends (IsCrafting).
     if (sGuildBotHolder.GetPlannedPlayer(player->GetGUID()) == player)

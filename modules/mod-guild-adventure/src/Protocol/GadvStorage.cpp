@@ -42,7 +42,7 @@ namespace
     // §7.10); the skill is -1 for a kind the owner cannot have disenchanted from the storage; the inventory type (the slot
     // it goes in: head, chest, one-hand ...) lets the Storage tab filter by slot; the reserve is what the bots leave. A
     // tenth field names the category when the class does not say it: "darkmoon" for the Darkmoon Faire cards and decks,
-    // "reputation" for the reputation turn-ins.
+    // "tokens" for raid/tier set tokens, "reputation" for reputation turn-ins, "collection" for collection pages.
     std::string StorageTuple(StorageItem const& item)
     {
         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item.entry);
@@ -51,8 +51,12 @@ namespace
             proto ? proto->InventoryType : 0, item.reserve);
         if (StorageService::IsDarkmoonCard(item.entry))
             tuple += ":darkmoon";
+        else if (StorageService::IsSetToken(item.entry))
+            tuple += ":tokens";
         else if (StorageService::IsReputationTurnIn(item.entry))
             tuple += ":reputation";
+        else if (StorageService::IsCollectionPage(item.entry))
+            tuple += ":collection";
         return tuple;
     }
 
@@ -298,6 +302,7 @@ void GadvProtocol::OnStorageTake(uint32 accountId, Player* player, Message const
 
 void GadvProtocol::OnStorageDeposit(uint32 accountId, Player* player, Message const& message)
 {
+    StorageService::OwnerOrder ownerOrder;
     std::optional<int64> const r = RequestOf(message);
     if (message.GetBool("all").value_or(false))
     {

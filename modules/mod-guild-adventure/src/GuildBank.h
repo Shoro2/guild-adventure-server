@@ -60,12 +60,13 @@ namespace GuildAdventure
         // filter sold", "ammunition sold"). The innermost one counts.
         struct IncomeSource
         {
-            explicit IncomeSource(char const* what);
+            explicit IncomeSource(char const* what, bool lootedCoin = false);
             ~IncomeSource();
             IncomeSource(IncomeSource const&) = delete;
             IncomeSource& operator=(IncomeSource const&) = delete;
         private:
             char const* _previous;
+            bool _previousLootedCoin;
         };
 
         // PlayerScript::OnPlayerMoneyChanged (any thread): holds the guild tax back from what a roster bot earns and

@@ -161,6 +161,11 @@ namespace GuildAdventure
         // the bot would enter an indoor/cave area, deep water, or a hostile creature's aggro radius within 20 yd.
         // Returns true if a mount cast was started on this call.
         bool TryMountForTravel(Player* bot, float nextX, float nextY, float nextZ, float totalDist);
+        // Most recent reason TryMountForTravel skipped mounting for this bot (empty if mounted or none recorded).
+        [[nodiscard]] std::string LastMountBlockReason(ObjectGuid guid);
+        // Clears stale MOVEMENTFLAG_FALLING / MOVEMENTFLAG_FALLING_FAR trapped by continuous server splines once the
+        // bot is grounded or moving along a non-falling spline (returns true when a stale flag was cleared).
+        bool ClearStaleFallingFlag(Player* bot);
         // playerbots' loot strategy has a target within `range` of the bot that it can loot (a chest, a pumpkin, a
         // corpse). It gets the bot off its mount for that; SetMountAllowed(false) keeps the bot off it meanwhile.
         [[nodiscard]] bool HasLootTarget(Player* bot, float range, std::string* name = nullptr, WorldObject** found = nullptr);
@@ -201,6 +206,7 @@ namespace GuildAdventure
             uint32 workEntry = 0;
             std::unordered_set<uint32> wantedEntries;
             std::unordered_set<ObjectGuid> undying;
+            std::unordered_set<uint64> avoidedSpawns;
         };
         void SetPullFilter(Player const* bot, PullFilter filter);
         void SetPullFilterHold(ObjectGuid guid, bool holdAll);
@@ -234,8 +240,30 @@ namespace GuildAdventure
         std::string GroundEffectOn(Player* bot);
         // The dynamic object of that effect (its middle, radius and time left), or none.
         DynamicObject const* GroundEffectObject(Player* bot);
+        // The spell id of the hostile ground/area effect the bot stands in (0 when none), for RunTrace.
+        uint32 GroundEffectSpellId(Player* bot);
         // Steps out of it now with mod-playerbots' own action, also while the module holds the AI (a rest, a hold).
         bool StepOutOfGroundEffect(Player* bot);
+
+        // Unified combat ground-hazard descriptor (hostile DynamicObjects, damage Traps, pulsing trigger NPCs like
+        // Viscidus's Toxic Slime, active channeled self-AoEs, plus short-term 2.5 s memory across repulse gaps).
+        struct CombatHazard
+        {
+            float x = 0.0f;
+            float y = 0.0f;
+            float z = 0.0f;
+            float radius = 0.0f;
+            bool persistent = false; // persistent ground AoE / trap / pulsing slime (tank should drag boss away)
+        };
+        std::vector<CombatHazard> CollectCombatHazards(Player* bot, float range = 35.0f);
+        bool IsPointInCombatHazard(float x, float y, float z, std::vector<CombatHazard> const& hazards, float margin = 1.5f);
+        bool FindSafeSpotFromHazards(Player* bot, std::vector<CombatHazard> const& hazards,
+            float& outX, float& outY, float& outZ, float margin = 2.0f, bool tankDrag = false, Unit const* dragTarget = nullptr);
+        bool FindSafeMeleeSpot(Player* bot, Unit const* target, std::vector<CombatHazard> const& hazards,
+            float& outX, float& outY, float& outZ, float margin = 1.5f);
+        void SetTankHazardDrag(ObjectGuid botGuid, uint32 durationMs);
+        bool IsTankHazardDragging(ObjectGuid botGuid);
+        void ClearCombatHazardState(ObjectGuid botGuid);
 
         // Talents changed (SpecService): mod-playerbots chooses its strategies (damage, tank, healer) from the talent
         // tree with the most points again. The planner puts its strategy profile back on its next tick.
@@ -346,8 +374,56 @@ namespace GuildAdventure
         std::string SyncStrategies(Player* bot);
         // What the bot's talents make of it for playerbots: 2 a healer, 1 a tank (and nothing else), 0 anything else.
         uint8 SoloRole(Player* bot);
+        // Thin playerbots role checks so callers outside BotDriver.cpp need no PlayerbotAI header.
+        bool IsTank(Player* bot, bool bySpec = false);
+        bool IsHeal(Player* bot, bool bySpec = false);
+        // Enemy-pet -> owner redirect (Phase 4): when fighting an enemy pet whose alive, attackable, in-LOS owner
+        // is nearby, switch target straight to the owner. Returns true if redirected.
+        bool RedirectEnemyPetTarget(Player* bot);
         // The last action of the engine that runs now (combat or non-combat), for diagnostics.
         std::string LastAction(Player* bot);
+        // Comma-joined strategy list of the bot's active engine, for RunTrace diff frames.
+        std::string CurrentStrategies(Player* bot);
+        // Single-character active engine state ('c' combat, 'd' dead, 'n' non-combat), for RunTrace.
+        char EngineStateChar(Player* bot);
+
+        // Per-bot dungeon/raid combat policy state consumed by GuildDungeonCombatMultiplier (BotDriver.cpp) and
+        // populated each tick by OrderDungeons.cpp. Auto-expires after expiresAt so a bot leaving a dungeon or
+        // returning to player control is never left held.
+        struct DungeonCombatHold
+        {
+            bool holdDps = false;            // suppress offensive DPS actions during tank-lead / careful pull
+            bool holdHeals = false;          // suppress non-emergency heals during raid careful-pull drags
+            bool suppressDropTarget = false; // suppress "drop target" while pulling around LOS corners
+            bool avoidBossSphere = false;    // clearingRoom: block melee/charge paths into sleeping boss aggro sphere
+            float bossX = 0.0f;
+            float bossY = 0.0f;
+            float bossZ = 0.0f;
+            float bossSafeRadius = 0.0f;
+            float emergencyHealPct = 50.0f;
+            uint32 expiresAt = 0;            // getMSTime()
+        };
+
+        void SetDungeonCombatHold(Player const* bot, DungeonCombatHold const& hold);
+        void ClearDungeonCombatHold(Player const* bot);
+        bool GetDungeonCombatHold(Player const* bot, DungeonCombatHold& out);
+
+        // Post-wipe / dead-member OOC raid/group buff hold: suppresses out-of-combat group/raid/party rebuffing
+        // while any dungeon/raid member is dead or regrouping at the entrance, without blocking resurrection,
+        // heals, dispels, eating/drinking, or combat casts. Auto-expires after ttlMs so a bot can never stall.
+        void SetDungeonBuffHold(Player const* bot, bool hold, uint32 ttlMs = 3500);
+        void ClearDungeonBuffHold(Player const* bot);
+        bool IsDungeonBuffHeld(Player const* bot);
+
+        // Instant pull-brake flag for OnPlayerEnterCombat: armed during PullWalkIn / dungeon walk-in pulls so a
+        // body-pull stops its forward spline on the exact 0 -> 1 combat transition tick.
+        void SetPullWalkInActive(Player const* bot, bool active);
+        bool ConsumePullWalkInBrake(Player const* bot);
+
+        // Soft-claim registry (default 4 s) preventing multiple raid healers/buffers from duplicating dispels or buffs
+        // on the same target in the same window.
+        void RecordCoordinationClaim(ObjectGuid targetGuid, uint32 key, ObjectGuid claimerGuid, uint32 durationMs = 4000);
+        bool IsClaimedByOther(ObjectGuid targetGuid, uint32 key, ObjectGuid selfGuid);
     }
 }
 

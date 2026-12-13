@@ -157,6 +157,48 @@ namespace
     std::unordered_map<ObjectGuid, BridgeStepState> sBridgeCrossing;
     std::unordered_map<ObjectGuid, uint32> sBridgeProbeAt;
     constexpr float BridgeMaxYards = 15.0f; // the two points of a crossing this far apart at most
+
+    // Straight non-navmesh movement over a verified seam/drop/ledge: AzerothCore's PointMovementGenerator::DoInitialize
+    // passes generatePath=true to MoveSplineInit::MoveTo even when MovePoint(..., generatePath=false) is called, which
+    // truncates the spline at the near navmesh edge whenever PathGenerator returns PATHFIND_INCOMPLETE (NAV-4: Stormwind
+    // Park eastern archway stopping at -8735.7, 944.8). A 3-point MoveSplinePath invokes MovebyPath directly.
+    void MoveStraightTo(Player* player, float x, float y, float z)
+    {
+        float const sx = player->GetPositionX();
+        float const sy = player->GetPositionY();
+        float const sz = player->GetPositionZ();
+        Movement::PointsArray straight;
+        straight.reserve(3);
+        straight.emplace_back(sx, sy, sz);
+        straight.emplace_back(0.5f * (sx + x), 0.5f * (sy + y), 0.5f * (sz + z));
+        straight.emplace_back(x, y, z);
+        player->StopMoving();
+        player->GetMotionMaster()->Clear();
+        player->GetMotionMaster()->MoveSplinePath(&straight, FORCED_MOVEMENT_RUN);
+    }
+
+    struct DryWayCacheEntry
+    {
+        uint32 mapId = 0;
+        float destX = 0.0f, destY = 0.0f, destZ = 0.0f;
+        uint32 atMs = 0;
+        Movement::PointsArray pts;
+        float len = 0.0f;
+    };
+    std::unordered_map<ObjectGuid, DryWayCacheEntry> sDryWayCache;
+
+    struct RouteLoopWatch
+    {
+        uint32 taskStartedAt = 0;
+        std::string lastVia;
+        uint8 sameViaCount = 0;
+        float bestDirectOnVia = 0.0f;
+        uint32 anchorAt = 0;
+        float anchorDist = 0.0f;
+        float lastX = 0.0f, lastY = 0.0f;
+        float walkedYards = 0.0f;
+    };
+    std::unordered_map<ObjectGuid, RouteLoopWatch> sRouteLoopWatch;
 }
 
 void OrderService::LoadPathBridges()
@@ -361,7 +403,7 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
     task.ownStepX = beyond.x;
     task.ownStepY = beyond.y;
     task.ownStepZ = beyond.z;
-    player->GetMotionMaster()->MovePoint(0, beyond.x, beyond.y, beyond.z, FORCED_MOVEMENT_NONE, 0.f, 0.f, false);
+    MoveStraightTo(player, beyond.x, beyond.y, beyond.z);
     return true;
 }
 
@@ -1996,7 +2038,7 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
     // On multi-deck dungeons (e.g. Deadmines pirate ship), a destination > 4 yd above/below without LOS is on another
     // deck and must keep using ViaDungeonPath up the ramp rather than handing off directly (F-67).
     if (player->GetExactDist(x, y, z) <= nearYards &&
-        (!map->IsDungeon() || std::fabs(player->GetPositionZ() - z) <= 4.0f || player->IsWithinLOS(x, y, z + 1.0f)))
+        (std::fabs(player->GetPositionZ() - z) <= 4.0f || player->IsWithinLOS(x, y, z + 1.0f)))
     {
         task.navActive = false;
         if (map->IsDungeon() && !player->IsInCombat() && !rt.rest.active && std::fabs(player->GetPositionZ() - z) <= 8.0f &&
@@ -2018,9 +2060,7 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
                 BotDriver::PauseAI(player, 3 * IN_MILLISECONDS);
                 if (player->IsNonMeleeSpellCast(false))
                     player->InterruptNonMeleeSpells(false);
-                player->StopMoving();
-                player->GetMotionMaster()->Clear();
-                player->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_NONE, 0.0f, 0.0f, false);
+                MoveStraightTo(player, x, y, z);
                 return true;
             }
         }
@@ -2057,7 +2097,7 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
     bool const sameGoal = task.navActive && std::fabs(task.navToX - x) + std::fabs(task.navToY - y) + std::fabs(task.navToZ - z) < 3.0f;
     if (!sameGoal || getMSTimeDiff(task.navAt, now) >= refreshMs ||
         (!task.navDrop && player->GetExactDist(task.navX, task.navY, task.navZ) <= nextYards &&
-            (!map->IsDungeon() || std::fabs(player->GetPositionZ() - task.navZ) <= 3.5f)))
+            std::fabs(player->GetPositionZ() - task.navZ) <= 3.5f))
     {
         NavPoint point, top;
         float length = 0.0f;
@@ -2216,7 +2256,7 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
         std::fabs(task.navSplineX - task.navX) + std::fabs(task.navSplineY - task.navY) + std::fabs(splineZIt->second - task.navZ) > 1.0f;
     if (task.navActive && !task.navDrop && !player->IsInCombat() && !rt.rest.active &&
         (player->GetExactDist(task.navX, task.navY, task.navZ) > (map->IsDungeon() ? 8.0f : 12.0f) ||
-            (map->IsDungeon() && std::fabs(player->GetPositionZ() - task.navZ) > 3.5f)) &&
+            std::fabs(player->GetPositionZ() - task.navZ) > 3.5f) &&
         (stalled || (newSplineGoal &&
             (sGroundGuard.GetRefusals(player->GetGUID(), SurfaceRefusalWindowMs, false).count > 0 ||
              (task.navRefusedAt && getMSTimeDiff(task.navRefusedAt, now) <= SurfaceRefusalWindowMs)))))
@@ -2256,7 +2296,7 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
                     {
                         surface.insert(surface.end(), leg.begin(), leg.end());
                     }
-                    else if (map->IsDungeon() && !corners[i].drop)
+                    else if (!corners[i].drop)
                     {
                         if (surface.empty())
                             surface.push_back(corners[i - 1]);
@@ -2338,9 +2378,7 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
             BotDriver::PauseAI(player, 3 * IN_MILLISECONDS);
             if (player->IsNonMeleeSpellCast(false))
                 player->InterruptNonMeleeSpells(false);
-            player->StopMoving();
-            player->GetMotionMaster()->Clear();
-            player->GetMotionMaster()->MovePoint(0, task.navX, task.navY, task.navZ, FORCED_MOVEMENT_NONE, 0.0f, 0.0f, false);
+            MoveStraightTo(player, task.navX, task.navY, task.navZ);
             return true;
         }
     }
@@ -2378,11 +2416,8 @@ void OrderService::DropDown(Player* player, float x, float y, float z, bool swim
     // and "swam" from it every two seconds for half a minute without a yard, 2026-11-25.)
     if (player->IsNonMeleeSpellCast(false))
         player->InterruptNonMeleeSpells(false);
-    player->StopMoving();
-    player->GetMotionMaster()->Clear();
-    // (Straight, without a path: the path finder has none between the two parts; the ground guard lets a drop of up to
-    // 25 yd inside a dungeon through.)
-    player->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_NONE, 0.0f, 0.0f, false);
+    // Straight 3-point spline without PathGenerator so drops/swims never truncate on the near navmesh edge.
+    MoveStraightTo(player, x, y, z);
     // (A member of the test group swam 9 yd every two seconds for a minute: half way across its way was planned again
     // from the water, began at the edge behind it, and it turned back to that edge, 2026-11-25.)
     if (BotRuntime* rt = FindRuntime(player->GetGUID()))
@@ -2692,6 +2727,22 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
             }
         }
     }
+    // Finish an active straight crossing over a hand-listed navmesh gap (ga_path_bridge) BEFORE ViaDungeonPath /
+    // NewRpg runs so neither openWay splines nor NewRpg can overwrite the 4-8 yd step across the seam (F-61, NAV-4).
+    if (auto bit = sBridgeCrossing.find(player->GetGUID()); bit != sBridgeCrossing.end())
+    {
+        if (bit->second.mapId == player->GetMapId() && player->IsAlive() && !player->IsInCombat() && !player->GetTransport() &&
+            now < bit->second.untilMs &&
+            player->GetExactDist(bit->second.beyond.x, bit->second.beyond.y, bit->second.beyond.z) > 1.5f)
+        {
+            BotDriver::PauseAI(player, 1500);
+            return;
+        }
+        sBridgeCrossing.erase(bit);
+        task.walkX = task.walkY = 0.0f;
+        task.lastAssert = 0;
+        task.stallSince = 0;
+    }
     // Out of a room only a teleporter leads out of: to the teleporter first (LeaveLocalRoom changes the destination).
     if (mapId == player->GetMapId() && LeaveLocalRoom(player, rt, x, y, z))
         return;
@@ -2757,22 +2808,6 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
     }
     if (mapId == player->GetMapId() && WadeOut(player, task, x, y, z, "its walk"))
         return;
-    // Finish an active straight crossing over a hand-listed navmesh gap (ga_path_bridge) before handing control back
-    // to NewRpg so NewRpg does not overwrite the 4-6 yd step while the bot is still on the near side of the seam (F-61).
-    if (auto bit = sBridgeCrossing.find(player->GetGUID()); bit != sBridgeCrossing.end())
-    {
-        if (bit->second.mapId == player->GetMapId() && player->IsAlive() && !player->IsInCombat() && !player->GetTransport() &&
-            now < bit->second.untilMs &&
-            player->GetExactDist(bit->second.beyond.x, bit->second.beyond.y, bit->second.beyond.z) > 1.5f)
-        {
-            BotDriver::PauseAI(player, 1500);
-            return;
-        }
-        sBridgeCrossing.erase(bit);
-        task.walkX = task.walkY = 0.0f;
-        task.lastAssert = 0;
-        task.stallSince = 0;
-    }
     // Continue approaching the near edge of a selected ga_path_bridge crossing (even when walking a RoadMap route
     // without task.ownSteps enabled).
     if (task.bridgeFound && mapId == player->GetMapId() && !player->GetTransport())
@@ -3021,25 +3056,66 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                 }
                 else
                 {
-                    // Dense cities like Stormwind frequently exceed PathGenerator's 74-poly limit when routing around a
-                    // canal over a bridge; fall back to DungeonNav's 65535-node NAV_GROUND-only query for complete bridge corners.
-                    std::vector<NavPoint> dryCorners;
-                    if (sDungeonNav.FindDryWay(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
-                            px, py, pz, dryCorners, &dryLen) &&
-                        dryCorners.size() >= 2 && dryLen <= rawLen * 4.5f + 350.0f)
+                    // Dense cities/rivers can exceed PathGenerator's 74-poly limit; cache FindDryWay results per bot for
+                    // 10 s so we never re-run a 150 ms full-navmesh A* query on every single tick (NAV-5).
+                    DryWayCacheEntry& cache = sDryWayCache[player->GetGUID()];
+                    bool const cacheHit = cache.mapId == mapId && !cache.pts.empty() &&
+                        getMSTimeDiff(cache.atMs, now) < 10 * IN_MILLISECONDS &&
+                        Dist2d(cache.destX, cache.destY, px, py) <= 15.0f &&
+                        std::fabs(cache.destZ - pz) <= 6.0f;
+                    if (cacheHit)
                     {
-                        dryPts.push_back(G3D::Vector3(dryCorners[0].x, dryCorners[0].y, dryCorners[0].z));
-                        for (std::size_t ci = 1; ci < dryCorners.size(); ++ci)
+                        // Slice cached dryPts from the point closest to the bot onward.
+                        std::size_t bestIdx = 0;
+                        float bestD2 = 1.0e12f;
+                        for (std::size_t ci = 0; ci < cache.pts.size(); ++ci)
                         {
-                            G3D::Vector3 const a(dryCorners[ci - 1].x, dryCorners[ci - 1].y, dryCorners[ci - 1].z);
-                            G3D::Vector3 const b(dryCorners[ci].x, dryCorners[ci].y, dryCorners[ci].z);
-                            float const seg = (b - a).length();
-                            int const steps = std::max(1, int(std::ceil(seg / 10.0f)));
-                            for (int s = 1; s <= steps; ++s)
+                            float const dx = cache.pts[ci].x - player->GetPositionX();
+                            float const dy = cache.pts[ci].y - player->GetPositionY();
+                            float const d2 = dx * dx + dy * dy;
+                            if (d2 < bestD2)
                             {
-                                float const t = float(s) / float(steps);
-                                dryPts.push_back(a + (b - a) * t);
+                                bestD2 = d2;
+                                bestIdx = ci;
                             }
+                        }
+                        if (bestD2 <= 45.0f * 45.0f && bestIdx + 1 < cache.pts.size())
+                        {
+                            dryPts.assign(cache.pts.begin() + std::ptrdiff_t(bestIdx), cache.pts.end());
+                            dryLen = cache.len;
+                        }
+                    }
+                    if (dryPts.empty())
+                    {
+                        std::vector<NavPoint> dryCorners;
+                        if (sDungeonNav.FindDryWay(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+                                px, py, pz, dryCorners, &dryLen) &&
+                            dryCorners.size() >= 2 && dryLen <= rawLen * 4.5f + 350.0f)
+                        {
+                            dryPts.push_back(G3D::Vector3(dryCorners[0].x, dryCorners[0].y, dryCorners[0].z));
+                            for (std::size_t ci = 1; ci < dryCorners.size(); ++ci)
+                            {
+                                G3D::Vector3 const a(dryCorners[ci - 1].x, dryCorners[ci - 1].y, dryCorners[ci - 1].z);
+                                G3D::Vector3 const b(dryCorners[ci].x, dryCorners[ci].y, dryCorners[ci].z);
+                                float const seg = (b - a).length();
+                                int const steps = std::max(1, int(std::ceil(seg / 10.0f)));
+                                for (int s = 1; s <= steps; ++s)
+                                {
+                                    float const t = float(s) / float(steps);
+                                    dryPts.push_back(a + (b - a) * t);
+                                }
+                            }
+                            cache = DryWayCacheEntry{ mapId, px, py, pz, now, dryPts, dryLen };
+                        }
+                        else
+                        {
+                            cache.mapId = mapId;
+                            cache.destX = px;
+                            cache.destY = py;
+                            cache.destZ = pz;
+                            cache.atMs = now;
+                            cache.pts.clear();
+                            cache.len = 0.0f;
                         }
                     }
                 }
@@ -3103,6 +3179,59 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
         }
     }
 
+    // Global macro route-loop watchdog (NAV-5): catches silent 300-yd river/road circles where the bot walks smoothly
+    // so neither stuck nor heading-reversal oscillation triggers. If the bot walks >= 650 yd over >= 90 s without
+    // closing at least 60 yd closer to its destination (or replans the exact same RoadMap via >= 3 times with no gain),
+    // break out of RoadMap and switch to openWay / full navmesh (or mark noWay).
+    if (mapId == player->GetMapId() && !player->GetMap()->IsDungeon() && !player->GetTransport() && !player->IsInFlight() &&
+        player->IsAlive() && !player->IsInCombat() && !rt.rest.active && task.kind != TaskKind::None &&
+        BotDriver::GetRpgState(player) != RpgState::TravelFlight)
+    {
+        RouteLoopWatch& watch = sRouteLoopWatch[player->GetGUID()];
+        float const px = player->GetPositionX(), py = player->GetPositionY();
+        if (watch.taskStartedAt != task.startedAt || !watch.anchorAt)
+        {
+            watch = RouteLoopWatch{};
+            watch.taskStartedAt = task.startedAt;
+            watch.anchorAt = now ? now : 1;
+            watch.anchorDist = direct;
+            watch.lastX = px;
+            watch.lastY = py;
+        }
+        else
+        {
+            float const stepDist = Dist2d(px, py, watch.lastX, watch.lastY);
+            if (stepDist < 120.0f)
+                watch.walkedYards += stepDist;
+            watch.lastX = px;
+            watch.lastY = py;
+            if (direct + 60.0f <= watch.anchorDist)
+            {
+                watch.anchorAt = now ? now : 1;
+                watch.anchorDist = direct;
+                watch.walkedYards = 0.0f;
+            }
+            else if (watch.walkedYards >= 650.0f && getMSTimeDiff(watch.anchorAt, now) >= 90 * IN_MILLISECONDS && !task.openWay)
+            {
+                LOG_INFO(ActivityLog, "activity: {} breaks out of a walking loop towards {} ({:.0f} yd walked in {} s, still {:.0f} yd away, "
+                    "route {}): switching off the road map", player->GetName(),
+                    task.targetName.empty() ? std::string("its target") : task.targetName, watch.walkedYards,
+                    getMSTimeDiff(watch.anchorAt, now) / IN_MILLISECONDS, direct,
+                    task.route.found ? task.route.via : std::string("none"));
+                watch.anchorAt = now ? now : 1;
+                watch.anchorDist = direct;
+                watch.walkedYards = 0.0f;
+                task.routeBlocked = true;
+                task.route.found = false;
+                sDryBridgeWaypoints.erase(player->GetGUID());
+                if (OpenWayAfterRefusal(player, rt))
+                    return;
+                task.noWay = true;
+                return;
+            }
+        }
+    }
+
     bool const mayRoute = settings.roadsEnable && mapId == player->GetMapId() && !player->GetTransport() && !task.routeBlocked && !task.openWay;
     // A short walk goes straight, unless the path finder has no whole path for it (the destination is on another
     // level: the flight master on Stormwind's wall, 27 yd above the gate): then the road map is asked as well.
@@ -3144,7 +3273,10 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
         if (!plan && task.route.found && task.routeIndex < task.route.points.size())
         {
             RoutePoint const& at = task.route.points[task.routeIndex];
-            plan = Dist2d(player, at.x, at.y) > StrayDistance && task.routeIndex > 0;
+            // While actively steering around a river/canal over a dry bridge, allow a wider detour radius before
+            // aborting and replanning back into the wet link (NAV-5).
+            float const strayCap = sDryBridgeWaypoints.count(player->GetGUID()) ? 650.0f : StrayDistance;
+            plan = Dist2d(player, at.x, at.y) > strayCap && task.routeIndex > 0;
         }
         if (plan && now >= task.nextRoutePlan)
         {
@@ -3172,6 +3304,35 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                 player->GetTeamId(), level, rt.refusedStarts.empty() ? walkable : RoadMap::LegCheck(legs),
                 rt.avoidAreas.empty() ? RoadMap::AvoidCheck() : RoadMap::AvoidCheck(avoided), canTake,
                 task.wideStart ? RoadMap::CampOutStretch : RoadMap::CrowdStartStretch);
+            // Repeated identical-route replan detector (NAV-5): if the same task replans the exact same route `via`
+            // 3+ times without closing at least 80 yd toward its destination, drop RoadMap and hand off to openWay.
+            if (task.route.found && !task.route.via.empty())
+            {
+                RouteLoopWatch& watch = sRouteLoopWatch[player->GetGUID()];
+                if (watch.taskStartedAt == task.startedAt && watch.lastVia == task.route.via &&
+                    direct + 80.0f > watch.bestDirectOnVia)
+                {
+                    if (++watch.sameViaCount >= 3)
+                    {
+                        LOG_INFO(ActivityLog, "activity: {} replanned the same route ({}) {} times without progress ({:.0f} yd left): "
+                            "switching off the road map", player->GetName(), task.route.via, uint32(watch.sameViaCount), direct);
+                        task.routeBlocked = true;
+                        task.route.found = false;
+                        sDryBridgeWaypoints.erase(player->GetGUID());
+                        if (OpenWayAfterRefusal(player, rt))
+                            return;
+                        task.noWay = true;
+                        return;
+                    }
+                }
+                else
+                {
+                    watch.taskStartedAt = task.startedAt;
+                    watch.lastVia = task.route.via;
+                    watch.sameViaCount = 1;
+                    watch.bestDirectOnVia = direct;
+                }
+            }
             // (Not for a walk that has no other way: any route is better than none.)
             // A travel is not walked straight in its place unless the path finder has a straight way, hop by hop: from
             // Theramore's pier the Shimmering Flats are 2256 yd away and 30702 yd by road (around the mountains, through

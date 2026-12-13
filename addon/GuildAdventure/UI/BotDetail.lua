@@ -270,11 +270,76 @@ function UI.FarmSourceTags(entry)
     if entry.sk then
         tags[#tags + 1] = "|cffffd100Skin|r"
     end
+    if entry.nd then
+        tags[#tags + 1] = "|cffc0a060" .. (entry.nsk == 182 and "Herb" or "Ore") .. "|r"
+    end
+    if entry.fi then
+        tags[#tags + 1] = "|cff60c0ffFish|r"
+    end
+    if entry.ct and entry.ct ~= "" then
+        tags[#tags + 1] = "|cffd0d0d0In " .. entry.ct .. "|r"
+    end
+    if entry.low then
+        tags[#tags + 1] = "|cff9d9d9dlow yield|r"
+    end
     if (entry.di or 0) > 0 then
         local label = (entry.dr and "Raid: " or "Dungeon: ") .. (entry.dn or "?")
         tags[#tags + 1] = "|cff6fa8ff" .. label .. "|r"
     end
     return table.concat(tags, ", ")
+end
+
+-- The gathering skill a FARM_ITEM's node or fishing source asks for, e.g. "Mining 175 or Fishing 225" (FQ4: never taught).
+function UI.FarmGatherNeed(entry)
+    if not entry then
+        return ""
+    end
+    local parts = {}
+    if entry.nd then
+        parts[#parts + 1] = string.format("%s %d", entry.nsk == 182 and "Herbalism" or "Mining", entry.nrq or 0)
+    end
+    if entry.fi then
+        parts[#parts + 1] = string.format("Fishing %d", entry.fsk or 0)
+    end
+    return table.concat(parts, " or ")
+end
+
+-- What a bot lacks for a FARM_ITEM it cannot farm now: a level for creatures, a gathering skill for nodes and water.
+function UI.FarmNeedText(entry, who)
+    local creatures = entry.mb or entry.el or entry.sk
+    local gather = UI.FarmGatherNeed(entry)
+    if creatures and gather ~= "" then
+        return string.format("%s needs level %d, or %s, for it.", who, entry.need or 0, gather)
+    elseif gather ~= "" then
+        return who .. " needs " .. gather .. " for it (a profession is never taught for a farm order)."
+    end
+    return string.format("%s needs level %d for it.", who, entry.need or 0)
+end
+
+-- The sources of a FARM_ITEM in one or more lines for a tooltip.
+function UI.FarmItemTooltip(entry)
+    local lines = {}
+    if (entry.k or 0) > 0 then
+        lines[#lines + 1] = string.format("%d kind%s of creature drop it, the lowest at level %d.", entry.k or 0,
+            (entry.k or 0) == 1 and "" or "s", entry.lv or 0)
+    end
+    if entry.nd then
+        lines[#lines + 1] = string.format("Gathered from %s (%s %d).", entry.nsk == 182 and "herbs" or "veins",
+            entry.nsk == 182 and "Herbalism" or "Mining", entry.nrq or 0)
+    end
+    if entry.fi then
+        lines[#lines + 1] = string.format("Fished (Fishing %d).", entry.fsk or 0)
+    end
+    if entry.ct and entry.ct ~= "" then
+        lines[#lines + 1] = "Found in " .. entry.ct .. "."
+    end
+    if entry.vn then
+        lines[#lines + 1] = "Sold by vendors."
+    end
+    if entry.low then
+        lines[#lines + 1] = "Every source gives it rarely."
+    end
+    return table.concat(lines, "\n")
 end
 
 -- A row of the farm order's item list: the name in its quality colour, source tag, and what the bot lacks for it.
@@ -289,7 +354,15 @@ function UI.FarmItemText(entry, bot)
     if entry.farm == false then
         text = text .. " |cff9d9d9d(run)|r"
     elseif entry.ok == false then
-        text = text .. string.format(" |cff808080(from level %d)|r", entry.need or 0)
+        local creatures = entry.mb or entry.el or entry.sk
+        local gather = UI.FarmGatherNeed(entry)
+        if creatures and gather ~= "" then
+            text = text .. string.format(" |cff808080(from level %d, or %s)|r", entry.need or 0, gather)
+        elseif gather ~= "" then
+            text = text .. " |cff808080(needs " .. gather .. ")|r"
+        else
+            text = text .. string.format(" |cff808080(from level %d)|r", entry.need or 0)
+        end
     end
     return text
 end
@@ -392,16 +465,14 @@ local function CreateOrders(parent)
                 local found = State.farm.g == bot.g and State.farm.items or {}
                 if #found == 0 then
                     items[#items + 1] = { text = State.farm.loaded and State.farm.g == bot.g and
-                        "|cff808080Nothing creatures drop matches|r" or "|cff808080Search for an item first|r", isTitle = true }
+                        "|cff808080Nothing farmable matches|r" or "|cff808080Search for an item first|r", isTitle = true }
                 end
                 for _, entry in ipairs(found) do
                     items[#items + 1] = {
                         text = UI.FarmItemText(entry, bot),
                         value = entry.item,
-                        tooltip = string.format("%d kind%s of creature drop it, the lowest at level %d.", entry.k or 0,
-                            (entry.k or 0) == 1 and "" or "s", entry.lv or 0)
-                            .. (entry.ok == false and ("\n|cffff8040" .. (bot.n or "The bot") .. " needs level " .. (entry.need or 0)
-                                .. " for it.|r") or ""),
+                        tooltip = UI.FarmItemTooltip(entry)
+                            .. (entry.ok == false and ("\n|cffff8040" .. UI.FarmNeedText(entry, bot.n or "The bot") .. "|r") or ""),
                     }
                 end
             end
@@ -882,14 +953,31 @@ local function RefreshOrders(f, bot)
                     parts[#parts + 1] = string.format("%d %s%s (lowest lvl %d).", entry.k or 0, kindDesc,
                         (entry.k or 0) == 1 and "" or "s", entry.lv or 0)
                 end
+                if entry.nd then
+                    parts[#parts + 1] = string.format("Gathered from %s (%s %d).", entry.nsk == 182 and "herbs" or "veins",
+                        entry.nsk == 182 and "Herbalism" or "Mining", entry.nrq or 0)
+                end
+                if entry.fi then
+                    parts[#parts + 1] = string.format("Fished (Fishing %d).", entry.fsk or 0)
+                end
+                if entry.ct and entry.ct ~= "" then
+                    parts[#parts + 1] = "Found in " .. entry.ct .. "."
+                end
+                if entry.low then
+                    parts[#parts + 1] = "|cff9d9d9dEvery source gives it rarely.|r"
+                end
                 if (entry.di or 0) > 0 then
                     parts[#parts + 1] = string.format("Drops in %s (%s).", entry.dn or "?", entry.dr and "raid" or "dungeon")
                 end
                 if entry.farm == false then
                     parts[#parts + 1] = "|cffffd100Use Open Run to farm this in a group.|r"
                 elseif entry.ok == false then
-                    parts[#parts + 1] = "|cffff8040" .. (bot.n or "It") .. " needs level " .. (entry.need or 0)
-                        .. (entry.el and " solo (or use Storage -> Farm orders for an elite group)." or " for it.") .. "|r"
+                    local need = UI.FarmNeedText(entry, bot.n or "It")
+                    if entry.el and not (entry.mb or entry.sk or entry.nd or entry.fi) then
+                        need = string.format("%s needs level %d solo (or use Storage -> Farm orders for an elite group).",
+                            bot.n or "It", entry.need or 0)
+                    end
+                    parts[#parts + 1] = "|cffff8040" .. need .. "|r"
                 end
                 f.zoneInfo:SetText(table.concat(parts, " "))
             else
@@ -898,7 +986,7 @@ local function RefreshOrders(f, bot)
         else
             local found = mine and #State.farm.items or 0
             f.zoneDD:SetSelected(nil, found > 0 and (found .. " found: choose one") or "Search for an item first")
-            f.zoneInfo:SetText("|cff9d9d9dType a name or an item id (or shift-click an item) and search. Supports drops, skinning, elites, vendors and dungeons.|r")
+            f.zoneInfo:SetText("|cff9d9d9dType a name or an item id (or shift-click an item) and search. Supports drops, skinning, elites, ore, herbs, fishing, containers, vendors and dungeons.|r")
         end
         f.autoAdvance:Hide()
         f.runsLabel:Hide()

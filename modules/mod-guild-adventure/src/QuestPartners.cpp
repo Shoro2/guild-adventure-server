@@ -76,6 +76,27 @@ namespace
         return bot.state == BotState::Active && (bot.order.type == OrderType::Auto || bot.order.type == OrderType::LevelZone);
     }
 
+    // The guild leader's own character takes part like a roster bot while the AI plays it on an order of its own (the owner,
+    // 2026-12-08, after Retadin, his level-60 paladin, went for Deathclasp, an elite group quest, alone: [quote left out]). Played by hand, or holding (no order), it does not.
+    bool PlaysOnItsOwn(AdventureGuild const& guild, GuildBot const& bot)
+    {
+        if (bot.guid == guild.leader && !guild.leaderPlanned)
+            return false;
+        return PlaysOnItsOwn(bot);
+    }
+
+    // The characters of a guild that can be quest partners: its roster bots, and its leader while the AI plays it.
+    std::vector<GuildBot const*> Candidates(AdventureGuild const& guild)
+    {
+        std::vector<GuildBot const*> list;
+        list.reserve(guild.bots.size() + 1);
+        for (auto const& [guid, bot] : guild.bots)
+            list.push_back(&bot);
+        if (guild.leaderPlanned && !guild.leader.IsEmpty())
+            list.push_back(&guild.leaderPlan);
+        return list;
+    }
+
     Player* InWorld(ObjectGuid guid)
     {
         Player* player = sGuildBotHolder.GetPlannedPlayer(guid);
@@ -93,8 +114,13 @@ bool QuestPartnerService::IsEnabled(Player const* player) const
 {
     if (!player || !GetSettings().squadsEnable)
         return false;
-    // Roster bots only: the guild leader (no squad can take it in) keeps the planner's old ways.
-    if (!sGuildAdventureMgr.FindGuildOfBot(player->GetGUID()))
+    // Roster bots, and the guild leader while the AI plays it on an order (it is always the one who walks to its partner:
+    // a squad's leader is a roster bot).
+    AdventureGuild const* guild = sGuildAdventureMgr.FindGuildOfMember(player->GetGUID());
+    if (!guild)
+        return false;
+    if (player->GetGUID() == guild->leader && (!guild->leaderPlanned || !PlaysOnItsOwn(*guild, guild->leaderPlan) ||
+        !sGuildBotHolder.GetPlannedPlayer(guild->leader)))
         return false;
     return sBotSettings.IsOn(player, Setting::SquadsQuestPartners);
 }
@@ -211,7 +237,7 @@ bool QuestPartnerService::IsSkipped(GuildBot const& bot, Player* player, uint32 
 {
     if (!IsEnabled(player) || player->GetQuestStatus(questId) != QUEST_STATUS_INCOMPLETE)
         return false;
-    AdventureGuild const* guild = sGuildAdventureMgr.FindGuildOfBot(bot.guid);
+    AdventureGuild const* guild = sGuildAdventureMgr.FindGuildOfMember(bot.guid);
     if (!guild || WhyHard(guild->ownerAccount, questId, player->GetLevel()).empty())
         return false;
     // Its partners stand beside it (a quest partner squad, or the owner's squad): it works the quest with them.
@@ -235,7 +261,7 @@ bool QuestPartnerService::AllowsPickup(GuildBot const& bot, Player* player, uint
 {
     if (!IsEnabled(player))
         return true;
-    AdventureGuild const* guild = sGuildAdventureMgr.FindGuildOfBot(bot.guid);
+    AdventureGuild const* guild = sGuildAdventureMgr.FindGuildOfMember(bot.guid);
     if (!guild || WhyHard(guild->ownerAccount, questId, player->GetLevel()).empty())
         return true;
     if (sSquadService.CountTogether(player, TogetherYards) >= 2)
@@ -252,9 +278,11 @@ bool QuestPartnerService::AllowsPickup(GuildBot const& bot, Player* player, uint
     bool const isGroup = IsGroupQuest(questId);
     uint32 const minPartners = isGroup ? MinPartnersFor(quest, player->GetLevel(), settings.squadsMaxSize) : 2u;
     uint32 potentialPeers = 0;
-    for (auto const& [guid, other] : guild->bots)
+    for (GuildBot const* candidate : Candidates(*guild))
     {
-        if (guid == bot.guid || !PlaysOnItsOwn(other))
+        GuildBot const& other = *candidate;
+        ObjectGuid const guid = other.guid;
+        if (guid == bot.guid || !PlaysOnItsOwn(*guild, other))
             continue;
         Player* holder = InWorld(guid);
         if (!holder || !IsEnabled(holder))
@@ -348,7 +376,7 @@ void QuestPartnerService::OnOwnerSplit(AdventureGuild const& guild, uint32 quest
 void QuestPartnerService::Split(AdventureGuild& guild, ObjectGuid member, ObjectGuid leader, uint32 questId, std::string const& why,
     bool retryLater)
 {
-    GuildBot const* memberBot = guild.FindBot(member);
+    GuildBot const* memberBot = guild.FindMember(member);
     GuildBot const* leaderBot = guild.FindBot(leader);
     std::string error;
     _idleSince.erase(member);
@@ -401,7 +429,7 @@ void QuestPartnerService::Update(AdventureGuild& guild)
     // (1) The partner links of this guild: met, done, turned round or parted.
     for (ObjectGuid const& member : sSquadService.GetPartnerMembers())
     {
-        GuildBot const* memberBot = guild.FindBot(member);
+        GuildBot const* memberBot = guild.FindMember(member);
         if (!memberBot)
             continue;
         ObjectGuid const leader = sSquadService.GetLeader(member);
@@ -423,10 +451,10 @@ void QuestPartnerService::Update(AdventureGuild& guild)
                 !memberPlayer ? memberBot->name : leaderBot ? leaderBot->name : std::string("its partner")), true);
             continue;
         }
-        if (!PlaysOnItsOwn(*memberBot) || !PlaysOnItsOwn(*leaderBot))
+        if (!PlaysOnItsOwn(guild, *memberBot) || !PlaysOnItsOwn(*leaderBot))
         {
             Split(guild, member, leader, questId, Acore::StringFormat("{} has another order or was benched",
-                !PlaysOnItsOwn(*memberBot) ? memberBot->name : leaderBot->name), false);
+                !PlaysOnItsOwn(guild, *memberBot) ? memberBot->name : leaderBot->name), false);
             continue;
         }
         if (!IsEnabled(memberPlayer) || !IsEnabled(leaderPlayer))
@@ -535,9 +563,11 @@ void QuestPartnerService::Update(AdventureGuild& guild)
 
     // (2) Bots that keep a hard quest for a partner: the line once, and pairs where two of them have the same.
     std::map<uint32, std::vector<Player*>> holders;
-    for (auto const& [guid, bot] : guild.bots)
+    for (GuildBot const* candidate : Candidates(guild))
     {
-        Player* player = PlaysOnItsOwn(bot) ? InWorld(guid) : nullptr;
+        GuildBot const& bot = *candidate;
+        ObjectGuid const guid = bot.guid;
+        Player* player = PlaysOnItsOwn(guild, bot) ? InWorld(guid) : nullptr;
         if (!player || !player->IsAlive() || !IsEnabled(player))
         {
             _announced.erase(guid);
@@ -591,6 +621,9 @@ void QuestPartnerService::Update(AdventureGuild& guild)
         {
             return a->GetLevel() != b->GetLevel() ? a->GetLevel() > b->GetLevel() : a->GetGUID() < b->GetGUID();
         });
+        // The guild leader's own character only ever walks to its partner (a squad's leader is a roster bot): it goes last,
+        // where every roster bot before it can take it in.
+        std::stable_partition(list.begin(), list.end(), [&guild](Player const* p) { return p->GetGUID() != guild.leader; });
         if (auto owner = _held.find(guild.ownerAccount); owner != _held.end())
             if (auto hold = owner->second.find(questId); hold != owner->second.end())
             {
@@ -621,7 +654,7 @@ void QuestPartnerService::Update(AdventureGuild& guild)
         for (std::size_t i = 0; i < list.size(); ++i)
         {
             Player* leader = list[i];
-            if (taken.count(leader->GetGUID()))
+            if (taken.count(leader->GetGUID()) || leader->GetGUID() == guild.leader)
                 continue;
             BotRuntime const* leaderRt = OrderService::Instance().FindRuntime(leader->GetGUID());
             uint32 const plansFor = leaderRt && leaderRt->targetZone ? leaderRt->targetZone : leader->GetZoneId();
@@ -702,9 +735,10 @@ std::vector<std::string> QuestPartnerService::DescribeGuild(AdventureGuild const
                 lines.push_back(Acore::StringFormat("Hard quest {} \"{}\": {} (for guild bots up to level {})", questId, QuestTitle(questId),
                     why, uint32(level)));
         }
-    for (auto const& [guid, bot] : guild.bots)
+    for (GuildBot const* candidate : Candidates(guild))
     {
-        Player* player = InWorld(guid);
+        GuildBot const& bot = *candidate;
+        Player* player = InWorld(bot.guid);
         if (!player)
             continue;
         std::string kept;

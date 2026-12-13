@@ -101,15 +101,42 @@ Protocol.SCHEMA = {
     SETCAT = { k = "str", n = "str", h = "str", o = "int" },
     SETDEF = {
         id = "int", k = "str", cat = "str", t = "str", min = "int", max = "int", st = "int", sc = "int", u = "str",
-        def = "int", pc = "bool", adv = "bool", opt = "str", n = "str", h = "str",
+        def = "int", pc = "bool", adv = "bool", opt = "str", n = "str", h = "str", grp = "str",
     },
     SETVALS_BEGIN = { n = "int" },
     SETVAL = { g = "int", v = "tuples" },
+    -- Configurable gear stat weights (StatWeights.h)
+    SWSUM_BEGIN = { n = "int", on = "bool" },
+    SWS = { cls = "int", tab = "int", var = "int", ph = "int", n = "int" },
+    SWB = { g = "int", n = "int" },
+    SWVALS_BEGIN = { n = "int", g = "int", cls = "int", tab = "int", var = "int", ph = "int", on = "bool" },
+    SW = {
+        st = "int", k = "str", n = "str", grp = "str", h = "str",
+        def = "int", hasd = "bool", gv = "int", hasg = "bool", bv = "int", hasb = "bool", eff = "int", src = "str",
+    },
     -- Dungeons for the readiness numbers of the BOT records (docs/protocol.md §7.20)
     -- Dungeon runs of the guild (docs/protocol.md "Dungeon runs")
     DRUNS_BEGIN = { n = "int" },
     DRUN = { g = "int", d = "int", dn = "str", ph = "int", b = "int", of = "int", nb = "str", w = "int", left = "int",
-        done = "int", min = "int", m = "intlist", why = "str", fi = "int", fin = "str", fd = "int", ft = "int" },
+        done = "int", min = "int", m = "intlist", why = "str", rid = "int", fi = "int", fin = "str", fd = "int", ft = "int" },
+    -- Dungeon & raid run history + detail (docs/protocol.md "Dungeon run history")
+    DHIST_BEGIN = { n = "int", d = "int" },
+    DHIST_ROW = {
+        id = "int", d = "int", dn = "str", raid = "bool", lg = "int", ln = "str",
+        st = "int", et = "int", dur = "int", out = "int", ot = "str",
+        bk = "int", bt = "int", tk = "int", dt = "int", wt = "int",
+        gc = "int", lc = "int", rc = "int",
+    },
+    DRDET_BEGIN = {
+        n = "int", found = "bool", id = "int", d = "int", dn = "str", raid = "bool", lg = "int", ln = "str",
+        st = "int", et = "int", dur = "int", out = "int", ot = "str",
+        bk = "int", bt = "int", tk = "int", dt = "int", wt = "int",
+        gc = "int", lc = "int", rc = "int", ros = "str",
+    },
+    DRBOSS = { ord = "int", e = "int", n = "str", t = "int", w = "int" },
+    DRLOOT = { t = "int", e = "int", n = "str", q = "int", c = "int", dp = "int", rt = "int",
+        wg = "int", wn = "str", wc = "int", src = "str" },
+    DRDEATH = { t = "int", w = "bool", vn = "str", vc = "int", ke = "int", kn = "str", sp = "str" },
     -- The preparation step of the dungeon run window (docs/protocol.md "Dungeon runs")
     DPREP_BEGIN = { n = "int", tl = "int", em = "int", cp = "int", cpon = "bool", ff = "bool", md = "int", gr = "int", gc = "int" },
     DITEM = { e = "int", n = "str", q = "int", k = "int", amt = "int", lvl = "int" },
@@ -128,6 +155,7 @@ Protocol.SCHEMA = {
         src = "str", mb = "bool", el = "bool", sk = "bool", vn = "bool", vp = "int", vb = "int",
         vu = "bool", vs = "int", vm = "int", vl = "str",
         di = "int", dn = "str", dr = "bool", ds = "bool", sb = "int", farm = "bool",
+        nd = "bool", nsk = "int", nrq = "int", fi = "bool", fsk = "int", ct = "str", low = "bool",
     },
     FARM_ORDERS_BEGIN = { n = "int" },
     FORDER = {
@@ -215,9 +243,16 @@ local RECORD_BLOCK = {
     SETCAT = "SETDEFS",
     SETDEF = "SETDEFS",
     SETVAL = "SETVALS",
+    SWS = "SWSUM",
+    SWB = "SWSUM",
+    SW = "SWVALS",
     MILESTONE = "MILESTONES",
     DUNGEON = "DUNGEONS",
     DRUN = "DRUNS",
+    DHIST_ROW = "DHIST",
+    DRBOSS = "DRDET",
+    DRLOOT = "DRDET",
+    DRDEATH = "DRDET",
     DITEM = "DPREP",
     CORDER = "CRAFT_ORDERS",
     CRAFTABLE = "CRAFTABLES",
@@ -408,6 +443,12 @@ local BLOCK_COMMIT = {
     DRUNS = function(block)
         State.SetDungeonRuns(block.items)
     end,
+    DHIST = function(block)
+        State.SetDungeonHistory(block.items)
+    end,
+    DRDET = function(block)
+        State.SetDungeonRunDetail(block.meta, block.items)
+    end,
     DPREP = function(block)
         State.SetDungeonPrep(block.meta, block.items)
     end,
@@ -496,6 +537,12 @@ local BLOCK_COMMIT = {
     end,
     SETVALS = function(block)
         State.ReplaceSettingValues(block.items)
+    end,
+    SWSUM = function(block)
+        State.ReplaceStatWeightsSummary(block.meta, block.items)
+    end,
+    SWVALS = function(block)
+        State.ReplaceStatWeights(block.meta, block.items)
     end,
     ORDER_QUEUE = function(block)
         State.SetOrderQueue(block.meta.g, block.items)
@@ -662,6 +709,7 @@ function Protocol.OnMessage(encoded)
     local blockKind = RECORD_BLOCK[op]
     local block = blockKind and openBlocks[blockKind]
     if block then
+        fields._op = op
         block.items[#block.items + 1] = fields
         return
     end
@@ -681,6 +729,18 @@ end
 function Protocol.Get(what, g)
     if State.IsConnected() then
         Protocol.Send("GET", { what = what, g = g })
+    end
+end
+
+function Protocol.GetDungeonHistory(dungeonId)
+    if State.IsConnected() then
+        Protocol.Send("GET", { what = "drunhist", d = dungeonId or 0 })
+    end
+end
+
+function Protocol.GetDungeonRunDetail(runId)
+    if State.IsConnected() and (runId or 0) > 0 then
+        Protocol.Send("GET", { what = "drundetail", id = runId })
     end
 end
 
@@ -1011,10 +1071,13 @@ local function OptionField(option)
         tostring(option.min or 0), tostring(option.max or 100) }, "\t")
 end
 
--- draft = { n, note, rng, rules = { list 0 first, then list 1 }, options = { ... } }
+-- draft = { n, note, tab, rng, rules = { list 0 first, then list 1 }, options = { ... } }
 function Protocol.SaveFightProfile(g, id, draft, cb)
     local fields = { g = g, id = id, n = draft.n or "", note = draft.note or "", rng = draft.rng or 0, rc = #draft.rules,
         oc = #draft.options }
+    if draft.tab ~= nil then
+        fields.tab = draft.tab
+    end
     for i, rule in ipairs(draft.rules) do
         fields["r" .. i] = RuleField(rule)
     end
@@ -1094,6 +1157,53 @@ function Protocol.SetSettings(g, set, clear, all, cb)
         fields.all = true
     end
     return Protocol.Request("SETTING_SET", fields, cb)
+end
+
+-- Configurable gear stat weights (StatWeights.h).
+function Protocol.GetStatWeightsSummary()
+    return Protocol.Send("GET", { what = "swsummary" })
+end
+
+function Protocol.GetStatWeights(g, cls, tab, var, ph)
+    local fields = { what = "swvals", g = g or 0 }
+    if (g or 0) == 0 then
+        fields.cls = cls or 1
+        fields.tab = tab or 0
+        fields.var = var or 0
+        fields.ph = ph or 0
+    end
+    return Protocol.Send("GET", fields)
+end
+
+function Protocol.SetStatWeights(g, cls, tab, var, ph, set, clear, all, allGuild, cb)
+    local tuples = {}
+    for st, value in pairs(set or {}) do
+        tuples[#tuples + 1] = { st, value }
+    end
+    table.sort(tuples, function(a, b)
+        return a[1] < b[1]
+    end)
+    local fields = { g = g or 0, v = tuples }
+    if (g or 0) == 0 then
+        fields.cls = cls or 1
+        fields.tab = tab or 0
+        fields.var = var or 0
+        fields.ph = ph or 0
+    else
+        if tab ~= nil then fields.tab = tab end
+        if var ~= nil then fields.var = var end
+        if ph ~= nil then fields.ph = ph end
+    end
+    if clear and #clear > 0 then
+        fields.del = clear
+    end
+    if all then
+        fields.all = true
+    end
+    if allGuild then
+        fields.allguild = true
+    end
+    return Protocol.Request("SW_SET", fields, cb)
 end
 
 function Protocol.AckAway()

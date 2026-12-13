@@ -833,6 +833,21 @@ namespace
                         bringsCreature = sWorldIndex.GetCreatureSpawns(entry).empty() && !_creditSources.count(entry) && !conditioned;
                         break;
                     }
+            // A quest item that puts an object down beside the objective's creature, which cannot be killed: the creature's
+            // script gives the credit while the object stands near it. "All Along the Watchtowers" (5097): the Beacon Torch
+            // puts a torch down, and each Andorhal tower credits a player it sees while a torch stands within 10 yd of it
+            // (npc_andorhal_tower). The planner made a help-with-spells plan of the tower (it is not selectable), and two
+            // bots gave the quest up for no progress (the owner's Alliance guild, 2026-12-08).
+            bool placesObject = false;
+            if (!related && isQuestProvidedOrDrop && !sWorldIndex.GetCreatureSpawns(entry).empty() && !NeedsUnitTarget(spell) &&
+                !QuestInteraction::CanKill(player, entry) && !_creditSources.count(entry) && !conditioned)
+                for (SpellEffectInfo const& effect : spell->Effects)
+                    if (effect.MiscValue > 0 && (effect.Effect == SPELL_EFFECT_TRANS_DOOR || effect.Effect == SPELL_EFFECT_SUMMON_OBJECT_WILD ||
+                        (effect.Effect >= SPELL_EFFECT_SUMMON_OBJECT_SLOT1 && effect.Effect <= SPELL_EFFECT_SUMMON_OBJECT_SLOT4)))
+                    {
+                        related = placesObject = true;
+                        break;
+                    }
             if (!related)
                 continue;
 
@@ -878,6 +893,15 @@ namespace
             plan.bringsCreature = bringsCreature;
             if (bringsCreature)
                 plan.brought = entry;
+            // (Used where it stands, a few yards from the creature: the object lands at the caster.)
+            if (placesObject)
+            {
+                plan.target = InteractionTarget::Creature;
+                plan.targetEntries = { entry };
+                plan.walkObjects.clear();
+                plan.range = 6.0f;
+                plan.placesObject = true;
+            }
             if (plan.target == InteractionTarget::None && plan.walkObjects.empty() && !bringsCreature)
             {
                 // Nowhere named: use it next to the objective's creature (an area effect, a credit by proximity).
@@ -904,10 +928,13 @@ namespace
                     if (rule.actRange > 0.0f)
                         plan.range = std::min(plan.range, rule.actRange);
                 }
-            plan.describe = Acore::StringFormat("use {} on {}{}{}", ItemName(itemId), plan.target == InteractionTarget::Creature ?
-                CreatureName(plan.targetEntries.front()) : plan.target == InteractionTarget::GameObject ?
-                ObjectName(plan.targetEntries.front()) : (plan.walkObjects.empty() ? std::string("the spot") :
-                Acore::StringFormat("next to {}", ObjectName(plan.walkObjects.front()))),
+            std::string const where = plan.target == InteractionTarget::Creature ?
+                Acore::StringFormat("{} {}", placesObject ? "next to" : "on", CreatureName(plan.targetEntries.front())) :
+                plan.target == InteractionTarget::GameObject ?
+                Acore::StringFormat("{} {}", placesObject ? "next to" : "on", ObjectName(plan.targetEntries.front())) :
+                (plan.walkObjects.empty() ? std::string("at the spot") :
+                Acore::StringFormat("next to {}", ObjectName(plan.walkObjects.front())));
+            plan.describe = Acore::StringFormat("use {} {}{}{}", ItemName(itemId), where,
                 plan.weakenBelow ? Acore::StringFormat(" below {}% health", uint32(plan.weakenBelow)) : std::string(),
                 bringsCreature ? Acore::StringFormat(" and {} {}", QuestInteraction::CanKill(player, entry) ? "fight" : "defend",
                     CreatureName(entry)) : std::string());
@@ -1596,8 +1623,11 @@ std::string QuestInteraction::UseGameObject(Player* player, GameObject* object)
                 if (info && HasEffect(info, SPELL_EFFECT_OPEN_LOCK, int32(lock->Index[i])))
                 {
                     SpellCastResult const result = player->CastSpell(object, spellId, true);
-                    return Acore::StringFormat("open-lock spell {} for lock {} type {} (result {}), loot window {}", spellId,
-                        lock->ID, lock->Index[i], uint32(result), player->GetLootGUID() == object->GetGUID() ? "yes" : "no");
+                    if (result == SPELL_CAST_OK || object->GetGoType() != GAMEOBJECT_TYPE_GOOBER)
+                        return Acore::StringFormat("open-lock spell {} for lock {} type {} (result {}), loot window {}", spellId,
+                            lock->ID, lock->Index[i], uint32(result), player->GetLootGUID() == object->GetGUID() ? "yes" : "no");
+                    // Goobers with tinkering/quest locks whose open-lock spell fails fall back to direct CMSG_GAMEOBJ_USE.
+                    break;
                 }
             }
         }

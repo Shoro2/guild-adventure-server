@@ -377,3 +377,40 @@ function Data.FormatAgo(seconds)
     end
     return math.floor(seconds / 86400) .. " d ago"
 end
+
+-------------------------------------------------------------------------------
+-- Spec profiles for gear stat weights (32 profiles matching GA_world.ga_stat_weight)
+-------------------------------------------------------------------------------
+
+Data.SPEC_PROFILES = {
+    [1]  = { { tab = 0, var = 0, name = "Arms" }, { tab = 1, var = 0, name = "Fury" }, { tab = 2, var = 0, name = "Protection" } },
+    [2]  = { { tab = 0, var = 0, name = "Holy" }, { tab = 1, var = 0, name = "Protection" }, { tab = 2, var = 0, name = "Retribution" } },
+    [3]  = { { tab = 0, var = 0, name = "Beast Mastery" }, { tab = 1, var = 0, name = "Marksmanship" }, { tab = 2, var = 0, name = "Survival" } },
+    [4]  = { { tab = 0, var = 0, name = "Assassination" }, { tab = 1, var = 0, name = "Combat" }, { tab = 2, var = 0, name = "Subtlety" } },
+    [5]  = { { tab = 0, var = 0, name = "Discipline" }, { tab = 1, var = 0, name = "Holy" }, { tab = 2, var = 0, name = "Shadow" } },
+    [6]  = {
+        { tab = 0, var = 0, name = "Blood (DPS)" }, { tab = 0, var = 1, name = "Blood (Tank)" },
+        { tab = 1, var = 0, name = "Frost" }, { tab = 2, var = 0, name = "Unholy" },
+    },
+    [7]  = { { tab = 0, var = 0, name = "Elemental" }, { tab = 1, var = 0, name = "Enhancement" }, { tab = 2, var = 0, name = "Restoration" } },
+    [8]  = { { tab = 0, var = 0, name = "Arcane" }, { tab = 1, var = 0, name = "Fire" }, { tab = 2, var = 0, name = "Frost" } },
+    [9]  = { { tab = 0, var = 0, name = "Affliction" }, { tab = 1, var = 0, name = "Demonology" }, { tab = 2, var = 0, name = "Destruction" } },
+    [11] = {
+        { tab = 0, var = 0, name = "Balance" }, { tab = 1, var = 0, name = "Feral (DPS)" },
+        { tab = 1, var = 1, name = "Feral (Tank)" }, { tab = 2, var = 0, name = "Restoration" },
+    },
+}
+
+Data.STAT_WEIGHT_GROUPS = { "Primary", "Offensive", "Caster & Healer", "Defensive" }
+
+function Data.SpecProfileName(classId, tab, variant)
+    local list = Data.SPEC_PROFILES[classId]
+    if list then
+        for _, p in ipairs(list) do
+            if p.tab == tab and p.var == (variant or 0) then
+                return p.name
+            end
+        end
+    end
+    return "Tree " .. tostring(tab or 0)
+end

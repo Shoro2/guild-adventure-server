@@ -62,7 +62,7 @@ namespace
         { PerkKind::NoReagents,       "no_reagents" },
         { PerkKind::InstantFlight,    "instant_flight" },
         { PerkKind::AllFlightPaths,   "all_flight_paths" },
-        { PerkKind::MaterialsStorage, "materials_storage" },
+        // perk id 9 ("materials_storage", Material Haulers) retired: guild storage is permanently unlocked from the start.
         { PerkKind::DropChance,       "drop_chance" },
         { PerkKind::CraftSpeed,       "craft_speed" },
         { PerkKind::GatherSpeed,      "gather_speed" },
@@ -162,6 +162,17 @@ void PerkService::LoadTemplates()
 
 void PerkService::Load()
 {
+    constexpr uint32 RetiredMaterialsStoragePerkId = 9;
+    constexpr uint32 RetiredMaterialsStorageCost = 100;
+
+    struct RetiredPerkRow
+    {
+        uint32 owner = 0;
+        uint8 rank = 0;
+        uint32 spent = 0;
+    };
+    std::vector<RetiredPerkRow> retired;
+
     _ranks.clear();
     _spent.clear();
     _granted.clear();
@@ -174,17 +185,55 @@ void PerkService::Load()
             uint32 const owner = fields[0].Get<uint32>();
             uint32 const perkId = fields[1].Get<uint32>();
             uint8 const rank = fields[2].Get<uint8>();
+            uint32 const spent = fields[3].Get<uint32>();
             if (!perkId)
             {
-                _granted[owner] += fields[3].Get<uint32>(); // perk id 0: points a GM granted
+                _granted[owner] += spent; // perk id 0: points a GM granted
+                continue;
+            }
+            if (perkId == RetiredMaterialsStoragePerkId)
+            {
+                retired.push_back({ owner, rank, spent });
                 continue;
             }
             if (rank)
                 _ranks[owner][perkId] = rank;
-            _spent[owner] += fields[3].Get<uint32>();
+            _spent[owner] += spent;
             ++count;
         } while (result->NextRow());
     }
+
+    // One-time migration for existing guilds that bought the retired Material Haulers perk (id 9): delete the row so
+    // any spent guild points return automatically, and refund gold-bought ranks back to the guild bank.
+    for (RetiredPerkRow const& row : retired)
+    {
+        CharacterDatabase.Execute("DELETE FROM ga_guild_perk WHERE owner_account = {} AND perk_id = {}", row.owner, RetiredMaterialsStoragePerkId);
+        if (row.spent > 0)
+        {
+            LOG_INFO("module", "mod-guild-adventure: retired perk Material Haulers removed for account {}: refunded {} guild points",
+                row.owner, row.spent);
+            if (AdventureGuild* guild = sGuildAdventureMgr.FindGuild(row.owner))
+                RecordEvent(*guild, "PERK", ObjectGuid::Empty,
+                    Acore::StringFormat("Guild storage is now permanently unlocked from the start; {} guild points spent on Material Haulers were refunded.",
+                        row.spent));
+        }
+        else if (row.rank > 0)
+        {
+            uint64 const goldRefund = uint64(RetiredMaterialsStorageCost) * GoldPerPoint();
+            bool const deposited = goldRefund > 0 && GuildBank::Deposit(row.owner, goldRefund, "refunded retired guild perk Material Haulers");
+            LOG_INFO("module", "mod-guild-adventure: retired perk Material Haulers removed for account {}: {} ({} copper)",
+                row.owner, deposited ? "refunded gold to guild bank" : "cleared", goldRefund);
+            if (AdventureGuild* guild = sGuildAdventureMgr.FindGuild(row.owner))
+            {
+                std::string const msg = deposited
+                    ? Acore::StringFormat("Guild storage is now permanently unlocked from the start; {} spent on Material Haulers was refunded to the guild bank.",
+                        GuildBudget::MoneyText(uint32(std::min<uint64>(goldRefund, UINT32_MAX))))
+                    : std::string("Guild storage is now permanently unlocked from the start; the retired perk Material Haulers was removed.");
+                RecordEvent(*guild, "PERK", ObjectGuid::Empty, msg);
+            }
+        }
+    }
+
     _dirty = true;
     RebuildSnapshot();
     LOG_INFO("module", "mod-guild-adventure: loaded {} guild perk ranks", count);
@@ -685,7 +734,7 @@ void PerkService::OnLooted(ObjectGuid character, uint32 itemEntry)
             sLootService.OnLooted(player, item);
         }
     }
-    else if (uint32 const owner = sStorageService.GetOwnerOf(player))
+    else if (uint32 const owner = sStorageService.GetStorageOwnerOf(player))
         sStorageService.Add(owner, proto, 0, 1);
 
     if (GetSettings().debug)

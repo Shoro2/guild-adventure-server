@@ -1,0 +1,66 @@
+diff --git a/src/Ai/Base/Value/ItemUsageValue.cpp b/src/Ai/Base/Value/ItemUsageValue.cpp
+--- a/src/Ai/Base/Value/ItemUsageValue.cpp
++++ b/src/Ai/Base/Value/ItemUsageValue.cpp
+@@ -306,24 +306,48 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto,
+     if (itemScore)
+         shouldEquip = true;
+ 
+     // CanEquipArmor checks armor material proficiency (Cloth/Leather/Mail/Plate/Shield) and rejects every
+-    // ITEM_SUBCLASS_ARMOR_MISC piece (rings, necks, trinkets, holdables, relics); skip it for those slots so
+-    // existingShouldEquip stays true and EquipUpgradeThreshold is enforced.
++    // ITEM_SUBCLASS_ARMOR_MISC piece (rings, necks, trinkets, holdables, relics) as well as any cloak or armor
++    // piece whose stats come solely from On-Equip spells (StatsCount == 0, e.g. Mageflame Cloak +18 Spell Power).
++    // Skip CanEquipArmor for cloaks and On-Equip-only armor matching the class's armor material so
++    // existingShouldEquip stays true and EquipUpgradeThreshold is enforced.
+     auto isArmorMaterialChecked = [](ItemTemplate const* p)
+     {
+         return p->Class == ITEM_CLASS_ARMOR &&
+                p->SubClass != ITEM_SUBCLASS_ARMOR_MISC &&
++               p->InventoryType != INVTYPE_CLOAK &&
+                p->InventoryType != INVTYPE_NECK &&
+                p->InventoryType != INVTYPE_FINGER &&
+                p->InventoryType != INVTYPE_TRINKET &&
+                p->InventoryType != INVTYPE_HOLDABLE &&
+                p->InventoryType != INVTYPE_RELIC;
+     };
++    auto armorAllowed = [&](ItemTemplate const* p, float score)
++    {
++        if (!isArmorMaterialChecked(p))
++            return true;
++        if (sRandomItemMgr.CanEquipArmor(p, bot->getClass(), bot->GetLevel()))
++            return true;
++        if (score <= 0.0f)
++            return false;
++        for (uint8 j = 0; j < MAX_ITEM_PROTO_STATS; ++j)
++            if (p->ItemStat[j].ItemStatValue != 0)
++                return false;
++        uint8 const cls = bot->getClass();
++        uint8 const lvl = bot->GetLevel();
++        uint32 const requiredSubClass = (cls == CLASS_WARRIOR || cls == CLASS_PALADIN || cls == CLASS_DEATH_KNIGHT)
++            ? (lvl >= 40 ? ITEM_SUBCLASS_ARMOR_PLATE : ITEM_SUBCLASS_ARMOR_MAIL)
++            : (cls == CLASS_HUNTER || cls == CLASS_SHAMAN)
++                ? (lvl >= 40 ? ITEM_SUBCLASS_ARMOR_MAIL : ITEM_SUBCLASS_ARMOR_LEATHER)
++                : (cls == CLASS_DRUID || cls == CLASS_ROGUE)
++                    ? ITEM_SUBCLASS_ARMOR_LEATHER
++                    : ITEM_SUBCLASS_ARMOR_CLOTH;
++        return p->SubClass == requiredSubClass;
++    };
+ 
+     if (itemProto->Class == ITEM_CLASS_WEAPON && !sRandomItemMgr.CanEquipWeapon(itemProto, bot->getClass()))
+         shouldEquip = false;
+-    if (isArmorMaterialChecked(itemProto) &&
+-        !sRandomItemMgr.CanEquipArmor(itemProto, bot->getClass(), bot->GetLevel()))
++    if (!armorAllowed(itemProto, itemScore))
+         shouldEquip = false;
+ 
+     uint8 possibleSlots = 1;
+@@ -419,8 +443,7 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto,
+         if (oldItemProto->Class == ITEM_CLASS_WEAPON && !sRandomItemMgr.CanEquipWeapon(oldItemProto, bot->getClass()))
+             existingShouldEquip = false;
+ 
+-        if (isArmorMaterialChecked(oldItemProto) &&
+-            !sRandomItemMgr.CanEquipArmor(oldItemProto, bot->getClass(), bot->GetLevel()))
++        if (!armorAllowed(oldItemProto, oldScore))
+             existingShouldEquip = false;
+ 
+         // uint32 oldItemPower = sRandomItemMgr.GetLiveStatWeight(bot, oldItemProto->ItemId);

@@ -5,9 +5,11 @@
 
 #include "LootService.h"
 #include "Bag.h"
+#include "DungeonHistory.h"
 #include "DungeonRoles.h"
 #include "Farming.h"
 #include "Fishing.h"
+#include "Glyphs.h"
 #include "OrderService.h"
 #include "BotDriver.h"
 #include "BotSettings.h"
@@ -22,6 +24,7 @@
 #include "GuildAdventureUtil.h"
 #include "GuildBank.h"
 #include "GuildBotHolder.h"
+#include "DBCStores.h"
 #include "Item.h"
 #include "Log.h"
 #include "LootMgr.h"
@@ -403,7 +406,7 @@ std::vector<LootLogEntry> LootService::TakeNewLog(uint32 owner)
 // Loot routing
 // ---------------------------------------------------------------------------------------------------------------
 
-void LootService::OnLooted(Player* player, Item* item)
+void LootService::OnLooted(Player* player, Item* item, uint32 count)
 {
     if (!player || !item || !IsModuleEnabled() || !GetSettings().lootFilterEnable)
         return;
@@ -411,7 +414,7 @@ void LootService::OnLooted(Player* player, Item* item)
     if (!sStorageService.GetOwnerOf(player))
         return;
     std::lock_guard<std::mutex> lock(_queueLock);
-    _queue.push_back({ player->GetGUID(), item->GetGUID() });
+    _queue.push_back({ player->GetGUID(), item->GetGUID(), count });
 }
 
 bool LootService::IsAIPlayed(Player* player)
@@ -455,6 +458,8 @@ LR::Verdict LootService::Test(Player* player, Item* item)
             ? uint8(LR::ActionSell) : IsAIPlayed(player) ? guild.settings.defaultAi : guild.settings.defaultPlayer;
         verdict.position = 0;
     }
+    if (verdict.result == LR::ActionStore && !sStorageService.HasAccess(player))
+        verdict.result = LR::ActionKeep;
     return verdict;
 }
 
@@ -544,6 +549,7 @@ void LootService::SweepFullBags()
                 _lastCardLook[guid] = now;
                 StoreDarkmoonCards(player);
                 StoreReputationTurnIns(player);
+                StoreCollectionPages(player);
             }
             bool const tight = player->GetFreeInventorySpace() < SweepBelowFreeSlots;
             auto last = _lastSweep.find(guid);
@@ -558,27 +564,35 @@ void LootService::SweepFullBags()
                 continue;
             _lastSweep[guid] = now;
             // Gear it has worn and will not wear again: an enchanter disenchants it where it stands (WG1; the sale
-            // waits for a vendor visit). Not part of the automatic storing, so without the perk too.
+            // waits for a vendor visit).
             HandleWornGear(player, nullptr);
-            // The sweep is part of the automatic storing: the guild perk Material Haulers.
-            if (sPerkService.Has(guid, PerkKind::MaterialsStorage))
-                SweepBags(player);
+            // Guild storage is permanently unlocked from the start; per-character Storage.Access is enforced in Process.
+            SweepBags(player);
         }
     }
 }
 
 uint32 LootService::StoreDarkmoonCards(Player* player)
 {
-    if (!sBotSettings.IsOn(player, Setting::StorageDarkmoonCards))
+    if (!sStorageService.HasAccess(player) || !sBotSettings.IsOn(player, Setting::StorageDarkmoonCards))
         return 0;
     return StoreCarried(player, &StorageService::IsDarkmoonCard, "the Darkmoon cards");
 }
 
 uint32 LootService::StoreReputationTurnIns(Player* player)
 {
-    if (!sBotSettings.IsOn(player, Setting::StorageReputationTurnIns))
+    if (!sStorageService.HasAccess(player) || !sBotSettings.IsOn(player, Setting::StorageReputationTurnIns))
         return 0;
-    return StoreCarried(player, &StorageService::IsReputationTurnIn, "the reputation turn-ins");
+    return StoreCarried(player, &StorageService::IsReputationTurnIn, "the reputation turn-ins")
+        + StoreCarried(player, &StorageService::IsSetToken, "the set tokens");
+}
+
+uint32 LootService::StoreCollectionPages(Player* player)
+{
+    if (!sStorageService.HasAccess(player) || !sBotSettings.IsOn(player, Setting::StorageCollectionPages))
+        return 0;
+    // (StoreCarried leaves what an open quest of the character asks for in its bags.)
+    return StoreCarried(player, &StorageService::IsCollectionPage, "the collection pages");
 }
 
 uint32 LootService::StoreCarried(Player* player, bool (*kind)(uint32), char const* what)
@@ -631,10 +645,9 @@ uint32 LootService::StoreCarried(Player* player, bool (*kind)(uint32), char cons
 
 uint32 LootService::SweepBags(Player* player)
 {
-    // Not while an enchantment is under way: its scroll or vellum lies in the bags for the second before the cast, and
-    // the sweep put it back into the guild storage (round 233: Magefrost took a Scroll of Enchant Bracer - Greater
-    // Intellect, the half-hourly sweep stored it in the same second, and the cast found no scroll).
-    if (player && sProfessions.IsEnchanting(player->GetGUID()))
+    // Not while an enchantment or glyph application is under way: its scroll/vellum/glyph lies in the bags for the
+    // seconds before/during the cast, and the sweep would otherwise put it right back into the guild storage.
+    if (player && (sProfessions.IsEnchanting(player->GetGUID()) || sGlyphs.IsApplying(player->GetGUID())))
         return 0;
     std::vector<Looted> items;
     auto add = [&](Item* item)
@@ -761,20 +774,42 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
         return;
 
     GuildLoot& guild = Guild(owner);
+    bool const ai = IsAIPlayed(player);
+    uint32 const itemEntry = item->GetEntry();
+    uint32 const lootedCount = looted.count ? std::min<uint32>(looted.count, item->GetCount()) : item->GetCount();
+    // Even if the guild turned its loot filter off, farm order progress and farmed containers (FA-5) still act.
     if (!guild.settings.filterEnabled)
+    {
+        if (ai && !fromBags && Farming::IsOrderItem(player->GetGUID(), itemEntry))
+            sOrderService.OnFarmLoot(player->GetGUID(), itemEntry, lootedCount);
+        if (ai && ContainerKindOf(item->GetTemplate()) != ContainerKind::None && Farming::IsOrderContainer(player->GetGUID(), itemEntry))
+        {
+            if (!CannotOpen(player, item))
+                OpenContainer(player, item, fromBags ? "from its bags" : "looted");
+        }
         return;
+    }
 
+    bool const storageAccess = sStorageService.HasAccess(player);
     LR::ItemFacts const facts = Facts(player, item);
     LR::Verdict const verdict = LR::Evaluate(guild.rules, facts, AllowedMask());
-    bool const ai = IsAIPlayed(player);
     // The Darkmoon Faire cards and decks go into the guild storage (the owner, 2026-11-25: [quote left out]). Quest items to the game, so no rule of the loot filter touches them
-    // (not sold, disenchanted or deleted) and they are never junk; neither Material Haulers nor what a bot would do with
-    // them holds them back. The bags of the character the owner plays are his: he puts them in by hand.
-    bool const darkmoon = ai && StorageService::IsDarkmoonCard(facts.entry) && sBotSettings.IsOn(player, Setting::StorageDarkmoonCards);
-    // The reputation turn-ins likewise (the owner, 2026-11-25, the design log section 7 RT1): into the guild storage, not sold.
-    bool const turnIn = ai && !darkmoon && StorageService::IsReputationTurnIn(facts.entry) &&
+    // (not sold, disenchanted or deleted) and they are never junk. The bags of the character the owner plays are his: he
+    // puts them in by hand.
+    bool const darkmoon = storageAccess && ai && StorageService::IsDarkmoonCard(facts.entry) &&
+        sBotSettings.IsOn(player, Setting::StorageDarkmoonCards);
+    // The reputation turn-ins and set tokens likewise (the owner, 2026-11-25 RT1 & 2026-12-13 ZG/AQ): into the guild
+    // storage, not sold; for the owner's own character on fresh loot (!fromBags) too so raiding drops do not clog
+    // his bags while items he took out of the storage stay with him.
+    bool const setToken = storageAccess && (ai || !fromBags) && !darkmoon && StorageService::IsSetToken(facts.entry) &&
         sBotSettings.IsOn(player, Setting::StorageReputationTurnIns);
-    if (verdict.result == LR::ResultProtected && !darkmoon && !turnIn)
+    bool const turnIn = storageAccess && (ai || !fromBags) && !darkmoon && !setToken && StorageService::IsReputationTurnIn(facts.entry) &&
+        sBotSettings.IsOn(player, Setting::StorageReputationTurnIns);
+    // The pages of a collection likewise (the owner, 2026-12-08, the design log section 7 CP1): into the guild storage, and a
+    // bot whose log has the quest takes the pages it lacks out of it (QuestSupply).
+    bool const page = storageAccess && ai && !darkmoon && !setToken && !turnIn && StorageService::IsCollectionPage(facts.entry) &&
+        sBotSettings.IsOn(player, Setting::StorageCollectionPages);
+    if (verdict.result == LR::ResultProtected && !darkmoon && !setToken && !turnIn && !page)
         return;
 
     if (fromBags && !ai)
@@ -789,9 +824,10 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
     // 2026-11-13: [quote left out]): what comes out is loot like any other and comes back through the filter. One it cannot open right now (a
     // fight, full bags) waits in its bags for the next look (OpenContainersStep). A lockbox it cannot pick, and a
     // container a rule of the guild sends elsewhere (keep, sell, delete), go the usual way.
+    bool const farmContainer = ai && Farming::IsOrderContainer(player->GetGUID(), facts.entry);
     if (ai && ContainerKindOf(item->GetTemplate()) != ContainerKind::None
         && (verdict.result == LR::ResultNoRule || verdict.result == LR::ActionStore)
-        && sBotSettings.IsOn(player, Setting::LootOpenContainers))
+        && (sBotSettings.IsOn(player, Setting::LootOpenContainers) || farmContainer))
     {
         char const* reason = CannotOpen(player, item);
         if (!reason && OpenContainer(player, item, fromBags ? "from its bags" : "looted"))
@@ -800,30 +836,26 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
             return; // stays in the bags until it can
     }
     uint8 action = verdict.result < LR::ActionCount ? verdict.result : (ai ? guild.settings.defaultAi : guild.settings.defaultPlayer);
-    // Loot goes into the guild storage by itself only once the guild bought the perk Material Haulers (the owner, 2026-11-12:
-    // [quote left out]): until then loot no rule decides stays in the
-    // bags. With it the defaults act (the bots' loot into the storage), and the crafting materials the owner's own
-    // character loots go there too. A rule's own decision ("to the storage" included) works either way.
-    // Junk is sold at once (the owner, 2026-11-12: [quote left out]): before the guild's default, after its own rules.
-    // What the character's farm order is for (the order FARM, Farming.h) goes into the guild storage: the leader sent
-    // it out for exactly this item. It is never junk, and neither Material Haulers nor the bot's own use of it holds
-    // it back; a rule of the guild that names it still decides.
+    // Guild storage is permanently unlocked from the start (Material Haulers perk retired): by default bots' loot and
+    // crafting materials the owner's own character loots go into the guild storage, unless Storage.Access is turned off
+    // for that character. Junk is sold at once (the owner, 2026-11-12): before the guild's default, after its own rules.
+    // What the character's farm order is for (the order FARM, Farming.h) goes into the guild storage when storage access
+    // is on: it is never junk, and a rule of the guild that names it still decides.
     bool const isOrderItem = ai && Farming::IsOrderItem(player->GetGUID(), facts.entry);
     if (isOrderItem && !fromBags)
-        sOrderService.OnFarmLoot(player->GetGUID(), facts.entry, item->GetCount());
+        sOrderService.OnFarmLoot(player->GetGUID(), facts.entry, lootedCount);
     bool const farmed = isOrderItem && verdict.result == LR::ResultNoRule;
     bool const junk = !farmed && verdict.result == LR::ResultNoRule
         && IsJunk(owner, item->GetTemplate(), item->GetItemRandomPropertyId(), JunkQuality(player), KeepWornGear(player));
     if (farmed)
-        action = LR::ActionStore;
+        action = storageAccess ? LR::ActionStore : LR::ActionKeep;
     else if (junk)
         action = LR::ActionSell;
     else if (verdict.result == LR::ResultNoRule)
     {
-        bool const haulers = sPerkService.Has(player->GetGUID(), PerkKind::MaterialsStorage);
-        if (!haulers && action == LR::ActionStore)
+        if (!storageAccess && action == LR::ActionStore)
             action = LR::ActionKeep;
-        else if (haulers && !ai && !fromBags && PerkService::IsMaterial(item->GetTemplate()))
+        else if (storageAccess && !ai && !fromBags && PerkService::IsMaterial(item->GetTemplate()))
             action = LR::ActionStore;
     }
     // A sweep only moves what would leave the bags; what stays is no news.
@@ -838,10 +870,20 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
         action = LR::ActionStore;
         why = item->GetTemplate()->StartQuest ? "a Darkmoon deck" : "a Darkmoon card";
     }
+    else if (setToken && !NeededForQuest(player, item, ai))
+    {
+        action = LR::ActionStore;
+        why = "a set token";
+    }
     else if (turnIn && !NeededForQuest(player, item, ai))
     {
         action = LR::ActionStore;
         why = "a reputation turn-in";
+    }
+    else if (page && !NeededForQuest(player, item, ai))
+    {
+        action = LR::ActionStore;
+        why = "a collection page";
     }
     else if (action != LR::ActionKeep && (ai || verdict.result == LR::ResultNoRule) && NeededForQuest(player, item, ai))
     {
@@ -887,6 +929,12 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
         action = !ai ? LR::ActionKeep : item->GetTemplate()->SellPrice ? LR::ActionSell : LR::ActionDelete;
         why = ai ? "ammunition it does not shoot" : "ammunition is not stored";
     }
+    if (action == LR::ActionStore && !storageAccess)
+    {
+        action = LR::ActionKeep;
+        if (why.empty())
+            why = "storage access is off";
+    }
 
     if (fromBags && action == LR::ActionKeep)
         return;
@@ -921,13 +969,22 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
 void LootService::Act(Player* player, uint32 owner, GuildLoot& guild, Item* item, uint8 action, ChatBatch* chat)
 {
     LootLogEntry& entry = guild.log.back();
+    ObjectGuid const itemGuid = item->GetGUID();
     ItemTemplate const* proto = item->GetTemplate();
     uint32 const count = item->GetCount();
     uint8 outcome = action;
 
-    // The fallback of mod-loot-filter: what the storage takes goes there, anything else stays in the bags.
+    // The fallback of mod-loot-filter: what the storage takes goes there (when this character has storage access),
+    // anything else stays in the bags.
     auto storeOrKeep = [&](char const* keptWhy)
     {
+        if (!sStorageService.HasAccess(player))
+        {
+            outcome = LR::ActionKeep;
+            if (entry.why.empty())
+                entry.why = keptWhy ? keptWhy : "storage access is off";
+            return;
+        }
         std::string error;
         if (sStorageService.DepositItem(player, item, error))
         {
@@ -975,12 +1032,13 @@ void LootService::Act(Player* player, uint32 owner, GuildLoot& guild, Item* item
             Loot loot;
             loot.FillLoot(proto->DisenchantID, LootTemplates_Disenchant, player, true);
             player->DestroyItem(item->GetBagSlot(), item->GetSlot(), true);
+            bool const toStorage = sStorageService.HasAccess(player);
             for (LootItem const& lootItem : loot.items)
             {
                 ItemTemplate const* matProto = sObjectMgr->GetItemTemplate(lootItem.itemid);
                 if (!matProto)
                     continue;
-                if (sStorageService.Add(owner, matProto, 0, lootItem.count))
+                if (toStorage && sStorageService.Add(owner, matProto, 0, lootItem.count))
                     continue;
                 ItemPosCountVec dest;
                 if (player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, lootItem.itemid, lootItem.count) == EQUIP_ERR_OK)
@@ -1002,6 +1060,7 @@ void LootService::Act(Player* player, uint32 owner, GuildLoot& guild, Item* item
     }
 
     entry.outcome = outcome;
+    sDungeonHistory.OnLootAction(player, itemGuid, proto, count, outcome);
     switch (outcome)
     {
         case LR::ActionStore:
@@ -1155,13 +1214,14 @@ uint32 LootService::HandleWornGear(Player* player, Creature* vendor)
             loot.FillLoot(proto->DisenchantID, LootTemplates_Disenchant, player, true);
             player->DestroyItem(item->GetBagSlot(), item->GetSlot(), true);
             std::string got;
+            bool const toStorage = sStorageService.HasAccess(player);
             for (LootItem const& lootItem : loot.items)
             {
                 ItemTemplate const* material = sObjectMgr->GetItemTemplate(lootItem.itemid);
                 if (!material)
                     continue;
                 got += Acore::StringFormat("{}{} x {}", got.empty() ? "" : ", ", uint32(lootItem.count), material->Name1);
-                if (sStorageService.Add(owner, material, 0, lootItem.count))
+                if (toStorage && sStorageService.Add(owner, material, 0, lootItem.count))
                     continue;
                 ItemPosCountVec dest;
                 if (player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, lootItem.itemid, lootItem.count) == EQUIP_ERR_OK)
@@ -1177,8 +1237,8 @@ uint32 LootService::HandleWornGear(Player* player, Creature* vendor)
             ++guild.pendingDisenchanted;
             AddStorageLog(owner, player->GetGUID(), entry, randomProperty, count, LR::ActionDisenchant, 0,
                 "worn, it will not wear it again: " + (got.empty() ? std::string("nothing") : got));
-            LOG_INFO("module.ga.activity", "activity: {} disenchanted its worn {} (it will not wear it again): {} into the guild storage",
-                player->GetName(), name, got.empty() ? "nothing" : got);
+            LOG_INFO("module.ga.activity", "activity: {} disenchanted its worn {} (it will not wear it again): {} {}",
+                player->GetName(), name, got.empty() ? "nothing" : got, toStorage ? "into the guild storage" : "into its bags");
         }
         else
         {
@@ -1268,6 +1328,50 @@ namespace
         QuestSupport::CollectTransitiveProviderSubQuests(player, 0, subQuests, protectedItems);
         return protectedItems.count(entry) != 0;
     }
+
+    // How many of the item the quests in the character's log ask for (the most any one asks for); none when a quest
+    // hands it out or a provider sub-quest needs it (then every copy stays).
+    uint32 CountAskedByLog(Player* player, uint32 entry)
+    {
+        uint32 most = 0;
+        for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+        {
+            Quest const* quest = sObjectMgr->GetQuestTemplate(player->GetQuestSlotQuestId(slot));
+            if (!quest)
+                continue;
+            if (quest->GetSrcItemId() == entry)
+                return 0;
+            for (uint8 i = 0; i < QUEST_SOURCE_ITEM_IDS_COUNT; ++i)
+                if (quest->ItemDrop[i] == entry)
+                    return 0;
+            for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+                if (quest->RequiredItemId[i] == entry)
+                    most = std::max<uint32>(most, quest->RequiredItemCount[i]);
+        }
+        return most;
+    }
+}
+
+// A bag in the bags that no bag slot will take any more: every bag slot holds a bag at least as big, it is empty,
+// and it is bound or no vendor buys it, so neither the guild storage nor a sale takes it. A player's report after
+// release 0.2.3: the Sunstrider Book Satchel (4 slots, a quest reward, no sell price) stayed for good once the bot
+// had put bigger bags on (OrderService's bag upgrades).
+bool LootService::IsSpareBag(Player* player, Item* item)
+{
+    ItemTemplate const* proto = item->GetTemplate();
+    if (proto->Class != ITEM_CLASS_CONTAINER || proto->SubClass != ITEM_SUBCLASS_CONTAINER || item->IsEquipped() ||
+        (!item->IsSoulBound() && proto->SellPrice))
+        return false;
+    Bag const* bag = item->ToBag();
+    if (!bag || !bag->IsEmpty())
+        return false;
+    for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
+    {
+        Bag const* worn = player->GetBagByPos(slot);
+        if (!worn || worn->GetBagSize() < proto->ContainerSlots)
+            return false;
+    }
+    return true;
 }
 
 char const* LootService::QuestItemKeeps(Player* player, Item* item) const
@@ -1276,11 +1380,21 @@ char const* LootService::QuestItemKeeps(Player* player, Item* item) const
     if (!player || !proto || item->IsEquipped() || item->GetOwnerGUID() != player->GetGUID())
         return "not in its bags";
     bool const questKind = proto->Class == ITEM_CLASS_QUEST || proto->Bonding == BIND_QUEST_ITEM || proto->Bonding == BIND_QUEST_ITEM1;
-    if (!questKind && !proto->StartQuest)
+    // White or grey weapons and armour a quest asks for count as quest items here: no junk rule touches them while any
+    // quest of the game asks for them, so every copy stayed in the bags for good (a player's report after release
+    // 0.2.3: the Razormane Backstabber, War Shield and Charred Wand of "Weapons of Choice", bound when picked up, 30 %
+    // drops). One worn stays: only what lies in the bags is looked at.
+    bool const questGear = (proto->Class == ITEM_CLASS_WEAPON || proto->Class == ITEM_CLASS_ARMOR) &&
+        proto->Quality <= ITEM_QUALITY_NORMAL && QuestsAskingFor().count(proto->ItemId);
+    if (!questKind && !questGear && !proto->StartQuest)
         return "no quest item";
     // Green or better (Darkmoon cards are blue quest items worth a deck): not by this rule.
     if (proto->Quality > ITEM_QUALITY_NORMAL)
         return "green or better";
+    if (StorageService::IsSetToken(proto->ItemId))
+        return "a set token";
+    if (StorageService::IsReputationTurnIn(proto->ItemId))
+        return "a reputation turn-in";
     if (UsedByLog(player, proto->ItemId))
         return "a quest in its log uses it";
     if (proto->HasFlag(ITEM_FLAG_HAS_LOOT))
@@ -1315,12 +1429,50 @@ uint32 LootService::HandleSpareQuestItems(Player* player, Creature* vendor)
     if (!owner)
         return 0;
     bool const atVendor = vendor && vendor->IsVendor();
-    std::vector<Item*> spare;
+    std::vector<std::pair<Item*, char const*>> spare; // (the item, why it goes)
+    std::unordered_map<uint32, uint32> keptCopies;
     auto look = [&](Item* item)
     {
+        if (!item)
+            return;
+        ItemTemplate const* proto = item->GetTemplate();
         // What sells waits for a vendor; what does not is deleted where the character stands (the owner's order).
-        if (item && !QuestItemKeeps(player, item) && (atVendor || !item->GetTemplate()->SellPrice))
-            spare.push_back(item);
+        bool const canGo = atVendor || !proto->SellPrice;
+        if (IsSpareBag(player, item))
+        {
+            if (canGo)
+                spare.emplace_back(item, "a bag no bag slot takes any more");
+            return;
+        }
+        // A recipe it knows already and that is bound to it: the guild storage takes no soulbound item, so it stayed in
+        // the bags for good (a player's report of 2026-12-09). It goes like a quest item no quest needs (the owner, the same
+        // day: sold at a vendor, else deleted). An unbound one goes into the guild storage, where a guild member that can
+        // learn it takes it (Professions::LearnStoredRecipes).
+        if (proto->Class == ITEM_CLASS_RECIPE && item->IsSoulBound())
+        {
+            uint32 teaches = 0;
+            for (auto const& spell : proto->Spells)
+                if (spell.SpellId > 0 && spell.SpellTrigger == ITEM_SPELLTRIGGER_LEARN_SPELL_ID)
+                    teaches = uint32(spell.SpellId);
+            if (teaches && player->HasSpell(teaches))
+            {
+                if (canGo)
+                    spare.emplace_back(item, "a recipe it knows already");
+                return;
+            }
+        }
+        char const* keeps = QuestItemKeeps(player, item);
+        char const* why = "no quest needs it any more";
+        // Copies of a quest's item beyond what the quests in the log ask for (items that do not stack: each copy is
+        // an item of its own) go as well: a 30 % drop for a quest that takes one piece.
+        if (keeps && proto->GetMaxStackSize() == 1 && UsedByLog(player, proto->ItemId))
+            if (uint32 const asked = CountAskedByLog(player, proto->ItemId); asked && ++keptCopies[proto->ItemId] > asked)
+            {
+                keeps = nullptr;
+                why = "more of it than its quests ask for";
+            }
+        if (!keeps && canGo)
+            spare.emplace_back(item, why);
     };
     for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
         look(player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
@@ -1331,7 +1483,7 @@ uint32 LootService::HandleSpareQuestItems(Player* player, Creature* vendor)
 
     GuildLoot& guild = Guild(owner);
     uint32 done = 0;
-    for (Item* item : spare)
+    for (auto const& [item, why] : spare)
     {
         ItemTemplate const* proto = item->GetTemplate();
         uint32 const entry = proto->ItemId;
@@ -1344,7 +1496,7 @@ uint32 LootService::HandleSpareQuestItems(Player* player, Creature* vendor)
             if (uint64(player->GetMoney()) + money > MAX_MONEY_AMOUNT)
                 continue;
             {
-                std::string const what = Acore::StringFormat("selling {} to a vendor (no quest needs it)", name);
+                std::string const what = Acore::StringFormat("selling {} to a vendor ({})", name, why);
                 GuildBank::IncomeSource source(what.c_str());
                 player->ModifyMoney(int32(money));
             }
@@ -1360,13 +1512,13 @@ uint32 LootService::HandleSpareQuestItems(Player* player, Creature* vendor)
         sStorageService.Touch(player);
         AddStorageLog(owner, player->GetGUID(), entry, randomProperty, count,
             money ? uint8(LR::ActionSell) : uint8(LR::ActionDelete), money,
-            money ? Acore::StringFormat("no quest needs it any more: sold at {}", vendor->GetName()) : std::string("no quest needs it any more"));
+            money ? Acore::StringFormat("{}: sold at {}", why, vendor->GetName()) : std::string(why));
         if (money)
-            LOG_INFO("module.ga.activity", "activity: {} sold {} x {} at {} for {}c: no quest needs it any more", player->GetName(), count,
-                name, vendor->GetName(), money);
+            LOG_INFO("module.ga.activity", "activity: {} sold {} x {} at {} for {}c: {}", player->GetName(), count,
+                name, vendor->GetName(), money, why);
         else
-            LOG_INFO("module.ga.activity", "activity: {} deleted {} x {}: no quest needs it any more and no vendor buys it",
-                player->GetName(), count, name);
+            LOG_INFO("module.ga.activity", "activity: {} deleted {} x {}: {} and no vendor buys it",
+                player->GetName(), count, name, why);
         ++done;
     }
     return done;
@@ -1448,8 +1600,27 @@ bool LootService::IsToolOf(Player* player, ItemTemplate const* proto) const
 {
     if (!player || !proto)
         return false;
-    if (proto->TotemCategory || (proto->Class == ITEM_CLASS_WEAPON && proto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE))
+    if (proto->Class == ITEM_CLASS_WEAPON && proto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE)
         return true;
+    // An item of a tool category (pick, knife, hammer, rod, spanner, totem) is a tool of the character only when a spell
+    // it knows asks for that category: the profession's own spell does (Mining asks for a Mining Pick, Skinning for a
+    // Skinning Knife). A player's report after release 0.2.3: a bot without Mining kept its Gouging Pick, a weapon that
+    // is also a mining pick, and never sold it.
+    if (proto->TotemCategory)
+    {
+        for (auto const& [spellId, spell] : player->GetSpellMap())
+        {
+            if (!spell || spell->State == PLAYERSPELL_REMOVED)
+                continue;
+            if (SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId))
+                for (uint32 category : info->TotemCategory)
+                    if (TotemCategoryEntry const* req = category ? sTotemCategoryStore.LookupEntry(category) : nullptr)
+                        if (TotemCategoryEntry const* have = sTotemCategoryStore.LookupEntry(proto->TotemCategory);
+                            have && have->categoryType == req->categoryType && (have->categoryMask & req->categoryMask) == req->categoryMask)
+                            return true; // (the core's check without its skill rank: a rod the enchanter grows into stays)
+        }
+        return Professions::IsTool(proto->ItemId);
+    }
     // The module's own list of profession tools (what the profession plan gives a bot).
     if (Professions::IsTool(proto->ItemId))
         return true;
@@ -1488,9 +1659,10 @@ bool LootService::IsJunkKind(ItemTemplate const* proto, int32 maxQuality) const
 {
     if (!proto || maxQuality < 0 || int32(proto->Quality) > maxQuality || !proto->SellPrice)
         return false;
-    // Never: quest items, keys, tools (pick, knife, rod), crafting materials and what a quest asks for.
+    // Never: quest items, keys, tools (pick, knife, rod), reputation turn-ins / raid tokens, crafting materials and what a quest asks for.
     if (proto->Class == ITEM_CLASS_QUEST || proto->Class == ITEM_CLASS_KEY || proto->Bonding == BIND_QUEST_ITEM
-        || proto->Bonding == BIND_QUEST_ITEM1 || proto->StartQuest || proto->TotemCategory || Professions::IsTool(proto->ItemId) || _neededItems.count(proto->ItemId))
+        || proto->Bonding == BIND_QUEST_ITEM1 || proto->StartQuest || proto->TotemCategory || Professions::IsTool(proto->ItemId)
+        || StorageService::IsSetToken(proto->ItemId) || StorageService::IsReputationTurnIn(proto->ItemId) || _neededItems.count(proto->ItemId))
         return false;
     // Grey: everything else only a vendor pays for.
     if (proto->Quality == ITEM_QUALITY_POOR)

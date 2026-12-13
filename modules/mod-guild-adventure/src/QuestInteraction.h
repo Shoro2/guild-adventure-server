@@ -77,6 +77,9 @@ namespace GuildAdventure
         uint8 weakenBelow = 0;                   // UseItem: the creature must be below this health % first (20 or 35:
                                                  // the spell's TargetAuraState); the bot beats it down, then uses the item
         bool anywhere = false;                   // UseItem: no target, no place (combine pages, break an essence): where it stands
+        bool placesObject = false;               // UseItem: the use puts an object down beside the objective's creature, whose
+                                                 // script credits a player it sees while the object stands near it (the
+                                                 // Andorhal towers of 5097): the bot steps on after the use
         uint32 nearCreature = 0;                 // UseItem: the caster must stand within nearRange of such a creature (a
         float nearRange = 0.0f;                  // spell script's check no data names: the Ooze Buster's Zeppelin Power Core)
         uint32 nearAura = 0;                     // ... which gives it this aura (the use waits for it)

@@ -329,7 +329,7 @@ std::string ShoppingList::BuyAt(Player* player, Creature* vendor, std::string* s
     std::string bought;
     if (!player || !vendor || !vendor->IsVendor() || !sBotSettings.IsOn(player, Setting::ShoppingEnable))
         return bought;
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     auto listItr = owner ? _lists.find(owner) : _lists.end();
     if (listItr == _lists.end() || listItr->second.empty())
         return bought;
@@ -486,7 +486,7 @@ uint32 ShoppingList::BuyItemForFarm(Player* player, Creature* vendor, uint32 ite
         note = "not at a vendor";
         return 0;
     }
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     if (!owner)
     {
         note = "not in a guild";

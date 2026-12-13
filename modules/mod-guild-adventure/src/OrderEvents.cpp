@@ -88,8 +88,10 @@ namespace
     constexpr float NearbyTalkDistance = 500.0f;
 
     // Stay: how close to the NPC, and how long the event may take.
-    constexpr float StayDistance = 10.0f;
+    constexpr float StayDistance = 6.0f;
     constexpr uint32 StayMaxMs = EventFreshMs;
+    constexpr uint32 StayDeadMs = 5 * IN_MILLISECONDS;
+    constexpr uint32 StayLostMs = 45 * IN_MILLISECONDS;
 
     // Clear: hostile creatures this close to the spawn are killed; the bot walks up to one that is farther away than the
     // second value before it attacks; the whole task may take this long.
@@ -163,21 +165,24 @@ namespace
         return best;
     }
 
-    // Whom to fight for an event: what attacks the bot or the NPC of the event, whom that NPC fights, or the NPC
-    // itself once it turned on the bot (a brawl). The nearest of them the bot can see.
+    // Whom to fight for an event: what attacks the NPC of the event (prioritized so frail wards like Piznik survive
+    // wave defenses), what attacks the bot, whom that NPC fights, or the NPC itself once it turned on the bot (a brawl).
     Unit* PickEnemy(Player* player, Creature* ward)
     {
         Unit* best = nullptr;
+        bool bestHittingWard = false;
         float bestDistance = 0.0f;
         auto consider = [&](Unit* unit)
         {
             if (!unit || !unit->IsInWorld() || !unit->IsAlive() || !player->IsValidAttackTarget(unit) ||
                 !player->IsWithinDistInMap(unit, SightDistance) || !player->IsWithinLOSInMap(unit))
                 return;
+            bool const hittingWard = ward && unit->GetVictim() == ward;
             float const distance = player->GetDistance(unit);
-            if (!best || distance < bestDistance)
+            if (!best || (hittingWard != bestHittingWard ? hittingWard : distance < bestDistance))
             {
                 best = unit;
+                bestHittingWard = hittingWard;
                 bestDistance = distance;
             }
         };
@@ -349,10 +354,10 @@ Unit* OrderService::PickGrindTarget(Player* player, BotRuntime const& rt, SpawnP
             continue;
         if (skins && !dropsItem && (!Professions::IsSkinKind(creature->GetEntry()) || !Professions::CanSkin(player, creature->GetLevel())))
             continue;
-        // A farm order: creatures that drop or (when skinHunt) skin the item.
+        // A farm order: creatures that drop, hold in a container (FA-5), or (when skinHunt) skin the item.
         if (dropsItem)
         {
-            bool const matchDrop = sFarming.YieldOf(creature->GetEntry(), dropsItem) > 0.0f;
+            bool const matchDrop = sFarming.FarmYieldOf(creature->GetEntry(), dropsItem) > 0.0f;
             bool const matchSkin = skins && sFarming.SkinYieldOf(creature->GetEntry(), dropsItem) > 0.0f;
             if (!matchDrop && !matchSkin)
                 continue;
@@ -468,6 +473,89 @@ Unit* OrderService::PickGrindTarget(Player* player, BotRuntime const& rt, SpawnP
         }
     }
     return best;
+}
+
+Creature* OrderService::FindPatrolQuarry(Player* player, BotRuntime const& rt, BotTask const& task, uint8 minLevel, uint8 maxLevel) const
+{
+    if (!task.farmItem || task.farmPatrol <= 0.0f || task.spot.mapId != player->GetMapId())
+        return nullptr;
+    Map* map = player->GetMap();
+    // The spawns of the ground's creatures that walk a patrol path: their creature is somewhere on that path.
+    float const reach = std::max(task.grindAround, 70.0f);
+    uint32 const now = getMSTime();
+    Creature* best = nullptr;
+    float bestDistance = 0.0f;
+    auto look = [&](std::vector<MobSpawn> const& spawns)
+    {
+        for (MobSpawn const& mob : spawns)
+        {
+            if (mob.patrol || std::hypot(mob.spawn.x - task.spot.x, mob.spawn.y - task.spot.y) > reach)
+                continue;
+            float const extent = sWorldIndex.GetPatrolExtent(mob.spawn.spawnId);
+            if (extent <= 0.0f)
+                continue;
+            if (sFarming.FarmYieldOf(mob.spawn.entry, task.farmItem) <= 0.0f &&
+                !(task.skinHunt && sFarming.SkinYieldOf(mob.spawn.entry, task.farmItem) > 0.0f))
+                continue;
+            auto const bounds = map->GetCreatureBySpawnIdStore().equal_range(mob.spawn.spawnId);
+            for (auto it = bounds.first; it != bounds.second; ++it)
+            {
+                Creature* creature = it->second;
+                if (!creature || !creature->IsAlive() || creature->IsInEvadeMode() || (creature->isElite() && !task.farmElite) ||
+                    creature->GetLevel() < minLevel || creature->GetLevel() > maxLevel || !player->IsValidAttackTarget(creature) ||
+                    creature->GetExactDist2d(task.spot.x, task.spot.y) > extent + reach)
+                    continue;
+                if ((creature->hasLootRecipient() && !creature->isTappedBy(player)) ||
+                    (creature->GetVictim() && creature->GetVictim() != player && creature->GetVictim()->GetOwnerGUID() != player->GetGUID()))
+                    continue;
+                if (auto alone = rt.undyingFoes.find(creature->GetGUID()); alone != rt.undyingFoes.end() && now < alone->second)
+                    continue;
+                if (rt.IsInAvoidedArea(creature->GetMapId(), creature->GetPositionX(), creature->GetPositionY(), player->GetLevel()))
+                    continue;
+                float const distance = player->GetDistance(creature);
+                if (!best || distance < bestDistance)
+                {
+                    best = creature;
+                    bestDistance = distance;
+                }
+            }
+        }
+    };
+    look(sWorldIndex.GetMobSpawns(task.spot.mapId));
+    if (task.farmElite)
+        look(sWorldIndex.GetStrongSpawns(task.spot.mapId));
+    return best;
+}
+
+bool OrderService::PatrolSweepPoint(BotTask const& task, uint32 index, float& x, float& y, float& z) const
+{
+    if (!task.farmItem || task.farmPatrol <= 0.0f)
+        return false;
+    float const reach = std::max(task.grindAround, 70.0f);
+    std::vector<ObjectGuid::LowType> spawns;
+    auto look = [&](std::vector<MobSpawn> const& list)
+    {
+        for (MobSpawn const& mob : list)
+            if (!mob.patrol && std::hypot(mob.spawn.x - task.spot.x, mob.spawn.y - task.spot.y) <= reach &&
+                sWorldIndex.GetPatrolExtent(mob.spawn.spawnId) > 0.0f &&
+                (sFarming.FarmYieldOf(mob.spawn.entry, task.farmItem) > 0.0f ||
+                    (task.skinHunt && sFarming.SkinYieldOf(mob.spawn.entry, task.farmItem) > 0.0f)))
+                spawns.push_back(mob.spawn.spawnId);
+    };
+    look(sWorldIndex.GetMobSpawns(task.spot.mapId));
+    if (task.farmElite)
+        look(sWorldIndex.GetStrongSpawns(task.spot.mapId));
+    std::sort(spawns.begin(), spawns.end());
+    spawns.erase(std::unique(spawns.begin(), spawns.end()), spawns.end());
+    std::vector<std::array<float, 3>> points;
+    for (ObjectGuid::LowType spawnId : spawns)
+        sWorldIndex.GetPatrolSweepPoints(spawnId, points);
+    if (index >= points.size())
+        return false;
+    x = points[index][0];
+    y = points[index][1];
+    z = points[index][2];
+    return true;
 }
 
 bool OrderService::DefendWard(Player* player, Creature* ward)
@@ -1020,6 +1108,26 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
 
     if (plan.kind == QuestEventKind::Stay)
     {
+        // If the ward NPC died (corpse present) or despawned, do not sit 360 s beside an empty spot waiting for a dead
+        // timed actionlist (e.g. Piznik 4276 in Q1090 "Gerenzo's Orders").
+        if (!npc)
+        {
+            if (!task.eventSeenAt)
+                task.eventSeenAt = now;
+            Creature* corpse = player->FindNearestCreature(plan.entry, EventSight, false);
+            uint32 const lostLimit = corpse ? StayDeadMs : StayLostMs;
+            if (getMSTimeDiff(task.eventSeenAt, now) > lostLimit)
+            {
+                LOG_INFO(ActivityLog, "activity: {} lost {} of quest {} \"{}\" ({}): ending event", bot.name,
+                    task.targetName, questId, title, corpse ? "died" : "gone");
+                FailQuest(guild, bot, player, questId, "ward_lost");
+                ClearTask(rt, 5 * IN_MILLISECONDS, corpse ? "event npc died" : "event npc lost");
+                return false;
+            }
+        }
+        else
+            task.eventSeenAt = now;
+
         // If nothing has moved and no combat occurred at the giver for 90 s (e.g. a flavor-RP accept script rather
         // than an active wave/escort event), end well before the 180 s stuck watchdog instead of standing 6 min (F-58).
         constexpr uint32 StayIdleMaxMs = 90 * IN_MILLISECONDS;
@@ -1027,6 +1135,18 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
             npc->GetExactDist2d(task.spot.x, task.spot.y) <= 4.0f);
         bool const noCombatYet = !player->IsInCombat() &&
             (!rt.lastFightEndAt || int32(rt.lastFightEndAt - task.startedAt) < 0);
+        // Also detect a completed/reset defense event where the ward respawned or restored UNIT_NPC_FLAG_QUESTGIVER
+        // after combat already happened without granting credit.
+        if (npc && !noCombatYet && !npc->IsInCombat() && !player->IsInCombat() &&
+            npc->HasNpcFlag(UNIT_NPC_FLAG_QUESTGIVER) &&
+            rt.lastFightEndAt && getMSTimeDiff(rt.lastFightEndAt, now) > 20 * IN_MILLISECONDS)
+        {
+            LOG_INFO(ActivityLog, "activity: {} event of quest {} \"{}\" at {} reset without credit (questgiver flag restored)",
+                bot.name, questId, title, task.targetName);
+            FailQuest(guild, bot, player, questId, "no_progress");
+            ClearTask(rt, 5 * IN_MILLISECONDS, "event reset without credit");
+            return false;
+        }
         uint32 const maxWaitMs = (npcIdle && noCombatYet) ? StayIdleMaxMs : StayMaxMs;
         if (now - task.startedAt > maxWaitMs)
         {

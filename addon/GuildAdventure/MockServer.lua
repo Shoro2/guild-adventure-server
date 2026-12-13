@@ -13,7 +13,7 @@ local Codec, Transport, Data = GA.Codec, GA.Transport, GA.Data
 Mock.TICK = 4            -- seconds between simulation steps
 Mock.LATENCY = 0.1       -- simulated round trip
 Mock.ZONE_VERSION = 1
-Mock.SERVER_VERSION = "mock-0.2.3"
+Mock.SERVER_VERSION = "mock-0.3.0"
 Mock.LEADER_GUID = 1
 Mock.MAX_SLOTS = 39
 Mock.MAX_LEVEL = 80
@@ -933,6 +933,11 @@ Mock.FARM_ITEMS = {
     { item = 8925, n = "Crystal Vial", q = 1, il = 40, cls = 7, ms = 20, k = 0, lv = 0, src = "vendor", vn = true, vp = 2500, vb = 5, vu = true, vs = 0, vm = 0, vl = "5 vendors", sb = 1, farm = true },
     { item = 5191, n = "Cruel Barb", q = 3, il = 24, cls = 2, ms = 1, k = 0, lv = 0, src = "dungeon", di = 6, dn = "Deadmines", dr = false, ds = true, sb = 1, farm = false },
     { item = 17012, n = "Core Leather", q = 3, il = 60, cls = 7, ms = 20, k = 0, lv = 0, src = "raid", di = 48, dn = "Molten Core", dr = true, ds = true, sb = 1, farm = false },
+    { item = 2770, n = "Copper Ore", q = 1, il = 1, cls = 7, ms = 20, k = 0, lv = 0, src = "ore", nd = true, nsk = 186, nrq = 1, sb = 1, farm = true },
+    { item = 10620, n = "Thorium Ore", q = 1, il = 50, cls = 7, ms = 20, k = 0, lv = 0, src = "ore", nd = true, nsk = 186, nrq = 230, sb = 1, farm = true },
+    { item = 12363, n = "Arcane Crystal", q = 2, il = 55, cls = 7, ms = 20, k = 0, lv = 0, src = "ore", nd = true, nsk = 186, nrq = 275, low = true, sb = 1, farm = true },
+    { item = 13422, n = "Stonescale Eel", q = 1, il = 45, cls = 7, ms = 20, k = 0, lv = 0, src = "fish", fi = true, fsk = 330, sb = 1, farm = true },
+    { item = 7971, n = "Golden Pearl", q = 2, il = 45, cls = 7, ms = 20, k = 2, lv = 34, src = "mob,container", mb = true, ct = "Big-mouth Clam", low = true, sb = 1, farm = true },
 }
 Mock.farmOrders = {}
 Mock.nextFarmOrder = 1
@@ -1042,6 +1047,109 @@ local function SendDungeonPrep()
 end
 
 -- The dungeon runs of the mock guild (docs/protocol.md "Dungeon runs").
+local function EnsureMockDungeonHistory()
+    if S.dungeonHistory then
+        return S.dungeonHistory
+    end
+    local now = time()
+    S.dungeonHistory = {
+        {
+            summary = {
+                id = 102, d = 48, dn = "Molten Core", raid = true, lg = 101, ln = "Tankbot",
+                st = now - 7200, et = now - 3540, dur = 3660, out = 1, ot = "every boss it could get to is down",
+                bk = 4, bt = 10, tk = 92, dt = 7, wt = 1, gc = 184520, lc = 5, rc = 20,
+                ros = "Tankbot:1:1,Retadin:2:0,Hpal:2:2,Frosty:8:0,Shadowpriest:5:0,Restodruid:11:2",
+            },
+            bosses = {
+                { ord = 1, e = 12118, n = "Lucifron", t = 620, w = 0 },
+                { ord = 2, e = 11982, n = "Magmadar", t = 1480, w = 0 },
+                { ord = 3, e = 12259, n = "Gehennas", t = 2310, w = 1 },
+                { ord = 4, e = 12057, n = "Garr", t = 3490, w = 1 },
+            },
+            loot = {
+                { t = 635, e = 16800, n = "Arcanist Boots", q = 4, c = 1, dp = 0, rt = 1, wg = 104, wn = "Frosty", wc = 8, src = "Lucifron" },
+                { t = 640, e = 16859, n = "Lawbringer Boots", q = 4, c = 1, dp = 1, rt = 2, wg = 102, wn = "Retadin", wc = 2, src = "Lucifron" },
+                { t = 1495, e = 18822, n = "Obsidian Edged Blade", q = 4, c = 1, dp = 0, rt = 1, wg = 102, wn = "Retadin", wc = 2, src = "Magmadar" },
+                { t = 2330, e = 17010, n = "Fiery Core", q = 3, c = 3, dp = 1, rt = 0, wg = 101, wn = "Tankbot", wc = 1, src = "Molten Giant" },
+                { t = 3510, e = 14047, n = "Runecloth", q = 1, c = 28, dp = 1, rt = 0, wg = 103, wn = "Hpal", wc = 2, src = "Trash" },
+            },
+            deaths = {
+                { t = 1920, w = false, vn = "Frosty", vc = 8, ke = 11663, kn = "Flamewaker Healer", sp = "Shadow Bolt" },
+                { t = 1935, w = false, vn = "Tankbot", vc = 1, ke = 12259, kn = "Gehennas", sp = "Rain of Fire" },
+                { t = 1945, w = true, vn = "Raid", vc = 0, ke = 12259, kn = "Gehennas", sp = "" },
+                { t = 3120, w = false, vn = "Retadin", vc = 2, ke = 12099, kn = "Firesworn", sp = "Eruption" },
+            },
+        },
+        {
+            summary = {
+                id = 101, d = 28, dn = "Scholomance", raid = false, lg = 101, ln = "Tankbot",
+                st = now - 14400, et = now - 12960, dur = 1440, out = 2, ot = "the group was wiped out twice",
+                bk = 2, bt = 6, tk = 46, dt = 10, wt = 2, gc = 34210, lc = 3, rc = 5,
+                ros = "Tankbot:1:1,Retadin:2:0,Hpal:2:2,Frosty:8:0,Shadowpriest:5:0",
+            },
+            bosses = {
+                { ord = 1, e = 10506, n = "Kirtonos the Herald", t = 480, w = 0 },
+                { ord = 2, e = 10503, n = "Jandice Barov", t = 980, w = 1 },
+            },
+            loot = {
+                { t = 492, e = 13956, n = "Clutch of Andros", q = 3, c = 1, dp = 0, rt = 1, wg = 102, wn = "Retadin", wc = 2, src = "Kirtonos the Herald" },
+                { t = 995, e = 14525, n = "Boneclenched Gauntlets", q = 3, c = 1, dp = 1, rt = 2, wg = 101, wn = "Tankbot", wc = 1, src = "Jandice Barov" },
+                { t = 1120, e = 12811, n = "Righteous Orb", q = 2, c = 1, dp = 1, rt = 0, wg = 103, wn = "Hpal", wc = 2, src = "Dark Summoner" },
+            },
+            deaths = {
+                { t = 890, w = false, vn = "Hpal", vc = 2, ke = 10477, kn = "Risen Protector", sp = "Melee" },
+                { t = 905, w = true, vn = "Group", vc = 0, ke = 10477, kn = "Risen Protector", sp = "" },
+                { t = 1425, w = false, vn = "Tankbot", vc = 1, ke = 10508, kn = "Ras Frostwhisper", sp = "Frostbolt Volley" },
+                { t = 1435, w = true, vn = "Group", vc = 0, ke = 10508, kn = "Ras Frostwhisper", sp = "" },
+            },
+        },
+    }
+    return S.dungeonHistory
+end
+
+local function SendDungeonHistory(dungeonFilter)
+    local list = EnsureMockDungeonHistory()
+    local rows = {}
+    for _, entry in ipairs(list) do
+        if (dungeonFilter or 0) == 0 or entry.summary.d == dungeonFilter then
+            rows[#rows + 1] = entry.summary
+        end
+    end
+    Reply("DHIST_BEGIN", { n = #rows, d = dungeonFilter or 0 })
+    for _, s in ipairs(rows) do
+        Reply("DHIST_ROW", s)
+    end
+    Reply("DHIST_END", {})
+end
+
+local function SendDungeonRunDetail(runId)
+    local list = EnsureMockDungeonHistory()
+    for _, entry in ipairs(list) do
+        if entry.summary.id == runId then
+            local meta = {}
+            for k, v in pairs(entry.summary) do
+                meta[k] = v
+            end
+            meta.found = true
+            meta.n = #entry.bosses + #entry.loot + #entry.deaths
+            Reply("DRDET_BEGIN", meta)
+            for _, b in ipairs(entry.bosses) do
+                Reply("DRBOSS", b)
+            end
+            for _, l in ipairs(entry.loot) do
+                Reply("DRLOOT", l)
+            end
+            for _, d in ipairs(entry.deaths) do
+                Reply("DRDEATH", d)
+            end
+            Reply("DRDET_END", {})
+            return
+        end
+    end
+    Reply("DRDET_BEGIN", { n = 0, found = false, id = runId })
+    Reply("DRDET_END", {})
+end
+
 local function SendDungeonRuns()
     S.dungeonRuns = S.dungeonRuns or {}
     Reply("DRUNS_BEGIN", { n = #S.dungeonRuns })
@@ -1077,7 +1185,9 @@ Mock.SETTING_CATS = {
     { k = "danger", n = "Danger and deaths", h = "How careful bots choose their spots, and what happens after deaths." },
     { k = "quests", n = "Questing and travel", h = "Which quests bots take and how they travel." },
     { k = "upkeep", n = "Vendors and provisions", h = "Food, drink and vendor trips." },
+    { k = "class", n = "Class specific", h = "Settings of single classes, and what bots get on their own." },
     { k = "chat", n = "Guild chat", h = "How often the bots' guild chat reaches you." },
+    { k = "loot", n = "Loot and storage", h = "Guild storage access and what happens to what the bots loot." },
 }
 Mock.SETTING_DEFS = {
     { id = 101, k = "Rest.Enable", cat = "combat", t = "bool", min = 0, max = 1, def = 1, pc = true,
@@ -1101,8 +1211,17 @@ Mock.SETTING_DEFS = {
     { id = 499, k = "Vendor.Trips", cat = "upkeep", t = "enum", min = 0, max = 2, def = 0, pc = true,
         opt = "hub=Only at a hub after a hand-in;full=When the bags are full;any=Whenever useful",
         n = "Vendor trips (demo)", h = "When a bot walks to a vendor. Demo mode only: the server's setting comes later." },
+    { id = 601, k = "AutoLearnClassSpells", cat = "class", t = "bool", min = 0, max = 1, def = 1, pc = true, grp = "All classes",
+        n = "Learn class spells where it stands", h = "A bot learns what its class trainer would teach it on every level, free." },
+    { id = 610, k = "Ammo.Hunter.Auto", cat = "class", t = "enum", min = 0, max = 3, def = 0, pc = true, grp = "Hunter",
+        opt = "best=Best first (damage);worst=Worst first (damage);2512=Rough Arrow (level 1);2516=Light Shot (level 1)",
+        n = "Ammunition on the autopilot", h = "Which arrows or bullets a hunter shoots while it levels (demo: four of the kinds)." },
+    { id = 105, k = "Fight.ConsecrationMinFoes", cat = "class", t = "int", min = 1, max = 10, def = 2, pc = true, grp = "Paladin",
+        n = "Paladin: Consecration from foes", h = "A paladin casts Consecration only with this many foes around it." },
     { id = 701, k = "BotGuildChat.MinSeconds", cat = "chat", t = "int", min = 0, max = 3600, st = 5, u = "s", def = 30, pc = false,
         n = "Bots in guild chat at most every", h = "Your client shows one guild chat line of the bots per pause." },
+    { id = 1021, k = "Storage.Access", cat = "loot", t = "bool", min = 0, max = 1, def = 1, pc = true,
+        n = "Access to the guild storage", h = "Allows this character to deposit into and draw/craft from the guild storage." },
 }
 
 local function MockSettingDef(id)
@@ -1140,7 +1259,7 @@ local function SendSettings(clientSv)
         for _, def in ipairs(Mock.SETTING_DEFS) do
             Reply("SETDEF", { id = def.id, k = def.k, cat = def.cat, t = def.t, min = def.min, max = def.max, st = def.st or 1,
                 sc = def.sc or 1, u = def.u or "", def = def.def, pc = def.pc and true or false, adv = def.adv and true or false,
-                opt = def.opt or "", n = def.n, h = def.h })
+                opt = def.opt or "", n = def.n, h = def.h, grp = def.grp or "" })
         end
         Reply("SETDEFS_END", {})
     end
@@ -1234,6 +1353,7 @@ end
 local SendRoleGear
 local SendPlan
 local SendFightProfilesLater, SendFightProfileLater, SendFightCatalogLater
+local SendStatWeightsSummary, SendStatWeights
 
 INTENTS.GET = function(f)
     local what = f.what
@@ -1258,6 +1378,10 @@ INTENTS.GET = function(f)
         SendEvents()
     elseif what == "settings" then
         SendSettings(-1)
+    elseif what == "swsummary" then
+        SendStatWeightsSummary()
+    elseif what == "swvals" then
+        SendStatWeights(Codec.Int(f.g, 0), Codec.Int(f.cls, 1), Codec.Int(f.tab, 0), Codec.Int(f.var, 0), Codec.Int(f.ph, 0))
     elseif what == "milestones" then
         SendMilestones()
     elseif what == "craftorders" then
@@ -1272,6 +1396,10 @@ INTENTS.GET = function(f)
         SendDungeonRuns()
     elseif what == "dungeonprep" then
         SendDungeonPrep()
+    elseif what == "drunhist" then
+        SendDungeonHistory(Codec.Int(f.d, 0))
+    elseif what == "drundetail" then
+        SendDungeonRunDetail(Codec.Int(f.id, 0))
     elseif what == "dungeons" then
         SendDungeons()
     elseif what == "rolegear" then
@@ -1381,9 +1509,21 @@ INTENTS.DUNGEON_START = function(f)
     local bot = S.bots[leader]
     bot.o, bot.oz, bot.ozn = "DUNGEON", dungeon.id, dungeon.n
     bot.druns, bot.drund = runs == 0 and 255 or math.max(1, math.min(runs, 10)), 0
+    local hist = EnsureMockDungeonHistory()
+    local nextRid = 200 + #hist
     local run = { g = leader, d = dungeon.id, dn = dungeon.n, ph = 2, b = 0, of = fi > 0 and 1 or 6,
         nb = fi > 0 and "target mob" or "the first boss", w = 0, left = bot.druns, done = 0, min = 0, m = members,
+        rid = nextRid,
         why = fi > 0 and ("In " .. dungeon.n .. " (farming " .. fin .. ")") or ("In " .. dungeon.n) }
+    table.insert(hist, 1, {
+        summary = {
+            id = nextRid, d = dungeon.id, dn = dungeon.n, raid = dungeon.raid and true or false,
+            lg = leader, ln = bot.n or "?", st = time(), et = 0, dur = 0, out = 0, ot = "",
+            bk = 0, bt = run.of, tk = 0, dt = 0, wt = 0, gc = 0, lc = 0, rc = #members + 1,
+            ros = (bot.n or "?") .. ":" .. tostring(bot.class or 1) .. ":1",
+        },
+        bosses = {}, loot = {}, deaths = {},
+    })
     if fi > 0 then
         run.fi, run.fin, run.fd, run.ft = fi, fin, 0, 12
     end
@@ -1542,10 +1682,18 @@ INTENTS.FARM_SEARCH = function(f)
             hit = string.find(string.lower(item.n), text, 1, true) ~= nil
         end
         if hit then
-            local hasWorld = item.mb or item.el or item.sk or (item.k or 0) > 0
+            local creatures = item.mb or item.el or item.sk or (item.k or 0) > 0
+            local hasWorld = creatures or item.nd or item.fi
             local vendorOnly = item.vn and not hasWorld
-            local need = vendorOnly and 1 or ((item.lv or 0) + ((item.el and not item.mb) and 10 or Mock.FARM_LEVELS_BELOW))
-            local ok = (item.farm ~= false) and (vendorOnly or (not level) or level >= need)
+            local need = (not creatures) and 1 or ((item.lv or 0) + ((item.el and not item.mb) and 10 or Mock.FARM_LEVELS_BELOW))
+            local function SkillOf(id)
+                local entry = bot and id and id > 0 and FindSkill(bot, id)
+                return entry and (tonumber(entry[2]) or 0) or 0
+            end
+            -- FQ4: a node or a fishing water counts only with the profession and the skill (never taught).
+            local gatherOk = (item.nd and SkillOf(item.nsk) > 0 and SkillOf(item.nsk) >= (item.nrq or 1))
+                or (item.fi and SkillOf(356) > 0 and SkillOf(356) >= (item.fsk or 1))
+            local ok = (item.farm ~= false) and (vendorOnly or (not level) or (creatures and level >= need) or gatherOk and true or false)
             found[#found + 1] = {
                 item = item.item, n = item.n, q = item.q, il = item.il, cls = item.cls, ms = item.ms or 1, k = item.k or 0,
                 lv = item.lv or 0, need = need, ok = ok,
@@ -1554,6 +1702,8 @@ INTENTS.FARM_SEARCH = function(f)
                 vu = item.vu and true or false, vs = item.vs or 0, vm = item.vm or 0, vl = item.vl or "",
                 di = item.di or 0, dn = item.dn or "", dr = item.dr and true or false, ds = item.ds and true or false,
                 sb = item.sb or 1, farm = item.farm ~= false,
+                nd = item.nd and true or false, nsk = item.nsk or 0, nrq = item.nrq or 0,
+                fi = item.fi and true or false, fsk = item.fsk or 0, ct = item.ct or "", low = item.low and true or false,
             }
         end
     end
@@ -1581,14 +1731,27 @@ INTENTS.FARM_ORDER_ADD = function(f)
     if not info or info.farm == false then
         return ReplyError(r, "FARM_INVALID", "Item cannot be farmed in the open world; use the Dungeons tab for dungeon drops.")
     end
-    local hasWorld = info.mb or info.el or info.sk or (info.k or 0) > 0
+    local hasMobs = info.mb or info.el or info.sk or (info.k or 0) > 0
+    local hasWorld = hasMobs or info.nd or info.fi
     if reqSrc == "vendor" and not info.vn then
         return ReplyError(r, "FARM_INVALID", "No open-world vendor sells that item for gold.")
     end
-    if reqSrc == "world" and not hasWorld then
+    if reqSrc == "mobs" and not hasMobs then
         return ReplyError(r, "FARM_INVALID", "No open-world creature drops or skins that item.")
     end
-    local vendorMode = (reqSrc == "vendor") or (reqSrc ~= "world" and not hasWorld and info.vn == true)
+    if reqSrc == "nodes" and not info.nd then
+        return ReplyError(r, "FARM_INVALID", "No open-world mining vein or herb holds that item.")
+    end
+    if reqSrc == "fish" and not info.fi then
+        return ReplyError(r, "FARM_INVALID", "No open-world fishing water or school holds that item.")
+    end
+    if reqSrc == "world" and not hasWorld then
+        return ReplyError(r, "FARM_INVALID", "No open-world creature, gathering node or fishing water provides that item.")
+    end
+    local vendorMode = (reqSrc == "vendor") or (reqSrc == "auto" and not hasWorld and info.vn == true)
+    local effMode = vendorMode and "vendor"
+        or ((reqSrc == "nodes" or reqSrc == "fish" or reqSrc == "mobs") and reqSrc)
+        or "world"
     if vendorMode then
         cnt = 1
         if info.vu == false then
@@ -1630,12 +1793,12 @@ INTENTS.FARM_ORDER_ADD = function(f)
             end
         end
     end
-    local isGroup = (not vendorMode) and info.el == true and (cnt >= 2 or #asgnNames >= 2)
+    local isGroup = (not vendorMode) and effMode ~= "nodes" and effMode ~= "fish" and info.el == true and (cnt >= 2 or #asgnNames >= 2)
     local rec = {
         id = Mock.nextFarmOrder, item = itemId, n = info.n, q = info.q or 1,
         have = 0, tgt = tgt, cnt = cnt,
         asgn = botsStr, asgnn = table.concat(asgnNames, ", "), act = table.concat(actNames, ", "),
-        src = info.src or "mob", mode = vendorMode and "vendor" or "world", grp = isGroup,
+        src = info.src or "mob", mode = effMode, grp = isGroup,
         di = info.di or 0, dn = info.dn or "", dr = info.dr and true or false,
         note = vendorMode and "Buying from vendor into guild storage" or (isGroup and "Elite farm group active" or "Farming"),
     }
@@ -2269,6 +2432,9 @@ INTENTS.FIGHT_SAVE = function(f)
     end
     old.n = (f.n and f.n ~= "") and f.n or old.n
     old.note = f.note or ""
+    if f.tab ~= nil then
+        old.tab = math.max(0, math.min(2, Codec.Int(f.tab, old.tab or 0)))
+    end
     if f.rng ~= nil then
         local rng = Codec.Int(f.rng, 0)
         old.rng = rng > 0 and math.max(5, math.min(40, rng)) or 0
@@ -2334,7 +2500,8 @@ INTENTS.FIGHT_COPY = function(f)
         for i, option in ipairs(source.options) do
             options[i] = { k = option.k, n = option.n, kind = option.kind, v = option.v, min = option.min, max = option.max }
         end
-        state.profiles[id] = { id = id, cls = source.cls, tab = source.tab, rev = 1, rng = source.rng or 0, note = source.note,
+        local tab = f.tab ~= nil and math.max(0, math.min(2, Codec.Int(f.tab, source.tab))) or source.tab
+        state.profiles[id] = { id = id, cls = source.cls, tab = tab, rev = 1, rng = source.rng or 0, note = source.note,
             rules = copied, options = options, n = (f.n and f.n ~= "") and f.n or (source.n .. " copy") }
         SendFightProfiles(g)
         return Ack(r)
@@ -2736,6 +2903,162 @@ INTENTS.SETTING_SET = function(f)
         scope[tostring(pair[1])] = tonumber(pair[2])
     end
     Reply("SETVAL", SettingValFields(g))
+    Ack(r)
+end
+
+-- Configurable gear stat weights (StatWeights.h)
+local MOCK_SW_DEFS = {
+    { st = 1,  k = "STRENGTH",          n = "Strength",          grp = "Primary",         h = "Melee attack power and block value.", def = 180 },
+    { st = 0,  k = "AGILITY",           n = "Agility",           grp = "Primary",         h = "Crit, dodge, armor, and AP.",         def = 100 },
+    { st = 4,  k = "STAMINA",           n = "Stamina",           grp = "Primary",         h = "Maximum health.",                     def = 100 },
+    { st = 2,  k = "INTELLECT",         n = "Intellect",         grp = "Primary",         h = "Maximum mana and spell crit.",        def = 120 },
+    { st = 3,  k = "SPIRIT",            n = "Spirit",            grp = "Primary",         h = "Regeneration and talent scaling.",    def = 60 },
+    { st = 20, k = "ATTACK_POWER",      n = "Attack Power",      grp = "Offensive",       h = "Physical attack power.",              def = 100 },
+    { st = 5,  k = "HIT",               n = "Hit Rating",        grp = "Offensive",       h = "Hit chance.",                         def = 150 },
+    { st = 6,  k = "CRIT",              n = "Critical Strike",   grp = "Offensive",       h = "Crit chance.",                        def = 130 },
+    { st = 7,  k = "HASTE",             n = "Haste Rating",      grp = "Offensive",       h = "Attack/cast speed.",                  def = 90 },
+    { st = 22, k = "EXPERTISE",         n = "Expertise Rating",  grp = "Offensive",       h = "Reduces dodge/parry.",                def = 80 },
+    { st = 21, k = "ARMOR_PENETRATION", n = "Armor Penetration", grp = "Offensive",       h = "Ignores enemy armor.",                def = 0 },
+    { st = 16, k = "SPELL_POWER",       n = "Spell Power",       grp = "Caster & Healer", h = "Spell damage and healing.",           def = 200 },
+    { st = 18, k = "HEAL_POWER",        n = "Healing Power",     grp = "Caster & Healer", h = "Healing spell power.",                def = 0 },
+    { st = 19, k = "MANA_REGENERATION", n = "Mana per 5s (MP5)", grp = "Caster & Healer", h = "Flat mana per 5s.",                   def = 0 },
+    { st = 9,  k = "DEFENSE",           n = "Defense Rating",    grp = "Defensive",       h = "Crit immunity and avoidance.",        def = 0 },
+    { st = 10, k = "DODGE",             n = "Dodge Rating",      grp = "Defensive",       h = "Dodge chance.",                       def = 0 },
+    { st = 11, k = "PARRY",             n = "Parry Rating",      grp = "Defensive",       h = "Parry chance.",                       def = 0 },
+    { st = 13, k = "BLOCK_RATING",      n = "Block Rating",      grp = "Defensive",       h = "Block chance.",                       def = 0 },
+    { st = 12, k = "BLOCK_VALUE",       n = "Block Value",       grp = "Defensive",       h = "Shield block value.",                 def = 0 },
+}
+
+local function MockSWState()
+    S.statWeights = S.statWeights or { guild = {}, bots = {} }
+    return S.statWeights
+end
+
+local function MockSWKey(cls, tab, var, ph)
+    return string.format("%d:%d:%d:%d", cls, tab, var, ph)
+end
+
+local function MockSWDefById(st)
+    for _, d in ipairs(MOCK_SW_DEFS) do
+        if d.st == st then return d end
+    end
+    return nil
+end
+
+SendStatWeightsSummary = function()
+    local sw = MockSWState()
+    local recs = {}
+    for key, map in pairs(sw.guild) do
+        local c = 0
+        for _ in pairs(map) do c = c + 1 end
+        if c > 0 then
+            local cls, tab, var, ph = string.match(key, "^(%d+):(%d+):(%d+):(%d+)$")
+            recs[#recs + 1] = { op = "SWS", cls = tonumber(cls), tab = tonumber(tab), var = tonumber(var), ph = tonumber(ph), n = c }
+        end
+    end
+    for g, specs in pairs(sw.bots) do
+        local c = 0
+        for _, map in pairs(specs) do
+            for _ in pairs(map) do c = c + 1 end
+        end
+        if c > 0 then
+            recs[#recs + 1] = { op = "SWB", g = tonumber(g), n = c }
+        end
+    end
+    Reply("SWSUM_BEGIN", { n = #recs, on = true })
+    for _, r in ipairs(recs) do
+        local op = r.op
+        r.op = nil
+        Reply(op, r)
+    end
+    Reply("SWSUM_END", {})
+end
+
+SendStatWeights = function(g, cls, tab, var, ph)
+    local sw = MockSWState()
+    if g and g > 0 then
+        local bot = S.bots[g]
+        cls = bot and bot.class or cls or 1
+        tab = tab or 0
+        var = var or 0
+        ph = (bot and (bot.lvl or 1) >= 60) and 1 or 0
+    end
+    local gkey = MockSWKey(cls, tab, var, ph)
+    local gmap = sw.guild[gkey] or {}
+    local bkey = string.format("%d:%d", tab, var)
+    local bmap = (g and g > 0 and sw.bots[g] and sw.bots[g][bkey]) or {}
+    Reply("SWVALS_BEGIN", { n = #MOCK_SW_DEFS, g = g or 0, cls = cls, tab = tab, var = var, ph = ph, on = true })
+    for _, d in ipairs(MOCK_SW_DEFS) do
+        local hasd = d.def ~= 0
+        local gv = gmap[d.st]
+        local bv = bmap[d.st]
+        local eff = bv ~= nil and bv or (gv ~= nil and gv or d.def)
+        local src = bv ~= nil and "own" or (gv ~= nil and "guild" or "default")
+        local rec = {
+            st = d.st, k = d.k, n = d.n, grp = d.grp, h = d.h,
+            def = d.def, hasd = hasd, hasg = gv ~= nil, hasb = bv ~= nil, eff = eff, src = src,
+        }
+        if gv ~= nil then rec.gv = gv end
+        if bv ~= nil then rec.bv = bv end
+        Reply("SW", rec)
+    end
+    Reply("SWVALS_END", {})
+end
+
+INTENTS.SW_SET = function(f)
+    local r = Codec.Int(f.r)
+    local g = Codec.Int(f.g, 0)
+    if g ~= 0 and g ~= Mock.LEADER_GUID and not S.bots[g] then
+        return ReplyError(r, "SW_INVALID", "That character is not in your guild.")
+    end
+    local cls = Codec.Int(f.cls, 1)
+    local tab = Codec.Int(f.tab, 0)
+    local var = Codec.Int(f.var, 0)
+    local ph = Codec.Int(f.ph, 0)
+    if g > 0 then
+        local bot = S.bots[g]
+        cls = bot and bot.class or cls
+        ph = (bot and (bot.lvl or 1) >= 60) and 1 or 0
+    end
+    local sets = Codec.Tuples(f.v or "")
+    local clears = Codec.IntList(f.del or "")
+    for _, pair in ipairs(sets) do
+        if not MockSWDefById(pair[1]) then
+            return ReplyError(r, "SW_INVALID", "Unknown stat id.")
+        end
+        local v = tonumber(pair[2])
+        if not v or v < -500 or v > 2000 then
+            return ReplyError(r, "SW_INVALID", "Weight out of range.")
+        end
+    end
+    for _, st in ipairs(clears) do
+        if not MockSWDefById(st) then
+            return ReplyError(r, "SW_INVALID", "Unknown stat id.")
+        end
+    end
+    local sw = MockSWState()
+    if g == 0 then
+        local gkey = MockSWKey(cls, tab, var, ph)
+        if f.allguild == "1" then
+            sw.guild = {}
+        elseif f.all == "1" then
+            sw.guild[gkey] = nil
+        end
+        sw.guild[gkey] = sw.guild[gkey] or {}
+        for _, st in ipairs(clears) do sw.guild[gkey][st] = nil end
+        for _, pair in ipairs(sets) do sw.guild[gkey][pair[1]] = tonumber(pair[2]) end
+    else
+        local bkey = string.format("%d:%d", tab, var)
+        sw.bots[g] = sw.bots[g] or {}
+        if f.all == "1" then
+            sw.bots[g][bkey] = nil
+        end
+        sw.bots[g][bkey] = sw.bots[g][bkey] or {}
+        for _, st in ipairs(clears) do sw.bots[g][bkey][st] = nil end
+        for _, pair in ipairs(sets) do sw.bots[g][bkey][pair[1]] = tonumber(pair[2]) end
+    end
+    SendStatWeightsSummary()
+    SendStatWeights(g, cls, tab, var, ph)
     Ack(r)
 end
 

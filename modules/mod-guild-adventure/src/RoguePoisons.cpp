@@ -122,7 +122,7 @@ namespace
     // What the guild storage holds of a kind for it (ranks it can use).
     uint32 InStorage(Player const* player, Kind kind)
     {
-        uint32 const owner = sStorageService.GetOwnerOf(player);
+        uint32 const owner = sStorageService.GetStorageOwnerOf(player);
         if (!owner)
             return 0;
         uint32 amount = 0;
@@ -205,7 +205,7 @@ uint32 Poisons::TakeFromStorage(Player* player)
 {
     if (!Uses(player))
         return 0;
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     if (!owner)
         return 0;
     uint32 taken = 0;

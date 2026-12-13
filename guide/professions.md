@@ -60,6 +60,7 @@ automatically through sub-crafts, guild farm orders and guild disenchanting.
 | Engineers | The best ammunition the guild's hunters with a gun can use, until the storage holds 5,000 rounds of it |
 | Crafters at skill 300 | The best elixirs, flasks, potions, scrolls, sharpening stones, oils and scopes they can make for a dungeon or raid run, until the storage holds 20 of each kind |
 | Enchanters | The best enchantment for blue or better gear of item level 60 or more that your bots wear, written on a vellum of the storage; the bot that wears the piece puts the scroll on |
+| Scribes | **Minor Inscription Research** on its 20-hour cooldown to discover Classic Minor Glyphs, plus missing or upgradeable Classic-60 Major and Minor glyphs for online guild members (including Dual-Spec dungeon roles) crafted from milled herbs, inks and parchment into the storage's **Glyphs** category; bots draw glyphs above storage reserves and socket them with a real 5-second cast as slots unlock (levels 15, 30 and 50; bot setting **Professions.Glyphs**). *(Note: under Classic Cap 60, Death Knight Minor Glyphs all require Outland Ethereal Ink and stay authentically uncraftable, while both Death Knight Major slots fill normally.)* |
 | Anyone with the recipe | Raw materials above 1,000 in the storage processed: ore into bars, cloth into bolts, stone into grinding stones |
 | Blacksmiths | Skeleton keys for the storage's lockboxes |
 | Enchanters | Crafted gear the guild has more of than it wears, disenchanted |

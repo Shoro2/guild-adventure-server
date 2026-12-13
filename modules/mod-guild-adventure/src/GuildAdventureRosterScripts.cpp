@@ -12,12 +12,15 @@
  */
 
 #include "Chat.h"
+#include "BotDriver.h"
 #include "BotTelemetry.h"
 #include "BugReportService.h"
 #include "ClassAbilities.h"
 #include "ControlSwapService.h"
+#include "Creature.h"
 #include "DBCStores.h"
 #include "DebugHttpServer.h"
+#include "DungeonHistory.h"
 #include "GadvProtocol.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureMgr.h"
@@ -35,6 +38,7 @@
 #include "ProgressionService.h"
 #include "QuestDef.h"
 #include "RosterService.h"
+#include "RunTrace.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellInfo.h"
@@ -257,6 +261,11 @@ namespace
                         if (std::string const raised = ClassAbilities::RaiseLockpicking(player); !raised.empty())
                             LOG_INFO("module.ga.activity", "activity: {} (level {}) has its Lockpicking for its level: {}",
                                 player->GetName(), uint32(player->GetLevel()), raised);
+                        // Re-evaluate bag upgrades immediately on level-up (unlocks new RequiredLevel gear and the
+                        // PreraidLevel 60 stat-weight phase without waiting hours for the next equippable loot drop).
+                        if (event.type == HookType::LevelChanged && !player->IsInCombat() &&
+                            sGuildBotHolder.IsAIPlayed(player->GetGUID()))
+                            BotDriver::EquipUpgrades(player);
                     }
 
             switch (event.type)
@@ -356,6 +365,21 @@ public:
 
     void OnPlayerJustDied(Player* player) override
     {
+        if (IsModuleEnabled() && player && player->GetMap() && player->GetMap()->IsDungeon())
+        {
+            uint32 killerEntry = 0;
+            std::string killerName;
+            std::string spellName;
+            if (!OrderService::PeekLastHit(player, killerEntry, killerName, spellName))
+            {
+                if (Unit* victim = player->GetVictim(); victim && victim->IsCreature())
+                {
+                    killerEntry = victim->GetEntry();
+                    killerName = victim->GetName();
+                }
+            }
+            sDungeonHistory.OnPlayerDied(player, killerEntry, killerName, spellName);
+        }
         Queue(MakeEvent(HookType::Died, player));
     }
 
@@ -375,8 +399,10 @@ public:
             target->GetName()) : std::string("no unit"));
     }
 
-    void OnPlayerCreatureKill(Player* killer, Creature* /*killed*/) override
+    void OnPlayerCreatureKill(Player* killer, Creature* killed) override
     {
+        if (IsModuleEnabled() && killer && killed)
+            sDungeonHistory.OnCreatureKilled(killer, killed);
         Queue(MakeEvent(HookType::CreatureKill, killer));
     }
 
@@ -502,6 +528,8 @@ public:
         });
         if (uint16 const debugPort = GetSettings().debugHttpPort; debugPort != 0)
             sDebugHttpServer.Start(debugPort);
+        sRunTrace.OnStartup();
+        sDungeonHistory.Load();
         _started = true;
     }
 
@@ -517,6 +545,8 @@ public:
         sRosterService.Update(diff);
         sOfflineService.Update(diff);
         sOrderService.Update(diff);
+        sRunTrace.Update(diff);
+        sDungeonHistory.Update(diff);
         sDebugHttpServer.ProcessWorldQueue();
         sBugReportService.Update();
 
@@ -532,6 +562,8 @@ public:
 
     void OnShutdown() override
     {
+        sDungeonHistory.Shutdown();
+        sRunTrace.OnShutdown();
         sBugReportService.Shutdown();
         sDebugHttpServer.Stop();
     }

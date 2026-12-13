@@ -171,10 +171,9 @@ change. The zone list has no hub positions yet: travel targets arrive with M4.
   | 3 | Deep Pockets (`gold`) | +5..25 % looted gold | the same | `OnPlayerBeforeLootMoney`, also auto loot |
   | 4 | Thorough Hands (`extra_material`) | 5..25 % chance of one more of a looted crafting material (trade goods) | the same | `OnPlayerLootItem`; the extra goes through the loot filter |
   | 5 | Second Wind (`kill_regen`) | after a kill, 1..5 % health and mana over 10 s, 10 s cooldown | the same | `OnPlayerCreatureKill`, the world update |
-  | 6 | Reagent-Free (`no_reagents`) | class spells need no reagents (tradeskill recipes still do) | 150 | the `PLAYER_NO_REAGENT_COST_*` fields (all bits) |
+  | 6 | Reagent-Free (`no_reagents`) | class spells need no reagents (tradeskill recipes still do); the bots then buff with the group variants only (Arcane Brilliance, Gift of the Wild, the prayers, the greater blessings: mod-playerbots patch 0010, `SpellToCast` of the fight profiles) | 150 | the `PLAYER_NO_REAGENT_COST_*` fields (all bits) |
   | 7 | Instant Flights (`instant_flight`) | a flight from a flight master lands at once (quest flights a spell started keep flying) | 400 | the world update teleports to the last node; the planner takes the landing as no jump |
   | 8 | Cartographers (`all_flight_paths`) | every flight path of the faction is known (bots fly with them too) | 250 | the taxi mask, on login and on buying |
-  | 9 | Material Haulers (`materials_storage`) | crafting materials the owner's own character loots go into the guild storage (bots' loot does already) | 100 | `LootService`, only where no loot rule decides |
   | 10 | Lucky Finds (`drop_chance`) | +5..25 % drop chance of items up to rare (not quest items) | 50/100/200/350/500 | `OnItemRoll` |
   | 11 | Master Crafters (`craft_speed`) | +10..50 % crafting speed (tradeskill spells) | the same | CP-8 `OnPlayerSpellCastTime` |
   | 12 | Quick Hands (`gather_speed`) | +10..50 % mining, herb gathering and skinning speed | the same | CP-8 `OnPlayerSpellCastTime` |
@@ -188,6 +187,10 @@ change. The zone list has no hub positions yet: travel targets arrive with M4.
   2026-11-28: [quote left out]): the row's second button buys the next rank for its points times `GuildAdventure.Perks.GoldPerPoint` gold
   (100: a 100-point rank costs 10,000 g; 0 = off), paid as a gold unlock is (`Unlocks.PayFrom`: the guild bank, else the
   leader); the guild points stay (`PERK_BUY^gold`, `STATE^gpgold` = copper per point; `.ga admin perk buy` stays points).
+  *Retired perk id 9 (`materials_storage`, Material Haulers, 2026-12-13):* automatic guild storage is now permanently
+  unlocked from the start (per-bot toggle: `Storage.Access`); `PerkService::Load()` automatically deletes any leftover
+  `ga_guild_perk` row for `perk_id = 9` and refunds its spent guild points (or `100 * GoldPerPoint()` copper back to the
+  guild bank when bought with gold), recording a `PERK` guild event.
 - **Tiered guild achievements** (the owner, 2026-11-12: [quote left out]; `MilestoneService`): series that
   count one thing for the whole guild, each with tiers. A tier is reached once per guild (`ga_guild_milestone`), gives
   its points as guild points (perks, `STATE^msp`, part of `gp`) and points × `GuildAdventure.Achievements.RenownPerPoint`

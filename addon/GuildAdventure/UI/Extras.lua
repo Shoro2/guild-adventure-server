@@ -459,13 +459,112 @@ local function TalentText(bot)
     return (bot.dr == "tank" and "Tank" or "Healer") .. ((bot.drn and bot.drn ~= "") and (": " .. bot.drn) or "")
 end
 
+local historyView = {
+    mode = "active",       -- "active" | "history"
+    filter = "all",        -- "all" | "dungeon" | "raid"
+    subtab = "loot",       -- "loot" | "bosses" | "deaths"
+    lootFilter = "all",    -- "all" | "won" | "storage" | "uncommon"
+    selectedId = nil,
+    requestedId = nil,
+    askHistory = false,
+}
+
+local QUALITY_HEX = {
+    [0] = "|cff9d9d9d",
+    [1] = "|cffffffff",
+    [2] = "|cff1eff00",
+    [3] = "|cff0070dd",
+    [4] = "|cffa335ee",
+    [5] = "|cffff8000",
+}
+
+local function ItemQualityHex(q)
+    local c = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q or 1]
+    if c and c.hex then
+        return c.hex
+    end
+    return QUALITY_HEX[q or 1] or "|cffffffff"
+end
+
+local function FormatRunDuration(sec)
+    sec = math.max(0, math.floor(tonumber(sec) or 0))
+    local h = math.floor(sec / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    local s = sec % 60
+    if h > 0 then
+        return string.format("%dh %02dm", h, m)
+    elseif m > 0 then
+        return string.format("%dm %02ds", m, s)
+    end
+    return string.format("%ds", s)
+end
+
+local function FormatClockOffset(sec)
+    sec = math.max(0, math.floor(tonumber(sec) or 0))
+    local h = math.floor(sec / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    local s = sec % 60
+    if h > 0 then
+        return string.format("%d:%02d:%02d", h, m, s)
+    end
+    return string.format("%02d:%02d", m, s)
+end
+
+local function FormatRunStamp(unixTs)
+    unixTs = tonumber(unixTs) or 0
+    if unixTs <= 0 then
+        return ""
+    end
+    if date then
+        local today = date("%Y-%m-%d")
+        local day = date("%Y-%m-%d", unixTs)
+        if day == today then
+            return "Today " .. date("%H:%M", unixTs)
+        end
+        return date("%Y-%m-%d %H:%M", unixTs)
+    end
+    return Data.FormatAgo(math.max(0, time() - unixTs))
+end
+
+local function OutcomeBadge(out)
+    if out == 0 then
+        return "|cff40ff40[LIVE]|r"
+    elseif out == 1 then
+        return "|cff40ff40Clear|r"
+    elseif out == 2 then
+        return "|cffff4040Wiped|r"
+    elseif out == 3 then
+        return "|cff9d9d9dStopped|r"
+    end
+    return "|cffff8040Failed|r"
+end
+
+local ROLL_LABEL = { [1] = "Need", [2] = "Greed", [3] = "DE" }
+local ROLE_SHORT = { [1] = "|cff6fa8ffTank|r", [2] = "|cff40ff40Healer|r", [0] = "|cffd0d0d0DPS|r" }
+
+local function ParseRosterLines(ros)
+    local lines = {}
+    if not ros or ros == "" then
+        return lines
+    end
+    for token in string.gmatch(ros, "[^,]+") do
+        local name, cls, role = string.match(token, "^([^:]+):(%d+):(%d+)$")
+        if name then
+            local c = tonumber(cls) or 0
+            local r = tonumber(role) or 0
+            lines[#lines + 1] = Data.ClassColorCode(c) .. name .. "|r  " .. (ROLE_SHORT[r] or ROLE_SHORT[0])
+        end
+    end
+    return lines
+end
+
 local function CreateRunRow(list)
     local row = CreateFrame("Frame", nil, list)
     row.shade = row:CreateTexture(nil, "BACKGROUND")
     row.shade:SetAllPoints(row)
     row.shade:SetTexture("Interface\\Buttons\\WHITE8X8")
     row.shade:SetVertexColor(1, 1, 1, 0.04)
-    row.stop = W.Button(row, "Stop", 56, 20, function(self)
+    row.stop = W.Button(row, "Stop", 48, 20, function(self)
         local run = self:GetParent().run
         if run then
             UI.Confirm("End the run in " .. (run.dn or "the dungeon") .. " now? The group leaves it at once.", function()
@@ -474,16 +573,24 @@ local function CreateRunRow(list)
         end
     end)
     row.stop:SetPoint("TOPRIGHT", row, "TOPRIGHT", -4, -4)
-    row.last = W.Button(row, "Last run", 70, 20, function(self)
+    row.last = W.Button(row, "Last run", 64, 20, function(self)
         local run = self:GetParent().run
         if run then
             GA.Protocol.StopDungeon(run.g, false, UI.RequestCallback("The run that is going is the last."))
         end
     end)
-    row.last:SetPoint("RIGHT", row.stop, "LEFT", -4, 0)
+    row.last:SetPoint("RIGHT", row.stop, "LEFT", -3, 0)
+    row.log = W.Button(row, "Log", 38, 20, function(self)
+        local run = self:GetParent().run
+        if run then
+            UI.OpenDungeonHistory(run.rid or 0)
+        end
+    end)
+    row.log:SetPoint("RIGHT", row.last, "LEFT", -3, 0)
+    W.SetTooltip(row.log, "Run loot & stats", "Opens the live loot, boss timeline, gold and death log for this run.")
     row.title = W.Label(row, "", "GameFontNormal")
     row.title:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -5)
-    row.title:SetPoint("RIGHT", row.last, "LEFT", -6, 0)
+    row.title:SetPoint("RIGHT", row.log, "LEFT", -4, 0)
     row.detail = W.Label(row, "", "GameFontHighlightSmall")
     row.detail:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -3)
     row.detail:SetPoint("RIGHT", row, "RIGHT", -6, 0)
@@ -524,10 +631,620 @@ local function UpdateRunRow(row, run)
     end
     row.detail:SetText(string.format("%s; %s%s%s", where, runs, (run.w or 0) > 0 and (", " .. run.w .. " wipe") or "",
         (run.min or 0) > 0 and (", " .. run.min .. " min") or ""))
+    row.log:ClearAllPoints()
     if (run.left or 1) > 1 then
         row.last:Show()
+        row.log:SetPoint("RIGHT", row.last, "LEFT", -3, 0)
     else
         row.last:Hide()
+        row.log:SetPoint("RIGHT", row.stop, "LEFT", -3, 0)
+    end
+end
+
+local function CreateHistoryRunRow(list)
+    local row = CreateFrame("Button", nil, list)
+    row.shade = row:CreateTexture(nil, "BACKGROUND")
+    row.shade:SetAllPoints(row)
+    row.shade:SetTexture("Interface\\Buttons\\WHITE8X8")
+    row.outcome = W.Label(row, "", "GameFontHighlightSmall", "RIGHT")
+    row.outcome:SetPoint("TOPRIGHT", row, "TOPRIGHT", -6, -5)
+    row.outcome:SetWidth(54)
+    row.name = W.Label(row, "", "GameFontNormal")
+    row.name:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -4)
+    row.name:SetPoint("RIGHT", row.outcome, "LEFT", -4, 0)
+    row.meta = W.Label(row, "", "GameFontHighlightSmall")
+    row.meta:SetPoint("TOPLEFT", row.name, "BOTTOMLEFT", 0, -2)
+    row.meta:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    row.sub = W.Label(row, "", "GameFontDisableSmall")
+    row.sub:SetPoint("TOPLEFT", row.meta, "BOTTOMLEFT", 0, -1)
+    row.sub:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    row:SetScript("OnClick", function(self)
+        if self.entry and self.entry.id then
+            historyView.selectedId = self.entry.id
+            historyView.requestedId = self.entry.id
+            GA.Protocol.GetDungeonRunDetail(self.entry.id)
+            UI.RequestRefresh()
+        end
+    end)
+    return row
+end
+
+local function UpdateHistoryRunRow(row, s)
+    row.entry = s
+    local selected = historyView.selectedId == s.id
+    if selected then
+        row.shade:SetVertexColor(1, 0.82, 0, 0.16)
+    elseif s.out == 0 then
+        row.shade:SetVertexColor(0.25, 1, 0.25, 0.08)
+    else
+        row.shade:SetVertexColor(1, 1, 1, 0.03)
+    end
+    local nameColor = s.raid and "|cffc080ff" or "|cffffd100"
+    row.name:SetText(nameColor .. (s.dn or "?") .. "|r")
+    row.outcome:SetText(OutcomeBadge(s.out or 0))
+    local wipesStr = (s.wt or 0) > 0 and string.format(" | |cffff6060%dW|r", s.wt) or ""
+    row.meta:SetText(string.format("%s | %d/%d B%s | %d loot",
+        FormatRunDuration(s.dur), s.bk or 0, s.bt or 0, wipesStr, s.lc or 0))
+    row.sub:SetText(string.format("%s  |  %s", FormatRunStamp(s.st), Data.FormatMoney(s.gc or 0)))
+end
+
+local function CreateHistoryLootRow(list)
+    local row = CreateFrame("Button", nil, list)
+    row.shade = row:CreateTexture(nil, "BACKGROUND")
+    row.shade:SetAllPoints(row)
+    row.shade:SetTexture("Interface\\Buttons\\WHITE8X8")
+    row.time = W.Label(row, "", "GameFontDisableSmall")
+    row.time:SetPoint("LEFT", row, "LEFT", 4, 0)
+    row.time:SetWidth(38)
+    row.source = W.Label(row, "", "GameFontDisableSmall", "RIGHT")
+    row.source:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+    row.source:SetWidth(88)
+    row.dest = W.Label(row, "", "GameFontHighlightSmall", "LEFT")
+    row.dest:SetPoint("RIGHT", row.source, "LEFT", -6, 0)
+    row.dest:SetWidth(134)
+    row.item = W.Label(row, "", "GameFontHighlightSmall")
+    row.item:SetPoint("LEFT", row.time, "RIGHT", 4, 0)
+    row.item:SetPoint("RIGHT", row.dest, "LEFT", -6, 0)
+    row:SetScript("OnEnter", function(self)
+        local l = self.loot
+        if not l or not GameTooltip then
+            return
+        end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        if (l.e or 0) > 0 and GameTooltip.SetHyperlink then
+            GameTooltip:SetHyperlink("item:" .. l.e .. ":0:0:0:0:0:0:0")
+        else
+            GameTooltip:SetText(ItemQualityHex(l.q) .. (l.n or "?") .. "|r")
+        end
+        GameTooltip:AddLine(" ")
+        local who = (l.wn and l.wn ~= "") and (Data.ClassColorCode(l.wc or 0) .. l.wn .. "|r") or "Unknown"
+        if l.dp == 1 then
+            GameTooltip:AddLine("Destination: |cff88aaffGuild Storage|r (looted by " .. who .. ")", 0.9, 0.9, 0.9)
+        elseif l.dp == 2 then
+            GameTooltip:AddLine("Destination: |cffc080ffDisenchanted|r (by " .. who .. ")", 0.9, 0.9, 0.9)
+        elseif l.dp == 3 then
+            GameTooltip:AddLine("Destination: |cffffd100Sold to vendor|r (by " .. who .. ")", 0.9, 0.9, 0.9)
+        elseif l.dp == 4 then
+            GameTooltip:AddLine("Destination: |cff9d9d9dDeleted|r", 0.9, 0.9, 0.9)
+        else
+            local roll = ROLL_LABEL[l.rt or 0]
+            GameTooltip:AddLine("Won by: " .. who .. (roll and (" (" .. roll .. ")") or ""), 0.9, 0.9, 0.9)
+        end
+        if l.src and l.src ~= "" then
+            GameTooltip:AddLine("Source: " .. l.src, 0.7, 0.7, 0.7)
+        end
+        GameTooltip:AddLine("Run time: " .. FormatClockOffset(l.t or 0), 0.7, 0.7, 0.7)
+        GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function()
+        if GameTooltip then
+            GameTooltip:Hide()
+        end
+    end)
+    row:SetScript("OnClick", function(self)
+        local l = self.loot
+        if l and (l.e or 0) > 0 and IsShiftKeyDown and IsShiftKeyDown() and GetItemInfo and ChatEdit_InsertLink then
+            local _, link = GetItemInfo(l.e)
+            if link then
+                ChatEdit_InsertLink(link)
+            end
+        end
+    end)
+    return row
+end
+
+local function UpdateHistoryLootRow(row, l)
+    row.loot = l
+    row.shade:SetVertexColor(1, 1, 1, (l.q or 1) >= 4 and 0.08 or ((l.q or 1) == 3 and 0.05 or 0.025))
+    row.time:SetText(FormatClockOffset(l.t or 0))
+    local qty = (l.c or 1) > 1 and (" x" .. l.c) or ""
+    row.item:SetText(ItemQualityHex(l.q) .. (l.n or ("Item #" .. (l.e or 0))) .. "|r" .. qty)
+    local who = (l.wn and l.wn ~= "") and (Data.ClassColorCode(l.wc or 0) .. l.wn .. "|r") or "?"
+    if l.dp == 1 then
+        row.dest:SetText("|cff88aaffStorage|r |cff808080(" .. (l.wn or "?") .. ")|r")
+    elseif l.dp == 2 then
+        row.dest:SetText("|cffc080ffDisenchant|r")
+    elseif l.dp == 3 then
+        row.dest:SetText("|cffffd100Sold|r")
+    elseif l.dp == 4 then
+        row.dest:SetText("|cff808080Deleted|r")
+    else
+        local roll = ROLL_LABEL[l.rt or 0]
+        row.dest:SetText(who .. (roll and (" |cff9d9d9d(" .. roll .. ")|r") or ""))
+    end
+    row.source:SetText(l.src or "")
+end
+
+local function CreateHistoryBossRow(list)
+    local row = CreateFrame("Frame", nil, list)
+    row.shade = row:CreateTexture(nil, "BACKGROUND")
+    row.shade:SetAllPoints(row)
+    row.shade:SetTexture("Interface\\Buttons\\WHITE8X8")
+    row.shade:SetVertexColor(1, 1, 1, 0.03)
+    row.ord = W.Label(row, "", "GameFontDisableSmall")
+    row.ord:SetPoint("LEFT", row, "LEFT", 4, 0)
+    row.ord:SetWidth(22)
+    row.wipes = W.Label(row, "", "GameFontHighlightSmall", "RIGHT")
+    row.wipes:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    row.wipes:SetWidth(64)
+    row.split = W.Label(row, "", "GameFontHighlightSmall", "RIGHT")
+    row.split:SetPoint("RIGHT", row.wipes, "LEFT", -6, 0)
+    row.split:SetWidth(58)
+    row.clock = W.Label(row, "", "GameFontNormalSmall", "RIGHT")
+    row.clock:SetPoint("RIGHT", row.split, "LEFT", -6, 0)
+    row.clock:SetWidth(54)
+    row.name = W.Label(row, "", "GameFontNormal")
+    row.name:SetPoint("LEFT", row.ord, "RIGHT", 4, 0)
+    row.name:SetPoint("RIGHT", row.clock, "LEFT", -6, 0)
+    return row
+end
+
+local function UpdateHistoryBossRow(row, b)
+    row.ord:SetText(tostring(b.ord or 0) .. ".")
+    row.name:SetText("|cffffd100" .. (b.n or "?") .. "|r")
+    row.clock:SetText(FormatClockOffset(b.t or 0))
+    row.split:SetText("|cff80d0ff+" .. FormatRunDuration(b.split or 0) .. "|r")
+    local w = b.w or 0
+    row.wipes:SetText(w > 0 and ("|cffff6060" .. w .. (w == 1 and " wipe|r" or " wipes|r")) or "|cff40ff400 wipes|r")
+end
+
+local function CreateHistoryDeathRow(list)
+    local row = CreateFrame("Frame", nil, list)
+    row.shade = row:CreateTexture(nil, "BACKGROUND")
+    row.shade:SetAllPoints(row)
+    row.shade:SetTexture("Interface\\Buttons\\WHITE8X8")
+    row.time = W.Label(row, "", "GameFontDisableSmall")
+    row.time:SetPoint("LEFT", row, "LEFT", 4, 0)
+    row.time:SetWidth(38)
+    row.victim = W.Label(row, "", "GameFontHighlightSmall")
+    row.victim:SetPoint("LEFT", row.time, "RIGHT", 4, 0)
+    row.victim:SetWidth(94)
+    row.spell = W.Label(row, "", "GameFontDisableSmall", "RIGHT")
+    row.spell:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+    row.spell:SetWidth(98)
+    row.killer = W.Label(row, "", "GameFontHighlightSmall")
+    row.killer:SetPoint("LEFT", row.victim, "RIGHT", 6, 0)
+    row.killer:SetPoint("RIGHT", row.spell, "LEFT", -6, 0)
+    return row
+end
+
+local function UpdateHistoryDeathRow(row, d)
+    row.time:SetText(FormatClockOffset(d.t or 0))
+    if d.w then
+        row.shade:SetVertexColor(0.85, 0.15, 0.15, 0.18)
+        row.victim:SetText("|cffff4040[WIPE]|r")
+        row.killer:SetText("|cffff8080" .. (d.kn and d.kn ~= "" and d.kn or "Group wiped") .. "|r")
+        row.spell:SetText("")
+    else
+        row.shade:SetVertexColor(1, 1, 1, 0.03)
+        row.victim:SetText(Data.ClassColorCode(d.vc or 0) .. (d.vn or "?") .. "|r")
+        row.killer:SetText((d.kn and d.kn ~= "") and d.kn or "Unknown")
+        row.spell:SetText(d.sp or "")
+    end
+end
+
+local function BuildDeadliestSummary(deaths)
+    local mobs = {}
+    for _, d in ipairs(deaths or {}) do
+        local name = d.kn and d.kn ~= "" and d.kn or nil
+        if name then
+            local m = mobs[name]
+            if not m then
+                m = { name = name, deaths = 0, wipes = 0 }
+                mobs[name] = m
+            end
+            if d.w then
+                m.wipes = m.wipes + 1
+            else
+                m.deaths = m.deaths + 1
+            end
+        end
+    end
+    local sorted = {}
+    for _, m in pairs(mobs) do
+        sorted[#sorted + 1] = m
+    end
+    table.sort(sorted, function(a, b)
+        if a.wipes ~= b.wipes then
+            return a.wipes > b.wipes
+        end
+        if a.deaths ~= b.deaths then
+            return a.deaths > b.deaths
+        end
+        return a.name < b.name
+    end)
+    if #sorted == 0 then
+        return "|cff40ff40No deaths or wipes recorded in this run.|r"
+    end
+    local parts = {}
+    for i = 1, math.min(3, #sorted) do
+        local m = sorted[i]
+        local detail = m.wipes > 0 and string.format("%dD, %dW", m.deaths, m.wipes) or string.format("%dD", m.deaths)
+        parts[#parts + 1] = string.format("|cffff9090%s|r (%s)", m.name, detail)
+    end
+    return "Deadliest: " .. table.concat(parts, "  |  ")
+end
+
+local function CreateHistoryPanel(parent)
+    local h = CreateFrame("Frame", nil, parent)
+    h:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, -56)
+    h:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", 0, 0)
+
+    -- Left pane: past & active runs list
+    local left = W.Panel(h)
+    left:SetPoint("TOPLEFT", h, "TOPLEFT", 0, 0)
+    left:SetPoint("BOTTOMLEFT", h, "BOTTOMLEFT", 0, 0)
+    left:SetWidth(248)
+    h.left = left
+
+    h.filterBtns = {}
+    local filters = {
+        { key = "all", label = "All", w = 36 },
+        { key = "dungeon", label = "Dungeons", w = 72 },
+        { key = "raid", label = "Raids", w = 50 },
+    }
+    local prevBtn = nil
+    for _, def in ipairs(filters) do
+        local btn = W.Button(left, def.label, def.w, 20, function()
+            historyView.filter = def.key
+            UI.RequestRefresh()
+        end)
+        if prevBtn then
+            btn:SetPoint("LEFT", prevBtn, "RIGHT", 3, 0)
+        else
+            btn:SetPoint("TOPLEFT", left, "TOPLEFT", 6, -6)
+        end
+        btn.filterKey = def.key
+        h.filterBtns[#h.filterBtns + 1] = btn
+        prevBtn = btn
+    end
+    h.refreshBtn = W.Button(left, "Refresh", 62, 20, function()
+        GA.Protocol.GetDungeonHistory(0)
+        if historyView.selectedId then
+            GA.Protocol.GetDungeonRunDetail(historyView.selectedId)
+        end
+    end)
+    h.refreshBtn:SetPoint("TOPRIGHT", left, "TOPRIGHT", -6, -6)
+
+    h.runList = W.ScrollList(left, { rowHeight = 46, createRow = CreateHistoryRunRow, updateRow = UpdateHistoryRunRow })
+    h.runList:SetPoint("TOPLEFT", left, "TOPLEFT", 6, -30)
+    h.runList:SetPoint("BOTTOMRIGHT", left, "BOTTOMRIGHT", -6, 6)
+    h.noHistory = W.Label(left, "No dungeon or raid runs recorded yet.", "GameFontDisableSmall", "CENTER")
+    h.noHistory:SetPoint("CENTER", left, "CENTER", 0, 0)
+
+    -- Right pane: selected run summary, boss timeline bar, and Loot / Bosses / Deaths tabs
+    local right = W.Panel(h)
+    right:SetPoint("TOPLEFT", left, "TOPRIGHT", 6, 0)
+    right:SetPoint("BOTTOMRIGHT", h, "BOTTOMRIGHT", 0, 0)
+    h.right = right
+
+    h.emptyDetail = W.Label(right, "Select a run on the left to inspect its loot, boss timeline, gold and deaths.",
+        "GameFontDisableSmall", "CENTER")
+    h.emptyDetail:SetPoint("CENTER", right, "CENTER", 0, 0)
+
+    local det = CreateFrame("Frame", nil, right)
+    det:SetAllPoints(right)
+    h.detail = det
+
+    -- Summary inset
+    local sumBox = W.Panel(det, 0.45)
+    sumBox:SetPoint("TOPLEFT", det, "TOPLEFT", 6, -6)
+    sumBox:SetPoint("TOPRIGHT", det, "TOPRIGHT", -6, -6)
+    sumBox:SetHeight(64)
+    h.sumTitle = W.Label(sumBox, "", "GameFontNormal")
+    h.sumTitle:SetPoint("TOPLEFT", sumBox, "TOPLEFT", 8, -6)
+    h.sumOutcome = W.Label(sumBox, "", "GameFontHighlightSmall", "RIGHT")
+    h.sumOutcome:SetPoint("TOPRIGHT", sumBox, "TOPRIGHT", -8, -6)
+    h.sumTitle:SetPoint("RIGHT", h.sumOutcome, "LEFT", -8, 0)
+
+    h.sumSub = W.Label(sumBox, "", "GameFontDisableSmall")
+    h.sumSub:SetPoint("TOPLEFT", h.sumTitle, "BOTTOMLEFT", 0, -3)
+    h.rosterBtn = CreateFrame("Button", nil, sumBox)
+    h.rosterBtn:SetHeight(14)
+    h.rosterBtn:SetWidth(90)
+    h.rosterBtn:SetPoint("TOPRIGHT", h.sumOutcome, "BOTTOMRIGHT", 0, -3)
+    h.rosterLabel = W.Label(h.rosterBtn, "", "GameFontHighlightSmall", "RIGHT")
+    h.rosterLabel:SetAllPoints(h.rosterBtn)
+    W.SetTooltip(h.rosterBtn, "Run roster", function()
+        local d = State.dungeonRunDetail
+        local lines = d and d.summary and ParseRosterLines(d.summary.ros) or {}
+        if #lines == 0 then
+            return "No roster details stored for this run."
+        end
+        return lines
+    end)
+
+    h.sumKpi = W.Label(sumBox, "", "GameFontHighlightSmall")
+    h.sumKpi:SetPoint("TOPLEFT", h.sumSub, "BOTTOMLEFT", 0, -4)
+    h.sumKpi:SetPoint("RIGHT", sumBox, "RIGHT", -8, 0)
+
+    -- Boss timeline strip with clickable/hoverable boss kill markers
+    local tlBox = W.Panel(det, 0.35)
+    tlBox:SetPoint("TOPLEFT", sumBox, "BOTTOMLEFT", 0, -4)
+    tlBox:SetPoint("TOPRIGHT", sumBox, "BOTTOMRIGHT", 0, -4)
+    tlBox:SetHeight(34)
+    h.tlLabel = W.Label(tlBox, "Boss timeline", "GameFontDisableSmall")
+    h.tlLabel:SetPoint("TOPLEFT", tlBox, "TOPLEFT", 8, -3)
+    h.tlEnd = W.Label(tlBox, "00:00", "GameFontDisableSmall", "RIGHT")
+    h.tlEnd:SetPoint("TOPRIGHT", tlBox, "TOPRIGHT", -8, -3)
+    h.tlStart = W.Label(tlBox, "00:00", "GameFontDisableSmall")
+    h.tlStart:SetPoint("BOTTOMLEFT", tlBox, "BOTTOMLEFT", 8, 5)
+    local track = CreateFrame("Frame", nil, tlBox)
+    track:SetPoint("LEFT", h.tlStart, "RIGHT", 6, 0)
+    track:SetPoint("RIGHT", tlBox, "RIGHT", -10, 0)
+    track:SetPoint("BOTTOM", tlBox, "BOTTOM", 0, 7)
+    track:SetHeight(8)
+    local trackBg = track:CreateTexture(nil, "BACKGROUND")
+    trackBg:SetAllPoints(track)
+    trackBg:SetTexture("Interface\\Buttons\\WHITE8X8")
+    trackBg:SetVertexColor(0.22, 0.22, 0.28, 0.9)
+    h.tlTrack = track
+    h.tlMarkers = {}
+    for i = 1, 16 do
+        local m = CreateFrame("Button", nil, track)
+        m:SetWidth(10)
+        m:SetHeight(12)
+        m.tex = m:CreateTexture(nil, "OVERLAY")
+        m.tex:SetAllPoints(m)
+        m.tex:SetTexture("Interface\\Buttons\\WHITE8X8")
+        m.tex:SetVertexColor(1, 0.82, 0, 1)
+        m:SetScript("OnEnter", function(self)
+            local b = self.boss
+            if not b or not GameTooltip then
+                return
+            end
+            self.tex:SetVertexColor(0.3, 1, 0.3, 1)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:SetText(string.format("#%d %s", b.ord or 0, b.n or "?"), 1, 0.82, 0)
+            GameTooltip:AddLine("Kill time: " .. FormatClockOffset(b.t or 0), 1, 1, 1)
+            GameTooltip:AddLine("Split: +" .. FormatRunDuration(b.split or 0), 0.5, 0.85, 1)
+            local w = b.w or 0
+            GameTooltip:AddLine("Wipes before kill: " .. tostring(w), w > 0 and 1 or 0.4, w > 0 and 0.4 or 1, 0.4)
+            GameTooltip:Show()
+        end)
+        m:SetScript("OnLeave", function(self)
+            self.tex:SetVertexColor(1, 0.82, 0, 1)
+            if GameTooltip then
+                GameTooltip:Hide()
+            end
+        end)
+        m:Hide()
+        h.tlMarkers[i] = m
+    end
+
+    -- Sub-tab bar: Loot | Bosses | Deaths & Wipes + Loot Filter cycle button
+    local tabBar = CreateFrame("Frame", nil, det)
+    tabBar:SetPoint("TOPLEFT", tlBox, "BOTTOMLEFT", 0, -5)
+    tabBar:SetPoint("TOPRIGHT", tlBox, "BOTTOMRIGHT", 0, -5)
+    tabBar:SetHeight(22)
+    h.tabLoot = W.Button(tabBar, "Loot", 86, 20, function()
+        historyView.subtab = "loot"
+        UI.RequestRefresh()
+    end)
+    h.tabLoot:SetPoint("LEFT", tabBar, "LEFT", 0, 0)
+    h.tabBosses = W.Button(tabBar, "Bosses", 88, 20, function()
+        historyView.subtab = "bosses"
+        UI.RequestRefresh()
+    end)
+    h.tabBosses:SetPoint("LEFT", h.tabLoot, "RIGHT", 4, 0)
+    h.tabDeaths = W.Button(tabBar, "Deaths & Wipes", 116, 20, function()
+        historyView.subtab = "deaths"
+        UI.RequestRefresh()
+    end)
+    h.tabDeaths:SetPoint("LEFT", h.tabBosses, "RIGHT", 4, 0)
+
+    local LOOT_FILTER_CYCLE = { "all", "won", "storage", "uncommon" }
+    local LOOT_FILTER_LABEL = {
+        all = "Filter: All",
+        won = "Filter: Won",
+        storage = "Filter: Storage",
+        uncommon = "Filter: Green+",
+    }
+    h.lootFilterBtn = W.Button(tabBar, "Filter: All", 96, 20, function()
+        local cur = historyView.lootFilter
+        local nextKey = LOOT_FILTER_CYCLE[1]
+        for i, k in ipairs(LOOT_FILTER_CYCLE) do
+            if k == cur then
+                nextKey = LOOT_FILTER_CYCLE[(i % #LOOT_FILTER_CYCLE) + 1]
+                break
+            end
+        end
+        historyView.lootFilter = nextKey
+        UI.RequestRefresh()
+    end)
+    h.lootFilterBtn:SetPoint("RIGHT", tabBar, "RIGHT", 0, 0)
+    h.lootFilterLabels = LOOT_FILTER_LABEL
+    W.SetTooltip(h.lootFilterBtn, "Filter dropped loot", "Cycles between All loot, Won by bot, Guild Storage, and Uncommon+ items.")
+
+    -- Content lists
+    h.lootList = W.ScrollList(det, { rowHeight = 22, createRow = CreateHistoryLootRow, updateRow = UpdateHistoryLootRow })
+    h.lootList:SetPoint("TOPLEFT", tabBar, "BOTTOMLEFT", 0, -4)
+    h.lootList:SetPoint("BOTTOMRIGHT", det, "BOTTOMRIGHT", -6, 6)
+    h.noLoot = W.Label(det, "No loot drops matching this filter.", "GameFontDisableSmall", "CENTER")
+    h.noLoot:SetPoint("CENTER", h.lootList, "CENTER", 0, 0)
+
+    h.bossList = W.ScrollList(det, { rowHeight = 22, createRow = CreateHistoryBossRow, updateRow = UpdateHistoryBossRow })
+    h.bossList:SetPoint("TOPLEFT", tabBar, "BOTTOMLEFT", 0, -4)
+    h.bossList:SetPoint("BOTTOMRIGHT", det, "BOTTOMRIGHT", -6, 6)
+    h.noBosses = W.Label(det, "No boss kills recorded in this run yet.", "GameFontDisableSmall", "CENTER")
+    h.noBosses:SetPoint("CENTER", h.bossList, "CENTER", 0, 0)
+
+    h.deadliest = W.Label(det, "", "GameFontHighlightSmall")
+    h.deadliest:SetPoint("TOPLEFT", tabBar, "BOTTOMLEFT", 4, -5)
+    h.deadliest:SetPoint("RIGHT", det, "RIGHT", -8, 0)
+    h.deathList = W.ScrollList(det, { rowHeight = 22, createRow = CreateHistoryDeathRow, updateRow = UpdateHistoryDeathRow })
+    h.deathList:SetPoint("TOPLEFT", h.deadliest, "BOTTOMLEFT", -4, -4)
+    h.deathList:SetPoint("BOTTOMRIGHT", det, "BOTTOMRIGHT", -6, 6)
+
+    return h
+end
+
+local function RefreshHistoryPanel(h)
+    for _, btn in ipairs(h.filterBtns) do
+        if btn.filterKey == historyView.filter then
+            btn:LockHighlight()
+        else
+            btn:UnlockHighlight()
+        end
+    end
+    local filtered = {}
+    for _, s in ipairs(State.dungeonHistory or {}) do
+        local keep = historyView.filter == "all"
+            or (historyView.filter == "raid" and s.raid)
+            or (historyView.filter == "dungeon" and not s.raid)
+        if keep then
+            filtered[#filtered + 1] = s
+        end
+    end
+    if (#filtered > 0) and (not historyView.selectedId or historyView.selectedId == 0) then
+        historyView.selectedId = filtered[1].id
+    end
+    if historyView.selectedId and historyView.selectedId > 0 and historyView.requestedId ~= historyView.selectedId and State.IsConnected() then
+        historyView.requestedId = historyView.selectedId
+        GA.Protocol.GetDungeonRunDetail(historyView.selectedId)
+    end
+    h.runList:SetItems(filtered)
+    if #filtered == 0 then
+        h.noHistory:Show()
+    else
+        h.noHistory:Hide()
+    end
+
+    local det = State.dungeonRunDetail
+    if not det or not det.summary or (historyView.selectedId and det.summary.id ~= historyView.selectedId) then
+        h.detail:Hide()
+        h.emptyDetail:SetText((historyView.selectedId and historyView.selectedId > 0 and State.IsConnected())
+            and "Loading run details..."
+            or "Select a run on the left to inspect its loot, boss timeline, gold and deaths.")
+        h.emptyDetail:Show()
+        return
+    end
+    h.emptyDetail:Hide()
+    h.detail:Show()
+
+    local s = det.summary
+    local tag = s.raid and "|cffc080ff[Raid]|r " or ""
+    h.sumTitle:SetText(tag .. "|cffffd100" .. (s.dn or "?") .. "|r")
+    h.sumOutcome:SetText(OutcomeBadge(s.out or 0))
+    local endNote = (s.ot and s.ot ~= "" and s.out ~= 0) and ("  |  " .. s.ot) or ""
+    h.sumSub:SetText(string.format("Leader: %s  |  %s%s", s.ln or "?", FormatRunStamp(s.st), endNote))
+    h.rosterLabel:SetText(string.format("|cff88aaff%d %s|r", s.rc or 0, (s.rc or 0) == 1 and "player" or "players"))
+
+    local deathText = (s.wt or 0) > 0
+        and string.format("|cffff6060%d (%dW)|r", s.dt or 0, s.wt or 0)
+        or tostring(s.dt or 0)
+    h.sumKpi:SetText(string.format("Time: |cffffffff%s|r   Bosses: |cffffffff%d/%d|r   Trash: |cffffffff%d|r   Deaths: %s   Gold: %s",
+        FormatRunDuration(s.dur), s.bk or 0, s.bt or 0, s.tk or 0, deathText, Data.FormatMoney(s.gc or 0)))
+
+    -- Boss splits + visual timeline markers
+    local bossesWithSplits = {}
+    local prevT = 0
+    for i, b in ipairs(det.bosses or {}) do
+        local t = b.t or 0
+        local row = { ord = b.ord or i, e = b.e, n = b.n, t = t, w = b.w or 0, split = math.max(0, t - prevT) }
+        prevT = t
+        bossesWithSplits[#bossesWithSplits + 1] = row
+    end
+    local totalDur = math.max(1, s.dur or 0, prevT)
+    h.tlEnd:SetText(FormatClockOffset(totalDur))
+    h.tlLabel:SetText(string.format("Boss timeline (%d %s)", #bossesWithSplits, #bossesWithSplits == 1 and "marker" or "markers"))
+    local trackW = h.tlTrack:GetWidth()
+    if not trackW or trackW < 40 then
+        trackW = 360
+    end
+    local lastPx = -99
+    for i, marker in ipairs(h.tlMarkers) do
+        local b = bossesWithSplits[i]
+        if b then
+            marker.boss = b
+            local frac = math.max(0.02, math.min(0.98, (b.t or 0) / totalDur))
+            local px = math.floor(frac * trackW)
+            if px - lastPx < 10 then
+                px = math.min(trackW - 6, lastPx + 10)
+            end
+            lastPx = px
+            marker:ClearAllPoints()
+            marker:SetPoint("CENTER", h.tlTrack, "LEFT", px, 0)
+            marker:Show()
+        else
+            marker.boss = nil
+            marker:Hide()
+        end
+    end
+
+    -- Sub-tab labels & active highlight
+    local allLoot = det.loot or {}
+    local allDeaths = det.deaths or {}
+    h.tabLoot:SetText(string.format("Loot (%d)", #allLoot))
+    h.tabBosses:SetText(string.format("Bosses (%d/%d)", #bossesWithSplits, s.bt or 0))
+    h.tabDeaths:SetText(string.format("Deaths (%d/%dW)", s.dt or 0, s.wt or 0))
+    local sub = historyView.subtab
+    for _, pair in ipairs({ { h.tabLoot, "loot" }, { h.tabBosses, "bosses" }, { h.tabDeaths, "deaths" } }) do
+        if pair[2] == sub then
+            pair[1]:LockHighlight()
+        else
+            pair[1]:UnlockHighlight()
+        end
+    end
+
+    h.lootList:Hide()
+    h.noLoot:Hide()
+    h.lootFilterBtn:Hide()
+    h.bossList:Hide()
+    h.noBosses:Hide()
+    h.deadliest:Hide()
+    h.deathList:Hide()
+
+    if sub == "loot" then
+        h.lootFilterBtn:SetText(h.lootFilterLabels[historyView.lootFilter] or "Filter: All")
+        h.lootFilterBtn:Show()
+        local lf = historyView.lootFilter
+        local shown = {}
+        for _, l in ipairs(allLoot) do
+            local ok = lf == "all"
+                or (lf == "won" and (l.dp or 0) == 0)
+                or (lf == "storage" and (l.dp or 0) == 1)
+                or (lf == "uncommon" and (l.q or 0) >= 2)
+            if ok then
+                shown[#shown + 1] = l
+            end
+        end
+        h.lootList:Show()
+        h.lootList:SetItems(shown)
+        if #shown == 0 then
+            h.noLoot:Show()
+        end
+    elseif sub == "bosses" then
+        h.bossList:Show()
+        h.bossList:SetItems(bossesWithSplits)
+        if #bossesWithSplits == 0 then
+            h.noBosses:Show()
+        end
+    else
+        h.deadliest:SetText(BuildDeadliestSummary(allDeaths))
+        h.deadliest:Show()
+        h.deathList:Show()
+        h.deathList:SetItems(allDeaths)
     end
 end
 
@@ -542,13 +1259,25 @@ local function CreateDungeons(parent)
     f.title:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -8)
     f.steps = W.Label(f, "", "GameFontHighlight")
     f.steps:SetPoint("LEFT", f.title, "RIGHT", 16, 0)
+    f.modeHistoryBtn = W.Button(f, "History & Loot", 112, 20, function()
+        historyView.mode = "history"
+        historyView.askHistory = true
+        UI.RequestRefresh()
+    end)
+    f.modeHistoryBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -6)
+    W.SetTooltip(f.modeHistoryBtn, "Run History & Loot", "Inspect dropped loot, winners, Guild Storage deposits, gold, boss timeline markers, and deaths/wipes for active and past runs.")
+    f.modeActiveBtn = W.Button(f, "Start & Active", 104, 20, function()
+        historyView.mode = "active"
+        UI.RequestRefresh()
+    end)
+    f.modeActiveBtn:SetPoint("RIGHT", f.modeHistoryBtn, "LEFT", -4, 0)
     f.clearFarm = W.Button(f, "Full run", 64, 18, function()
         wizard.farmItem = nil
         wizard.farmItemName = nil
         wizard.runs = 1
         UI.RequestRefresh()
     end)
-    f.clearFarm:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -8)
+    f.clearFarm:SetPoint("RIGHT", f.modeActiveBtn, "LEFT", -8, 0)
     W.SetTooltip(f.clearFarm, "Switch to full run", "Clears the item farm target so the group kills every boss in the dungeon.")
     f.clearFarm:Hide()
     f.farmBadge = W.Label(f, "", "GameFontHighlightSmall")
@@ -558,6 +1287,9 @@ local function CreateDungeons(parent)
     f.hint:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -6)
     f.hint:SetPoint("RIGHT", f, "RIGHT", -8, 0)
     f.hint:SetJustifyV("TOP")
+
+    f.historyPanel = CreateHistoryPanel(f)
+    f.historyPanel:Hide()
 
     -- Left: the three steps. Right: the runs that are going.
     local left = W.Panel(f)
@@ -654,12 +1386,22 @@ local function CreateDungeons(parent)
         wizard.rules.tl = v
     end)
     f.leadLabel:SetPoint("BOTTOMLEFT", f.prep, "BOTTOMLEFT", 4, 34)
-    f.emergencyLabel, f.emergencyDD = RuleDropDown("Healer heals below", 70, EMERGENCY_CHOICES, function(v)
+    f.emergencyLabel, f.emergencyDD = RuleDropDown("Pull heal below", 70, EMERGENCY_CHOICES, function(v)
         return v .. " %"
     end, function(v)
         wizard.rules.em = v
     end)
     f.emergencyLabel:SetPoint("LEFT", f.leadLabel, "LEFT", 210, 0)
+    W.SetTooltip(f.emergencyLabel, "Pull heal threshold", {
+        "Emergency heal threshold during tank-lead / careful pulls.",
+        "While the tank is pulling and before mobs touch the group, healers hold heals unless someone drops below this HP %.",
+        "Normal combat healing is never restricted.",
+    })
+    W.SetTooltip(f.emergencyDD, "Pull heal threshold", {
+        "Emergency heal threshold during tank-lead / careful pulls.",
+        "While the tank is pulling and before mobs touch the group, healers hold heals unless someone drops below this HP %.",
+        "Normal combat healing is never restricted.",
+    })
     f.packLabel, f.packDD = RuleDropDown("Careful pulls", 110, PACK_CHOICES, function(v)
         return v == 0 and "off" or ("from " .. v .. " mobs")
     end, function(v)
@@ -752,7 +1494,38 @@ local function RefreshDungeons(f)
         f.asked, f.askAgain = true, nil
         GA.Protocol.Get("dungeons")
         GA.Protocol.Get("dungeonruns")
+        if historyView.mode == "history" then
+            historyView.askHistory = true
+        end
     end
+    local isHistory = historyView.mode == "history"
+    if isHistory then
+        f.modeHistoryBtn:LockHighlight()
+        f.modeActiveBtn:UnlockHighlight()
+        f.steps:Hide()
+        f.farmBadge:Hide()
+        f.clearFarm:Hide()
+        f.left:Hide()
+        f.right:Hide()
+        f.historyPanel:Show()
+        f.hint:SetText("Run chronicle: inspect dropped loot (won by bot vs. Guild Storage), looted gold, boss kill timeline markers, trash count, and deaths/wipes for live and past runs.")
+        if State.IsConnected() and (not State.dungeonHistoryLoaded or historyView.askHistory) then
+            historyView.askHistory = false
+            GA.Protocol.GetDungeonHistory(0)
+            if historyView.selectedId and historyView.selectedId > 0 then
+                historyView.requestedId = historyView.selectedId
+                GA.Protocol.GetDungeonRunDetail(historyView.selectedId)
+            end
+        end
+        RefreshHistoryPanel(f.historyPanel)
+        return
+    end
+    f.modeActiveBtn:LockHighlight()
+    f.modeHistoryBtn:UnlockHighlight()
+    f.steps:Show()
+    f.left:Show()
+    f.right:Show()
+    f.historyPanel:Hide()
     -- (What the storage holds changes: asked for anew whenever the preparation step is opened.)
     if wizard.step == 3 and f.prepStep ~= 3 and State.IsConnected() then
         GA.Protocol.Get("dungeonprep")
@@ -928,7 +1701,28 @@ end
 -- For tests and other screens: the wizard's state, and opening the Dungeons tab with a dungeon pre-selected.
 -- Passing nil / 0 resets the wizard to step 1 without changing tabs.
 UI.DungeonWizard = wizard
+UI.DungeonHistoryState = historyView
+
+function UI.OpenDungeonHistory(runId)
+    historyView.mode = "history"
+    historyView.askHistory = true
+    if runId and tonumber(runId) and tonumber(runId) > 0 then
+        historyView.selectedId = tonumber(runId)
+        historyView.requestedId = nil
+    end
+    UI.ShowPage("groups")
+    UI.RequestRefresh()
+    return true
+end
+
+GA.On("DUNGEON_HISTORY", function()
+    if UI.CurrentPage() == "groups" and historyView.mode == "history" then
+        UI.RequestRefresh()
+    end
+end)
+
 function UI.OpenDungeonRun(dungeonId, farmItem, farmItemName)
+    historyView.mode = "active"
     dungeonId = tonumber(dungeonId) or 0
     farmItem = tonumber(farmItem) or 0
     if dungeonId <= 0 then
@@ -1036,7 +1830,11 @@ UI.RegisterPage("map", map)
 -- (this addon's own options; works without a server connection)
 -------------------------------------------------------------------------------
 
-local SETTINGS_VIEWS = { { key = "behaviour", label = "Bot behaviour" }, { key = "addon", label = "Addon" } }
+local SETTINGS_VIEWS = {
+    { key = "behaviour", label = "Bot behaviour" },
+    { key = "statweights", label = "Stat weights" },
+    { key = "addon", label = "Addon" },
+}
 
 local function CreateAddonOptions(parent)
     local f = CreateFrame("Frame", nil, parent)
@@ -1161,6 +1959,16 @@ local function CreateSettings(parent)
     })
     page.behaviour:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -30)
     page.behaviour:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", 0, 0)
+    page.statweights = UI.CreateStatWeightsPanel(page, {
+        scope = function()
+            return 0
+        end,
+        guildMode = true,
+        intro = "Gear stat weights per class & specialization (shared by loot rolls, guild storage, vendors, and equipping). "
+            .. "Values set here apply to the whole guild; individual bots can override them in Bot detail > Behaviour > Stat weights.",
+    })
+    page.statweights:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -30)
+    page.statweights:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", 0, 0)
     page.addon = CreateAddonOptions(page)
     page.addon:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -30)
     page.addon:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", 0, 0)
@@ -1193,7 +2001,8 @@ local function RefreshAddonOptions(f)
 end
 
 local function RefreshSettings(page)
-    local view = GA.db.ui.settingsView == "addon" and "addon" or "behaviour"
+    local raw = GA.db.ui.settingsView
+    local view = (raw == "addon" or raw == "statweights") and raw or "behaviour"
     for _, button in ipairs(page.viewButtons) do
         if button.viewKey == view then
             button:LockHighlight()
@@ -1201,12 +2010,16 @@ local function RefreshSettings(page)
             button:UnlockHighlight()
         end
     end
+    page.behaviour:Hide()
+    page.statweights:Hide()
+    page.addon:Hide()
     if view == "addon" then
-        page.behaviour:Hide()
         page.addon:Show()
         RefreshAddonOptions(page.addon)
+    elseif view == "statweights" then
+        page.statweights:Show()
+        UI.RefreshStatWeightsPanel(page.statweights)
     else
-        page.addon:Hide()
         page.behaviour:Show()
         UI.RefreshBehaviourPanel(page.behaviour)
     end

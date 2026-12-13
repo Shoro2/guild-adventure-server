@@ -137,6 +137,7 @@ local function Matches(def, search)
 end
 
 -- opts: g (0 = the guild), category, search, changedOnly, showAll. Returns list rows: { header = text } or { def = }.
+-- A setting's group (def.grp, a heading within its category: "Hunter") starts a header row where it changes.
 function Behaviour.BuildItems(opts)
     local s = State.settings
     local g = opts.g or 0
@@ -145,6 +146,7 @@ function Behaviour.BuildItems(opts)
     for _, cat in ipairs(s.cats) do
         if search ~= "" or cat.k == opts.category then
             local first = true
+            local lastGrp
             for _, def in ipairs(s.defs) do
                 local _, source = State.SettingValue(def, g)
                 local own = (g == 0 and source == "guild") or (g ~= 0 and source == "own")
@@ -154,9 +156,16 @@ function Behaviour.BuildItems(opts)
                     and (not opts.changedOnly or own)
                     and Matches(def, search)
                 if shown then
-                    if first and search ~= "" then
-                        items[#items + 1] = { header = cat.n or cat.k }
+                    local grp = def.grp or ""
+                    if search ~= "" then
+                        if first or grp ~= lastGrp then
+                            local name = cat.n or cat.k
+                            items[#items + 1] = { header = grp ~= "" and (name .. ": " .. grp) or name }
+                        end
+                    elseif grp ~= "" and (first or grp ~= lastGrp) then
+                        items[#items + 1] = { header = grp }
                     end
+                    lastGrp = grp
                     first = false
                     items[#items + 1] = { def = def }
                 end
@@ -412,9 +421,10 @@ function UI.CreateBehaviourPanel(parent, opts)
     W.SetTooltip(panel.all, "Show all options", "Also the finer settings (time windows, distances, thresholds).")
 
     panel.cats = CreateFrame("Frame", nil, panel)
-    panel.cats:SetPoint("TOPLEFT", panel.searchLabel, "BOTTOMLEFT", -2, -12)
+    panel.cats:SetPoint("TOPLEFT", panel.searchLabel, "BOTTOMLEFT", -2, opts.compact and -8 or -12)
     panel.cats:SetPoint("BOTTOM", panel, "BOTTOM", 0, 34)
     panel.cats:SetWidth(Behaviour.CATEGORY_WIDTH)
+    panel.compact = opts.compact and true or false
 
     panel.list = W.ScrollList(panel, { rowHeight = Behaviour.ROW_HEIGHT, createRow = CreateRow, updateRow = UpdateRow })
     panel.list.panel = panel
@@ -457,12 +467,14 @@ end
 local function CategoryButton(panel, index)
     local button = panel.catButtons[index]
     if not button then
-        button = W.Button(panel.cats, "", Behaviour.CATEGORY_WIDTH - 4, 22, function(self)
+        local height = panel.compact and 19 or 22
+        local stride = panel.compact and 20 or 24
+        button = W.Button(panel.cats, "", Behaviour.CATEGORY_WIDTH - 4, height, function(self)
             panel.category = self.catKey
             panel.search:SetText("")
             UI.RequestRefresh()
         end)
-        button:SetPoint("TOPLEFT", panel.cats, "TOPLEFT", 2, -(index - 1) * 24)
+        button:SetPoint("TOPLEFT", panel.cats, "TOPLEFT", 2, -(index - 1) * stride)
         -- the small font: category names like "Vendors and provisions" are wider than the button in the normal one
         button:SetNormalFontObject(GameFontNormalSmall)
         button:SetHighlightFontObject(GameFontHighlightSmall)
@@ -550,17 +562,72 @@ end
 -------------------------------------------------------------------------------
 
 function UI.CreateBotBehaviour(parent)
-    local panel = UI.CreateBehaviourPanel(parent, {
+    local container = CreateFrame("Frame", nil, parent)
+    container:SetAllPoints(parent)
+    container.subView = "behaviour"
+
+    container.btnBehaviour = W.Button(container, "Behaviour settings", 148, 20, function()
+        container.subView = "behaviour"
+        UI.RequestRefresh()
+    end)
+    container.btnBehaviour:SetPoint("TOPLEFT", container, "TOPLEFT", 6, -2)
+
+    container.btnStatWeights = W.Button(container, "Stat weights", 110, 20, function()
+        container.subView = "statweights"
+        UI.RequestRefresh()
+    end)
+    container.btnStatWeights:SetPoint("LEFT", container.btnBehaviour, "RIGHT", 4, 0)
+
+    container.behaviour = UI.CreateBehaviourPanel(container, {
         scope = function()
             return UI.SelectedBot() or 0
         end,
+        compact = true,
         intro = "Values set here hold for this bot only; everything else follows the guild's settings (Settings tab, "
             .. "Bot behaviour).",
     })
-    panel:SetAllPoints(parent)
-    return panel
+    container.behaviour:SetPoint("TOPLEFT", container, "TOPLEFT", 0, -22)
+    container.behaviour:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", 0, 0)
+
+    container.statweights = UI.CreateStatWeightsPanel(container, {
+        scope = function()
+            return UI.SelectedBot() or 0
+        end,
+        guildMode = false,
+        intro = "Overrides for this bot's active specialization only; everything else follows Settings > Stat weights.",
+    })
+    container.statweights:SetPoint("TOPLEFT", container, "TOPLEFT", 0, -22)
+    container.statweights:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", 0, 0)
+    container.statweights:Hide()
+
+    UI.botBehaviourContainer = container
+    return container
+end
+
+function UI.ShowBotBehaviourView(view)
+    UI.ShowBotSubtab("behaviour")
+    if UI.botBehaviourContainer then
+        UI.botBehaviourContainer.subView = (view == "statweights") and "statweights" or "behaviour"
+    end
+    UI.RequestRefresh()
 end
 
 function UI.RefreshBotBehaviour(panel, bot)
-    UI.RefreshBehaviourPanel(panel)
+    if not panel or not panel.behaviour then
+        return
+    end
+    local view = panel.subView == "statweights" and "statweights" or "behaviour"
+    if view == "statweights" then
+        panel.btnBehaviour:UnlockHighlight()
+        panel.btnStatWeights:LockHighlight()
+        panel.behaviour:Hide()
+        panel.statweights:Show()
+        UI.RefreshStatWeightsPanel(panel.statweights)
+    else
+        panel.btnStatWeights:UnlockHighlight()
+        panel.btnBehaviour:LockHighlight()
+        panel.statweights:Hide()
+        panel.behaviour:Show()
+        UI.RefreshBehaviourPanel(panel.behaviour)
+    end
 end

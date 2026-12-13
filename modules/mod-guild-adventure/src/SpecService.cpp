@@ -8,6 +8,7 @@
 #include "DatabaseEnv.h"
 #include "GameTime.h"
 #include "GuildAdventureSettings.h"
+#include "GuildBotHolder.h"
 #include "Log.h"
 #include "Optional.h"
 #include "Player.h"
@@ -334,7 +335,11 @@ std::string SpecService::Apply(Player* bot, SpecTemplate const& spec, bool reset
     bot->SendTalentsInfoData(false);
     // mod-playerbots picks damage, tank or healer strategies (its rotation) from the tree with the most points.
     if (wasReset || !hadTalents || TopTab(before) != TopTab(after))
+    {
         BotDriver::ResetStrategies(bot);
+        if (!bot->IsInCombat() && sGuildBotHolder.IsAIPlayed(bot->GetGUID()))
+            BotDriver::EquipUpgrades(bot);
+    }
     return Acore::StringFormat("{}{} talent point{} spent by \"{}\": {}", wasReset ? "talents reset, " : "", learned,
         learned == 1 ? "" : "s", spec.name, ::Summary(after));
 }

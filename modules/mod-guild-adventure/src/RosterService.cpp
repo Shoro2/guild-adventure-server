@@ -5,6 +5,7 @@
 #include "RosterService.h"
 #include "BotSettings.h"
 #include "BotDriver.h"
+#include "StatWeights.h"
 #include "Bag.h"
 #include "DungeonRoles.h"
 #include "AccountMgr.h"
@@ -418,6 +419,7 @@ namespace
             CharacterDatabase.Execute("DELETE FROM {} WHERE bot_guid = {}", table, low);
         CharacterDatabase.Execute("DELETE FROM ga_bot_squad WHERE leader_guid = {}", low);
         CharacterDatabase.Execute("DELETE FROM ga_character_setting WHERE character_guid = {}", low);
+        sStatWeights.ForgetBot(guid);
         CharacterDatabase.Execute("DELETE FROM ga_storage_origin WHERE character_guid = {}", low);
         CharacterDatabase.Execute("DELETE FROM ga_unworn_loot WHERE character_guid = {}", low);
         CharacterDatabase.Execute("DELETE FROM ga_dungeon_group_member WHERE member_guid = {}", low);

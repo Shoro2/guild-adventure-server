@@ -347,8 +347,14 @@ namespace GuildAdventure
         uint32 farmItem = 0;           // the order FARM / guild farm order (OrderFarm.cpp): the item this task is for
         bool farmElite = false;        // Grind: allow elite targets (elite farm order / farm group)
         bool farmVendor = false;       // Travel / Vendor: buying farmItem from a vendor into guild storage
+        bool farmNode = false;         // Travel (gatherRound): gathering veins/herbs that hold farmItem (FA-3)
+        bool fishSchool = false;       // Travel / Fish: targeting a live school of fish (GAMEOBJECT_TYPE_FISHINGHOLE, FA-4)
         uint32 farmGuildOrder = 0;     // guild-wide farm order id (0 = personal FARM order)
         float grindAround = 0.0f;      // Grind: how far around the spot targets are picked (0: the usual 70 yd)
+        float farmPatrol = 0.0f;       // farm hunt: the farthest its ground's creatures walk from their spawns on patrol
+        uint32 patrolChaseSince = 0;   // farm hunt: when it set out after a patrolling creature of its ground (0: none)
+        uint8 patrolSweep = 0;         // farm hunt: which patrol path of its ground it walks out along (none in sight)
+        uint32 patrolSweepSince = 0;   // farm hunt: when it set out along that path
         bool shortProbed = false;
         bool shortNoPath = false;
         float shortX = 0.0f, shortY = 0.0f;
@@ -540,6 +546,9 @@ namespace GuildAdventure
         uint32 flightMap = 0;
         float flightX = 0.0f;
         float flightY = 0.0f;
+        uint32 lastFlightSrcNode = 0;  // taxi node ID of the previous booked flight's origin
+        uint32 lastFlightDestNode = 0; // taxi node ID of the previous booked flight's destination
+        uint32 lastFlightAt = 0;       // getMSTime() when that flight was booked (3-min ping-pong guard)
         // Errands (OrderErrands.cpp, docs/orders.md "Errands"): a completed quest whose ender is outside the target zone.
         uint32 errandQuest = 0;        // the quest the bot is on its way to hand in, 0 = none
         SpawnPoint errandSpot;         // its ender
@@ -1005,6 +1014,7 @@ namespace GuildAdventure
         uint64 lastStepAt = 0;         // Perf::NowMs()
         uint32 stepGapMs = 1000;
         uint64 fastDue = 0;            // Perf::NowMs(): its next turn in the four-times-a-second loop (0: not phased yet)
+        uint8 lastUrgencyTier = 3;     // urgency tier at last scheduler pass (0 critical .. 3 calm) for situation wakeups
 
         // Rest between fights (docs/orders.md "Rest and provisions"): below the start values the bot stops, eats and
         // drinks and goes on at the end values. The task and its clocks wait meanwhile.
@@ -1123,6 +1133,9 @@ namespace GuildAdventure
             uint8 steps = 0;           // steps nearer after the core called the opener out of range
             uint32 inSightSince = 0;   // getMSTime(): since when the bot has stood inside the creature's sight without it coming
             uint8 lures = 0;           // a creature that stood and cast: 1 the bot stepped out of its sight, 2 out of its spells' reach
+            uint32 ccSince = 0;        // getMSTime(): since when the puller has been stunned/feared/rooted/confused mid-pull
+            float originX = 0.0f;      // creature's position when the pull began (15-yd patrol chase leash)
+            float originY = 0.0f;
         };
         CarefulPull pull;
         ObjectGuid pullFailedTarget;   // a careful pull of this creature did not work: not tried again before ...
@@ -1443,6 +1456,10 @@ namespace GuildAdventure
             uint32 stillSince = 0;     // ... since then
             uint8 wipes = 0;
             uint32 wipeSince = 0;      // getMSTime() since nobody of the group is alive inside
+            uint32 wipeRecoveredAt = 0; // getMSTime() when a full wipe resurrected/teleported the group to entrance
+            uint32 guestDeadSince = 0; // getMSTime() since the human guest was seen dead during the run
+            bool buffHoldActive = false; // holding OOC group/raid buffs while any member is dead or regrouping
+            uint32 historyRunId = 0;   // ga_dungeon_run_history.run_id for this active run (0 = not started)
             // Traps: places where a member lost health out of a fight (the Ironhand Guardians' flames in Blackrock
             // Depths' Iron Hall), for three minutes; the group neither rests nor brings anybody back near one. And
             // what each member had at the last look.
@@ -1529,6 +1546,8 @@ namespace GuildAdventure
             float roomX = 0.0f, roomY = 0.0f, roomZ = 0.0f;
             bool roomDone = false;
             std::unordered_map<ObjectGuid, uint32> roomSkip;
+            uint32 roomLeft = 0;       // a room the boss calls whole (callsRoom): its creatures at the last look, and
+            uint32 roomProgressAt = 0; // when the last of them fell (its time runs from there)
             // Into the leader's instance (OrderService::StepDungeonEnter): the members still to go in, when the next
             // look comes, and the members already told to have stood in another instance.
             std::vector<ObjectGuid> enterPending;
@@ -1620,6 +1639,9 @@ namespace GuildAdventure
             uint32 longPullSince = 0;
             uint32 longPullStepAt = 0;
             uint32 longPullFail = 0;     // the cast result (+1) of its taunt that is in the log
+            uint8 pullBackFor = 0;       // the boss (1-based) taken off its round that its tank walks back to its group
+            uint32 pullBackUntil = 0;
+            uint32 pullBackStepAt = 0;
             // Razorgore (StepRaidRazorgore): the next step and orb use, the eggs tried (by guid) and broken, the orb's uses.
             uint32 razorStepAt = 0;
             uint32 razorUseAt = 0;
@@ -1642,6 +1664,7 @@ namespace GuildAdventure
             uint32 eventNextTalk = 0;
             uint32 eventDoneSince = 0;
             uint32 eventNpcSeen = 0;
+            uint32 eventNpcWaitSince = 0; // getMSTime() waiting at (boss.x, boss.y, boss.z) for an event NPC to arrive
             uint32 eventNextHop = 0;   // the group is put beside the event's NPC at most this often
             uint32 eventRouteAt = 0;   // the next point of the NPC's way the group walks before it starts the event
             uint32 objectAt = 0;       // DungeonBoss::useObjects: the next one to use, when, and since when it walks to it
@@ -1742,16 +1765,16 @@ namespace GuildAdventure
             bool pumping = false;
             bool pumpLogged = false;
             std::deque<std::pair<uint32, float>> tankHealth;
-            ObjectGuid healerDpsOff;     // the healer whose "healer dps" the run took away
-            ObjectGuid saveManaOff;      // ... and whose "save mana" (while it heals through)
-            // The group rests together (package P6b): since when, and the healer's next walk to a place that sees the tank.
+            std::unordered_set<ObjectGuid> healerDpsOff;     // healers whose "healer dps" the run took away
+            std::unordered_set<ObjectGuid> saveManaOff;      // ... and whose "save mana" (while healing through)
+            // The group rests together (package P6b): since when, and each healer's next walk to a place that sees the tank.
             uint32 groupRestSince = 0;
             uint32 groupRestBegan = 0; // when the rest began (its walk back to a place out of sight included)
             // Where the group goes back to before it rests, when creatures would see it where it stands.
             bool restSpot = false;
             float restX = 0.0f, restY = 0.0f, restZ = 0.0f;
             uint32 restWalkSince = 0;
-            uint32 nextHealerMove = 0;
+            std::unordered_map<ObjectGuid, uint32> nextHealerMove;
             // The buff plan (package P8): the next look, whether the providers were logged, the blessings named to
             // the paladin its owner plays by hand (their spells), the shamans whose totems were set apart.
             uint32 nextBuffLook = 0;
@@ -1895,6 +1918,7 @@ namespace GuildAdventure
             ObjectGuid quietOnWay;     // member in a dungeon run: a creature in no fight its way to its leader passes
             std::string quietName;     // ... its name and level, for the log
             bool waitsForFetch = false; // member: it waits where it is while its leader comes back for it (it holds)
+            bool dungeonTeleportHold = false; // member: leader prepares an open-world dungeon/raid teleport (hold ground)
             std::unordered_map<ObjectGuid, uint32> foeActiveAt; // leader in a dungeon run: when a member's fight last did something
             uint32 nextQuests = 0;     // member: when it next looks at its leader's quests
             std::unordered_set<uint32> shared;             // member: quests it took because its leader took them
@@ -2085,6 +2109,7 @@ public:
     {
         ObjectGuid leader;
         uint32 dungeon = 0;
+        uint32 historyRunId = 0;   // ga_dungeon_run_history.run_id (0 if not yet entered)
         std::string name;
         uint8 phase = 0;           // 0 not started (the leader is not in the world), 1 getting ready, 2 inside
         uint8 bossesDown = 0;
@@ -2102,6 +2127,8 @@ public:
         uint32 farmTotal = 0;
     };
     std::vector<DungeonRunStatus> GetDungeonRunStatus(GuildAdventure::AdventureGuild& guild);
+    // Non-destructive read of the most recent dungeon/raid hit on `player` (for DungeonHistory death attribution).
+    static bool PeekLastHit(Player const* player, uint32& killerEntry, std::string& killerName, std::string& spellName);
     // The order of the dungeons (docs/orders.md "The dungeons in their order"): a guild's side's dungeons a run can
     // be ordered into, by level. The first is open; a finished run (the end boss down) opens the next one.
     [[nodiscard]] std::vector<uint32> DungeonOrder(GuildAdventure::AdventureGuild const& guild) const;
@@ -2290,7 +2317,7 @@ private:
     // The next ship, zeppelin or portal towards a place on another land mass: the nearest (WorldIndex::NextTravelLink),
     // or, when the bot could not go on from its arrival to the place, the nearest one from whose arrival it could; with
     // none of those the nearest when `orStraight` (the voyage's own rules judge the rest there), else nullptr.
-    GuildAdventure::TravelLink const* CrossingTowards(Player const* player, GuildAdventure::BotRuntime const& rt,
+    GuildAdventure::TravelLink const* CrossingTowards(Player* player, GuildAdventure::BotRuntime const& rt,
         GuildAdventure::Region from, GuildAdventure::Region to, uint32 destMap, float destX, float destY, float destZ,
         uint32 destZone, uint8 level, bool orStraight) const;
     // A journey waits for a strong creature on its next stretch to pass (Escape::RoamerOnLeg); true: it waits, the
@@ -2591,6 +2618,13 @@ private:
         GuildAdventure::GuildFarmOrder const* guildOrder = nullptr);
     bool PlanFarm(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt,
         GuildAdventure::GuildFarmOrder const* guildOrder = nullptr);
+    // FA-3: gathering node round for a farm order (veins/herbs holding `item`, pool-aware & multi-worker separated).
+    bool PlanFarmNode(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt,
+        uint32 item, GuildAdventure::GuildFarmOrder const* guildOrder, std::string& reason);
+    bool StepFarmNode(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt);
+    // FA-4: fishing for a farm order (schools of fish first, then open-water zones; cross-continent capable).
+    bool PlanFarmFish(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt,
+        uint32 item, GuildAdventure::GuildFarmOrder const* guildOrder, std::string& reason);
     bool StepFarmLoot(Player* player, GuildAdventure::BotRuntime& rt, uint32 farmItem = 0, bool skinHunt = false);
     // Dungeon runs (OrderDungeons.cpp, docs/orders.md "Dungeon runs").
     void RunDungeon(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt);
@@ -2633,6 +2667,7 @@ private:
     void StepRaidTankSwap(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group, std::string const& raid);
     // Ossirian: his tank takes him to the next crystal before his Strength comes back.
     void StepRaidOssirian(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group, std::string const& raid);
+    void StepDungeonPullBack(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group, GuildAdventure::DungeonPlan const& plan);
     // Hakkar: a Son of Hakkar killed before each Blood Siphon and everybody into its poison cloud.
     void StepRaidHakkar(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group, std::string const& raid);
     void StepRaidViscidus(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group, std::string const& raid);
@@ -2684,6 +2719,8 @@ private:
     void StepDungeonGather(GuildAdventure::GuildBot const& bot, Player* leader, GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan,
         DungeonFightRules const& rules);
     void StepDungeonBuffPlan(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, Player* leader,
+        GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan, std::vector<Player*> const& group, Player* guest);
+    void UpdateDungeonBuffHold(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, Player* leader,
         GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan, std::vector<Player*> const& group, Player* guest);
     bool StepDungeonGroupRest(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, Player* leader,
         GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan, std::vector<Player*> const& group);
@@ -2889,6 +2926,15 @@ private:
     // With `dropsItem` only creatures that drop that item (Farming.h); `around` (above 0): how far from the spot.
     Unit* PickGrindTarget(Player* player, GuildAdventure::BotRuntime const& rt, GuildAdventure::SpawnPoint const& spot, uint8 minLevel,
         uint8 maxLevel, bool skins = false, uint32 dropsItem = 0, float around = 0.0f, bool allowElite = false) const;
+    // A farm hunt's creature that walks a patrol path out of its ground's reach: the nearest living one of the patrolling
+    // spawns of the ground (its spot and reach) that drops the item, of the hunt's levels, nobody else's; null when none.
+    // Its spawn point is only where it set out from (the Devilsaurs of Un'Goro walk 300 to 1000 yd from theirs).
+    Creature* FindPatrolQuarry(Player* player, GuildAdventure::BotRuntime const& rt, GuildAdventure::BotTask const& task, uint8 minLevel,
+        uint8 maxLevel) const;
+    // The farthest node of the index-th patrol path of a farm hunt's ground (its patrolling spawns that drop the item, by
+    // spawn id): where to walk to see such a creature when none is in sight (a grid it walks in may not be loaded).
+    // False when the index is past the last.
+    bool PatrolSweepPoint(GuildAdventure::BotTask const& task, uint32 index, float& x, float& y, float& z) const;
     // Sends a diving bot straight up to the surface (NewRpg rests meanwhile). False when it is in no water.
     bool SwimToSurface(Player* player) const;
     // True when the path finder walks from the bot to none of the three nearest road map nodes: it stands in a pocket of
@@ -3016,6 +3062,8 @@ private:
         uint32 tickMs = 0;        // the world tick's diff
         uint16 stepped = 0;       // characters and guilds stepped
         uint16 deferred = 0;      // ... due but left for the next tick (budget)
+        uint16 urgentStepped = 0; // Tier 0-1 character steps (combat, escape, pull, dungeon)
+        uint16 urgentWakeups = 0; // immediate situation-change wakeups (tier improved into urgent)
         uint32 lateMs = 0;        // how late the oldest step of this tick was
         uint32 routes = 0, routeUs = 0, probes = 0, probeUs = 0, hits = 0;
         uint16 flights = 0, errands = 0, zonePicks = 0;

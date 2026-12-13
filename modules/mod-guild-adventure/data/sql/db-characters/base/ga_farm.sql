@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS `ga_guild_farm_order` (
     `assigned_bots` VARCHAR(128) NOT NULL DEFAULT '',
     `source_mode`   TINYINT UNSIGNED NOT NULL DEFAULT 0,
     `created_at`    INT UNSIGNED NOT NULL DEFAULT 0,
+    `workers`       VARCHAR(128) NOT NULL DEFAULT '' COMMENT 'display only: the names of the bots that work it now',
+    `elite_group`   TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'display only: 1 while its workers hunt as an elite group',
+    `status_note`   VARCHAR(255) NOT NULL DEFAULT '' COMMENT 'display only: what the order does or waits for now',
     PRIMARY KEY (`id`),
     KEY `idx_owner` (`owner_account`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Guild Adventure: guild-wide farm orders';
+
+-- Installations whose table predates the display columns get them from Farming::LoadOrders (SHOW COLUMNS / ADD COLUMN).

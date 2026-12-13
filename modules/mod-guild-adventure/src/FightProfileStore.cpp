@@ -150,10 +150,18 @@ std::vector<ConditionType> const& FP::Conditions()
         { "combo", "my combo points", "me", ValueKind::Number, ParamKind::None, 0, 5, false },
         { "combat", "I am in combat", "me", ValueKind::None, ParamKind::None, 0, 0, false },
         { "aura", "I have the aura", "me", ValueKind::None, ParamKind::Spell, 0, 0, false },
+        { "auraleft", "seconds left of my aura", "me", ValueKind::Number, ParamKind::Spell, 0, 600, false },
         { "stacks", "stacks of my aura", "me", ValueKind::Number, ParamKind::Spell, 0, 100, false },
         { "moving", "I am moving", "me", ValueKind::None, ParamKind::None, 0, 0, false },
         { "casting", "I am casting", "me", ValueKind::None, ParamKind::None, 0, 0, false },
         { "stunned", "I am stunned", "me", ValueKind::None, ParamKind::None, 0, 0, false },
+        { "rooted", "I am rooted", "me", ValueKind::None, ParamKind::None, 0, 0, false },
+        { "debufftype", "I have a debuff of dispel type", "me", ValueKind::None, ParamKind::Number, 0, 0, false },
+        { "offhandweapon", "I wield an off-hand weapon", "me", ValueKind::None, ParamKind::None, 0, 0, false },
+        { "hastalent", "I have the talent", "me", ValueKind::None, ParamKind::Spell, 0, 0, false },
+        { "canshiftheal", "I have mana to shift and heal", "me", ValueKind::None, ParamKind::Spell, 0, 0, false },
+        { "nototem", "I lack a totem of slot", "me", ValueKind::None, ParamKind::Number, 0, 0, false },
+        { "totemdist", "distance to my totem of slot (yd)", "me", ValueKind::Number, ParamKind::Number, 0, 100, false },
         { "swimming", "I am swimming", "me", ValueKind::None, ParamKind::None, 0, 0, false },
         { "behind", "I am behind my target", "me", ValueKind::None, ParamKind::None, 0, 0, false },
         { "facing", "I face my target", "me", ValueKind::None, ParamKind::None, 0, 0, false },
@@ -164,25 +172,37 @@ std::vector<ConditionType> const& FP::Conditions()
         { "taura", "target has the aura", "target", ValueKind::None, ParamKind::Spell, 0, 0, true },
         { "tcasting", "target casts", "target", ValueKind::None, ParamKind::None, 0, 0, true },
         { "tinterrupt", "target casts a spell I can interrupt", "target", ValueKind::None, ParamKind::None, 0, 0, true },
+        { "tcastingfear", "target casts a fear spell", "target", ValueKind::None, ParamKind::None, 0, 0, true },
         { "telite", "target is an elite", "target", ValueKind::None, ParamKind::None, 0, 0, true },
         { "tboss", "target is a boss", "target", ValueKind::None, ParamKind::None, 0, 0, true },
+        { "tbleedimmune", "target is bleed-immune", "target", ValueKind::None, ParamKind::None, 0, 0, true },
+        { "tcaster", "target uses mana", "target", ValueKind::None, ParamKind::None, 0, 0, true },
         { "tdist", "distance to the target (yd)", "target", ValueKind::Number, ParamKind::None, 0, 100, true },
         { "ttargetsme", "target attacks me", "target", ValueKind::None, ParamKind::None, 0, 0, true },
+        { "tgroupattacker", "target attacks my group", "target", ValueKind::None, ParamKind::None, 0, 0, true },
+        { "tdotsfinish", "my DoTs will finish the target", "target", ValueKind::None, ParamKind::None, 0, 0, true },
         { "tenemies", "enemies within N yd of the target", "target", ValueKind::Number, ParamKind::Yards, 0, 40, true },
         { "tdebuffleft", "seconds left of my aura on the target", "target", ValueKind::Number, ParamKind::Spell, 0, 600, true },
         { "ttype", "target is of creature type N", "target", ValueKind::None, ParamKind::Number, 0, 0, true },
+        { "partymembernear", "allies within N yd of the target", "target", ValueKind::Number, ParamKind::Yards, 0, 40, true },
+        { "membershurtnear", "allies below N % health near target", "target", ValueKind::Number, ParamKind::Number, 0, 40, true },
         // around
         { "attackers", "attackers of my group", "around", ValueKind::Number, ParamKind::None, 0, 40, false },
         { "myattackers", "attackers on me", "around", ValueKind::Number, ParamKind::None, 0, 40, false },
         { "enemies", "enemies within N yd of me", "around", ValueKind::Number, ParamKind::Yards, 0, 40, false },
+        { "enemiesmissingdebuff", "enemies missing my aura", "around", ValueKind::Number, ParamKind::Spell, 0, 40, false },
         // pet
         { "pet", "I have a pet", "pet", ValueKind::None, ParamKind::None, 0, 0, false },
         { "pethp", "my pet's health %", "pet", ValueKind::Percent, ParamKind::None, 0, 100, false },
+        { "ptargetsme", "target attacks my pet", "pet", ValueKind::None, ParamKind::None, 0, 0, true },
+        { "petready", "my pet's spell is ready", "pet", ValueKind::None, ParamKind::Spell, 0, 0, false },
         // group
         { "ingroup", "I am in a group", "group", ValueKind::None, ParamKind::None, 0, 0, false },
         { "indungeon", "I am in a dungeon or raid", "group", ValueKind::None, ParamKind::None, 0, 0, false },
         { "membersbelow", "members below N % health", "group", ValueKind::Number, ParamKind::Number, 0, 40, false },
         { "tankhp", "the tank's health %", "group", ValueKind::Percent, ParamKind::None, 0, 100, false },
+        { "tankinlos", "the tank is in line of sight", "group", ValueKind::None, ParamKind::None, 0, 0, false },
+        { "healermana", "lowest healer mana %", "group", ValueKind::Percent, ParamKind::None, 0, 100, false },
         // other
         { "known", "I know the spell", "other", ValueKind::None, ParamKind::Spell, 0, 0, false },
         { "ready", "the spell is ready", "other", ValueKind::None, ParamKind::Spell, 0, 0, false },
@@ -370,6 +390,7 @@ char const* FP::TargetName(TargetKind target)
         case TargetKind::Lowest: return "lowest";
         case TargetKind::Tank: return "tank";
         case TargetKind::Enemy: return "enemy";
+        case TargetKind::Cluster: return "cluster";
         default: return "target";
     }
 }
@@ -378,7 +399,7 @@ bool FP::ParseTarget(std::string const& text, TargetKind& out)
 {
     static std::pair<char const*, TargetKind> const names[] = { { "target", TargetKind::Current },
         { "self", TargetKind::Self }, { "pet", TargetKind::Pet }, { "lowest", TargetKind::Lowest },
-        { "tank", TargetKind::Tank }, { "enemy", TargetKind::Enemy } };
+        { "tank", TargetKind::Tank }, { "enemy", TargetKind::Enemy }, { "cluster", TargetKind::Cluster } };
     for (auto const& [name, kind] : names)
         if (text == name)
         {
@@ -524,8 +545,9 @@ void FP::Store::Load()
     for (auto& [bot, version] : _botVersion)
         ++version;
 
-    LOG_INFO("module", "mod-guild-adventure: loaded {} fight profiles, {} templates (solo {}, tank {}, heal {}), {} bots with a fight profile{}",
-        _profiles.size() - templates, templates, CountRole(TemplateSolo), CountRole(TemplateTank), CountRole(TemplateHeal), _assigned.size(),
+    LOG_INFO("module", "mod-guild-adventure: loaded {} fight profiles, {} templates (solo {}, tank {}, heal {}, group_dps {}), {} bots with a fight profile{}",
+        _profiles.size() - templates, templates, CountRole(TemplateSolo), CountRole(TemplateTank), CountRole(TemplateHeal),
+        CountRole(TemplateGroupDps), _assigned.size(),
         badRules ? Acore::StringFormat(" ({} rules switched off: unknown conditions)", badRules) : std::string());
 }
 
@@ -558,7 +580,7 @@ uint32 FP::Store::LoadTemplates()
             continue;
         }
         ids.push_back(profile.id);
-        _templateRoles[profile.id] = role <= TemplateHeal ? role : TemplateSolo;
+        _templateRoles[profile.id] = role <= TemplateGroupDps ? role : TemplateSolo;
         _profiles[profile.id] = std::move(profile);
     } while (result->NextRow());
 
@@ -685,7 +707,7 @@ std::string FP::Store::CheckRule(StoredProfile const& profile, Rule const& rule)
 {
     if (rule.list != ListKind::Combat && rule.list != ListKind::OutOfCombat)
         return "an unknown list";
-    if (uint8(rule.target) > uint8(TargetKind::Enemy))
+    if (uint8(rule.target) > uint8(TargetKind::Cluster))
         return "an unknown target";
     if (rule.relevance < 0.0f || rule.relevance > 200.0f)
         return "the relevance is 0 to 200";

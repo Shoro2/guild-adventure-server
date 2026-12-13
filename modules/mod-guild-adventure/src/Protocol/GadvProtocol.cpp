@@ -5,6 +5,7 @@
 #include "GadvProtocol.h"
 #include "FightProfiles.h"
 #include "AchievementService.h"
+#include "BotDriver.h"
 #include "BotSettings.h"
 #include "MilestoneService.h"
 #include "CharacterCache.h"
@@ -34,6 +35,7 @@
 #include "SpecService.h"
 #include "QuestPartners.h"
 #include "Squads.h"
+#include "StatWeights.h"
 #include "StorageService.h"
 #include "StringFormat.h"
 #include "Util.h"
@@ -435,6 +437,8 @@ void GadvProtocol::HandleMessage(uint32 accountId, Player* player, Message const
         OnCraftOrderDelete(accountId, *guild, message);
     else if (op == "SETTING_SET")
         OnSettingSet(accountId, *guild, message);
+    else if (op == "SW_SET")
+        OnStatWeightSet(accountId, *guild, message);
     else if (op == "FARM_SEARCH")
         OnFarmSearch(accountId, *guild, message);
     else if (op == "FARM_ORDER_ADD")
@@ -585,6 +589,10 @@ void GadvProtocol::OnGet(uint32 accountId, Player* player, AdventureGuild& guild
         SendDungeonRuns(accountId, guild, true);
     else if (what == "dungeonprep")
         SendDungeonPrep(accountId, guild);
+    else if (what == "drunhist")
+        SendDungeonHistory(accountId, guild, uint32(std::max<int64>(0, message.GetInt("d").value_or(0))));
+    else if (what == "drundetail")
+        SendDungeonRunDetail(accountId, guild, uint32(std::max<int64>(0, message.GetInt("id").value_or(0))));
     else if (what == "craftorders")
         SendCraftOrders(accountId, guild);
     else if (what == "craftables")
@@ -605,6 +613,57 @@ void GadvProtocol::OnGet(uint32 accountId, Player* player, AdventureGuild& guild
         SendShopping(accountId);
     else if (what == "settings")
         SendSettings(accountId, guild, -1); // the schema always, then the values
+    else if (what == "swsummary")
+        SendStatWeightsSummary(accountId, guild);
+    else if (what == "swvals")
+    {
+        int64 const g = message.GetInt("g").value_or(0);
+        ObjectGuid const guid = g > 0 ? ObjectGuid::Create<HighGuid::Player>(uint32(g)) : ObjectGuid::Empty;
+        uint8 cls = 0, tab = 0, variant = 0, phase = 0;
+        if (!guid.IsEmpty())
+        {
+            GuildBot const* member = guild.FindMember(guid);
+            if (!member)
+            {
+                Error(accountId, r, "UNKNOWN_BOT", "No such guild character.");
+                return;
+            }
+            Player* p = ObjectAccessor::FindConnectedPlayer(guid);
+            cls = (p && p->IsInWorld()) ? p->getClass() : member->classId;
+            tab = (p && p->IsInWorld()) ? BotDriver::SpecTab(p) : 0;
+            variant = (p && p->IsInWorld()) ? sStatWeights.VariantForBot(p) : 0;
+            phase = StatWeightsService::PhaseForLevel((p && p->IsInWorld()) ? p->GetLevel() : member->snapshot.level);
+            if (std::optional<int64> t = message.GetInt("tab"); t && *t >= 0 && *t <= 2)
+            {
+                uint8 const reqVar = uint8(std::clamp<int64>(message.GetInt("var").value_or(0), 0, 1));
+                if (StatWeightsService::IsValidSpec(cls, uint8(*t), reqVar))
+                {
+                    tab = uint8(*t);
+                    variant = reqVar;
+                }
+            }
+            if (std::optional<int64> ph = message.GetInt("ph"); ph && (*ph == 0 || *ph == 1))
+                phase = uint8(*ph);
+        }
+        else
+        {
+            int64 const c = message.GetInt("cls").value_or(1);
+            int64 const t = message.GetInt("tab").value_or(0);
+            int64 const v = message.GetInt("var").value_or(0);
+            int64 const ph = message.GetInt("ph").value_or(0);
+            if (c <= 0 || c >= MAX_CLASSES || t < 0 || t > 2 || v < 0 || v > 1 || ph < 0 || ph > 1 ||
+                !StatWeightsService::IsValidSpec(uint8(c), uint8(t), uint8(v)))
+            {
+                Error(accountId, r, "SW_INVALID", "Unknown class, talent tree, variant, or phase.");
+                return;
+            }
+            cls = uint8(c);
+            tab = uint8(t);
+            variant = uint8(v);
+            phase = uint8(ph);
+        }
+        SendStatWeights(accountId, guild, guid, cls, tab, variant, phase);
+    }
     else if (what == "orderqueue")
     {
         std::optional<int64> const g = message.GetInt("g");

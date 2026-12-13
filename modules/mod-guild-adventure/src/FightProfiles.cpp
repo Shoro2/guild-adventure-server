@@ -9,11 +9,17 @@
 #include "AiObjectContext.h"
 #include "BotDriver.h"
 #include "BotSettings.h"
+#include "CellImpl.h"
 #include "CharacterCache.h"
+#include "CombatData.h"
 #include "Creature.h"
 #include "DBCStores.h"
+#include "DungeonRoles.h"
 #include "Engine.h"
+#include "FightEscape.h"
 #include "GenericSpellActions.h"
+#include "GridNotifiers.h"
+#include "GridNotifiersImpl.h"
 #include "Group.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureUtil.h"
@@ -90,8 +96,8 @@ namespace
             // what a tree adds to them
             "shadow debuff", "shadow aoe", "frost aoe", "unholy aoe", "holy dps", "caster aoe", "meta melee",
             "curse of agony", "curse of elements", "feral charge", "tranquility",
-            // the class's rows for several foes, crowd control and cooldowns
-            "aoe", "cc", "boost" };
+            // the class's rows for several foes, crowd control, healer solo dps and cooldowns
+            "aoe", "cc", "boost", "healer dps" };
         return set;
     }
 
@@ -119,7 +125,8 @@ namespace
     // 2026-11-28.)
     bool IsModuleRow(std::string const& action)
     {
-        static std::unordered_set<std::string> const rows = { "reach spell", "reach melee", "drop target",
+        static std::unordered_set<std::string> const rows = { "reach spell", "reach melee",
+            "reach party member to heal", "reach party member to resurrect", "drop target",
             "check mount state", "reset", "set facing", "set behind", "flee", "blink back", "apply oil", "apply stone",
             "apply poison", "shoot", "melee", "auto shot", "avoid aoe", "clean quest log" };
         return rows.count(action) || action.rfind("pet ", 0) == 0 || action.find(" pet") != std::string::npos;
@@ -189,13 +196,18 @@ namespace
             return false;
         if (!engine)
             return true;
-        // Between fights only self buffs: party/tank buffs and Paladin's blessing planner stay with mod-playerbots,
-        // and a mana gem is no buff.
+        // Between fights: own self-buffs AND out-of-combat top-off heals (CastHealingSpellAction, e.g. renew/flash of
+        // light/rejuvenation/lesser healing wave on party) so OOC top-off healing is cleanly controllable in the
+        // Fight Profile "Between fights" tab rather than running invisibly behind the player's back. Resurrection
+        // (ResurrectPartyMemberAction : CastSpellAction), party/tank buffs and Paladin's blessing planner stay hidden.
+        Action* act = context ? context->GetAction(action) : nullptr;
+        if (dynamic_cast<CastHealingSpellAction*>(act) != nullptr)
+            return true;
         if (IsPartyBuffRow(context, action))
             return false;
         if (action == "conjure mana gem")
             return false;
-        return dynamic_cast<CastBuffSpellAction*>(context->GetAction(action)) != nullptr;
+        return dynamic_cast<CastBuffSpellAction*>(act) != nullptr;
     }
 
     std::string Lower(std::string text)
@@ -213,11 +225,34 @@ namespace
 
     // Locale-independent aura lookup by spell ID / spell chain (with active-locale name fallback for unchained ranks
     // or triggered auras that share the spell name).
+    // The group variant of a buff (the first rank of its chain), 0 for a spell that has none: Arcane Brilliance for
+    // Arcane Intellect, Gift of the Wild, the priest's prayers, the paladin's greater blessings.
+    uint32 GroupVariantOf(uint32 spellId)
+    {
+        uint32 const first = sSpellMgr->GetFirstSpellInChain(spellId);
+        switch (first ? first : spellId)
+        {
+            case 1459: return 23028;  // Arcane Intellect -> Arcane Brilliance
+            case 1126: return 21849;  // Mark of the Wild -> Gift of the Wild
+            case 1243: return 21562;  // Power Word: Fortitude -> Prayer of Fortitude
+            case 14752: return 27681; // Divine Spirit -> Prayer of Spirit
+            case 976: return 27683;   // Shadow Protection -> Prayer of Shadow Protection
+            case 19740: return 25782; // Blessing of Might -> Greater Blessing of Might
+            case 19742: return 25894; // Blessing of Wisdom -> Greater Blessing of Wisdom
+            case 20217: return 25898; // Blessing of Kings -> Greater Blessing of Kings
+            case 20911: return 25899; // Blessing of Sanctuary -> Greater Blessing of Sanctuary
+            default: return 0;
+        }
+    }
+
     Aura* FindAuraBySpellId(Unit* unit, uint32 spellId, Player const* ownerOnly = nullptr)
     {
         if (!unit || !spellId)
             return nullptr;
         uint32 const targetFirst = sSpellMgr->GetFirstSpellInChain(spellId);
+        // The group variant of a buff covers it (a rule "while Arcane Intellect is missing" holds under Arcane
+        // Brilliance too, else it would cast the single one again and again).
+        uint32 const groupFirst = GroupVariantOf(spellId);
         SpellInfo const* wantedInfo = sSpellMgr->GetSpellInfo(spellId);
         std::string_view const wantedName = wantedInfo ? std::string_view(GuildAdventure::DbcText(wantedInfo->SpellName)) : std::string_view();
         for (auto const& [auraId, app] : unit->GetAppliedAuras())
@@ -229,6 +264,8 @@ namespace
                 continue;
             bool match = auraId == spellId;
             if (!match && targetFirst && sSpellMgr->GetFirstSpellInChain(auraId) == targetFirst)
+                match = true;
+            if (!match && groupFirst && sSpellMgr->GetFirstSpellInChain(auraId) == groupFirst)
                 match = true;
             if (!match && !wantedName.empty())
                 if (SpellInfo const* info = aura->GetSpellInfo())
@@ -248,6 +285,22 @@ namespace
                 known = id;
         if (!known && player->HasSpell(spellId))
             known = spellId;
+        return known;
+    }
+
+    // What a rule casts for its spell: the highest rank the character knows, or, for a buff whose group variant the
+    // character casts without its reagent (the core's no-reagent mask: the guild perk Reagent-Free), that group
+    // variant (the owner, 2026-12-09: with the perk the bots use only the big buffs, where a big one exists).
+    uint32 SpellToCast(Player* player, uint32 spellId)
+    {
+        uint32 const known = HighestKnown(player, spellId);
+        if (!known)
+            return 0;
+        if (uint32 const group = GroupVariantOf(spellId))
+            if (uint32 const groupKnown = HighestKnown(player, group))
+                if (SpellInfo const* info = sSpellMgr->GetSpellInfo(groupKnown))
+                    if (player->CanNoReagentCast(info))
+                        return groupKnown;
         return known;
     }
 
@@ -393,6 +446,327 @@ namespace
         }
     }
 
+    bool IsDirectHealSpellInfo(SpellInfo const* info)
+    {
+        if (!info)
+            return false;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            if (info->Effects[i].Effect == SPELL_EFFECT_HEAL)
+                return true;
+        return false;
+    }
+
+    bool IsResurrectSpellInfo(SpellInfo const* info)
+    {
+        if (!info)
+            return false;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            if (info->Effects[i].Effect == SPELL_EFFECT_RESURRECT ||
+                info->Effects[i].Effect == SPELL_EFFECT_RESURRECT_NEW)
+                return true;
+        return false;
+    }
+
+    bool IsFearSpellInfo(SpellInfo const* info)
+    {
+        if (!info)
+            return false;
+        if (info->Mechanic == MECHANIC_FEAR || GuildAdventure::CombatData::IsSpecialFearSpell(info))
+            return true;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (!info->Effects[i].IsEffect())
+                continue;
+            if (info->Effects[i].Mechanic == MECHANIC_FEAR ||
+                (info->Effects[i].Effect == SPELL_EFFECT_APPLY_AURA &&
+                    info->Effects[i].ApplyAuraName == SPELL_AURA_MOD_FEAR))
+                return true;
+        }
+        return false;
+    }
+
+    int32 EstimateHealAmount(Player* caster, SpellInfo const* info)
+    {
+        if (!caster || !info)
+            return 0;
+        int32 total = 0;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            if (info->Effects[i].Effect == SPELL_EFFECT_HEAL)
+                total += std::max<int32>(0, info->Effects[i].CalcValue(caster));
+        if (total <= 0)
+            return 0;
+        int32 const bonus = caster->SpellBaseHealingBonusDone(info->GetSchoolMask());
+        total += int32(float(std::max<int32>(0, bonus)) * 0.75f);
+        return total;
+    }
+
+    // Effective health percentage of a group member, crediting 80% of any direct heal already being cast on them by
+    // another alive group member so two healers do not pile onto the same target while another ally drops.
+    float EffectiveHealthPct(Player* bot, Player* member)
+    {
+        if (!member)
+            return 100.0f;
+        float const maxHp = std::max(1.0f, float(member->GetMaxHealth()));
+        float effHp = float(member->GetHealth());
+        if (Group* group = bot ? bot->GetGroup() : nullptr)
+        {
+            for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+            {
+                Player* other = ref->GetSource();
+                if (!other || other == bot || !other->IsInWorld() || !other->IsAlive() ||
+                    other->GetMapId() != member->GetMapId())
+                    continue;
+                Spell const* cast = other->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+                if (!cast || cast->getState() != SPELL_STATE_PREPARING || !cast->m_spellInfo)
+                    continue;
+                if (cast->m_targets.GetUnitTargetGUID() != member->GetGUID())
+                    continue;
+                if (IsDirectHealSpellInfo(cast->m_spellInfo))
+                    effHp += 0.8f * float(EstimateHealAmount(other, cast->m_spellInfo));
+            }
+        }
+        return std::min(100.0f, (effHp / maxHp) * 100.0f);
+    }
+
+    // Matches AzerothCore Spell::CheckRange(true) + LoS so RuleSpellAction::isPossible() and target scanning never
+    // pick an out-of-range, too-close, or LoS-blocked spell that PlayerbotAI::CanCastSpell would silently accept.
+    bool SpellRangeAndLosOk(Player* bot, Unit* target, SpellInfo const* info)
+    {
+        if (!bot || !target || !target->IsInWorld() || target->GetMapId() != bot->GetMapId())
+            return false;
+        if (target == bot)
+            return true;
+        if (!info)
+            return bot->IsWithinDistInMap(target, GroupReach) && bot->IsWithinLOSInMap(target);
+        if (info->RangeEntry && info->RangeEntry->ID == 1)
+            return true; // self-only / caster-centered AoE
+        if ((info->Targets & TARGET_FLAG_SOURCE_LOCATION) && !(info->Targets & TARGET_FLAG_DEST_LOCATION))
+            return true; // cast at caster's own position
+
+        uint32 const rangeType = info->RangeEntry ? info->RangeEntry->Flags : 0u;
+        float maxRange = bot->GetSpellMaxRangeForTarget(target, info);
+        float const minRange = bot->GetSpellMinRangeForTarget(target, info);
+        bot->ApplySpellMod(info->Id, SPELLMOD_RANGE, maxRange);
+
+        if (info->Targets & TARGET_FLAG_DEST_LOCATION)
+        {
+            if (maxRange > 0.0f && !bot->IsWithinDist3d(target, maxRange))
+                return false;
+            if (minRange > 0.0f && bot->IsWithinDist3d(target, minRange))
+                return false;
+        }
+        else
+        {
+            if (rangeType == SPELL_RANGE_MELEE)
+            {
+                float realMax = maxRange;
+                realMax -= (bot->GetLeewayBonusRange(target) > 0.0f) ? MIN_MELEE_REACH : 2.0f * MIN_MELEE_REACH;
+                if (!bot->IsWithinMeleeRange(target, std::max(realMax, 0.0f)))
+                    return false;
+            }
+            else if (maxRange > 0.0f && !bot->IsWithinCombatRange(target, maxRange))
+            {
+                return false;
+            }
+
+            if (rangeType == SPELL_RANGE_RANGED)
+            {
+                if (bot->IsWithinRange(target, minRange + bot->GetMeleeRange(target)))
+                    return false;
+            }
+            else if (minRange > 0.0f && bot->IsWithinCombatRange(target, minRange))
+            {
+                return false;
+            }
+        }
+        if (!info->HasAttribute(SPELL_ATTR2_IGNORE_LINE_OF_SIGHT) && !bot->IsWithinLOSInMap(target))
+            return false;
+        return true;
+    }
+
+    bool HasReagentsFor(Player* bot, SpellInfo const* info)
+    {
+        if (!bot || !info)
+            return false;
+        if (bot->CanNoReagentCast(info))
+            return true;
+        for (uint32 i = 0; i < MAX_SPELL_REAGENTS; ++i)
+        {
+            if (info->Reagent[i] > 0 && info->ReagentCount[i] > 0)
+                if (!bot->HasItemCount(uint32(info->Reagent[i]), uint32(info->ReagentCount[i])))
+                    return false;
+        }
+        return true;
+    }
+
+    float ClusterRadiusOf(Player* bot, SpellInfo const* info)
+    {
+        if (!info)
+            return 12.0f;
+        float radius = 0.0f;
+        bool hasChain = false;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (!info->Effects[i].IsEffect())
+                continue;
+            if (info->Effects[i].ChainTarget > 1)
+                hasChain = true;
+            float const r = info->Effects[i].CalcRadius(bot);
+            if (r > radius)
+                radius = r;
+            if (uint32 const trigId = info->Effects[i].TriggerSpell)
+                if (SpellInfo const* trig = sSpellMgr->GetSpellInfo(trigId))
+                    for (uint8 j = 0; j < MAX_SPELL_EFFECTS; ++j)
+                        if (trig->Effects[j].IsEffect())
+                            radius = std::max(radius, trig->Effects[j].CalcRadius(bot));
+        }
+        if (radius < 1.0f)
+            radius = hasChain ? 12.5f : 12.0f;
+        return std::clamp(radius, 8.0f, 30.0f);
+    }
+
+    bool HasConditionKey(FP::Rule const& rule, char const* key)
+    {
+        for (FP::Condition const& cond : rule.conditions)
+            if (cond.key == key && !cond.negate)
+                return true;
+        return false;
+    }
+
+    bool HasMissingAuraCondition(FP::Rule const& rule)
+    {
+        for (FP::Condition const& cond : rule.conditions)
+        {
+            if (cond.negate && (cond.key == "aura" || cond.key == "tdebuff" || cond.key == "taura"))
+                return true;
+            if (!cond.negate && (cond.key == "tdebuffleft" || cond.key == "auraleft") &&
+                (cond.op == FP::CompareOp::Less || cond.op == FP::CompareOp::LessEqual))
+                return true;
+        }
+        return false;
+    }
+
+    float HealCancelCeiling(FP::Rule const& rule)
+    {
+        float thpLimit = 0.0f;
+        bool found = false;
+        for (FP::Condition const& cond : rule.conditions)
+        {
+            if (!cond.negate && cond.key == "thp" &&
+                (cond.op == FP::CompareOp::Less || cond.op == FP::CompareOp::LessEqual))
+            {
+                if (!found || cond.value > thpLimit)
+                {
+                    thpLimit = cond.value;
+                    found = true;
+                }
+            }
+        }
+        return found ? std::clamp(thpLimit + 18.0f, 50.0f, 95.0f) : 95.0f;
+    }
+
+    // Server-side PositionalGuard (per-bot, per-first-rank-spell exponential backoff 2s -> 4s -> 6s -> 8s) for
+    // behind-only abilities (Backstab, Shred, Ambush, Garrote, Ravage) so a target spinning mid-tick never traps a
+    // melee bot in repeated SPELL_FAILED_NOT_BEHIND retries.
+    struct PositionalState
+    {
+        uint32 fails = 0;
+        uint32 blockUntilMs = 0;
+    };
+
+    std::mutex& PositionalLock()
+    {
+        static std::mutex lock;
+        return lock;
+    }
+
+    std::unordered_map<uint64, std::unordered_map<uint32, PositionalState>>& PositionalStates()
+    {
+        static std::unordered_map<uint64, std::unordered_map<uint32, PositionalState>> map;
+        return map;
+    }
+
+    bool PositionalSuppressed(ObjectGuid guid, uint32 firstRank, uint32 now)
+    {
+        std::lock_guard<std::mutex> guard(PositionalLock());
+        auto botIt = PositionalStates().find(guid.GetRawValue());
+        if (botIt == PositionalStates().end())
+            return false;
+        auto spIt = botIt->second.find(firstRank);
+        if (spIt == botIt->second.end() || !spIt->second.blockUntilMs)
+            return false;
+        return int32(spIt->second.blockUntilMs - now) > 0;
+    }
+
+    void NotePositionalFail(ObjectGuid guid, uint32 firstRank, uint32 now)
+    {
+        std::lock_guard<std::mutex> guard(PositionalLock());
+        PositionalState& st = PositionalStates()[guid.GetRawValue()][firstRank];
+        ++st.fails;
+        uint32 const backoffMs = std::min<uint32>(8000u, st.fails * 2000u);
+        st.blockUntilMs = now + backoffMs;
+    }
+
+    void NotePositionalSuccess(ObjectGuid guid, uint32 firstRank)
+    {
+        std::lock_guard<std::mutex> guard(PositionalLock());
+        auto botIt = PositionalStates().find(guid.GetRawValue());
+        if (botIt == PositionalStates().end())
+            return;
+        botIt->second.erase(firstRank);
+        if (botIt->second.empty())
+            PositionalStates().erase(botIt);
+    }
+
+    void ClearPositionalGuard(ObjectGuid guid)
+    {
+        std::lock_guard<std::mutex> guard(PositionalLock());
+        PositionalStates().erase(guid.GetRawValue());
+    }
+
+    // Active single-target casted heals started by FightProfiles, watched by StepCastCancel for overheal cancellation.
+    struct ActiveHealTrack
+    {
+        uint32 spellId = 0;
+        ObjectGuid targetGuid;
+        float cancelAbovePct = 95.0f;
+        uint32 startedAtMs = 0;
+    };
+
+    std::mutex& ActiveHealLock()
+    {
+        static std::mutex lock;
+        return lock;
+    }
+
+    std::unordered_map<uint64, ActiveHealTrack>& ActiveHeals()
+    {
+        static std::unordered_map<uint64, ActiveHealTrack> map;
+        return map;
+    }
+
+    void TrackActiveHeal(ObjectGuid casterGuid, uint32 spellId, ObjectGuid targetGuid, float cancelAbovePct, uint32 now)
+    {
+        std::lock_guard<std::mutex> guard(ActiveHealLock());
+        ActiveHeals()[casterGuid.GetRawValue()] = ActiveHealTrack{ spellId, targetGuid, cancelAbovePct, now };
+    }
+
+    void ClearActiveHeal(ObjectGuid casterGuid)
+    {
+        std::lock_guard<std::mutex> guard(ActiveHealLock());
+        ActiveHeals().erase(casterGuid.GetRawValue());
+    }
+
+    bool GetActiveHeal(ObjectGuid casterGuid, ActiveHealTrack& out)
+    {
+        std::lock_guard<std::mutex> guard(ActiveHealLock());
+        auto it = ActiveHeals().find(casterGuid.GetRawValue());
+        if (it == ActiveHeals().end())
+            return false;
+        out = it->second;
+        return true;
+    }
+
     // What a condition measures for the character (a number; 1 or 0 for a condition without a value). False when it
     // cannot be known (no target, no pet, no mana pool): such a condition does not hold, also when it is turned round.
     bool Measure(PlayerbotAI* ai, Player* bot, AiObjectContext* context, FP::Condition const& condition, Unit* target,
@@ -425,6 +799,14 @@ namespace
             return flag(bot->IsInCombat());
         if (key == "aura")
             return flag(FindAuraBySpellId(bot, ParamNumber(condition)) != nullptr);
+        if (key == "auraleft")
+        {
+            Aura* aura = FindAuraBySpellId(bot, ParamNumber(condition));
+            if (!aura)
+                return out = 0.0f, true;
+            int32 const duration = aura->GetDuration();
+            return out = duration < 0 ? 600.0f : float(duration) / 1000.0f, true;
+        }
         if (key == "stacks")
         {
             Aura* aura = FindAuraBySpellId(bot, ParamNumber(condition));
@@ -436,6 +818,103 @@ namespace
             return flag(bot->IsNonMeleeSpellCast(false));
         if (key == "stunned")
             return flag(bot->HasUnitState(UNIT_STATE_STUNNED));
+        if (key == "rooted")
+            return flag(bot->HasUnitState(UNIT_STATE_ROOT) || bot->HasRootAura());
+        if (key == "debufftype")
+        {
+            uint32 const wanted = ParamNumber(condition);
+            if (!wanted)
+                return flag(false);
+            for (auto const& [auraId, app] : bot->GetAppliedAuras())
+            {
+                if (!app || app->IsPositive())
+                    continue;
+                Aura* aura = app->GetBase();
+                if (!aura || aura->IsExpired() || aura->IsPassive())
+                    continue;
+                if (SpellInfo const* info = aura->GetSpellInfo(); info && info->Dispel == wanted)
+                    return flag(true);
+            }
+            return flag(false);
+        }
+        if (key == "offhandweapon")
+        {
+            Item* oh = bot->GetWeaponForAttack(OFF_ATTACK, true);
+            return flag(oh && oh->GetTemplate()->Class == ITEM_CLASS_WEAPON);
+        }
+        if (key == "hastalent")
+        {
+            uint32 const param = ParamNumber(condition);
+            if (!param)
+                return flag(false);
+            uint8 const spec = bot->GetActiveSpec();
+            if (bot->HasTalent(param, spec) || bot->HasSpell(param))
+                return flag(true);
+            // Multi-rank passive talents (e.g. The Art of War: rank 1 = 53486, rank 2 = 53488) are linked via
+            // Talent.dbc's RankID[] array rather than spell_ranks, so GetFirstSpellInChain returns 0 for them.
+            static std::unordered_map<uint32, TalentEntry const*> const talentBySpell = []()
+            {
+                std::unordered_map<uint32, TalentEntry const*> map;
+                for (uint32 i = 0; i < sTalentStore.GetNumRows(); ++i)
+                    if (TalentEntry const* talent = sTalentStore.LookupEntry(i))
+                        for (uint8 r = 0; r < MAX_TALENT_RANK; ++r)
+                            if (talent->RankID[r])
+                                map[talent->RankID[r]] = talent;
+                return map;
+            }();
+            if (auto it = talentBySpell.find(param); it != talentBySpell.end())
+                for (uint8 r = 0; r < MAX_TALENT_RANK; ++r)
+                    if (uint32 const rankSpell = it->second->RankID[r])
+                        if (bot->HasTalent(rankSpell, spec) || bot->HasSpell(rankSpell))
+                            return flag(true);
+            for (uint32 id = sSpellMgr->GetFirstSpellInChain(param); id; id = sSpellMgr->GetNextSpellInChain(id))
+                if (bot->HasTalent(id, spec) || bot->HasSpell(id))
+                    return flag(true);
+            return flag(false);
+        }
+        if (key == "canshiftheal")
+        {
+            uint32 const healRank = HighestKnown(bot, ParamNumber(condition));
+            SpellInfo const* healInfo = healRank ? sSpellMgr->GetSpellInfo(healRank) : nullptr;
+            if (!healInfo)
+                return flag(false);
+            int32 needed = healInfo->CalcPowerCost(bot, healInfo->GetSchoolMask());
+            if (bot->getClass() == CLASS_DRUID)
+            {
+                ShapeshiftForm const form = bot->GetShapeshiftForm();
+                uint32 formSpell = 0;
+                if (form == FORM_CAT)
+                    formSpell = 768;
+                else if (form == FORM_BEAR || form == FORM_DIREBEAR)
+                {
+                    formSpell = HighestKnown(bot, 9634);
+                    if (!formSpell)
+                        formSpell = 5487;
+                }
+                else if (form == FORM_MOONKIN)
+                    formSpell = 24858;
+                if (formSpell)
+                    if (SpellInfo const* formInfo = sSpellMgr->GetSpellInfo(formSpell))
+                        needed += formInfo->CalcPowerCost(bot, formInfo->GetSchoolMask());
+            }
+            return flag(int32(bot->GetPower(POWER_MANA)) >= needed);
+        }
+        if (key == "nototem")
+        {
+            uint32 const slot = ParamNumber(condition);
+            if (slot < SUMMON_SLOT_TOTEM_FIRE || slot > SUMMON_SLOT_TOTEM_AIR)
+                return false;
+            Creature* totem = bot->m_SummonSlot[slot] ? bot->GetMap()->GetCreature(bot->m_SummonSlot[slot]) : nullptr;
+            return flag(!totem || !totem->IsAlive());
+        }
+        if (key == "totemdist")
+        {
+            uint32 const slot = ParamNumber(condition);
+            if (slot < SUMMON_SLOT_TOTEM_FIRE || slot > SUMMON_SLOT_TOTEM_AIR)
+                return false;
+            Creature* totem = bot->m_SummonSlot[slot] ? bot->GetMap()->GetCreature(bot->m_SummonSlot[slot]) : nullptr;
+            return out = (totem && totem->IsAlive()) ? bot->GetDistance(totem) : 999.0f, true;
+        }
         if (key == "swimming")
             return flag(bot->GetMap()->IsInWater(bot->GetPhaseMask(), bot->GetPositionX(), bot->GetPositionY(),
                 bot->GetPositionZ(), bot->GetCollisionHeight()));
@@ -458,10 +937,35 @@ namespace
                         ++count;
             return out = float(count), true;
         }
+        if (key == "enemiesmissingdebuff")
+        {
+            uint32 const spellId = ParamNumber(condition);
+            uint32 count = 0;
+            if (Value<GuidVector>* attackers = context->GetValue<GuidVector>("attackers"))
+                for (ObjectGuid const& guid : attackers->Get())
+                    if (Unit* unit = ObjectAccessor::GetUnit(*bot, guid); unit && unit->IsAlive() &&
+                        bot->IsWithinDistInMap(unit, 30.0f) && !FindAuraBySpellId(unit, spellId, bot))
+                        ++count;
+            return out = float(count), true;
+        }
         if (key == "pet")
             return flag(bot->GetPet() && bot->GetPet()->IsAlive());
         if (key == "pethp")
             return bot->GetPet() ? (out = bot->GetPet()->GetHealthPct(), true) : false;
+        if (key == "petready")
+        {
+            Pet* pet = bot->GetPet();
+            if (!pet || !pet->IsAlive())
+                return flag(false);
+            uint32 const param = ParamNumber(condition);
+            uint32 known = 0;
+            for (uint32 id = sSpellMgr->GetFirstSpellInChain(param); id; id = sSpellMgr->GetNextSpellInChain(id))
+                if (pet->HasSpell(id))
+                    known = id;
+            if (!known && pet->HasSpell(param))
+                known = param;
+            return flag(known && !pet->HasSpellCooldown(known));
+        }
         if (key == "ingroup")
             return flag(bot->GetGroup() != nullptr);
         if (key == "indungeon")
@@ -479,6 +983,27 @@ namespace
         {
             Player* tank = TankOf(bot);
             return tank ? (out = tank->GetHealthPct(), true) : false;
+        }
+        if (key == "tankinlos")
+        {
+            Player* tank = TankOf(bot);
+            return flag(tank && tank->IsAlive() && bot->IsWithinDistInMap(tank, GroupReach) && bot->IsWithinLOSInMap(tank));
+        }
+        if (key == "healermana")
+        {
+            float lowest = 101.0f;
+            bool found = false;
+            for (Player* member : MembersNear(bot))
+                if (PlayerbotAI::IsHeal(member) && member->GetMaxPower(POWER_MANA) > 0)
+                {
+                    float const pct = member->GetPowerPct(POWER_MANA);
+                    if (!found || pct < lowest)
+                    {
+                        lowest = pct;
+                        found = true;
+                    }
+                }
+            return found ? (out = lowest, true) : false;
         }
         if (key == "known")
             return flag(HighestKnown(bot, ParamNumber(condition)) != 0);
@@ -500,6 +1025,30 @@ namespace
         {
             Trigger* trigger = context->GetTrigger(condition.param);
             return flag(trigger && trigger->IsActive());
+        }
+
+        if (key == "tcastingfear")
+        {
+            auto castingFear = [](Unit const* unit) -> bool
+            {
+                if (!unit || !unit->IsAlive())
+                    return false;
+                Spell const* generic = unit->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+                Spell const* channel = unit->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+                return (generic && IsFearSpellInfo(generic->GetSpellInfo())) ||
+                    (channel && IsFearSpellInfo(channel->GetSpellInfo()));
+            };
+            if (target && target->IsInWorld() && !target->IsFriendlyTo(bot))
+                return flag(castingFear(target));
+            // On a friendly or absent target (e.g. Fear Ward on Tank/Self, Tremor Totem, Berserker Rage), check
+            // whether any live hostile in the fight is currently casting a fear spell.
+            if (Value<GuidVector>* attackers = context->GetValue<GuidVector>("attackers"))
+                for (ObjectGuid const& guid : attackers->Get())
+                    if (Unit const* foe = ObjectAccessor::GetUnit(*bot, guid); foe && !foe->IsFriendlyTo(bot) && castingFear(foe))
+                        return flag(true);
+            if (Unit const* cur = CurrentTarget(context); cur && !cur->IsFriendlyTo(bot) && castingFear(cur))
+                return flag(true);
+            return flag(false);
         }
 
         // Conditions on the rule's target.
@@ -524,11 +1073,72 @@ namespace
         if (key == "telite")
             return flag(creature && creature->isElite());
         if (key == "tboss")
-            return flag(creature && (creature->isWorldBoss() || creature->IsDungeonBoss()));
+            return flag(creature && (creature->isWorldBoss() || creature->IsDungeonBoss() ||
+                GuildAdventure::CombatData::IsClassicBossEntry(creature->GetEntry())));
+        if (key == "tbleedimmune")
+        {
+            if (!creature)
+                return flag(false);
+            uint32 const ct = creature->GetCreatureType();
+            if (ct == CREATURE_TYPE_ELEMENTAL || ct == CREATURE_TYPE_MECHANICAL)
+                return flag(true);
+            SpellInfo const* rend = sSpellMgr->GetSpellInfo(772);
+            return flag(rend && creature->IsImmunedToSpellEffect(rend, 0, bot));
+        }
+        if (key == "tcaster")
+            return flag(target->getPowerType() == POWER_MANA && target->GetMaxPower(POWER_MANA) > 0);
         if (key == "tdist")
             return out = bot->GetDistance(target), true;
         if (key == "ttargetsme")
             return flag(target->GetVictim() == bot);
+        if (key == "ptargetsme")
+        {
+            Pet* pet = bot->GetPet();
+            return flag(pet && pet->IsAlive() && target->GetVictim() == pet);
+        }
+        if (key == "tgroupattacker")
+        {
+            if (!target->IsInCombat())
+                return flag(false);
+            Unit* victim = target->GetVictim();
+            if (!victim)
+                return flag(false);
+            if (victim == bot || (bot->GetPet() && victim == bot->GetPet()))
+                return flag(true);
+            if (Group* group = bot->GetGroup())
+                for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+                    if (Player* member = ref->GetSource())
+                        if (victim == member || (member->GetPet() && victim == member->GetPet()))
+                            return flag(true);
+            return flag(false);
+        }
+        if (key == "tdotsfinish")
+        {
+            if (creature && (creature->isWorldBoss() || creature->IsDungeonBoss() || creature->isElite() ||
+                GuildAdventure::CombatData::IsClassicBossEntry(creature->GetEntry())))
+                return flag(false);
+            if (target->GetHealthPct() > 20.0f)
+                return flag(false);
+            uint32 dots = 0;
+            for (auto const& [auraId, app] : target->GetAppliedAuras())
+            {
+                Aura* aura = app ? app->GetBase() : nullptr;
+                if (!aura || aura->IsExpired() || aura->GetCasterGUID() != bot->GetGUID() || aura->GetDuration() < 2000)
+                    continue;
+                SpellInfo const* info = aura->GetSpellInfo();
+                if (!info)
+                    continue;
+                for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+                    if (info->Effects[i].Effect == SPELL_EFFECT_APPLY_AURA &&
+                        (info->Effects[i].ApplyAuraName == SPELL_AURA_PERIODIC_DAMAGE ||
+                            info->Effects[i].ApplyAuraName == SPELL_AURA_PERIODIC_LEECH))
+                    {
+                        ++dots;
+                        break;
+                    }
+            }
+            return flag(dots >= 2);
+        }
         if (key == "tenemies")
         {
             // The creatures of the fight within N yd of the target, the target included (mod-playerbots' "aoe" counts so).
@@ -544,6 +1154,24 @@ namespace
                 }
             if (!listed && target->IsAlive() && !target->IsFriendlyTo(bot))
                 ++count;
+            return out = float(count), true;
+        }
+        if (key == "partymembernear")
+        {
+            float const yards = float(ParamNumber(condition));
+            uint32 count = 0;
+            for (Player* member : MembersNear(bot))
+                if (member != bot && target->IsWithinDistInMap(member, yards))
+                    ++count;
+            return out = float(count), true;
+        }
+        if (key == "membershurtnear")
+        {
+            float const hpBelow = float(ParamNumber(condition));
+            uint32 count = 0;
+            for (Player* member : MembersNear(bot))
+                if (target->IsWithinDistInMap(member, 15.0f) && member->GetHealthPct() < hpBelow)
+                    ++count;
             return out = float(count), true;
         }
         if (key == "tdebuffleft")
@@ -590,6 +1218,11 @@ namespace
     // The target of a rule of the module's own (nullptr: none, the rule does not fire).
     Unit* FindTarget(PlayerbotAI* ai, Player* bot, AiObjectContext* context, FP::Rule const& rule)
     {
+        SpellInfo const* ruleSpellInfo = nullptr;
+        if (rule.kind == FP::ActionKind::Spell && !FP::IsBasicAttackSpell(rule.ref))
+            if (uint32 const sid = SpellToCast(bot, rule.ref))
+                ruleSpellInfo = sSpellMgr->GetSpellInfo(sid);
+
         switch (rule.target)
         {
             case FP::TargetKind::Self:
@@ -598,11 +1231,32 @@ namespace
                 return bot->GetPet() && bot->GetPet()->IsAlive() ? bot->GetPet() : nullptr;
             case FP::TargetKind::Lowest:
             {
-                Player* lowest = nullptr;
-                for (Player* member : MembersNear(bot))
-                    if (!lowest || member->GetHealthPct() < lowest->GetHealthPct())
-                        lowest = member;
-                return lowest;
+                std::vector<Player*> members = MembersNear(bot);
+                if (members.empty())
+                    return nullptr;
+                std::vector<std::pair<float, Player*>> scored;
+                scored.reserve(members.size());
+                for (Player* member : members)
+                    scored.emplace_back(EffectiveHealthPct(bot, member), member);
+                std::sort(scored.begin(), scored.end(), [](auto const& a, auto const& b)
+                {
+                    if (std::fabs(a.first - b.first) > 0.5f)
+                        return a.first < b.first;
+                    bool const aTank = PlayerbotAI::IsTank(a.second);
+                    bool const bTank = PlayerbotAI::IsTank(b.second);
+                    if (aTank != bTank)
+                        return aTank;
+                    return a.second->GetHealthPct() < b.second->GetHealthPct();
+                });
+                for (auto const& [effPct, member] : scored)
+                {
+                    if (ruleSpellInfo && member != bot && !SpellRangeAndLosOk(bot, member, ruleSpellInfo))
+                        continue;
+                    if (!AllHold(ai, bot, context, rule.conditions, member, true))
+                        continue;
+                    return member;
+                }
+                return nullptr;
             }
             case FP::TargetKind::Tank:
                 return TankOf(bot);
@@ -613,11 +1267,81 @@ namespace
                     for (ObjectGuid const& guid : attackers->Get())
                     {
                         Unit* unit = ObjectAccessor::GetUnit(*bot, guid);
-                        if (!unit || !unit->IsAlive() || !AllHold(ai, bot, context, rule.conditions, unit, true))
+                        if (!unit || !unit->IsAlive())
+                            continue;
+                        if (ruleSpellInfo && !SpellRangeAndLosOk(bot, unit, ruleSpellInfo))
+                            continue;
+                        if (!AllHold(ai, bot, context, rule.conditions, unit, true))
                             continue;
                         if (!best || bot->GetDistance(unit) < bot->GetDistance(best))
                             best = unit;
                     }
+                return best;
+            }
+            case FP::TargetKind::Cluster:
+            {
+                float const radius = ClusterRadiusOf(bot, ruleSpellInfo);
+                bool const friendly = !ruleSpellInfo || ruleSpellInfo->IsPositive() || IsDirectHealSpellInfo(ruleSpellInfo);
+                if (friendly)
+                {
+                    float hpCeiling = 90.0f;
+                    for (FP::Condition const& cond : rule.conditions)
+                        if (!cond.negate && cond.key == "thp" &&
+                            (cond.op == FP::CompareOp::Less || cond.op == FP::CompareOp::LessEqual))
+                            hpCeiling = std::clamp(cond.value, 10.0f, 99.0f);
+                    std::vector<Player*> members = MembersNear(bot);
+                    Player* best = nullptr;
+                    uint32 bestCount = 0;
+                    float bestEff = 101.0f;
+                    for (Player* cand : members)
+                    {
+                        if (ruleSpellInfo && cand != bot && !SpellRangeAndLosOk(bot, cand, ruleSpellInfo))
+                            continue;
+                        if (!AllHold(ai, bot, context, rule.conditions, cand, true))
+                            continue;
+                        uint32 hurt = 0;
+                        for (Player* other : members)
+                            if (cand->IsWithinDistInMap(other, radius) && other->GetHealthPct() < hpCeiling)
+                                ++hurt;
+                        float const eff = EffectiveHealthPct(bot, cand);
+                        if (!best || hurt > bestCount || (hurt == bestCount && eff < bestEff))
+                        {
+                            best = cand;
+                            bestCount = hurt;
+                            bestEff = eff;
+                        }
+                    }
+                    return best;
+                }
+                std::vector<Unit*> foes;
+                if (Value<GuidVector>* attackers = context->GetValue<GuidVector>("attackers"))
+                    for (ObjectGuid const& guid : attackers->Get())
+                        if (Unit* unit = ObjectAccessor::GetUnit(*bot, guid); unit && unit->IsAlive())
+                            foes.push_back(unit);
+                if (foes.empty())
+                    if (Unit* cur = CurrentTarget(context); cur && cur->IsAlive() && !cur->IsFriendlyTo(bot))
+                        foes.push_back(cur);
+                Unit* best = nullptr;
+                uint32 bestCount = 0;
+                float bestDist = 1000.0f;
+                for (Unit* cand : foes)
+                {
+                    if (ruleSpellInfo && !SpellRangeAndLosOk(bot, cand, ruleSpellInfo))
+                        continue;
+                    if (!AllHold(ai, bot, context, rule.conditions, cand, true))
+                        continue;
+                    uint32 nearCount = 0;
+                    for (Unit* other : foes)
+                        if (cand->IsWithinDistInMap(other, radius))
+                            ++nearCount;
+                    float const dist = bot->GetDistance(cand);
+                    if (!best || nearCount > bestCount || (nearCount == bestCount && dist < bestDist))
+                    {
+                        best = cand;
+                        bestCount = nearCount;
+                        bestDist = dist;
+                    }
+                }
                 return best;
             }
             default:
@@ -753,6 +1477,17 @@ namespace
             return false;
         if ((rule.flags & FP::RuleOncePerTarget) && target && core.lastTarget == target->GetGUID())
             return false;
+        // Apply-latency grace: after casting a DoT/HoT/buff/debuff on a target, give cast time + flight time before
+        // re-testing its missing/expiring aura on the same target so projectiles or pending casts do not double-fire.
+        if (rule.kind == FP::ActionKind::Spell && !rule.minInterval && core.lastCastMs && target &&
+            core.lastTarget == target->GetGUID() && HasMissingAuraCondition(rule))
+        {
+            SpellInfo const* sInfo = castSpell ? sSpellMgr->GetSpellInfo(castSpell) : nullptr;
+            uint32 const castMs = sInfo ? uint32(std::max<int32>(0, sInfo->CalcCastTime(bot))) : 0u;
+            uint32 const graceMs = std::max<uint32>(1500u, castMs + 800u);
+            if (getMSTimeDiff(core.lastCastMs, getMSTime()) < graceMs)
+                return false;
+        }
         // For self-cast rules (Stealth opener, Adrenaline Rush, Cold Blood, Rapid Fire, Berserk, ...), any target
         // condition (tdist, telite, tboss, thp, tdebuff, tenemies) refers to the bot's combat target, not itself.
         Unit* condTarget = target;
@@ -837,7 +1572,12 @@ namespace
             return false;
         if (bot->GetCommandStatus(CHEAT_POWER))
             return true;
-        int32 const cost = info->CalcPowerCost(bot, info->GetSchoolMask());
+        int32 cost = info->CalcPowerCost(bot, info->GetSchoolMask());
+        // Reserve power already committed to a queued next-swing ability (Heroic Strike, Cleave, Maul, Raptor Strike)
+        // so another spender does not starve it when the auto-attack lands.
+        if (Spell const* queued = bot->GetCurrentSpell(CURRENT_MELEE_SPELL))
+            if (queued->m_spellInfo && queued->m_spellInfo->Id != spellId && queued->m_spellInfo->PowerType == info->PowerType)
+                cost += queued->m_spellInfo->CalcPowerCost(bot, queued->m_spellInfo->GetSchoolMask());
         if (info->PowerType == POWER_HEALTH)
             return int32(bot->GetHealth()) > cost;
         if (info->PowerType >= MAX_POWERS)
@@ -845,6 +1585,51 @@ namespace
         if (info->PowerType == POWER_RUNE && !HasRunesFor(bot, info))
             return false;
         return int32(bot->GetPower(Powers(info->PowerType))) >= cost;
+    }
+
+    // Whether a projectile already in flight from this bot is expected to finish the target, so a casted nuke does not
+    // waste 2+ seconds on a dying mob.
+    bool InFlightKills(Player* bot, Unit* target)
+    {
+        if (!bot || !target || !target->IsAlive() || target == bot)
+            return false;
+        Spell const* inFlight = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        if (!inFlight || inFlight->getState() != SPELL_STATE_DELAYED || !inFlight->m_spellInfo)
+            return false;
+        if (inFlight->m_targets.GetUnitTargetGUID() != target->GetGUID())
+            return false;
+        int32 estDamage = 0;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (inFlight->m_spellInfo->Effects[i].Effect == SPELL_EFFECT_SCHOOL_DAMAGE)
+                estDamage += std::max<int32>(0, inFlight->m_spellInfo->Effects[i].CalcValue(bot));
+        }
+        if (estDamage <= 0)
+            return false;
+        int32 const bonus = bot->SpellBaseDamageBonusDone(inFlight->m_spellInfo->GetSchoolMask());
+        estDamage += int32(float(std::max<int32>(0, bonus)) * 0.7f);
+        return estDamage >= int32(target->GetHealth());
+    }
+
+    // Whether a spell (or its periodic triggered spell, e.g. Blizzard/Rain of Fire/Hurricane/Volley) hits an area
+    // or chains across hostile targets, so RuleSpellAction reports accurate ActionThreatType::Aoe to multipliers.
+    bool IsAoeSpellInfo(SpellInfo const* info)
+    {
+        if (!info || info->IsPositive())
+            return false;
+        if (info->IsAffectingArea())
+            return true;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (!info->Effects[i].IsEffect())
+                continue;
+            if (info->Effects[i].ChainTarget > 1)
+                return true;
+            if (uint32 const trigId = info->Effects[i].TriggerSpell)
+                if (SpellInfo const* trig = sSpellMgr->GetSpellInfo(trigId); trig && !trig->IsPositive() && trig->IsAffectingArea())
+                    return true;
+        }
+        return false;
     }
 
     // A spell of a rule: mod-playerbots' own cast (its range, its "spell cast useful", the highest rank it knows) on the
@@ -859,6 +1644,16 @@ namespace
             _nextSwing = info && (info->HasAttribute(SPELL_ATTR0_ON_NEXT_SWING_NO_DAMAGE) || info->HasAttribute(SPELL_ATTR0_ON_NEXT_SWING));
         }
 
+        uint32 RuleRef() const { return _core->rule.ref; }
+
+        ActionThreatType getThreatType() override
+        {
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(_core->rule.ref);
+            if (!info || info->IsPositive())
+                return ActionThreatType::None;
+            return IsAoeSpellInfo(info) ? ActionThreatType::Aoe : ActionThreatType::Single;
+        }
+
         Unit* GetTarget() override { return Chosen(bot, *_core); }
         bool isUseful() override
         {
@@ -867,33 +1662,139 @@ namespace
             Unit* target = GetTarget();
             if (!target || !target->IsInWorld() || target->GetMapId() != bot->GetMapId())
                 return false;
-            uint32 const spellId = HighestKnown(bot, _core->rule.ref);
+            uint32 const spellId = SpellToCast(bot, _core->rule.ref);
             if (!spellId)
                 return false;
+            uint32 const firstRank = sSpellMgr->GetFirstSpellInChain(spellId);
+            // Match GuildConsecrationAction & GuildSealOfCommandAction guards so FightProfiles never bypass
+            // Fight.ConsecrationMinFoes or enter a cast/strip loop with Escape::StepSealOfCommand.
+            constexpr uint32 ConsecrationSpell = 26573;
+            constexpr uint32 SealOfCommandSpell = 20375;
+            if (firstRank == ConsecrationSpell)
+            {
+                uint32 const wanted = sBotSettings.For(bot).consecrationMinFoes;
+                if (wanted > 1)
+                {
+                    constexpr float ConsecrationYards = 8.0f;
+                    std::list<Unit*> units;
+                    Acore::AnyUnfriendlyUnitInObjectRangeCheck check(bot, bot, ConsecrationYards);
+                    Acore::UnitListSearcher<Acore::AnyUnfriendlyUnitInObjectRangeCheck> searcher(bot, units, check);
+                    Cell::VisitObjects(bot, searcher, ConsecrationYards);
+                    uint32 foes = 0;
+                    for (Unit* unit : units)
+                        if (unit->IsAlive() && unit->IsInCombat() && bot->IsValidAttackTarget(unit) && !unit->IsTotem() && ++foes >= wanted)
+                            break;
+                    if (foes < wanted)
+                        return false;
+                }
+                if (GuildAdventure::Escape::BystanderInReach(bot, 9.0f))
+                    return false;
+            }
+            else if (firstRank == SealOfCommandSpell && bot->IsInCombat() && GuildAdventure::Escape::BystanderInReach(bot, 5.0f))
+            {
+                return false;
+            }
             if (_nextSwing)
+            {
                 if (Spell* cur = bot->GetCurrentSpell(CURRENT_MELEE_SPELL))
                     if (cur->m_spellInfo->Id == spellId && cur->IsNextMeleeSwingSpell() &&
                         bot->HasUnitState(UNIT_STATE_MELEE_ATTACKING))
                         return false;
+                // Queue next-swing abilities only in the last 500 ms before the auto-attack lands so rage/mana is not
+                // tied up across an entire 2-3 s swing window.
+                if (bot->HasUnitState(UNIT_STATE_MELEE_ATTACKING) && bot->getAttackTimer(BASE_ATTACK) > 500)
+                    return false;
+            }
+            else if (target != bot && bot->IsValidAttackTarget(target))
+            {
+                if (SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId); info && info->CalcCastTime(bot) > 0 &&
+                    InFlightKills(bot, target))
+                    return false;
+            }
             return CastSpellAction::isUseful();
         }
         bool isPossible() override
         {
             Unit* target = GetTarget();
-            uint32 const spellId = target ? HighestKnown(bot, _core->rule.ref) : 0;
-            return spellId && CanPayFor(bot, spellId) && botAI->CanCastSpell(spellId, target);
+            uint32 const spellId = target ? SpellToCast(bot, _core->rule.ref) : 0;
+            if (!spellId)
+                return false;
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+            if (!info)
+                return false;
+            if (!CanPayFor(bot, spellId) || !HasReagentsFor(bot, info) || !bot->HasItemFitToSpellRequirements(info))
+                return false;
+            if (info->HasAttribute(SPELL_ATTR0_ONLY_STEALTHED) && !bot->HasStealthAura())
+                return false;
+            SpellCastResult const shapeErr = info->CheckShapeshift(bot->GetShapeshiftForm());
+            if (shapeErr == SPELL_FAILED_ONLY_SHAPESHIFT)
+                return false;
+            if (shapeErr == SPELL_FAILED_NOT_SHAPESHIFT)
+            {
+                ShapeshiftForm const form = bot->GetShapeshiftForm();
+                bool const travelForm = form == FORM_GHOSTWOLF || form == FORM_TRAVEL || form == FORM_AQUA ||
+                    form == FORM_FLIGHT || form == FORM_FLIGHT_EPIC;
+                bool const shiftSwap = info->HasAura(SPELL_AURA_MOD_SHAPESHIFT);
+                bool const allowDrop = HasConditionKey(_core->rule, "canshiftheal") || travelForm || shiftSwap ||
+                    (bot->getClass() == CLASS_DRUID && bot->HasAura(69369));
+                if (!allowDrop)
+                    return false;
+            }
+            if (bot->isMoving() && (info->InterruptFlags & SPELL_INTERRUPT_FLAG_MOVEMENT) && info->CalcCastTime(bot) > 0)
+                return false;
+            if (!SpellRangeAndLosOk(bot, target, info))
+                return false;
+            uint32 const firstRank = sSpellMgr->GetFirstSpellInChain(spellId);
+            if (info->HasAttribute(SPELL_ATTR0_CU_REQ_CASTER_BEHIND_TARGET))
+            {
+                if (target->HasInArc(float(M_PI), bot) || PositionalSuppressed(bot->GetGUID(), firstRank, getMSTime()))
+                    return false;
+            }
+            if ((_core->rule.flags & FP::RuleForceCast) && bot->IsNonMeleeSpellCast(false, false, true))
+            {
+                Spell const* cur = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+                if (!cur)
+                    cur = bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+                if (cur && cur->m_spellInfo && sSpellMgr->GetFirstSpellInChain(cur->m_spellInfo->Id) == firstRank)
+                    return false;
+                return !bot->HasUnitState(UNIT_STATE_LOST_CONTROL) && !bot->HasSpellCooldown(spellId);
+            }
+            return botAI->CanCastSpell(spellId, target);
         }
 
         bool Execute(Event /*event*/) override
         {
             Unit* target = GetTarget();
-            uint32 const spellId = target ? HighestKnown(bot, _core->rule.ref) : 0;
-            if (!spellId)
+            uint32 const spellId = target ? SpellToCast(bot, _core->rule.ref) : 0;
+            SpellInfo const* info = spellId ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+            if (!info)
                 return false;
+            if ((_core->rule.flags & FP::RuleForceCast) && bot->IsNonMeleeSpellCast(false, false, true))
+                bot->InterruptNonMeleeSpells(false);
+            if (info->CheckShapeshift(bot->GetShapeshiftForm()) == SPELL_FAILED_NOT_SHAPESHIFT)
+            {
+                ShapeshiftForm const form = bot->GetShapeshiftForm();
+                bool const travelForm = form == FORM_GHOSTWOLF || form == FORM_TRAVEL || form == FORM_AQUA ||
+                    form == FORM_FLIGHT || form == FORM_FLIGHT_EPIC;
+                if (HasConditionKey(_core->rule, "canshiftheal") || travelForm || info->HasAura(SPELL_AURA_MOD_SHAPESHIFT))
+                    bot->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
+            }
             SwingAt(target);
-            if (!botAI->CastSpell(spellId, target))
+            uint32 const firstRank = sSpellMgr->GetFirstSpellInChain(spellId);
+            bool const ok = botAI->CastSpell(spellId, target);
+            if (info->HasAttribute(SPELL_ATTR0_CU_REQ_CASTER_BEHIND_TARGET))
+            {
+                if (ok)
+                    NotePositionalSuccess(bot->GetGUID(), firstRank);
+                else
+                    NotePositionalFail(bot->GetGUID(), firstRank, getMSTime());
+            }
+            if (!ok)
                 return false;
             NoteFired(*_core);
+            if (IsDirectHealSpellInfo(info) && !info->IsAffectingArea() && !info->IsChanneled() &&
+                info->CalcCastTime(bot) >= 1200)
+                TrackActiveHeal(bot->GetGUID(), spellId, target->GetGUID(), HealCancelCeiling(_core->rule), getMSTime());
             return true;
         }
 
@@ -907,8 +1808,11 @@ namespace
         // melee reach.
         void SwingAt(Unit* target)
         {
+            ShapeshiftForm const form = bot->GetShapeshiftForm();
             bool const meleeClass = bot->getClass() == CLASS_WARRIOR || bot->getClass() == CLASS_PALADIN ||
-                bot->getClass() == CLASS_ROGUE || bot->getClass() == CLASS_DEATH_KNIGHT;
+                bot->getClass() == CLASS_ROGUE || bot->getClass() == CLASS_DEATH_KNIGHT ||
+                (bot->getClass() == CLASS_DRUID && (form == FORM_CAT || form == FORM_BEAR || form == FORM_DIREBEAR)) ||
+                (bot->getClass() == CLASS_SHAMAN && FP::TalentTree(bot) == 1);
             if ((!_nextSwing && !meleeClass) || !target || target == bot || !target->IsAlive() || !bot->IsWithinMeleeRange(target) ||
                 !bot->IsValidAttackTarget(target))
                 return;
@@ -929,6 +1833,7 @@ namespace
         RuleBasicAttackAction(PlayerbotAI* ai, std::shared_ptr<RuleCore> core)
             : Action(ai, Acore::StringFormat("ga atk {}", core->index)), _core(std::move(core)) { }
 
+        uint32 RuleRef() const { return _core->rule.ref; }
         Unit* GetTarget() override { return Chosen(bot, *_core); }
         bool isUseful() override { return Ready(botAI, bot, context, *_core); }
 
@@ -1010,6 +1915,7 @@ namespace
         RuleItemAction(PlayerbotAI* ai, std::shared_ptr<RuleCore> core)
             : Action(ai, Acore::StringFormat("ga use {}", core->index)), _core(std::move(core)) { }
 
+        FP::Rule const& RuleRef() const { return _core->rule; }
         Unit* GetTarget() override { return Chosen(bot, *_core); }
         bool isUseful() override { return Ready(botAI, bot, context, *_core); }
 
@@ -1577,6 +2483,7 @@ namespace
             case FP::TargetKind::Lowest: return " on the member with the least health";
             case FP::TargetKind::Tank: return " on the tank";
             case FP::TargetKind::Enemy: return " on an enemy that meets the conditions";
+            case FP::TargetKind::Cluster: return " on the best cluster";
             default: return OwnCast(rule) ? " on its target" : "";
         }
     }
@@ -1616,6 +2523,8 @@ std::string FP::RuleText(Rule const& rule)
         text += " [once per target]";
     if (rule.flags & RuleNotTwiceInARow)
         text += " [not twice in a row]";
+    if (rule.flags & RuleForceCast)
+        text += " [force cast]";
     if (rule.minInterval)
         text += Acore::StringFormat(" [every {} s at most]", rule.minInterval);
     for (Condition const& condition : rule.conditions)
@@ -1835,6 +2744,40 @@ FP::Played const* FP::Active(Player* player, uint8 engine)
     return it == Profiles().end() ? nullptr : it->second.played.get();
 }
 
+uint32 FP::LastCastMs(Player* player)
+{
+    return player ? LastCast(player) : 0;
+}
+
+uint32 FP::ActionSpellId(Player* bot, Action const* action, bool* isBasicAttack, bool* isItem)
+{
+    if (isBasicAttack)
+        *isBasicAttack = false;
+    if (isItem)
+        *isItem = false;
+    if (!action)
+        return 0;
+    if (auto const* spellAct = dynamic_cast<RuleSpellAction const*>(action))
+    {
+        uint32 const ref = spellAct->RuleRef();
+        uint32 const first = sSpellMgr->GetFirstSpellInChain(ref);
+        return first ? first : ref;
+    }
+    if (auto const* atkAct = dynamic_cast<RuleBasicAttackAction const*>(action))
+    {
+        if (isBasicAttack)
+            *isBasicAttack = true;
+        return atkAct->RuleRef();
+    }
+    if (auto const* itemAct = dynamic_cast<RuleItemAction const*>(action))
+    {
+        if (isItem)
+            *isItem = true;
+        return bot ? OnUseSpell(RuleItem(bot, itemAct->RuleRef())) : 0;
+    }
+    return 0;
+}
+
 uint8 FP::PullRange(Player* player)
 {
     if (!player)
@@ -1880,7 +2823,8 @@ namespace
     {
         for (FP::Rule const& rule : profile.rules)
             if (rule.list == FP::ListKind::Combat && rule.enabled && rule.kind == FP::ActionKind::Spell &&
-                (rule.target == FP::TargetKind::Current || rule.target == FP::TargetKind::Enemy) && HighestKnown(player, rule.ref))
+                (rule.target == FP::TargetKind::Current || rule.target == FP::TargetKind::Enemy ||
+                    rule.target == FP::TargetKind::Cluster) && HighestKnown(player, rule.ref))
                 return true;
         return false;
     }
@@ -1931,7 +2875,12 @@ uint32 FP::DefaultFor(Player* player, bool groupSlot)
     else
         role = PlayerbotAI::IsTank(player, true) ? TemplateTank : PlayerbotAI::IsHeal(player, true) ? TemplateHeal : TemplateSolo;
     if (groupSlot)
+    {
+        if (role == TemplateSolo)
+            if (uint32 const groupDps = PlayableTemplate(player, sFightProfileStore.TemplateFor(classId, tab, TemplateGroupDps)))
+                return groupDps;
         return PlayableTemplate(player, sFightProfileStore.TemplateFor(classId, tab, role));
+    }
     if (uint32 const solo = sFightProfileStore.TemplateFor(classId, tab, TemplateSolo))
         return PlayableTemplate(player, solo);
     return role != TemplateSolo ? PlayableTemplate(player, sFightProfileStore.TemplateFor(classId, tab, role)) : 0;
@@ -1944,18 +2893,25 @@ void FP::Keep(Player* player, bool groupSlot)
     uint32 const group = sFightProfileStore.Assigned(guid, Slot::Group);
     bool const playing = Profiles().count(Key(guid, 0)) || Profiles().count(Key(guid, 1));
     // With nothing in the slot it plays, the default template of its class and talent tree (FC12).
-    Slot slot = groupSlot && group ? Slot::Group : Slot::Solo;
+    // When a bot switched into a dedicated dungeon role (Tank or Healer via Dual Spec 2) and has no explicit Group
+    // profile assigned, do not fall through to a Solo profile of the same tree (e.g. Feral Cat Solo running as Bear
+    // Tank, or Blood DPS Solo running as Blood Tank) — play the role's default template instead.
+    bool const roleModeActive = groupSlot && !group && sRoleService.IsDungeonSetOn(guid);
+    Slot slot = (groupSlot && (group || roleModeActive)) ? Slot::Group : Slot::Solo;
     uint32 wanted = slot == Slot::Group ? group : solo;
     bool byDefault = !wanted && (wanted = DefaultFor(player, groupSlot)) != 0;
     uint8 const activeTab = TalentTree(player);
-    // Its own profile is of another talent tree (a tank or healer whose dungeon role's talents are on only in a run):
-    // the default template of the tree it has now, as for a bot with nothing of its own in that slot.
+    // Its own profile is of another talent tree (e.g. copied from another spec or a dungeon role switch): fall back
+    // to the default template of the active tree, AND surface a clear warning in BOT^fpw instead of failing silently.
+    std::string mismatchWarning;
     if (!byDefault && wanted)
     {
         StoredProfile const* own = sFightProfileStore.Get(wanted);
         if (own && own->classId == player->getClass() && own->tab != activeTab)
             if (uint32 const fallback = DefaultFor(player, groupSlot))
             {
+                mismatchWarning = Acore::StringFormat("assigned profile #{} \"{}\" is for talent tree {}, bot has tree {} (playing default template instead)",
+                    own->id, own->name, uint32(own->tab), uint32(activeTab));
                 wanted = fallback;
                 byDefault = true;
             }
@@ -1988,13 +2944,20 @@ void FP::Keep(Player* player, bool groupSlot)
             Suspended().erase(s);
     }
     FightWatch& watch = FightWatches()[guid.GetRawValue()];
-    bool changed = watch.refusal != refusal;
+    std::string const shownNotice = !refusal.empty() ? refusal : mismatchWarning;
+    bool changed = watch.refusal != shownNotice;
     if (!refusal.empty())
     {
         if (watch.refusal != refusal)
             LOG_INFO(ActivityLog, "activity: {} plays the default of mod-playerbots: {}", player->GetName(), refusal);
         watch.refusal = refusal;
         profile = nullptr;
+    }
+    else if (!mismatchWarning.empty())
+    {
+        if (watch.refusal != mismatchWarning)
+            LOG_INFO(ActivityLog, "activity: {}: {}", player->GetName(), mismatchWarning);
+        watch.refusal = mismatchWarning;
     }
     else
         watch.refusal.clear();
@@ -2067,8 +3030,59 @@ void FP::Keep(Player* player, bool groupSlot)
         PushPlaying(player);
 }
 
+void FP::StepCastCancel(Player* player)
+{
+    if (!player || !player->IsInWorld() || !player->IsAlive())
+        return;
+    Spell* cur = player->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    if (!cur || cur->getState() != SPELL_STATE_PREPARING || !cur->m_spellInfo)
+        return;
+    if (IsResurrectSpellInfo(cur->m_spellInfo))
+    {
+        ObjectGuid const targetGuid = cur->m_targets.GetUnitTargetGUID();
+        Unit* target = targetGuid.IsEmpty() ? nullptr : ObjectAccessor::GetUnit(*player, targetGuid);
+        if (!target || !target->IsInWorld() || target->IsAlive())
+        {
+            player->InterruptNonMeleeSpells(false);
+            LOG_DEBUG(ActivityLog, "activity: {} cancelled {} (target already alive or gone)",
+                player->GetName(), GuildAdventure::DbcText(cur->m_spellInfo->SpellName));
+        }
+        return;
+    }
+    ActiveHealTrack track;
+    if (!GetActiveHeal(player->GetGUID(), track))
+        return;
+    if (track.spellId != cur->m_spellInfo->Id)
+    {
+        ClearActiveHeal(player->GetGUID());
+        return;
+    }
+    if (cur->GetCastTimeRemaining() < 250)
+        return;
+    Unit* target = track.targetGuid == player->GetGUID() ? player : ObjectAccessor::GetUnit(*player, track.targetGuid);
+    if (!target || !target->IsInWorld() || !target->IsAlive())
+    {
+        player->InterruptNonMeleeSpells(false);
+        ClearActiveHeal(player->GetGUID());
+        return;
+    }
+    float ceiling = track.cancelAbovePct;
+    // Protect tank pre-heals when the tank is actively holding enemies: only cancel if practically topped.
+    if (Player* tp = target->ToPlayer(); tp && PlayerbotAI::IsTank(tp) && !tp->getAttackers().empty())
+        ceiling = std::max(ceiling, 98.0f);
+    if (target->GetHealthPct() >= ceiling)
+    {
+        player->InterruptNonMeleeSpells(false);
+        ClearActiveHeal(player->GetGUID());
+        LOG_DEBUG(ActivityLog, "activity: {} cancelled overheal {} on {} ({:.0f}% >= {:.0f}%)",
+            player->GetName(), GuildAdventure::DbcText(cur->m_spellInfo->SpellName), target->GetName(),
+            target->GetHealthPct(), ceiling);
+    }
+}
+
 void FP::WatchFight(Player* player)
 {
+    StepCastCancel(player);
     auto it = Profiles().find(Key(player->GetGUID(), 0));
     if (it == Profiles().end() || !it->second.played || !it->second.played->profileId)
         return;
@@ -2143,6 +3157,11 @@ void FP::WatchFight(Player* player)
 
 void FP::Forget(Player* player)
 {
+    if (player)
+    {
+        ClearPositionalGuard(player->GetGUID());
+        ClearActiveHeal(player->GetGUID());
+    }
     Remove(player, 0);
     Remove(player, 1);
 }
@@ -2184,7 +3203,14 @@ void FP::NoteCast(Player* player, Spell const* spell)
 
 void FP::NoteCombat(Player* player, bool entered)
 {
-    if (!WatchCount() || !player)
+    if (!player)
+        return;
+    if (!entered)
+    {
+        ClearPositionalGuard(player->GetGUID());
+        ClearActiveHeal(player->GetGUID());
+    }
+    if (!WatchCount())
         return;
     std::string line;
     {

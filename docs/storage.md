@@ -59,7 +59,8 @@ Status: see [§ Status](#status). Open decisions: the design log §7 "Open" S1-S
 - **Finding items** (the Items view): a category on the left (cloth, herbs, weapons, armour, ...), a search by name, and
   since 2026-11-13 (the owner: [quote left out]) two dropdowns beside the search: **type** (for armour the kind: cloth, leather, mail, plate,
   shields, jewelry; for weapons the weapon kind: one- and two-handed swords, axes, maces, staves, bows, wands ...; for
-  the rest the item subclass: potions, elixirs, food & drink, bandages; parts, explosives; recipes by profession; gems
+  the rest the item subclass: potions, elixirs, food & drink, bandages; parts, explosives; recipes by profession; glyphs
+  by class (`glyphs` category, `ITEM_CLASS_GLYPH = 16`, respected by storage reserves when bots socket glyphs); gems
   by colour) and **slot** (head, neck, shoulder, back, chest, ... for what is worn; robes count as chest). Both offer
   only what the storage holds in the chosen category (the slots of the chosen type), and they combine with the search.
   The slot comes with each storage row (`inv`, docs/protocol.md §7.10). A second row (2026-11-25, the owner: [quote left out]): **Quality** (one
@@ -82,6 +83,15 @@ Status: see [§ Status](#status). Open decisions: the design log §7 "Open" S1-S
   (every kind is used unless the leader takes it out); the bot setting `Storage.ReserveForDungeons` (off by default,
   it was on) lets a run into the reserves again (§7 "Open" RS1, DC3). An auction rule keeps at least the reserve; the target stock of a FARM
   order counts the whole amount (`GetStoredOfEntry`), so a reserve does not raise it.
+- **Guild storage access (`Storage.Access`, 2026-12-13):** guild storage is permanently unlocked from the start (the
+  former guild perk **Material Haulers** / `materials_storage`, id 9, was retired and existing purchases are refunded on
+  startup). Access can be turned off per bot (or guild-wide) via the bot behaviour setting `Storage.Access` (`1021`,
+  `GuildAdventure.Storage.Access = 1`, category **Loot and storage**). A character with `Storage.Access` off neither
+  stores items into the guild storage (loot, bag sweeps, Darkmoon cards, reputation turn-ins, collection pages,
+  disenchant materials, crafted gear, full-bag vendor overflow) nor takes items, supplies, reagents, glyphs, recipes,
+  ammunition, poisons, lockboxes/containers or craft-order/farm-order tasks from it. The owner's manual UI actions
+  (Take, Deposit, Sell, Delete, DE via `StorageService::OwnerOrder`) and permanent bot dismissal salvage
+  (`DepositDismissed`) continue to work.
 - **Persistence:** in memory, written as absolute amounts every 5 s and at shutdown. A crash can lose the last seconds,
   and since the bags of a character are saved on their own cycle, an item can then exist twice (in the storage and back
   in a bag) or once less; mod-endless-storage has the same window. No duplication without a crash.
@@ -150,12 +160,12 @@ The rule (`LootService::HandleWornGear`, §7 WG1; the owner chose "disenchant or
   (the game's disenchant table; the materials go into the guild storage, what it does not take into the bags); a
   character without the skill sells it at its next vendor visit (the planner's vendor visit, before the purchases),
   for the vendor price; the gold is taxed as usual ("selling its worn ... to a vendor").
-- **When:** with the bag sweep (an AI-played character with fewer than 8 free bag slots, once a minute; with or
-  without the perk Material Haulers: only disenchanting there) and at every vendor visit of the planner.
+- **When:** with the bag sweep (an AI-played character with fewer than 8 free bag slots, once a minute; only
+  disenchanting there) and at every vendor visit of the planner.
 - **What it writes:** an activity line per piece ("disenchanted its worn ... (it will not wear it again): ... into the
-  guild storage", "sold its worn ... at ... for ...c") and a Recent loot line (outcome sold or disenchanted, "worn, it
+  guild storage" or "into its bags" when `Storage.Access` is off, "sold its worn ... at ... for ...c") and a Recent loot line (outcome sold or disenchanted, "worn, it
   will not wear it again").
-- **Bot setting** `LootFilter.WornGear` (per guild and per character, category Loot): *Disenchant or sell* (default),
+- **Bot setting** `LootFilter.WornGear` (per guild and per character, category Loot and storage): *Disenchant or sell* (default),
   *Disenchant only* (a character without the skill keeps such pieces), *Keep it*.
 - *The developers' readings:* green and blue only (an epic stays); the disenchant needs no skill-up and gives none (as the
   guild's disenchants of storage items); pieces from before the never-worn marks of quest rewards cannot be told apart
@@ -183,6 +193,19 @@ scourgestones, power crystals, a photograph of a quest long done): [quote left o
   log uses.
 - **What happens:** what a vendor buys is sold at the next vendor visit (taxed, "selling ... to a vendor (no quest needs
   it)"), what no vendor buys is deleted where the character stands. An activity and a Recent loot line per stack.
+- **Also by this rule** (2026-12-06, players' reports after release 0.2.3):
+  - *White or grey weapons and armour a quest asks for* count as quest items (the Razormane Backstabber, War Shield
+    and Charred Wand of "Weapons of Choice": bound on pickup, so neither the storage nor the junk rule took them, and
+    every copy stayed). Only what lies in the bags is looked at, so a worn piece stays.
+  - *Copies beyond what the log asks for*: of an item that does not stack, what is more than the most a quest in the
+    log asks for goes ("more of it than its quests ask for"); none goes while a quest hands the item out.
+  - *A bag no bag slot takes any more*: an empty bag in the bags, bound or without a sell price, while every bag slot
+    holds a bag at least as big (the Sunstrider Book Satchel, a 4-slot quest reward no vendor buys; "a bag no bag
+    slot takes any more").
+  - *A recipe it knows already, bound to it* (2026-12-09, a player's report; the owner: sell it, else delete): the guild
+    storage takes no soulbound item, so it stayed in the bags for good ("a recipe it knows already"). An unbound one
+    goes into the guild storage, where a member that can learn it takes it.
+  The reason stands in the activity and the Recent loot line.
 - **Not by this rule:** green or better quest items (the blue Darkmoon cards are worth a deck), what the owner's own
   character carries.
 - Bot setting `LootFilter.SpareQuestItems` (per guild and per character, category Loot, on). `.ga admin worngear
@@ -206,8 +229,9 @@ the loot filter kept them in the bags (S3); 20 of his bots carried some, up to t
   the Darkmoon cards it carried into the guild storage: 6 x Six of Beasts, ..."). The owner's own character keeps what
   it loots (his bags are his, S2); he puts cards in by hand (Alt+click in the bags, the storage takes them now).
 - **No rule moves them:** quest items to the game, no rule of the loot filter sells, disenchants or deletes them, and
-  they are never junk. Neither Material Haulers (P4) nor what mod-playerbots would do with them holds them back
-  (*the developers' reading*: the owner asked for it as such). A deck a quest in the bot's log hands in stays with it.
+  they are never junk. What mod-playerbots would do with them does not hold them back (*the developers' reading*: the owner asked
+  for it as such), though a character with `Storage.Access` off keeps them in its bags. A deck a quest in the bot's log
+  hands in stays with it.
 - **Out of the storage** only by the owner's own Take, Sell or Delete, or by an auction rule he sets (the category
   Darkmoon cards can have one); no bot takes them.
 - **The category** *Darkmoon cards* (`darkmoon`) in the Storage tab: the server names it in the storage tuple's tenth
@@ -217,26 +241,78 @@ the loot filter kept them in the bags (S3); 20 of his bots carried some, up to t
 - **Not built:** bots that put the eight cards of a set together into a deck (the cards must lie in one character's
   bags; the owner can take them out and combine them himself).
 
-### Reputation turn-ins (2026-11-25)
+### Reputation turn-ins and set tokens (2026-11-25, split 2026-12-13)
 
 The quest items repeatable reputation quests ask for piled up in the bags (in the owner's guild about 10,000: the Argent
 Dawn's Core of Elements 2253, Bone Fragments 2776, Dark Iron Scraps 572, Crypt Fiend Parts 423, Savage Frond 347 and
 Scourgestones 5759, the Darkmoon Faire's Evil Bat Eyes 3714). The storage took no quest item (S3), and QI1 would have
-sold them. The owner chose [quote left out] on the decision card (the design log section 7 RT1).
+sold them. The owner chose [quote left out] on the decision card (the design log section 7 RT1), and on 2026-12-13 extended it
+to cover Zul'Gurub reputation items (Hakkari Bijous, Zandalar Honor Tokens, Primal Hakkari armour tokens and idols),
+Ahn'Qiraj raid tokens (scarabs, idols, Qiraji rings/drapes/hilts, AQ40 boss armour tokens/bindings, Qiraji Lord's
+Insignia, Ancient Qiraji Artifact, Imperial Qiraji Armaments/Regalia), Naxx40 T3 tokens and TBC/WotLK Tier 4–10 tokens,
+splitting raid/tier set tokens into their own dedicated category **Set tokens** (`tokens`) separate from **Reputation
+turn-ins** (`reputation`).
 
-- **What they are** (`StorageService::IsReputationTurnIn`, found once from the quest data; a line in Server.log): a
-  quest item (class quest or bound as one) that a repeatable, daily or weekly quest with a reputation reward asks for.
-  Trade goods such quests take (Runecloth) stay what they are.
+- **What they are** (`StorageService::IsReputationTurnIn` and `StorageService::IsSetToken`, derived once at startup into
+  two disjoint sets from quest, spell and `ItemExtendedCost.dbc` data; one line in Server.log: `353 kinds of reputation
+  turn-ins (category Reputation turn-ins) and 200 kinds of set tokens (category Set tokens) go into the guild storage`):
+  - **Reputation turn-ins** (`reputation`, `353` kinds):
+    1. **Repeatable / daily / weekly non-set reputation quests:** quest items (`ITEM_CLASS_QUEST` / `BIND_QUEST_ITEM*`)
+       and non-unique BoP `ITEM_CLASS_MISC / ITEM_SUBCLASS_JUNK` tokens (e.g. ZG coins, Primal Hakkari Idol, Qiraji
+       Lord's Insignia, Ancient Qiraji Artifact, Scourgestones, Insignias of the Dawn and Crusade, Crypt Fiend Parts,
+       Abyssal Scepter; excluding containers, lockboxes, timed items and `MaxCount != 0` dungeon keys like Gordok Shackle
+       Key). Trade goods such quests take (Runecloth) stay trade goods.
+    2. **On-Use reputation items:** quest/misc items whose `ITEM_SPELLTRIGGER_ON_USE` spell has `SPELL_EFFECT_REPUTATION`
+       — all 9 ZG Hakkari Bijous, Zandalar Honor Token, Argent Dawn Valor Token, and Commendation Badges.
+  - **Set tokens** (`tokens`, `200` kinds):
+    1. **Reputation set-exchange quests:** quests granting faction reputation and rewarding rare/epic weapons or armour
+       belonging to a WoW `ItemSet` (`ItemTemplate::ItemSet != 0`) whose required items are green-to-epic quest/misc
+       tokens (excluding `BIND_QUEST_ITEM*`, quest starters, legendaries and items already in `TurnInItems`) — covers
+       ZG Primal Hakkari armour tokens (9), AQ20/AQ40 scarabs (8) and idols (16), AQ20 Qiraji rings/drapes/hilts (6),
+       AQ40 T2.5 boss tokens incl. `Qiraji Bindings of Command/Dominance`, `Carapace/Husk of the Old God`, `Vek'lor's
+       Diadem` (8), and Naxx40 Desecrated T3 tokens (24) & Wartorn scraps (4).
+    2. **Repeatable epic-weapon exchange tokens:** epic quest/misc tokens of repeatable reputation quests rewarding epic
+       weapons — `Imperial Qiraji Armaments` and `Imperial Qiraji Regalia` (2).
+    3. **Vendor tier set tokens (`ItemExtendedCost.dbc`):** epic BoP non-unique quest/misc items (`MaxCount == 0`) spent
+       at tier vendors — all 123 TBC and WotLK Tier 4–10 raid set tokens.
 - **Into the guild storage** as the Darkmoon cards: what an AI-played guild character loots goes in at once, what it
-  carries at a look once a minute (`LootService::StoreReputationTurnIns`); a line of Recent loot per stack ("a reputation
-  turn-in") and an activity line per look (`put the reputation turn-ins it carried into the guild storage: ..`). What a
-  quest in its log asks for stays with it. No loot filter rule sells, disenchants or deletes them, and QI1 keeps them.
-  Soulbound ones (the Scourgestones) go in too and come out bound to the one who takes them.
-- **The category** *Reputation turn-ins* (`reputation`) in the Storage tab (the storage tuple's tenth field, docs/protocol.md
+  carries at a look once a minute (`LootService::StoreReputationTurnIns`, sweeping both reputation turn-ins and set
+  tokens); what the owner's own character freshly loots (`!fromBags`) goes in at once as well, while items taken out of
+  the storage stay in the owner's bags (never swept) and previously carried stacks can be deposited with Alt+click. A
+  line of Recent loot per stack ("a reputation turn-in" / "a set token") and an activity line per look (`put the
+  reputation turn-ins ...` / `put the set tokens it carried into the guild storage: ..`). What a quest in the character's
+  log asks for stays with it. No loot filter rule sells, disenchants or deletes them, `IsJunkKind` and QI1
+  (`QuestItemKeeps`) never sell or delete them, and `Storage.Access` off leaves them in the character's bags.
+  Soulbound ones (Scourgestones, Primal Hakkari tokens, Qiraji bindings/tokens, Qiraji Lord's Insignia, T3–T10 tokens)
+  go in too and come out bound to the one who takes them.
+- **The categories** *Set tokens* (`tokens`) and *Reputation turn-ins* (`reputation`) in the Storage tab (the storage
+  tuple's tenth field, docs/protocol.md section 7.10).
+- Bot setting `Storage.ReputationTurnIns` (1017, guild-wide, category Loot and storage, on; `GuildAdventure.Storage.ReputationTurnIns`).
+  Off: both stay in the bags.
+- **Not built:** bots that hand them in for the reputation or set gear (a quest the planner would take for it).
+
+### Collection pages (2026-12-08)
+
+The pages of the Green Hills of Stranglethorn (four chapters, fifteen kinds of pages that drop at random in
+Stranglethorn) are quest items to the game: the loot filter kept them in the bags of whoever looted them, and QI1 sold or
+deleted those no quest in the looter's log asked for, so a chapter was seldom complete in one bag. The owner (2026-12-08):
+[quote left out].
+
+- **What they are** (`StorageService::IsCollectionPage`, found once from the quest and item data; a line in Server.log:
+  "N kinds of collection pages go into the guild storage"): the items of a quest that is neither repeatable nor daily or
+  weekly and asks for three or more different items, one of each, every one of them a quest item that binds to nobody,
+  stacks and starts no quest. Today that is 19 kinds: the fifteen pages of the four chapters and the four items of
+  "Adversarial Blood" (11072, an Outland quest above the level cap, so they never drop for a guild).
+- **Into the guild storage** as the reputation turn-ins: what an AI-played guild character loots goes in at once, what
+  it carries at a look once a minute (`LootService::StoreCollectionPages`); a line of Recent loot per stack ("a
+  collection page"). What a quest in its log asks for stays with it. No loot filter rule sells, disenchants or deletes
+  them, QI1 keeps them, and an unsold auction of them goes back into the storage.
+- **Out again:** a bot that has a chapter in its log takes the pages it lacks out of the storage (the quest items from
+  the guild, `OrderService::SupplyQuestItems`, docs/orders.md "Quest items from the guild"), then hands the chapter in.
+- **The category** *Collection pages* (`collection`) in the Storage tab (the storage tuple's tenth field, docs/protocol.md
   section 7.10).
-- Bot setting `Storage.ReputationTurnIns` (1017, guild-wide, category Loot, on; `GuildAdventure.Storage.ReputationTurnIns`).
+- Bot setting `Storage.CollectionPages` (1020, guild-wide, category Loot, on; `GuildAdventure.Storage.CollectionPages`).
   Off: they stay in the bags.
-- **Not built:** bots that hand them in for the reputation (a quest the planner would take for it).
 
 ## 3. The loot filter
 
@@ -249,13 +325,14 @@ core's `OnPlayerLootItem`; the hook queues it and the world thread decides one t
    storage a storable item); when none can, the first matching rule's action falls back (to the storage if possible,
    else kept). Conditions: quality, item level, sell price, item type (class + subclass), item id, name contains.
 2. No rule matches and the item is **junk** (below): it is **sold** at once, the vendor price goes to the looter. This
-   comes before the default and before the Material Haulers gate (selling is no storing).
+   comes before the default (selling is no storing).
 3. No rule matches and it is no junk: the guild's **default** — `To storage` for a character **the AI plays** (a bot on its home session,
    the leader while the owner plays a bot, a watched character), `Keep` for the character **the owner plays himself**
-   (S2). Both can be changed in the addon. *Since 2026-11-12 (the owner: [quote left out]):* the default `To storage` acts only once the guild bought the guild perk **Material Haulers**
-   (`materials_storage`, docs/guild-management.md "Guild perks"); until then loot no rule decides stays in the bags, and
-   the bag sweep does not run. With the perk the crafting materials (trade goods) the owner's own character loots go
-   into the storage too. A rule's own action, `To storage` included, works with or without the perk.
+   (S2). Both can be changed in the addon. Automatic storing and the periodic bag sweep are permanently unlocked from the
+   start (the former Material Haulers perk was retired on 2026-12-13); crafting materials (trade goods) the owner's own
+   character loots go into the storage automatically as well when no loot rule decides otherwise. Turning
+   `Storage.Access` off for a bot (or guild) keeps its loot in its bags instead of storing it (including explicit
+   `To storage` rules).
 4. Never touched: quest items. For a character the AI plays, also what it will use itself, by playerbots' item usage
    (`BotDriver::WantsItem`): an equipment upgrade (it equips it), a quest starter it can take, food, drink and potions it
    keeps, ammunition, a class reagent it needs. Trade goods it would keep for a profession go to the storage anyway: its
@@ -456,7 +533,7 @@ on), `ga_auction_listing` (auction id, owner, entry, random property, count), `g
   auction house)`, an activity line `auction house: 20 x Thorium Bar of owner 9 did not sell: sold at the vendor price
   for Nc into the guild bank` and a Recent loot line "Sold"). What the kind's auction rule keeps, at least its reserve,
   goes back into the storage first (the bots may have taken some out since it was put up); tools, Darkmoon cards,
-  reputation turn-ins and what no vendor buys always go back whole, and so does everything for a guild without a WoW
+  set tokens, reputation turn-ins and what no vendor buys always go back whole, and so does everything for a guild without a WoW
   guild to take the copper. Bot setting `Auction.SellUnsold` (1018, guild-wide, on); off, everything comes back into the
   storage and the next pass posts it again while the rule is on (5299 returns did so from 2026-11-12 to 2026-11-26). An
   auction the leader cancels by hand reaches him by mail, as usual. The leader's own auctions are never touched (the
@@ -628,6 +705,24 @@ the owner, 2026-11-12 (DQ3): [quote left out]. `Storage/StorageSupply.cpp`, call
     `buy` and `trim` are test aids.
   - What the storage already held when the rules came (bought ammunition) stays there as stock the hunters draw
     from; nothing sells it.
+  - **Which kind a hunter shoots** (the owner, 2026-12-08: [quote left out]; `Ammo::PreferenceOf`). Four bot settings in Settings, Bot behaviour,
+    Class specific, Hunter (`Ammo.Hunter.Auto`, `.Profession`, `.Dungeon`, `.Raid`, 610-613, per guild and per hunter):
+    - *The best first* (the default, what was built before): the best kind it carries goes into the ammo slot.
+    - *The worst first*: the worst kind it carries for its weapon goes into the slot, so weaker rounds are used up
+      before better ones; it takes the worst fitting kind out of the guild storage (below half its stock, as above, and
+      not only kinds no worse than the vendors'), and every fitting round counts against its stock at a vendor (it buys
+      no better kind while it carries enough weaker ones; nothing is sold to make room).
+    - *One kind* (24 kinds, arrows and bullets of level 1 to 56): that kind goes into the slot while it carries it; at
+      a vendor that sells it it buys that kind up to its stock and no other (mod-playerbots' purchases included,
+      `Ammo::MayBuy` with the vendor), the storage's stock of it is taken out first, and over its stock the other kinds
+      are parted with first (made or taken ones back into the guild storage, bought ones sold at the vendor price). While
+      its weapon does not shoot the kind (arrows set, a gun in its hands) or it cannot use
+      it yet (its level), the best first holds.
+    - The mode: inside a raid map the raid setting, inside another dungeon map or on a dungeon run (the walk to the
+      entrance included) the dungeon setting, on the order `CRAFT` the profession setting, else the autopilot's (every
+      other order). The planner notes the mode (`Ammo::NoteMode`, `OrderService::UpdateBot`) and puts the preferred kind
+      back into the slot at every step (mod-playerbots puts the best kind there whenever it looks at its gear).
+      `.ga admin ammo <character>` names the mode and the preference.
   - **Engineers keep it stocked** (the owner, 2026-11-22: [quote left out]): the kind each of the guild's gun hunters would shoot, below `Professions.AmmoStock` (5000)
     in the storage; docs/orders.md "Engineers make ammunition for the guild".
 - **A piece the bot could not put on** (2026-11-13). mod-playerbots calls some pieces an upgrade and then does not
@@ -641,6 +736,9 @@ the owner, 2026-11-12 (DQ3): [quote left out]. `Storage/StorageSupply.cpp`, call
   `LootService::IsToolOf` also knows the module's own tool list (`Professions::IsTool`) and any item a recipe the
   character knows names as its tool (`SpellInfo::Totem`); one of such a tool stays, whatever the rules say. The
   junk rule, the bag space the planner makes and the profession goods it stores ask the same.
+  *Changed 2026-12-06* (a player's report after release 0.2.3: a bot with no profession kept its Gouging Pick for
+  good): an item of a totem category is a tool only for a character with a spell that asks for that category (or a
+  compatible one: a Gouging Pick is a mining pick); a pick a bot without Mining carries goes the loot filter's way.
 - **A line per bag sweep** (2026-11-13). Every sweep that moves something writes one activity line: `<name> bags
   through the loot filter: into the guild storage 1 x Lesser Moonstone, 1 x Small Brown Pouch; sold ... (N copper);`
   (4365 bullets had gone into a storage without a line in any log, which looked like the storage making

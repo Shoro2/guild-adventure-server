@@ -33,9 +33,10 @@ Nothing here has to be changed.
   ticked; click a kind to keep it out of the run. Each character uses only what fits it (one battle and one guardian
   elixir and one scroll, the best for its role; what its weapons take), once at the start of a run and once after a
   wipe. Reserves you set in the storage are kept.
-- **How it fights:** how long the others wait while the tank takes the creatures, below which health the healer heals
-  during that wait, from how many creatures the tank pulls carefully, whether everybody turns to a creature that runs
-  away.
+- **How it fights:** how long the others wait while the tank takes the creatures, below which health the healer breaks
+  the pull wait to heal (**Pull heal below**, 30–100 %; out-of-combat top-off heals are controlled in the healer's Fight
+  Profile **Between fights** tab), from how many creatures the tank pulls carefully, whether everybody turns to a creature
+  that runs away.
 
 ### 4. How often, and how
 
@@ -52,7 +53,16 @@ entrance. Thirty seconds after the last boss the group leaves to each bot's hear
 repairs where it stands, empties its bags into the storage and goes into a fresh instance. The game lets a character
 into five different instances an hour; a group that farms faster waits for the next.
 
-The list of running runs has **Last run** (finish this run, then stop) and **Stop**.
+The list of running runs has **Log** (inspect live loot, boss timeline, gold and deaths), **Last run** (finish this run, then stop) and **Stop**.
+
+### Run history & loot
+
+Switch to **History & Loot** in the top right of the **Dungeons** tab (or click **Log** on an active run) to inspect both live runs and completed/wiped past runs:
+
+- **Summary & KPIs:** run duration, bosses killed, trash mobs killed, total deaths/wipes, looted gold, and a hoverable roster list.
+- **Boss timeline:** visual timeline bar with gold markers for every boss kill (hover for kill time, split time, and wipes before that boss).
+- **Loot:** dropped items (hover for full WoW item tooltips, Shift-click to link in chat), showing which bot won each item (Need/Greed) or whether it went to **Guild Storage**, was disenchanted, or sold — filterable by *All*, *Won*, *Storage*, and *Green+*.
+- **Deaths & Wipes:** deadliest-mob ranking plus chronological deaths and wipes with killer mob and killing ability.
 
 ## How a dungeon group plays
 
@@ -66,8 +76,11 @@ The list of running runs has **Last run** (finish this run, then stop) and **Sto
 - Bots automatically restore their combat weapons before entering a dungeon (never fighting with a fishing pole) and
   field-repair out of combat if durability drops low during long clears or after a wipe.
 - Bosses that an event or an object brings are played: talks, escorts, gongs, levers, altars (clearing nearby courtyard
-  mobs first before triggering wave events). Melee and healers step out of boss Whirlwinds and ground hazards.
-- The dead are brought back after a fight. Two wipes end a run (five in a raid).
+  mobs first before triggering wave events). Bots remember and step out of boss Whirlwinds and persistent ground hazards,
+  and tanks drag bosses out of ground AoE onto clear floor so melee can fight safely.
+- The dead are brought back only after the fight has truly ended (never mid-fight on a priest's Spirit of Redemption or
+  a feigned/vanished survivor). After deaths or a wipe, bots hold out-of-combat group and raid rebuffing until every
+  member is alive and regrouped so buffs are not cast multiple times. Two wipes end a run (five in a raid).
 - **Loot:** bots roll on what is an upgrade for them; everything else goes into the guild storage through the loot
   filter.
 

@@ -1,0 +1,113 @@
+diff --git a/src/Ai/Base/Util/GenericBuffUtils.cpp b/src/Ai/Base/Util/GenericBuffUtils.cpp
+index 8dfe5b90..bec4f2cf 100644
+--- a/src/Ai/Base/Util/GenericBuffUtils.cpp
++++ b/src/Ai/Base/Util/GenericBuffUtils.cpp
+@@ -11,6 +11,7 @@
+ #include "Player.h"
+ #include "PlayerbotAI.h"
+ #include "PlayerbotAIConfig.h"
++#include "Playerbots.h"
+ #include "SpellAuras.h"
+ #include "SpellMgr.h"
+ #include "Unit.h"
+@@ -89,10 +90,26 @@ namespace ai::buff
+         return IsGroupEligibleForBuffMode(group, sPlayerbotAIConfig.AutoPartyBuffs);
+     }
+ 
++    // GuildAdventure: whether the bot casts the group variant of a buff without its reagent (the core's no-reagent
++    // mask, which the module's Reagent-Free guild perk sets for its class spells). Then the group variant is free and
++    // the bot uses it wherever party buffs are enabled, alone too, instead of the single one.
++    static bool FreeGroupVariant(Player* bot, std::string const& name)
++    {
++        if (!bot || sPlayerbotAIConfig.AutoPartyBuffs == AutoPartyBuffMode::DISABLED)
++            return false;
++        std::string const groupName = GroupVariantFor(name);
++        PlayerbotAI* botAI = GET_PLAYERBOT_AI(bot);
++        if (groupName.empty() || !botAI)
++            return false;
++        uint32 const groupSpellId = botAI->GetAiObjectContext()->GetValue<uint32>("spell id", groupName)->Get();
++        SpellInfo const* groupSpellInfo = groupSpellId ? sSpellMgr->GetSpellInfo(groupSpellId) : nullptr;
++        return groupSpellInfo && bot->CanNoReagentCast(groupSpellInfo);
++    }
++
+     bool IsGroupVariantEnabled(Player* bot, std::string const& name)
+     {
+         if (!IsEligibleGroupForPartyBuffs(bot->GetGroup()))
+-            return false;
++            return FreeGroupVariant(bot, name);
+ 
+         return !GroupVariantFor(name).empty();
+     }
+@@ -178,6 +195,9 @@ namespace ai::buff
+ 
+         if (SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId))
+         {
++            // GuildAdventure: a spell the core lets the bot cast without its reagents (the no-reagent mask) needs none.
++            if (bot->CanNoReagentCast(info))
++                return true;
+             for (int i = 0; i < MAX_SPELL_REAGENTS; ++i)
+             {
+                 if (info->Reagent[i] > 0)
+@@ -270,6 +290,14 @@ namespace ai::buff
+         if (!groupSpellInfo)
+             return baseName;
+ 
++        // GuildAdventure: a group variant the bot casts without its reagent is used whenever it is enabled (alone too):
++        // it costs nothing more than the single one and covers everyone.
++        if (bot->CanNoReagentCast(groupSpellInfo))
++        {
++            ClearMissingBuffReagentNotice(botAI, groupName);
++            return groupName;
++        }
++
+         // Prefer singles until at least three living, in-world group members on the bot's map
+         // can receive the group buff and are missing both variants.
+         if (!HasEnoughSameMapMissingPlayersForGroupVariant(bot, botAI, baseName, groupName, groupSpellInfo))
+diff --git a/src/Ai/Class/Paladin/Actions/PaladinBlessingAction.cpp b/src/Ai/Class/Paladin/Actions/PaladinBlessingAction.cpp
+index b1bd73d0..db94a758 100644
+--- a/src/Ai/Class/Paladin/Actions/PaladinBlessingAction.cpp
++++ b/src/Ai/Class/Paladin/Actions/PaladinBlessingAction.cpp
+@@ -303,6 +303,21 @@ bool PaladinBlessingPlanner::CanBlessNow(Unit* member, uint32 spellId) const
+ 
+ namespace
+ {
++    // GuildAdventure: the greater blessing of a category the planner may use: in a group the config allows (as before),
++    // or, alone, one the bot casts without its reagent (the core's no-reagent mask: the module's Reagent-Free guild perk).
++    std::optional<uint32> UsableGreaterBlessing(Player* bot, BaseBlessingCategory cat)
++    {
++        if (ai::blessing::IsEligibleGroupForAutoBlessings(bot->GetGroup()))
++            return HighestKnownBlessingRank(bot, cat, true);
++        if (bot->GetGroup() || sPlayerbotAIConfig.AutoGreaterBlessings == AutoPartyBuffMode::DISABLED)
++            return std::nullopt;
++        std::optional<uint32> const id = HighestKnownBlessingRank(bot, cat, true);
++        SpellInfo const* info = id ? sSpellMgr->GetSpellInfo(*id) : nullptr;
++        if (info && bot->CanNoReagentCast(info))
++            return id;
++        return std::nullopt;
++    }
++
+     // The core refuses our aura under a stronger "highest wins" buff from elsewhere (Battle Shout vs
+     // Might), but CheckCast only tests that for single-target spells, not the area greaters.
+     bool OutrankedByOtherBuff(Unit* caster, Unit* member, SpellInfo const* spell)
+@@ -328,9 +343,7 @@ PendingBlessing PaladinBlessingPlanner::SelectGreater(
+     {
+         // No id = can't cast this greater (untrained or config-disabled); no reagent = nothing to
+         // cast.  Either way SelectSingle handles the category.
+-        std::optional<uint32> greaterId;
+-        if (ai::blessing::IsEligibleGroupForAutoBlessings(_bot->GetGroup()))
+-            greaterId = HighestKnownBlessingRank(_bot, cat, true);
++        std::optional<uint32> const greaterId = UsableGreaterBlessing(_bot, cat);
+         if (!greaterId || !ai::buff::HasRequiredReagents(_bot, *greaterId))
+             continue;
+         SpellInfo const* greaterInfo = sSpellMgr->GetSpellInfo(*greaterId);
+@@ -391,9 +404,7 @@ PendingBlessing PaladinBlessingPlanner::SelectSingle(
+         if (!singleId)
+             continue;
+ 
+-        std::optional<uint32> greaterId;
+-        if (ai::blessing::IsEligibleGroupForAutoBlessings(_bot->GetGroup()))
+-            greaterId = HighestKnownBlessingRank(_bot, cat, true);
++        std::optional<uint32> const greaterId = UsableGreaterBlessing(_bot, cat);
+         bool const hasReagent = greaterId && ai::buff::HasRequiredReagents(_bot, *greaterId);
+ 
+         int32 const myStrength = GetBlessingCastStrength(_bot, ToSingleVariant(cat), *singleId);

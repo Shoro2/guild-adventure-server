@@ -1968,20 +1968,25 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
     Map* baseMap = sMapMgr->FindBaseMap(mapId);
     auto nearest = [&](float x, float y, float z, bool start, bool checked = true, bool* steep = nullptr)
     {
+        bool const hasZ = z > NoHeight;
         // For submerged destinations (underwater quest mobs/clams at z = -13..-35), measure vertical grade against
         // the water surface so nearby coastal road nodes are not rejected in favor of distant low-lying nodes.
         float refZ = z;
-        if (baseMap)
+        if (hasZ && baseMap)
         {
             float const water = baseMap->GetWaterLevel(x, y);
             if (water > INVALID_HEIGHT && z < water)
                 refZ = water;
         }
+        bool const pointInHostileTown = InHostileTown(mapId, x, y, team);
         std::vector<std::pair<float, uint32>> found;
         for (uint32 i = 0; i < _nodes.size(); ++i)
         {
             Node const& node = _nodes[i];
             if (node.mapId != mapId || node.links.empty() || node.blocked || node.liftTop || node.island || nodeInCamp(node))
+                continue;
+            // Never snap an outside start/destination to road nodes inside an enemy faction town (e.g. Tarren Mill, Stonard).
+            if (!pointInHostileTown && InHostileTown(mapId, node.x, node.y, team))
                 continue;
             float const distance = Dist2d(x, y, node.x, node.y);
             // (A ship's or zeppelin's node only for a walk to or from that ship: it stands on the deck, over the water or
@@ -1997,7 +2002,7 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
             // (Not a node far above or below it, steeper than any slope a walker takes: the stops of a lift stand one
             // above the other, and from the Barrens' rim beside the Great Lift a mage's route began at the stop 129 yd
             // below it, the walk down the shaft refused, a walk back, the same route again and a rescue, round 183.)
-            if (distance <= NodeRadius && std::fabs(node.z - refZ) <= distance + SteepNodeYards)
+            if (distance <= NodeRadius && (!hasZ || std::fabs(node.z - refZ) <= distance + SteepNodeYards))
                 found.emplace_back(distance, i);
         }
         std::sort(found.begin(), found.end());
@@ -2010,25 +2015,28 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
             found = std::move(outside);
         if (!legWalkable || !checked)
         {
-            // Without path-verified legs, prefer nodes at a walkable vertical grade so fallback endpoints do not snap
-            // onto sheer cliffs or pits directly above/below the walker (e.g. Loch Modan cliffs, Thunder Bluff mesas).
-            std::vector<std::pair<float, uint32>> graded;
-            for (auto const& cand : found)
+            if (hasZ)
             {
-                float const dz = std::fabs(_nodes[cand.second].z - refZ);
-                if (dz <= 22.0f && (cand.first > 120.0f || dz <= cand.first * 0.32f + 6.0f))
-                    graded.push_back(cand);
-            }
-            if (graded.empty())
-            {
+                // Without path-verified legs, prefer nodes at a walkable vertical grade so fallback endpoints do not snap
+                // onto sheer cliffs or pits directly above/below the walker (e.g. Loch Modan cliffs, Thunder Bluff mesas).
+                std::vector<std::pair<float, uint32>> graded;
                 for (auto const& cand : found)
-                    if (std::fabs(_nodes[cand.second].z - refZ) <= 32.0f)
+                {
+                    float const dz = std::fabs(_nodes[cand.second].z - refZ);
+                    if (dz <= 22.0f && (cand.first > 120.0f || dz <= cand.first * 0.32f + 6.0f))
                         graded.push_back(cand);
+                }
+                if (graded.empty())
+                {
+                    for (auto const& cand : found)
+                        if (std::fabs(_nodes[cand.second].z - refZ) <= 32.0f)
+                            graded.push_back(cand);
+                }
+                if (!graded.empty())
+                    found = std::move(graded);
+                else if (steep && !found.empty())
+                    *steep = true; // (every node near it stands far above or below it: the walk from one is a guess)
             }
-            if (!graded.empty())
-                found = std::move(graded);
-            else if (steep && !found.empty())
-                *steep = true; // (every node near it stands far above or below it: the walk from one is a guess)
             if (found.size() > MaxEndNodes)
                 found.resize(MaxEndNodes);
             return found;
@@ -2045,7 +2053,7 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
             RoutePoint const spot{ x, y, z };
             RoutePoint const at{ node.x, node.y, node.z };
             ++asked;
-            if ((distance <= LegTrusted && std::fabs(node.z - z) <= LegTrusted) || (start ? legWalkable(spot, at) : legWalkable(at, spot)))
+            if ((distance <= LegTrusted && (!hasZ || std::fabs(node.z - z) <= LegTrusted)) || (start ? legWalkable(spot, at) : legWalkable(at, spot)))
                 usable.emplace_back(distance, index);
         }
         return usable;
@@ -2123,7 +2131,7 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
     std::unordered_map<uint32, std::pair<uint8, uint8>> startCamp, endCamp;   // node -> a camp on that walk
     std::vector<std::pair<uint32, float>> startInit;
     startInit.reserve(starts.size());
-    for (auto const& [distance, node] : starts)
+    auto addStartCandidate = [&](float distance, uint32 node) -> bool
     {
         uint8 danger = 0, crowdLevel = 0;
         float initCost = legCost(fromX, fromY, fromZ, _nodes[node].x, _nodes[node].y, _nodes[node].z, danger,
@@ -2131,34 +2139,75 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         uint8 const crowd = CrowdAlong(mapId, fromX, fromY, _nodes[node].x, _nodes[node].y, team, crowdLevel, NoHeight, NoHeight,
             startStretch);
         std::pair<uint8, uint8> camp;
-        bool const camped = legCamp(fromX, fromY, _nodes[node].x, _nodes[node].y, ownCamp ? startStretch : 0.0f, 0.0f, camp);
+        bool const camped = legCamp(fromX, fromY, _nodes[node].x, _nodes[node].y, ownCamp ? startStretch : 0.0f, 0.0f, camp) ||
+            nodeInCamp(_nodes[node]);
         if (camped)
-            startCamp[node] = camp;
-        if (camped || refuses(crowd, crowdLevel))
+            startCamp[node] = camp.first ? camp : std::pair<uint8, uint8>{ 3, uint8(level) };
+        bool const penalized = camped || refuses(crowd, crowdLevel);
+        if (penalized)
             initCost *= CrowdRefusedFactor;
         startCrowd[node] = { crowd, crowdLevel };
         startDanger[node] = danger;
         startInit.emplace_back(node, initCost);
+        return !penalized;
+    };
+    bool anyCleanStart = false;
+    for (auto const& [distance, node] : starts)
+        if (addStartCandidate(distance, node))
+            anyCleanStart = true;
+    // If every WalkReaches-verified start node (~180 yd single-PathGenerator reach) sits inside a hostile camp (e.g.
+    // Westfall Moonbrook, Loch Modan The Loch, Darkshore Cliffspring), also consider clean fallback nodes further out
+    // within NodeRadius so Dijkstra can route cleanly instead of poisoning all walks out of the area (QR-20).
+    if (!anyCleanStart && legWalkable && !startGuessed)
+    {
+        std::vector<std::pair<float, uint32>> const wideStarts = nearest(fromX, fromY, fromZ, true, false);
+        uint32 addedClean = 0;
+        for (auto const& [distance, node] : wideStarts)
+        {
+            if (addedClean >= MaxEndNodes || startDanger.count(node))
+                continue;
+            if (addStartCandidate(distance, node))
+                ++addedClean;
+        }
     }
     bool const hasCloseEnd = !ends.empty() && ends.front().first <= 130.0f;
-    for (auto const& [distance, node] : ends)
+    auto addEndCandidate = [&](float distance, uint32 node, bool allowClosePenalty) -> bool
     {
         uint8 danger = 0, crowdLevel = 0;
         endCost[node] = legCost(_nodes[node].x, _nodes[node].y, _nodes[node].z, toX, toY, toZ, danger,
             _nodes[node].transport && (toZ > WaterSlack || distance <= DeckNear));
-        // When a walkable road node already exists within 130 yd of the destination, heavily penalize far off-road
+        // When a clean walkable road node already exists within 130 yd of the destination, heavily penalize far off-road
         // end legs (> 160 yd) so Dijkstra stays on streets/roads instead of cutting across cliffs or canals.
-        if (hasCloseEnd && distance > 160.0f)
+        if (allowClosePenalty && hasCloseEnd && distance > 160.0f)
             endCost[node] *= 5.0f;
         uint8 const crowd = CrowdAlong(mapId, toX, toY, _nodes[node].x, _nodes[node].y, team, crowdLevel, NoHeight, NoHeight, EndStretch);
         std::pair<uint8, uint8> camp;
-        bool const camped = legCamp(_nodes[node].x, _nodes[node].y, toX, toY, 0.0f, destCamp ? EndStretch : 0.0f, camp);
+        bool const camped = legCamp(_nodes[node].x, _nodes[node].y, toX, toY, 0.0f, destCamp ? EndStretch : 0.0f, camp) ||
+            nodeInCamp(_nodes[node]);
         if (camped)
-            endCamp[node] = camp;
-        if (camped || refuses(crowd, crowdLevel))
+            endCamp[node] = camp.first ? camp : std::pair<uint8, uint8>{ 3, uint8(level) };
+        bool const penalized = camped || refuses(crowd, crowdLevel);
+        if (penalized)
             endCost[node] *= CrowdRefusedFactor;
         endCrowd[node] = { crowd, crowdLevel };
         endDanger[node] = danger;
+        return !penalized;
+    };
+    bool anyCleanEnd = false;
+    for (auto const& [distance, node] : ends)
+        if (addEndCandidate(distance, node, true))
+            anyCleanEnd = true;
+    if (!anyCleanEnd && legWalkable && !endGuessed)
+    {
+        std::vector<std::pair<float, uint32>> const wideEnds = nearest(toX, toY, toZ, false, false);
+        uint32 addedClean = 0;
+        for (auto const& [distance, node] : wideEnds)
+        {
+            if (addedClean >= MaxEndNodes || endCost.count(node))
+                continue;
+            if (addEndCandidate(distance, node, false))
+                ++addedClean;
+        }
     }
 
     // Startup only flags sea-level water (z in [-0.6, 1.4]); lazily measure actual liquid depth on winning route links
@@ -2169,27 +2218,43 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
     {
         if (!verifyMap || link.lift || link.pointCount < 2 || _nodes[link.from].transport || _nodes[link.to].transport)
             return link.swim;
+        auto sampleWet = [&](float px, float py, float pz) -> bool
+        {
+            LiquidData const liquid = verifyMap->GetLiquidData(PHASEMASK_NORMAL, px, py, pz + 2.0f,
+                DEFAULT_COLLISION_HEIGHT, {});
+            if (liquid.Status != LIQUID_MAP_NO_WATER &&
+                (liquid.Flags & (MAP_LIQUID_TYPE_WATER | MAP_LIQUID_TYPE_OCEAN)) != 0 &&
+                pz <= liquid.Level + 1.2f)
+            {
+                // Keep bridges/piers dry: check solid floor/WMO height around the water surface.
+                float const solid = std::max(liquid.DepthLevel,
+                    verifyMap->GetHeight(px, py, std::max(pz, liquid.Level) + 2.5f, true, 6.0f));
+                return solid < liquid.Level - SwimDepth;
+            }
+            return false;
+        };
         float wet = 0.0f;
         bool prevWet = false;
         for (uint32 p = 0; p < link.pointCount; ++p)
         {
             RoutePoint const& pt = _points[link.firstPoint + p];
-            LiquidData const liquid = verifyMap->GetLiquidData(PHASEMASK_NORMAL, pt.x, pt.y, pt.z + 2.0f,
-                DEFAULT_COLLISION_HEIGHT, {});
-            bool isWet = false;
-            if (liquid.Status != LIQUID_MAP_NO_WATER &&
-                (liquid.Flags & (MAP_LIQUID_TYPE_WATER | MAP_LIQUID_TYPE_OCEAN)) != 0 &&
-                pt.z <= liquid.Level + 1.2f)
-            {
-                // Keep bridges/piers dry: check solid floor/WMO height around the water surface.
-                float const solid = std::max(liquid.DepthLevel,
-                    verifyMap->GetHeight(pt.x, pt.y, std::max(pt.z, liquid.Level) + 2.5f, true, 6.0f));
-                isWet = solid < liquid.Level - SwimDepth;
-            }
-            if (p > 0 && (isWet || prevWet))
+            bool const isWet = sampleWet(pt.x, pt.y, pt.z);
+            if (p > 0)
             {
                 RoutePoint const& prev = _points[link.firstPoint + p - 1];
-                wet += Dist2d(prev.x, prev.y, pt.x, pt.y);
+                float const seg = Dist2d(prev.x, prev.y, pt.x, pt.y);
+                if (isWet || prevWet)
+                    wet += seg;
+                else if (seg > 12.0f)
+                {
+                    // Sample midpoint on wider link steps so narrow deep rivers (e.g. Elwynn -> Duskwood border)
+                    // cannot slip unseen between two dry bank waypoints.
+                    float const mx = 0.5f * (prev.x + pt.x);
+                    float const my = 0.5f * (prev.y + pt.y);
+                    float const mz = 0.5f * (prev.z + pt.z);
+                    if (sampleWet(mx, my, mz))
+                        wet += seg * 0.5f;
+                }
             }
             prevWet = isWet;
         }
@@ -2261,7 +2326,9 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
                     offRoadHostileMult = (int32(link.danger[team]) + 6 >= int32(level)) ? 1.55f : 1.25f;
                 float const effSwimFactor = (link.swim > SwimDeepYards) ? SwimDeepFactor
                     : ((link.swim > SwimMediumYards) ? SwimMediumFactor : SwimFactor);
-                float const next = nodeCost + (link.distance * roadMult * offRoadHostileMult + link.swim * (effSwimFactor - 1.0f)) *
+                // Fixed deterrent for any deep-water river crossing (> 2 yd) so paved bridge detours win over river swims.
+                float const riverPenalty = link.swim > 2.0f ? 220.0f : 0.0f;
+                float const next = nodeCost + (link.distance * roadMult * offRoadHostileMult + link.swim * (effSwimFactor - 1.0f) + riverPenalty) *
                     DangerFactor(int32(link.danger[team]) - int32(level)) * crowded * (linkAvoided(link) ? AvoidedFactor : 1.0f);
                 if (next < cost[link.to])
                 {
@@ -2295,7 +2362,7 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
                 continue;
             float const measured = measureLinkSwim(link);
             link.swimVerified = true;
-            if (measured > link.swim + 15.0f)
+            if (measured > link.swim + 4.0f)
             {
                 link.swim = measured;
                 anyNewWet = true;

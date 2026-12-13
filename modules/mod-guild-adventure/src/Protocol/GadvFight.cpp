@@ -16,6 +16,7 @@
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "StringFormat.h"
+#include "World.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -212,7 +213,7 @@ void GadvProtocol::SendFightProfiles(uint32 accountId, AdventureGuild& guild, Ob
             .Set("tab", uint32(profile->tab)).Set("rev", profile->revision).Set("rng", uint32(profile->pullRange))
             .Set("rc", profile->CountRules(FP::ListKind::Combat)).Set("rn", profile->CountRules(FP::ListKind::OutOfCombat))
             .Set("used", uint32(sFightProfileStore.UsedBy(profile->id).size())).Set("opts", uint32(profile->options.size())));
-    // The templates of no guild (FP-4): read-only, a bot can be given one as it is; tr = its role (0 solo, 1 tank, 2 heal).
+    // The templates of no guild (FP-4): read-only, a bot can be given one as it is; tr = its role (0 solo, 1 tank, 2 heal, 3 group dps).
     for (FP::StoredProfile const* profile : sFightProfileStore.Templates(member->classId))
         records.push_back(Message("FPROF").Set("g", bot.GetCounter()).Set("id", profile->id).Set("n", profile->name)
             .Set("tab", uint32(profile->tab)).Set("rev", profile->revision).Set("rng", uint32(profile->pullRange))
@@ -418,6 +419,8 @@ void GadvProtocol::OnFightCopy(uint32 accountId, AdventureGuild& guild, Message 
         FP::StoredProfile copy = *source;
         copy.id = 0;
         copy.owner = guild.ownerAccount;
+        if (std::optional<int64> const tab = message.GetInt("tab"))
+            copy.tab = uint8(std::clamp<int64>(*tab, 0, 2));
         copy.name = message.GetString("n");
         if (copy.name.empty())
             copy.name = source->name + " copy";
@@ -570,6 +573,8 @@ void GadvProtocol::OnFightSave(uint32 accountId, AdventureGuild& guild, Message 
     FP::StoredProfile profile = *old;
     profile.name = message.GetString("n", old->name);
     profile.note = message.GetString("note", old->note);
+    if (std::optional<int64> const tab = message.GetInt("tab"))
+        profile.tab = uint8(std::clamp<int64>(*tab, 0, 2));
     if (std::optional<int64> const rng = message.GetInt("rng"))
         profile.pullRange = *rng > 0 ? uint8(std::clamp<int64>(*rng, FP::MinPullRange, FP::MaxPullRange)) : 0u;
     profile.options.clear();
@@ -669,18 +674,166 @@ void GadvProtocol::SendFightCatalog(uint32 accountId, AdventureGuild& guild, Obj
         FP::StoredProfile probe;
         probe.classId = member->classId;
         uint32 const family = FP::ClassSpellFamily(member->classId);
-        std::unordered_map<uint32, uint32> best;  // first rank -> the highest rank it knows
+        uint32 const classMask = 1u << (member->classId - 1);
+        uint32 const maxLevel = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
+
+        auto isNonCombatUtilitySpell = [](SpellInfo const* info, bool isGenericFamily) -> bool
+        {
+            if (!info || info->IsPassive() || info->IsAbilityOfSkillType(SKILL_MOUNTS) ||
+                info->IsAbilityOfSkillType(SKILL_COMPANIONS) || info->IsAbilityOfSkillType(SKILL_INTERNAL) ||
+                info->IsAbilityOfSkillType(SKILL_RIDING) || info->IsAbilityOfSkillType(SKILL_FISHING) ||
+                info->HasAura(SPELL_AURA_MOUNTED) || info->HasAura(SPELL_AURA_TRACK_RESOURCES))
+                return true;
+            if (info->HasAttribute(SPELL_ATTR0_DO_NOT_DISPLAY) || info->HasAttribute(SPELL_ATTR0_IS_TRADESKILL))
+                return true;
+            for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            {
+                switch (info->Effects[i].Effect)
+                {
+                    case SPELL_EFFECT_TRADE_SKILL:
+                    case SPELL_EFFECT_LEARN_SPELL:
+                    case SPELL_EFFECT_SKILL_STEP:
+                    case SPELL_EFFECT_OPEN_LOCK:
+                    case SPELL_EFFECT_MILLING:
+                    case SPELL_EFFECT_PROSPECTING:
+                    case SPELL_EFFECT_DISENCHANT:
+                    case SPELL_EFFECT_ENCHANT_ITEM:
+                    case SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY:
+                    case SPELL_EFFECT_ENCHANT_HELD_ITEM:
+                        return true;
+                    case SPELL_EFFECT_CREATE_ITEM:
+                    case SPELL_EFFECT_CREATE_ITEM_2:
+                        if (isGenericFamily)
+                            return true;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            return false;
+        };
+
+        // 1. All active class spells learnable up to the server's level cap (trainer + all three talent trees,
+        //    including SPELLFAMILY_GENERIC class abilities such as Vigilance, Redemption, Totem Calls, Call Pet, Inferno).
+        //    Require srci->ClassMask != 0 so shared non-class lines in SKILL_CATEGORY_CLASS (Companions 778, Mounts 777,
+        //    Internal 769) are never swept in.
+        std::unordered_set<uint32> classSkillLines;
+        for (uint32 i = 0; i < sSkillLineStore.GetNumRows(); ++i)
+            if (SkillLineEntry const* line = sSkillLineStore.LookupEntry(i))
+                if (line->categoryId == SKILL_CATEGORY_CLASS &&
+                    line->id != SKILL_COMPANIONS && line->id != SKILL_MOUNTS && line->id != SKILL_INTERNAL)
+                    if (SkillRaceClassInfoEntry const* srci = GetSkillRaceClassInfo(line->id, player->getRace(), member->classId))
+                        if (srci->ClassMask != 0)
+                            classSkillLines.insert(line->id);
+
+        auto isRacialOrProfessionTab = [&](uint32 spellId) -> std::string
+        {
+            SkillLineAbilityMapBounds const bounds = sSpellMgr->GetSkillLineAbilityMapBounds(spellId);
+            for (auto itr = bounds.first; itr != bounds.second; ++itr)
+            {
+                SkillLineAbilityEntry const* sla = itr->second;
+                SkillLineEntry const* line = sSkillLineStore.LookupEntry(sla->SkillLine);
+                if (!line || line->id == SKILL_COMPANIONS || line->id == SKILL_MOUNTS ||
+                    line->id == SKILL_INTERNAL || line->id == SKILL_RIDING || line->id == SKILL_FISHING)
+                    continue;
+                if (line->categoryId == SKILL_CATEGORY_CLASS)
+                {
+                    if (classSkillLines.count(line->id))
+                        if (char const* nm = DbcText(line->name); nm[0])
+                            return nm;
+                    continue;
+                }
+                if (line->categoryId == SKILL_CATEGORY_PROFESSION || line->categoryId == SKILL_CATEGORY_SECONDARY)
+                    return "Racials & Professions";
+                if (line->categoryId == SKILL_CATEGORY_LANGUAGES)
+                    continue;
+                SkillRaceClassInfoEntry const* srci = GetSkillRaceClassInfo(sla->SkillLine, player->getRace(), member->classId);
+                if (sla->RaceMask != 0 || (srci && srci->RaceMask != 0))
+                    return "Racials & Professions";
+            }
+            return {};
+        };
+
+        std::unordered_map<uint32, uint32> best; // first rank -> highest rank the bot knows (0 = learnable, not known yet)
+        std::unordered_map<uint32, std::string> spellTab;
+
+        auto registerCatalogSpell = [&](uint32 spellId, std::string const& tabOverride, bool known)
+        {
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+            if (!info)
+                return;
+            bool const genericFam = info->SpellFamilyName == SPELLFAMILY_GENERIC;
+            if (info->SpellFamilyName != family && !genericFam)
+                return;
+            if (isNonCombatUtilitySpell(info, genericFam))
+                return;
+            uint32 const first = sSpellMgr->GetFirstSpellInChain(spellId);
+            SpellInfo const* firstInfo = first ? sSpellMgr->GetSpellInfo(first) : info;
+            if (!firstInfo || FP::IsBasicAttackSpell(first))
+                return;
+            if (!known && firstInfo->SpellLevel > maxLevel)
+                return;
+            char const* nm = DbcText(firstInfo->SpellName);
+            if (!nm || !nm[0])
+                return;
+            auto it = best.find(first);
+            if (it == best.end())
+                best[first] = known ? spellId : 0;
+            else if (known && (!it->second || sSpellMgr->GetSpellRank(spellId) > sSpellMgr->GetSpellRank(it->second)))
+                it->second = spellId;
+            if (!tabOverride.empty())
+                spellTab[first] = tabOverride;
+            else if (spellTab.find(first) == spellTab.end())
+                spellTab[first] = SpellBookTab(first);
+        };
+
+        for (uint32 i = 0; i < sSkillLineAbilityStore.GetNumRows(); ++i)
+        {
+            SkillLineAbilityEntry const* sla = sSkillLineAbilityStore.LookupEntry(i);
+            if (!sla || !classSkillLines.count(sla->SkillLine))
+                continue;
+            if (sla->ClassMask && !(sla->ClassMask & classMask))
+                continue;
+            if (sla->RaceMask && !(sla->RaceMask & (1u << (player->getRace() - 1))))
+                continue;
+            SkillLineEntry const* line = sSkillLineStore.LookupEntry(sla->SkillLine);
+            std::string const tabName = (line && DbcText(line->name)[0]) ? std::string(DbcText(line->name)) : SpellBookTab(sla->Spell);
+            registerCatalogSpell(sla->Spell, tabName, false);
+        }
+        for (uint32 i = 0; i < sTalentStore.GetNumRows(); ++i)
+        {
+            TalentEntry const* talent = sTalentStore.LookupEntry(i);
+            if (!talent || !talent->addToSpellBook || !talent->RankID[0])
+                continue;
+            TalentTabEntry const* tab = sTalentTabStore.LookupEntry(talent->TalentTab);
+            if (!tab || !(tab->ClassMask & classMask))
+                continue;
+            if (talent->Row * 5 + 10 > maxLevel)
+                continue;
+            registerCatalogSpell(talent->RankID[0], SpellBookTab(talent->RankID[0]), false);
+        }
+
+        // 2. Bot's currently known spells (upgrades rank `hi` and adds known active racials & profession combat skills
+        //    such as Herbalism's Lifeblood, Will of the Forsaken, Berserking, Blood Fury, War Stomp, Arcane Torrent).
         for (auto const& [spellId, state] : player->GetSpellMap())
         {
             if (!state || state->State == PLAYERSPELL_REMOVED || !state->Active)
                 continue;
             SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
-            if (!info || info->IsPassive() || info->SpellFamilyName != family)
+            if (!info || info->IsPassive())
                 continue;
             uint32 const first = sSpellMgr->GetFirstSpellInChain(spellId);
-            uint32& known = best[first];
-            if (!known || sSpellMgr->GetSpellRank(spellId) > sSpellMgr->GetSpellRank(known))
-                known = spellId;
+            if (info->SpellFamilyName == family)
+            {
+                std::string const tab = isRacialOrProfessionTab(first);
+                registerCatalogSpell(spellId, tab.empty() ? SpellBookTab(first) : tab, true);
+            }
+            else if (info->SpellFamilyName == SPELLFAMILY_GENERIC)
+            {
+                std::string const tab = isRacialOrProfessionTab(first);
+                if (!tab.empty())
+                    registerCatalogSpell(spellId, tab, true);
+            }
         }
         // Built-in basic attacks available to this class (placed under "Basic attacks" tab in the editor).
         struct BasicEntry { uint32 id; char const* label; };
@@ -702,8 +855,12 @@ void GadvProtocol::SendFightCatalog(uint32 accountId, AdventureGuild& guild, Obj
             SpellInfo const* info = sSpellMgr->GetSpellInfo(first);
             if (!info || spells.size() >= 250)
                 continue;
+            auto const tabIt = spellTab.find(first);
+            std::string tabName = (tabIt != spellTab.end() && !tabIt->second.empty()) ? tabIt->second : SpellBookTab(first);
+            if (tabName.empty())
+                tabName = "Class";
             spells.push_back(Message("FSP").Set("id", first).Set("hi", known).Set("n", std::string(DbcText(info->SpellName)))
-                .Set("tab", SpellBookTab(first)));
+                .Set("tab", tabName));
         }
         std::unordered_set<uint32> seen;
         auto addItem = [&](Item* item)

@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS `ga_path_bridge` (
     PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Guild Adventure: crossings of gaps in the path finder''s ground';
 
-DELETE FROM `ga_path_bridge` WHERE `id` IN (1, 2, 3, 4, 5, 6, 7);
+DELETE FROM `ga_path_bridge` WHERE `id` IN (1, 2, 3, 4, 5, 6, 7, 8, 9);
 INSERT INTO `ga_path_bridge` (`id`, `map`, `x1`, `y1`, `z1`, `x2`, `y2`, `z2`, `comment`) VALUES
 -- Stormwind Keep: where the corridor to the Royal Library leaves the entrance ramp. The hall's ground ends at the
 -- first point, the library wing's begins at the second (probed with .ga admin path); a guard's patrol walks across
@@ -60,4 +60,12 @@ INSERT INTO `ga_path_bridge` (`id`, `map`, `x1`, `y1`, `z1`, `x2`, `y2`, `z2`, `
 -- 20; 1357120 points 9 to 10). The town's ground ends near the first point, the tunnel's begins at the second, 8 yd
 -- apart on a floor rising 1.5 yd (.ga admin path from the second to the first: a straight line on the ground all the way;
 -- .ga admin navway: the first reaches Booty Bay's walkway in 37 yd, the second the Cape's road in 100 yd, 0 drops).
-(7, 0, -14287.0, 428.9, 34.0, -14280.9, 424.5, 35.5, 'Booty Bay <-> the land tunnel to the Cape (its town end)');
+(7, 0, -14287.0, 428.9, 34.0, -14280.9, 424.5, 35.5, 'Booty Bay <-> the land tunnel to the Cape (its town end)'),
+-- Teldrassil, Starbreeze Village treehouse (Gaerolas Talvethren, Q475 "A Troubling Breeze"): stock AC mmaps split
+-- the curved wooden spiral ramp at a 1.7 yd flat seam halfway up (probed both ways with navpath: lower leg 30.7 yd
+-- from ground floor to 9827.5, 424.0, 1312.8; upper leg 27.2 yd from 9829.1, 423.5, 1313.0 to Gaerolas Talvethren).
+(8, 1, 9827.5, 424.0, 1312.8, 9829.1, 423.5, 1313.0, 'Teldrassil, Starbreeze Village: treehouse spiral ramp seam'),
+-- Darkshore, Auberdine Sentinel Lodge 2nd floor (Sentinel Elissa Starbreeze): same Night Elf spiral ramp mmap split
+-- of 1.3 yd halfway up (probed both ways with navpath: lower leg 40.2 yd to 6451.9, 371.1, 19.0; upper leg 25.6 yd
+-- from 6451.2, 371.7, 19.9 to the 2nd floor).
+(9, 1, 6451.9, 371.1, 19.0, 6451.2, 371.7, 19.9, 'Darkshore, Auberdine: Sentinel Lodge 2nd-floor spiral ramp seam');

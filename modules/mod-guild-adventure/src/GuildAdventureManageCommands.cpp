@@ -35,9 +35,12 @@
 #include "BotTelemetry.h"
 #include "BugReportService.h"
 #include "Chat.h"
+#include "ClassAbilities.h"
 #include "CommandScript.h"
 #include "ControlSwapService.h"
 #include "Creature.h"
+#include "DeathKnights.h"
+#include "FightProfiles.h"
 #include "GadvProtocol.h"
 #include "GuildAdventureConfig.h"
 #include "GearUpkeep.h"
@@ -71,6 +74,7 @@
 #include "Professions.h"
 #include "RoadMap.h"
 #include "RosterService.h"
+#include "RunTrace.h"
 #include "StringConvert.h"
 #include "SpellMgr.h"
 #include "StringFormat.h"
@@ -258,6 +262,12 @@ public:
             { "dismiss",  HandleBotDismiss,  SEC_GAMEMASTER, Console::No },
             { "plan",     HandleBotPlan,     SEC_GAMEMASTER, Console::Yes }
         };
+        static ChatCommandTable traceTable =
+        {
+            { "start",  HandleAdminTraceStart,  SEC_ADMINISTRATOR, Console::Yes },
+            { "stop",   HandleAdminTraceStop,   SEC_ADMINISTRATOR, Console::Yes },
+            { "status", HandleAdminTraceStatus, SEC_ADMINISTRATOR, Console::Yes }
+        };
         static ChatCommandTable adminTable =
         {
             { "login",   HandleAdminLogin,   SEC_ADMINISTRATOR, Console::Yes },
@@ -289,12 +299,13 @@ public:
             { "spot",     HandleAdminSpot,     SEC_ADMINISTRATOR, Console::Yes },
             { "unlock",   HandleAdminUnlock,   SEC_ADMINISTRATOR, Console::Yes },
             { "blackbox", HandleAdminBlackbox, SEC_ADMINISTRATOR, Console::Yes },
-            { "bounties", HandleAdminBounties, SEC_ADMINISTRATOR, Console::Yes }
+            { "bounties", HandleAdminBounties, SEC_ADMINISTRATOR, Console::Yes },
+            { "trace",    traceTable }
         };
         static ChatCommandTable gaTable =
         {
             { "info",    HandleInfo,   SEC_GAMEMASTER, Console::No },
-            { "roster",  HandleRoster, SEC_GAMEMASTER, Console::No },
+            { "roster",  HandleRoster, SEC_GAMEMASTER, Console::Yes },
             { "renown",  renownTable },
             { "slots",   slotsTable },
             { "offline", offlineTable },
@@ -349,6 +360,11 @@ public:
                 handler->SendErrorMessage(Acore::StringFormat("{} is not in an adventure guild.", target->GetName()), false);
                 return false;
             }
+        }
+        else if (!handler->GetSession())
+        {
+            handler->SendErrorMessage("From the console name the guild leader: .ga roster <leader>.", false);
+            return false;
         }
         else if (!(guild = OwnGuild(handler)))
             return false;
@@ -839,24 +855,42 @@ public:
         uint8 const old = player->GetLevel();
         if (level != old)
         {
+            if (level < old)
+                player->resetTalents(true);
             player->GiveLevel(level);
             player->InitTalentForLevel();
             player->SetUInt32Value(PLAYER_XP, 0);
         }
-        bool const geared = BotDriver::EquipForLevel(player, !quality ? 2 : *quality == "epic" ? 4 : *quality == "rare" ? 3 : 2);
-        // (And what a character of that level has: its class spells and its talent points along its template. The
-        // Deadmines group boosted from 1 to 20 had 10 to 21 spells and 3 to 8 talents, and was wiped out twice.)
+        if (DeathKnights::IsStartPending(player))
+            DeathKnights::FinishStart(player, true);
+        // Learn trainer spells, weapon proficiencies and spec talents BEFORE equipping gear so PlayerbotFactory sees
+        // the bot's real armor/weapon proficiencies (Plate, Mail, Shield, Dual Wield) and talent tree.
         uint32 const spells = sOrderService.LearnClassSpellsNow(player);
+        ClassAbilities::LearnWeaponSkills(player);
+        ClassAbilities::RaiseLockpicking(player);
+        player->UpdateSkillsToMaxSkillsForLevel();
         std::string const talents = sSpecService.Maintain(player);
-        player->ModifyMoney(int32(level) * int32(level) * 100);
+        std::string const abilities = ClassAbilities::Grant(player);
+        ClassAbilities::SpendPetTalents(player);
+        BotDriver::SyncStrategies(player);
         player->SetFullHealth();
-        // (And full mana: a priest boosted from 1 to 60 kept the mana of level 1 and began its raid at 2 %.)
         if (player->getPowerType() == POWER_MANA)
             player->SetPower(POWER_MANA, player->GetMaxPower(POWER_MANA));
-        handler->PSendSysMessage("{}: level {} -> {}, {}, {} class spells learned, talents: {}, {} copper added.", player->GetName(),
+        bool const geared = BotDriver::EquipForLevel(player, !quality ? 2 : *quality == "epic" ? 4 : *quality == "rare" ? 3 : 2);
+        player->UpdateSkillsToMaxSkillsForLevel();
+        DeathKnights::Runeforge(player);
+        BotDriver::GuardConsumables(player);
+        FightProfiles::Keep(player, false);
+        player->ModifyMoney(int32(level) * int32(level) * 100);
+        player->SetFullHealth();
+        if (player->getPowerType() == POWER_MANA)
+            player->SetPower(POWER_MANA, player->GetMaxPower(POWER_MANA));
+        handler->PSendSysMessage("{}: level {} -> {}, {}, {} class spells learned, talents: {}{}, {} copper added.", player->GetName(),
             uint32(old), uint32(level), !geared ? "no gear (no bot AI)" : quality && (*quality == "rare" || *quality == "epic") ?
-            "bags and " + *quality + " gear for the level" : std::string("bags and gear for the level"), spells,
-            talents.empty() ? std::string("as they were") : talents, uint32(level) * uint32(level) * 100);
+            "bags, supplies and " + *quality + " gear for the level" : std::string("bags, supplies and gear for the level"), spells,
+            talents.empty() ? std::string("as they were") : talents,
+            abilities.empty() ? std::string() : ", abilities: " + abilities,
+            uint32(level) * uint32(level) * 100);
         return true;
     }
 
@@ -1434,6 +1468,141 @@ public:
         }
         handler->PSendSysMessage("Bug report saved: {} ({} KB, {} log lines) -> {}",
             res.reportId, res.sizeKb, res.logLines, res.fullPath);
+        return true;
+    }
+
+    static bool HandleAdminTraceStart(ChatHandler* handler, std::string runId, Optional<Tail> rawArgs)
+    {
+        std::vector<std::string> tokens;
+        if (rawArgs)
+        {
+            std::string_view sv(*rawArgs);
+            std::size_t pos = 0;
+            while (pos < sv.size())
+            {
+                while (pos < sv.size() && std::isspace(static_cast<unsigned char>(sv[pos])))
+                    ++pos;
+                std::size_t end = pos;
+                while (end < sv.size() && !std::isspace(static_cast<unsigned char>(sv[end])))
+                    ++end;
+                if (end > pos)
+                    tokens.emplace_back(sv.substr(pos, end - pos));
+                pos = end;
+            }
+        }
+
+        std::string driver;
+        std::vector<std::string> scopeTokens;
+        for (std::string const& tok : tokens)
+        {
+            if (tok.rfind("driver=", 0) == 0)
+            {
+                if (!driver.empty())
+                {
+                    handler->SendErrorMessage("Only one driver=<tag> option is allowed.", false);
+                    return false;
+                }
+                driver = tok.substr(7);
+                if (driver.empty())
+                {
+                    handler->SendErrorMessage("driver=<tag> cannot be empty.", false);
+                    return false;
+                }
+            }
+            else
+            {
+                scopeTokens.push_back(tok);
+            }
+        }
+
+        TraceScopeKind scopeKind = TraceScopeKind::Party;
+        ObjectGuid anchorGuid;
+        uint32 anchorOwnerAccount = 0;
+        std::string scopeName;
+        std::string const requester = handler->GetPlayer() ? handler->GetPlayer()->GetName() : std::string("console");
+
+        if (scopeTokens.empty() || (scopeTokens.size() == 1 && StringEqualI(scopeTokens[0], "party")))
+        {
+            Player* caller = handler->GetPlayer();
+            if (!caller)
+            {
+                handler->SendErrorMessage("From console/SOAP specify a scope: .ga admin trace start <run_id> bot <Name> | guild <Leader> [driver=<tag>]", false);
+                return false;
+            }
+            scopeKind = TraceScopeKind::Party;
+            anchorGuid = caller->GetGUID();
+            scopeName = caller->GetName();
+        }
+        else if (scopeTokens.size() == 2 && StringEqualI(scopeTokens[0], "bot"))
+        {
+            std::string targetName = scopeTokens[1];
+            if (!normalizePlayerName(targetName))
+            {
+                handler->SendErrorMessage(Acore::StringFormat("Invalid bot name '{}'.", scopeTokens[1]), false);
+                return false;
+            }
+            ObjectGuid const guid = sCharacterCache->GetCharacterGuidByName(targetName);
+            if (guid.IsEmpty())
+            {
+                handler->SendErrorMessage(Acore::StringFormat("Unknown character '{}'.", targetName), false);
+                return false;
+            }
+            scopeKind = TraceScopeKind::Bot;
+            anchorGuid = guid;
+            scopeName = targetName;
+        }
+        else if (scopeTokens.size() == 2 && StringEqualI(scopeTokens[0], "guild"))
+        {
+            std::string leaderName = scopeTokens[1];
+            if (!normalizePlayerName(leaderName))
+            {
+                handler->SendErrorMessage(Acore::StringFormat("Invalid leader name '{}'.", scopeTokens[1]), false);
+                return false;
+            }
+            ObjectGuid const leaderGuid = sCharacterCache->GetCharacterGuidByName(leaderName);
+            AdventureGuild* guild = leaderGuid.IsEmpty() ? nullptr : sGuildAdventureMgr.FindGuildOfMember(leaderGuid);
+            if (!guild)
+            {
+                handler->SendErrorMessage(Acore::StringFormat("'{}' does not belong to an adventure guild.", leaderName), false);
+                return false;
+            }
+            scopeKind = TraceScopeKind::Guild;
+            anchorOwnerAccount = guild->ownerAccount;
+            scopeName = leaderName;
+        }
+        else
+        {
+            handler->SendErrorMessage("Usage: .ga admin trace start <run_id> [bot <Name>|guild <Leader>|party] [driver=<tag>]", false);
+            return false;
+        }
+
+        std::string error;
+        if (!sRunTrace.Start(runId, scopeKind, anchorGuid, anchorOwnerAccount, scopeName, requester, driver, error))
+        {
+            handler->SendErrorMessage(error, false);
+            return false;
+        }
+        for (std::string const& line : sRunTrace.DescribeStatus())
+            handler->SendSysMessage(line);
+        return true;
+    }
+
+    static bool HandleAdminTraceStop(ChatHandler* handler, Optional<std::string> runId)
+    {
+        std::string msg;
+        if (!sRunTrace.Stop(runId.value_or(""), "stop", msg))
+        {
+            handler->SendErrorMessage(msg, false);
+            return false;
+        }
+        handler->SendSysMessage(msg);
+        return true;
+    }
+
+    static bool HandleAdminTraceStatus(ChatHandler* handler)
+    {
+        for (std::string const& line : sRunTrace.DescribeStatus())
+            handler->SendSysMessage(line);
         return true;
     }
 

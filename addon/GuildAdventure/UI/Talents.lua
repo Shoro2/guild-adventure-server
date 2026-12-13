@@ -443,7 +443,7 @@ local TREES = {
     [9] = { "Affliction", "Demonology", "Destruction" }, [11] = { "Balance", "Feral Combat", "Restoration" },
 }
 local FIGHT_TARGETS = { [0] = "its target", [1] = "itself", [2] = "its pet", [3] = "the lowest member", [4] = "the tank",
-    [5] = "an enemy" }
+    [5] = "an enemy", [6] = "best cluster" }
 -- mod-playerbots' relevance bands (Strategy.h), highest first: the list's divider lines (FC8).
 local FIGHT_BANDS = {
     { min = 90, text = "Emergency" }, { min = 60, text = "Raid" }, { min = 50, text = "Dispel" },
@@ -1127,7 +1127,7 @@ local Editor = { g = nil, id = 0, draft = nil, dirty = false, list = 0, sel = ni
 UI.FightEditor = Editor
 local ed -- the window
 
-local MAX_RULES, MAX_CONDS, MAX_OPTIONS = 60, 6, 12
+local MAX_RULES, MAX_CONDS, MAX_OPTIONS = 60, 8, 12
 local COND_OPS = { "<", "<=", "=", ">=", ">" }
 local COND_GROUPS = { "me", "target", "around", "pet", "group", "other" }
 local COND_GROUP_TEXT = { me = "Me", target = "My target", around = "Around me", pet = "My pet", group = "My group",
@@ -1234,8 +1234,8 @@ local function LoadDraft()
         Editor.draft, Editor.loadedRev = nil, nil
         return
     end
-    local draft = { n = shown.meta.pn or "", note = shown.meta.note or "", rng = shown.meta.rng or 0,
-        rules = { [0] = {}, [1] = {} }, options = {} }
+    local draft = { n = shown.meta.pn or "", note = shown.meta.note or "", tab = shown.meta.tab or 0,
+        rng = shown.meta.rng or 0, rules = { [0] = {}, [1] = {} }, options = {} }
     for _, rule in ipairs(shown.rules) do
         local copy = CopyRule(rule)
         local list = draft.rules[copy.l or 0]
@@ -1356,7 +1356,7 @@ end
 -- What FIGHT_SAVE sends: list 0 first, then list 1, each in its array order.
 local function SaveDraft()
     local draft = Editor.draft
-    local out = { n = draft.n, note = draft.note, rng = draft.rng or 0, rules = {}, options = draft.options }
+    local out = { n = draft.n, note = draft.note, tab = draft.tab, rng = draft.rng or 0, rules = {}, options = draft.options }
     for list = 0, 1 do
         for _, rule in ipairs(draft.rules[list]) do
             local copy = {}
@@ -1658,6 +1658,9 @@ function UI.FightSpellTabs(g)
         if (a == "General") ~= (b == "General") then
             return a == "General"
         end
+        if (a == "Racials & Professions") ~= (b == "Racials & Professions") then
+            return b == "Racials & Professions"
+        end
         return a < b
     end)
     local menus = {}
@@ -1690,9 +1693,14 @@ local function SpellMenu(dd, level, value)
     end
     local items = {}
     for _, spell in ipairs(menus[value or 1] and menus[value or 1].spells or {}) do
-        local name, _, icon = GetSpellInfo(spell.hi or spell.id)
+        local known = (spell.hi or 0) > 0
+        local name, _, icon = GetSpellInfo(known and spell.hi or spell.id)
         local label = BASIC_ATTACK_NAMES[spell.id] or name or spell.n
-        items[#items + 1] = { text = (icon and ("|T" .. icon .. ":0|t ") or "") .. label, value = spell.id }
+        local prefix = icon and ("|T" .. icon .. ":0|t ") or ""
+        items[#items + 1] = {
+            text = prefix .. (known and label or ("|cff808080" .. label .. " (not learned)|r")),
+            value = spell.id,
+        }
     end
     return items
 end
@@ -1813,30 +1821,58 @@ local function CreateEditor()
         end
     end)
 
-    -- Top: name, note, pull range, options.
+    -- Top: name, talent tree, note, pull range, options.
     ed.nameLabel = W.Label(ed, "Name", "GameFontNormalSmall")
     ed.nameLabel:SetPoint("TOPLEFT", ed, "TOPLEFT", 222, -32)
-    ed.name = W.EditBox(ed, 145, false, 48)
-    ed.name:SetPoint("LEFT", ed.nameLabel, "RIGHT", 8, 0)
+    ed.name = W.EditBox(ed, 118, false, 48)
+    ed.name:SetPoint("LEFT", ed.nameLabel, "RIGHT", 6, 0)
     ed.name:SetScript("OnTextChanged", function(self)
         if self.gaFocused and Editor.draft and not ReadOnly() and self:GetText() ~= Editor.draft.n then
             Editor.draft.n = self:GetText()
             Dirty()
         end
     end)
+    ed.treeLabel = W.Label(ed, "Tree", "GameFontNormalSmall")
+    ed.treeLabel:SetPoint("LEFT", ed.name, "RIGHT", 8, 0)
+    ed.treeDD = W.DropDown(ed, 98, function()
+        local bot = State.GetBot(Editor.g)
+        local classId = bot and bot.class or 0
+        local items = {}
+        for t = 0, 2 do
+            items[#items + 1] = { text = TreeName(classId, t) or ("Tree " .. t), value = t }
+        end
+        return items
+    end)
+    ed.treeDD:SetPoint("LEFT", ed.treeLabel, "RIGHT", -8, -2)
+    ed.treeDD.onSelect = function(value)
+        if Editor.draft and Editable() and (Editor.draft.tab or 0) ~= value then
+            Editor.draft.tab = value
+            Dirty()
+        end
+    end
+    W.SetTooltip(ed.treeLabel, "Talent tree", {
+        "The talent tree this profile is meant for.",
+        "A bot plays a custom profile only when its active talents are in this tree.",
+        "Change this after copying a profile from another spec so the AI actually runs it.",
+    })
+    W.SetTooltip(ed.treeDD, "Talent tree", {
+        "The talent tree this profile is meant for.",
+        "A bot plays a custom profile only when its active talents are in this tree.",
+        "Change this after copying a profile from another spec so the AI actually runs it.",
+    })
     ed.noteLabel = W.Label(ed, "Note", "GameFontNormalSmall")
-    ed.noteLabel:SetPoint("LEFT", ed.name, "RIGHT", 10, 0)
-    ed.note = W.EditBox(ed, 195, false, 200)
-    ed.note:SetPoint("LEFT", ed.noteLabel, "RIGHT", 8, 0)
+    ed.noteLabel:SetPoint("LEFT", ed.treeDD, "RIGHT", -6, 2)
+    ed.note = W.EditBox(ed, 128, false, 200)
+    ed.note:SetPoint("LEFT", ed.noteLabel, "RIGHT", 6, 0)
     ed.note:SetScript("OnTextChanged", function(self)
         if self.gaFocused and Editor.draft and not ReadOnly() and self:GetText() ~= Editor.draft.note then
             Editor.draft.note = self:GetText()
             Dirty()
         end
     end)
-    ed.rangeLabel = W.Label(ed, "Pull range", "GameFontNormalSmall")
-    ed.rangeLabel:SetPoint("LEFT", ed.note, "RIGHT", 12, 0)
-    ed.rangeDD = W.DropDown(ed, 108, function()
+    ed.rangeLabel = W.Label(ed, "Pull", "GameFontNormalSmall")
+    ed.rangeLabel:SetPoint("LEFT", ed.note, "RIGHT", 8, 0)
+    ed.rangeDD = W.DropDown(ed, 94, function()
         return PULL_RANGE_OPTIONS
     end)
     ed.rangeDD:SetPoint("LEFT", ed.rangeLabel, "RIGHT", -8, -2)
@@ -2004,7 +2040,7 @@ local function CreateEditor()
     ed.targetLabel:SetPoint("TOPLEFT", rule, "TOPLEFT", 8, -32)
     ed.targetDD = W.DropDown(rule, 140, function()
         local items = {}
-        for i = 0, 5 do
+        for i = 0, 6 do
             if not (Editor.list == 1 and i == 5) then
                 items[#items + 1] = { text = FIGHT_TARGETS[i], value = i }
             end
@@ -2062,16 +2098,23 @@ local function CreateEditor()
         end
     end)
     ed.notTwice:SetPoint("LEFT", ed.once, "RIGHT", 110, 0)
+    ed.forceCast = W.CheckBox(rule, "Interrupt own cast (emergency)", function(self)
+        if Editor.sel then
+            Editor.sel.fl = WithFlag(Editor.sel.fl, 4, W.IsChecked(self))
+            Dirty()
+        end
+    end)
+    ed.forceCast:SetPoint("TOPLEFT", rule, "TOPLEFT", 4, -126)
 
     ed.condTitle = W.Label(rule, "Conditions (all must hold)", "GameFontNormalSmall")
-    ed.condTitle:SetPoint("TOPLEFT", rule, "TOPLEFT", 8, -136)
+    ed.condTitle:SetPoint("TOPLEFT", rule, "TOPLEFT", 8, -150)
     ed.conds = W.ScrollList(rule, { rowHeight = 18, createRow = CreateCondRow, updateRow = UpdateCondRow })
-    ed.conds:SetPoint("TOPLEFT", rule, "TOPLEFT", 4, -152)
+    ed.conds:SetPoint("TOPLEFT", rule, "TOPLEFT", 4, -166)
     ed.conds:SetPoint("RIGHT", rule, "RIGHT", -4, 0)
-    ed.conds:SetHeight(130)
+    ed.conds:SetHeight(116)
     ed.condEmpty = W.Label(rule, "No check of its own: it is tried whenever nothing more relevant is due.",
         "GameFontDisableSmall")
-    ed.condEmpty:SetPoint("TOPLEFT", rule, "TOPLEFT", 10, -156)
+    ed.condEmpty:SetPoint("TOPLEFT", rule, "TOPLEFT", 10, -170)
     ed.condEmpty:SetWidth(276)
     ed.condDD = W.DropDown(rule, 150, CondMenu)
     ed.condDD:SetPoint("TOPLEFT", rule, "TOPLEFT", -10, -290)
@@ -2294,6 +2337,9 @@ function UI.RefreshFightEditor()
     W.SetEditText(ed.note, draft and draft.note or "")
     W.SetEditEnabled(ed.name, editable)
     W.SetEditEnabled(ed.note, editable)
+    local draftTab = draft and draft.tab or (shown and shown.meta.tab or 0)
+    ed.treeDD:SetSelected(draftTab, TreeName(bot and bot.class, draftTab) or "?")
+    ed.treeDD:SetEnabled(editable)
     local rng = draft and draft.rng or 0
     ed.rangeDD:SetSelected(rng, PullRangeText(rng))
     ed.rangeDD:SetEnabled(editable)
@@ -2303,8 +2349,8 @@ function UI.RefreshFightEditor()
         ed.banner:SetText("|cffff8040Template (mod-playerbots), read-only.|r Make a copy with \"New copy\" to change it.")
     elseif ReadOnly() then
         ed.banner:SetText("|cffff8040Template (wowbot335), read-only.|r Assign it as it is, or make a copy with \"New copy\" to change it.")
-    elseif tab and shown and shown.meta.tab ~= tab then
-        ed.banner:SetText("|cffff8040This profile is for the " .. (TreeName(bot and bot.class, shown.meta.tab) or "?")
+    elseif tab and draftTab ~= tab then
+        ed.banner:SetText("|cffff8040This profile is for the " .. (TreeName(bot and bot.class, draftTab) or "?")
             .. " tree; the bot's talents are " .. (TreeName(bot and bot.class, tab) or "?") .. ": it plays it only in that tree.|r")
     else
         ed.banner:SetText(Editor.dirty and "|cffffd100Changed: Save sends it to the server.|r" or "")
@@ -2383,8 +2429,10 @@ function UI.RefreshFightEditor()
         ed.band:SetText(sel and ("Band: " .. BandOf(sel.rel).text .. source .. "." .. learned) or "")
         ed.once:SetChecked(sel and HasFlag(sel.fl, 1) or false)
         ed.notTwice:SetChecked(sel and HasFlag(sel.fl, 2) or false)
+        ed.forceCast:SetChecked(sel and HasFlag(sel.fl, 4) or false)
         W.SetEnabled(ed.once, editable and own)
         W.SetEnabled(ed.notTwice, editable and own)
+        W.SetEnabled(ed.forceCast, editable and own)
         local condItems = {}
         if sel and sel.tg and sel.tg ~= "" then
             condItems[1] = { trigger = sel.tg }

@@ -19,7 +19,6 @@
  *   no_reagents      class spells need no reagents  PLAYER_NO_REAGENT_COST_* fields (tradeskill spells still do)
  *   instant_flight   a flight from a flight master lands at once   world update
  *   all_flight_paths every flight path of the faction is known      on login and on buying
- *   materials_storage crafting materials the owner's own character loots go into the guild storage   LootService
  *   drop_chance      +x % drop chance of items up to rare   GlobalScript::OnItemRoll
  *   craft_speed      +x % crafting speed            core hook CP-8 OnPlayerSpellCastTime (tradeskill spells)
  *   gather_speed     +x % mining, herb gathering and skinning speed   core hook CP-8 OnPlayerSpellCastTime
@@ -64,7 +63,7 @@ namespace GuildAdventure
         NoReagents,
         InstantFlight,
         AllFlightPaths,
-        MaterialsStorage,
+        // MaterialsStorage (perk id 9, Material Haulers) retired: guild storage is permanently unlocked from the start.
         DropChance,
         CraftSpeed,
         GatherSpeed,

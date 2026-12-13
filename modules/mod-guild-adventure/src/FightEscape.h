@@ -81,6 +81,9 @@ namespace GuildAdventure
         // The level a creature of that kind and level is worth by its health and damage (an elite's strength for the
         // look-outs; the risk model weighs elites near a spot by it too).
         uint32 ThreatLevelOfKind(CreatureTemplate const* info, uint32 level);
+        // Whether a creature fights at range (unit_class mage, observed standing caster, or carries a hostile creature
+        // spell with max range >= 15 yd). Used for proactive LOS-break pull camps in dungeons.
+        bool IsRangedCaster(Creature const* creature);
 
         // followsMaster: a bot that follows its owner stays in the fight with him.
         Result Step(Player* player, BotRuntime& rt, bool followsMaster);
@@ -110,6 +113,9 @@ namespace GuildAdventure
         //   Held:    the same target again within seconds: let go once more, nothing new for the planner.
         enum class Pull : uint8 { Fine, Rest, Refused, Held };
         Pull CheckPull(Player* player, BotRuntime& rt, float& x, float& y);
+        // True when the most recent Pull::Refused for this bot was for a creature that belongs to the bot's active
+        // quest task (as opposed to an unrelated bystander/side-mob along the way).
+        bool LastRefusedMatchesTask(Player const* player);
         // In a fight: a bystander the bot's AI turned to (a civilian or a service NPC of the other side that does not
         // fight the bot, the Horde's flight master of Light's Hope for an Alliance bot) is let go. True when it was.
         bool DropBystander(Player* player, BotRuntime& rt);
@@ -262,6 +268,9 @@ namespace GuildAdventure
         // Two or more creatures on it: what protects the character is cast at once (Evasion, Barkskin, Divine
         // Protection, Shield Wall, Ice Barrier), once per fight. Returns the spell's name when it went out.
         std::string StepDefend(Player* player, BotRuntime& rt);
+        // Racial abilities (Phase 4): CC-break/cleanse/panic racials first (even while crowd-controlled), utility
+        // racials (Arcane Torrent, unshifted War Stomp, Gift of the Naaru) when not hard-CC'd, and OOC Cannibalize.
+        bool StepRacials(Player* player, BotRuntime& rt);
 
         // After a pull that was called off: when hostile creatures stand near the bot (it walked up to a camp, or
         // fought its way into one), it goes back the way it came until none is within 30 yards, before it turns to

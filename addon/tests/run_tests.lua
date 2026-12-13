@@ -945,6 +945,34 @@ Test("the farm order", function()
     Pump(1)
     Equal(#GA.State.farm.items, 1, "an item id finds that item")
     Equal(GA.State.farm.items[1].n, "Gryphonwing Long Bow", "... a rare bind-on-equip bow")
+    -- veins, herbs, fishing and containers (FA-2): the source and the skill a bot needs (never taught, FQ4)
+    done, code = nil, nil
+    GA.Protocol.FarmSearch(high.g, "thorium", function(ok, c) done, code = ok, c end)
+    Pump(1)
+    local thorium = GA.State.FarmItem(10620)
+    Check(thorium and thorium.nd and thorium.nsk == 186 and thorium.nrq == 230, "Thorium Ore comes from veins, Mining 230")
+    Equal(thorium.need, 1, "no creature source: no level")
+    Equal(thorium.ok, false, "a bot without Mining cannot farm it")
+    Check(string.find(GA.UI.FarmSourceTags(thorium), "Ore", 1, true), "the tag names the ore")
+    Check(string.find(GA.UI.FarmItemText(thorium, high), "needs Mining 230", 1, true), "the row names the skill it needs")
+    Check(string.find(GA.UI.FarmNeedText(thorium, "Bot"), "never taught", 1, true), "the hint says a profession is not taught")
+    Check(string.find(GA.UI.FarmItemTooltip(thorium), "Gathered from veins (Mining 230)", 1, true), "the tooltip names the veins")
+    done, code = nil, nil
+    GA.Protocol.FarmSearch(high.g, "eel", function(ok, c) done, code = ok, c end)
+    Pump(1)
+    local eel = GA.State.FarmItem(13422)
+    Check(eel and eel.fi and eel.fsk == 330 and not eel.nd, "Stonescale Eel is fished, Fishing 330")
+    Check(string.find(GA.UI.FarmSourceTags(eel), "Fish", 1, true), "the tag names the fishing")
+    local eelChoices = GA.UI.FarmSourceChoices(eel)
+    Check(eelChoices[1] and eelChoices[1].key == "world" and string.find(eelChoices[1].label, "Fishing 330", 1, true),
+        "the open-world choice of a fished item names the skill")
+    done, code = nil, nil
+    GA.Protocol.FarmSearch(high.g, "golden pearl", function(ok, c) done, code = ok, c end)
+    Pump(1)
+    local pearl = GA.State.FarmItem(7971)
+    Check(pearl and pearl.ct == "Big-mouth Clam" and pearl.low, "Golden Pearl comes out of a clam, rarely")
+    Check(string.find(GA.UI.FarmSourceTags(pearl), "In Big-mouth Clam", 1, true), "the tag names the container")
+    Check(string.find(GA.UI.FarmSourceTags(pearl), "low yield", 1, true), "... and the low yield")
 
     done, code = nil, nil
     GA.Protocol.SetOrder(high.g, "FARM", { zone = 2589 }, function(ok, c) done, code = ok, c end)
@@ -1701,9 +1729,13 @@ Test("fight profiles: the editor", function()
     Equal(rule.conds[1], "hp<$low", "the condition was added")
     Equal(GA.UI.FightDescribeCondition("!tdebuff:772"), "not: Target has my debuff Rend", "a condition in words")
 
-    -- Save.
+    -- Save (including changing the profile's talent tree so copied specs can be re-tagged in-game).
     ed.name:SetText("Editor test 2")
     E.draft.n = "Editor test 2"
+    local treeChoices = Stub.OpenDropDown(ed.treeDD, 1)
+    Equal(#treeChoices, 3, "three talent trees offered in the editor")
+    Stub.ClickItem(treeChoices[3])
+    Equal(E.draft.tab, 2, "draft talent tree changed to Protection (tab 2)")
     GA.UI.FightSaveProfile()
     Pump(1)
     Equal(E.dirty, false, "saved")
@@ -1711,6 +1743,14 @@ Test("fight profiles: the editor", function()
     local _, profiles = GA.State.FightOf(bot.g)
     local saved = profiles[id]
     Equal(saved.meta.pn, "Editor test 2", "its new name")
+    Equal(saved.meta.tab, 2, "its new talent tree is saved")
+    -- Restore original talent tree for subsequent checks.
+    Stub.ClickItem(Stub.OpenDropDown(ed.treeDD, 1)[1])
+    GA.UI.FightSaveProfile()
+    Pump(1)
+    _, profiles = GA.State.FightOf(bot.g)
+    saved = profiles[id]
+    Equal(saved.meta.tab, 0, "talent tree restored to Arms (tab 0)")
     local found
     for _, r in ipairs(saved.rules) do
         if r.k == 2 and r.ref == 78 then
@@ -1881,6 +1921,18 @@ Test("bot behaviour settings: the panels", function()
         GA.UI.RefreshNow()
         Pump(0.3)
         Check(VisibleText("Vendor trips (demo)"), "the choice setting is listed")
+        -- a category with groups: a heading for each class (the owner, 2026-12-08: Settings -> Class specific -> Hunter)
+        panel.category = "class"
+        GA.UI.RefreshNow()
+        Pump(0.3)
+        local heads = {}
+        for _, item in ipairs(panel.list.items) do
+            if item.header then heads[#heads + 1] = item.header end
+        end
+        Equal(table.concat(heads, ","), "All classes,Hunter,Paladin", "a heading per group of the category")
+        Check(VisibleText("Ammunition on the autopilot"), "the hunter's ammunition setting is listed")
+        local items = GA.UI.Behaviour.BuildItems({ g = 0, search = "ammunition" })
+        Equal(items[1] and items[1].header, "Class specific: Hunter", "a search names category and group")
     end
     GA.UI.ShowSettingsView("addon")
     Pump(0.3)
@@ -1894,6 +1946,19 @@ Test("bot behaviour settings: the panels", function()
     Pump(0.3)
     Check(VisibleText("hold for this bot only"), "the bot's behaviour tab")
     Check(not VisibleText("New recruits move on"), "guild-wide settings are not offered for a bot")
+    -- Per-bot guild storage access (Storage.Access, id 1021): defaults to on, can be turned off per bot.
+    local storageDef = GA.State.SettingDef("Storage.Access")
+    Check(storageDef ~= nil and storageDef.id == 1021 and storageDef.pc == true, "Storage.Access def is per-character")
+    local sVal, sSrc = GA.State.SettingValue(storageDef, bot.g)
+    Equal(sVal, 1, "Storage.Access defaults to on")
+    Equal(sSrc, "default", "Storage.Access starts at default")
+    GA.Protocol.SetSettings(bot.g, { [1021] = 0 }, nil, false)
+    Pump(1)
+    sVal, sSrc = GA.State.SettingValue(storageDef, bot.g)
+    Equal(sVal, 0, "Storage.Access can be disabled for a bot")
+    Equal(sSrc, "own", "Storage.Access override comes from the bot")
+    GA.Protocol.SetSettings(bot.g, nil, { 1021 }, false)
+    Pump(1)
 
     local done
     GA.Protocol.SetSettings(0, nil, nil, true, function(ok) done = ok end)
@@ -2005,6 +2070,10 @@ Test("storage tab: clear empty states", function()
         "filter: type labels with and without the class")
     Check(GA.UI.StorageEmptyText({ loaded = true, kinds = 6, items = GA.State.storage.items }, 0, "", "armor", true)
         == "Nothing of this type, slot, quality or item level here.", "filter: the empty text says the filter is the reason")
+    -- Guild storage is permanently unlocked from the start (no Material Haulers perk hint).
+    local emptyText = GA.UI.StorageEmptyText({ loaded = true, kinds = 0, items = {} }, 0, "", "all", false)
+    Check(emptyText:find("What the bots loot lands here", 1, true) ~= nil, "empty storage explains loot routing directly")
+    Check(emptyText:find("Material Haulers", 1, true) == nil, "empty storage no longer mentions retired Material Haulers perk")
     -- Quality and item level (the owner: [quote left out]): from the
     -- server's qi list, beside the tuples.
     GA.State.ReplaceStorage({ { it = {
@@ -2070,6 +2139,22 @@ Test("storage tab: clear empty states", function()
     GA.State.ReplaceAuctionCategories({ { cat = "darkmoon", keep = 1, stack = 1, on = true } })
     local dmRule, dmKey = GA.State.EffectiveAuctionRule(card, GA.UI.StorageCategoryOf)
     Check(dmRule and dmKey == "darkmoon", "darkmoon: an auction rule of the category holds for the cards")
+    -- Set tokens (AQ bindings/scarabs/idols, ZG Primal Hakkari tokens, Naxx/TBC/WotLK tier tokens): their own category.
+    GA.State.ReplaceStorage({ { it = { { 20928, 0, 2, 15, 0, 0, -1, 0, 0, "tokens" } } } }, { kinds = 1, items = 2 })
+    local tokenItem = GA.State.storage.items["20928:0"]
+    Check(tokenItem and GA.UI.StorageCategoryOf(tokenItem.cls, tokenItem.sub, tokenItem.cat) == "tokens",
+        "tokens: a set token is in the category Set tokens")
+    Check(GA.UI.StorageCategoryLabel("tokens") == "Set tokens", "tokens: the category's label")
+    -- The pages of a collection (the owner, 2026-12-08: the Green Hills pages into the storage): their own category.
+    GA.State.ReplaceStorage({ { it = { { 2725, 0, 2, 12, 0, 0, -1, 0, 0, "collection" } } } }, { kinds = 1, items = 2 })
+    local pageItem = GA.State.storage.items["2725:0"]
+    Check(pageItem and GA.UI.StorageCategoryOf(pageItem.cls, pageItem.sub, pageItem.cat) == "collection",
+        "collection: a page is in the category Collection pages")
+    Check(GA.UI.StorageCategoryLabel("collection") == "Collection pages", "collection: the category's label")
+    -- Glyphs (item_template.class = 16) have their own storage category & class subtype labels.
+    Check(GA.UI.StorageCategoryOf(16, 8, nil) == "glyphs", "glyphs: item class 16 maps to glyphs category")
+    Check(GA.UI.StorageCategoryLabel("glyphs") == "Glyphs", "glyphs: the category's label")
+    Check(GA.UI.StorageTypeLabel(1608, false) == "Mage", "glyphs: subtype label shows class name")
     GA.State.ReplaceAuctionCategories({})
     GA.State.ReplaceAuctionRules({}, { srv = true })
     GA.State.ReplaceStorage({}, { kinds = 0, items = 0 })
@@ -2646,6 +2731,37 @@ Test("guild farm orders: search sources, add/delete, elite group & dungeon run j
     GA.Protocol.DeleteFarmOrder(vendorId)
     Pump(0.5)
 
+    -- Gathering node and fishing guild farm orders (FA-2..FA-4)
+    Check(GA.UI.SearchGuildFarm("thorium"), "search for Thorium Ore (vein source)")
+    Pump(0.5)
+    local ore = GA.State.FarmItem(10620)
+    Check(ore and ore.nd and ore.farm, "Thorium Ore is open-world farmable via veins")
+    Check(GA.UI.AddGuildFarmOrder(10620, 40, 1, nil, "nodes"), "adds Thorium Ore guild farm order in nodes mode")
+    Pump(0.5)
+    local oreOrder = GA.State.farmOrders[#GA.State.farmOrders]
+    Equal(oreOrder.mode, "nodes", "Thorium Ore order stored in nodes mode")
+    GA.Protocol.DeleteFarmOrder(oreOrder.id)
+    Pump(0.5)
+
+    Check(GA.UI.SearchGuildFarm("eel"), "search for Stonescale Eel (fish source)")
+    Pump(0.5)
+    local fish = GA.State.FarmItem(13422)
+    Check(fish and fish.fi and fish.farm, "Stonescale Eel is open-world farmable via fishing")
+    Check(GA.UI.AddGuildFarmOrder(13422, 20, 1, nil, "fish"), "adds Stonescale Eel guild farm order in fish mode")
+    Pump(0.5)
+    local fishOrder = GA.State.farmOrders[#GA.State.farmOrders]
+    Equal(fishOrder.mode, "fish", "Stonescale Eel order stored in fish mode")
+    GA.Protocol.DeleteFarmOrder(fishOrder.id)
+    Pump(0.5)
+
+    -- Skill-1 ore (Copper Ore): bot without Mining must still get ok=false (FQ4)
+    local noMiner = Bots()[1]
+    GA.Protocol.FarmSearch(noMiner.g, "copper ore", function() end)
+    Pump(0.5)
+    local copper = GA.State.FarmItem(2770)
+    Check(copper and copper.nd and copper.nsk == 186 and copper.nrq == 1, "Copper Ore requires Mining 1 (never 0)")
+    Equal(copper.ok, false, "a bot without Mining cannot farm skill-1 Copper Ore (FQ4)")
+
     -- Search dungeon-only item (Cruel Barb, Deadmines id 6) -> farm=false, OpenDungeonRun jumps to groups tab
     Check(GA.UI.SearchGuildFarm("cruel barb"), "search for dungeon drop")
     Pump(0.5)
@@ -2703,6 +2819,58 @@ Test("guild farm orders: search sources, add/delete, elite group & dungeon run j
     GA.Protocol.DeleteFarmOrder(id2)
     Pump(0.5)
     Equal(#GA.State.farmOrders, 0, "guild farm orders removed")
+end)
+
+Test("dungeon & raid run history, loot winners, boss timeline, gold and deaths UI", function()
+    Check(GA.UI.OpenDungeonHistory(), "OpenDungeonHistory switches to history view")
+    Pump(0.5)
+    Equal(GA.UI.CurrentPage(), "groups", "on Dungeons page")
+    Equal(GA.UI.DungeonHistoryState.mode, "history", "history mode active")
+    Check(GA.State.dungeonHistoryLoaded, "DHIST loaded")
+    Check(#GA.State.dungeonHistory >= 2, "past runs listed (" .. #GA.State.dungeonHistory .. ")")
+
+    -- Select Molten Core raid run (id 102)
+    GA.UI.OpenDungeonHistory(102)
+    Pump(0.5)
+    local det = GA.State.dungeonRunDetail
+    Check(det ~= nil and det.summary and det.summary.id == 102, "DRDET loaded for Molten Core run 102")
+    Equal(det.summary.raid, true, "marked as raid")
+    Equal(det.summary.bk, 4, "4 bosses killed")
+    Equal(det.summary.tk, 92, "92 trash mobs killed")
+    Equal(det.summary.wt, 1, "1 wipe recorded")
+    Equal(det.summary.gc, 184520, "looted gold in copper preserved")
+    Equal(#det.bosses, 4, "4 boss timeline markers received")
+    Equal(det.bosses[1].n, "Lucifron", "first boss marker is Lucifron")
+    Equal(#det.loot, 5, "5 loot drops received")
+    Equal(det.loot[1].dp, 0, "Arcanist Boots won by bot")
+    Equal(det.loot[1].wn, "Frosty", "Frosty won Arcanist Boots")
+    Equal(det.loot[2].dp, 1, "Lawbringer Boots routed to Guild Storage")
+    Equal(#det.deaths, 4, "4 death/wipe records received")
+    Check(det.deaths[3].w == true and det.deaths[3].kn == "Gehennas", "wipe attributed to Gehennas")
+
+    -- Switch across Loot / Bosses / Deaths sub-tabs & loot filters with zero Lua errors
+    GA.UI.DungeonHistoryState.lootFilter = "storage"
+    GA.UI.RequestRefresh()
+    Pump(0.1)
+    GA.UI.DungeonHistoryState.subtab = "bosses"
+    GA.UI.RequestRefresh()
+    Pump(0.1)
+    GA.UI.DungeonHistoryState.subtab = "deaths"
+    GA.UI.RequestRefresh()
+    Pump(0.1)
+
+    -- Switch to Scholomance wiped run (id 101)
+    GA.UI.OpenDungeonHistory(101)
+    Pump(0.5)
+    Check(GA.State.dungeonRunDetail and GA.State.dungeonRunDetail.summary.id == 101, "DRDET loaded for Scholomance run 101")
+    Equal(GA.State.dungeonRunDetail.summary.out, 2, "Scholomance run marked as wiped")
+
+    -- Return to Start & Active view cleanly
+    GA.UI.DungeonHistoryState.subtab = "loot"
+    GA.UI.DungeonHistoryState.lootFilter = "all"
+    GA.UI.DungeonHistoryState.mode = "active"
+    GA.UI.RequestRefresh()
+    Pump(0.1)
 end)
 
 -------------------------------------------------------------------------------
@@ -2822,6 +2990,60 @@ Test("bug reporter button, screenshot setting, acute and past reports", function
     Equal(tonumber(GA.MockServer.lastBugReport.inc), 42, "selected historical incident id sent")
     dlg.resCloseBtn:Click()
     GA.db.ui.bugAutoScreenshot = true
+end)
+
+Test("configurable stat weights UI & protocol", function()
+    GA.UI.ShowSettingsView("statweights")
+    Pump(0.5)
+    local sw = GA.State.statWeights
+    Check(sw.loaded, "SWSUM loaded on opening Settings > Stat weights")
+    local gkey = GA.State.SWViewKey(0, 1, 0, 0, 0)
+    Check(sw.views[gkey] and #sw.views[gkey].rows == 19, "SWVALS loaded all 19 stats for Warrior Arms")
+
+    local done, errCode
+    GA.Protocol.SetStatWeights(0, 8, 2, 0, 0, { [16] = 350 }, nil, false, false, function(ok, c) done, errCode = ok, c end)
+    Pump(0.5)
+    Equal(done, true, "SW_SET guild Spell Power = 3.50 acknowledged")
+    local mageView = sw.views[GA.State.SWViewKey(0, 8, 2, 0, 0)]
+    Check(mageView ~= nil, "SWVALS returned for Mage Frost")
+    local spRow
+    for _, r in ipairs(mageView.rows) do
+        if r.st == 16 then spRow = r end
+    end
+    Check(spRow and spRow.hasg and spRow.eff == 350 and spRow.src == "guild", "guild Spell Power override active (3.50)")
+    Equal(sw.guildCounts[GA.State.SWSpecKey(8, 2, 0, 0)], 1, "guild override summary count updated")
+
+    -- Out-of-range weight refused
+    done, errCode = nil, nil
+    GA.Protocol.SetStatWeights(0, 8, 2, 0, 0, { [16] = 9999 }, nil, false, false, function(ok, c) done, errCode = ok, c end)
+    Pump(0.5)
+    Equal(done, false, "out-of-range stat weight refused")
+    Equal(errCode, "SW_INVALID", "SW_INVALID error code returned")
+
+    -- Bot-specific override via Bot Detail > Behaviour > Stat weights
+    local bot = Bots()[1]
+    GA.UI.ShowBot(bot.g)
+    GA.UI.ShowBotBehaviourView("statweights")
+    Pump(0.5)
+    done = nil
+    GA.Protocol.SetStatWeights(bot.g, bot.class, 0, 0, 0, { [4] = 275 }, nil, false, false, function(ok) done = ok end)
+    Pump(0.5)
+    Equal(done, true, "per-bot Stamina override acknowledged")
+    local bView = sw.views[GA.State.SWViewKey(bot.g)]
+    local staRow
+    for _, r in ipairs(bView and bView.rows or {}) do
+        if r.st == 4 then staRow = r end
+    end
+    Check(staRow and staRow.hasb and staRow.eff == 275 and staRow.src == "own", "bot Stamina override active (2.75)")
+
+    -- Reset bot and reset all guild overrides
+    GA.Protocol.SetStatWeights(bot.g, bot.class, 0, 0, 0, nil, nil, true, false)
+    GA.Protocol.SetStatWeights(0, 8, 2, 0, 0, nil, nil, false, true)
+    Pump(0.5)
+    Equal(GA.State.StatWeightCountForGuildTotal(), 0, "all guild stat weights reset to default")
+    GA.UI.ShowBotBehaviourView("behaviour")
+    GA.UI.ShowSettingsView("behaviour")
+    Pump(0.2)
 end)
 
 Test("textures used", function()

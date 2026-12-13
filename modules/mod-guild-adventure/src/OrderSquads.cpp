@@ -306,8 +306,9 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     Settings const& settings = GetSettings();
     BotRuntime::Squad& squad = rt.squad;
     uint32 const now = getMSTime();
-    // (Set again below while it waits for its leader to come back for it.)
+    // (Set again below while it waits for its leader to come back for it, or holds for a dungeon teleport.)
     squad.waitsForFetch = false;
+    squad.dungeonTeleportHold = false;
 
     Player* leader = nullptr;
     // (The guild leader's own character can be a member of a dungeon group: OrderService::StartDungeonGroup.)
@@ -338,14 +339,27 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
             }
         }
 
+    // Not for a leader preparing a dungeon/raid run with Dungeons.Teleport: the run teleports every member in from
+    // wherever it stands. Evaluated BEFORE the meeting/rejoining block so members already in rejoinFar drop their
+    // cross-continent voyage/flight immediately instead of hitting the early `if (meeting) return;` and chaining new
+    // ships and multi-hop flights after the raid starts (2026-12-13 BWL prep).
+    bool const leaderTakesItIn = following && GetSettings().dungeonsTeleport && !leader->GetMap()->IsDungeon() &&
+        [&guild, leader]()
+        {
+            GuildBot const* leaderBot = guild.FindMember(leader->GetGUID());
+            return leaderBot && leaderBot->order.type == OrderType::Dungeon;
+        }();
+    squad.dungeonTeleportHold = leaderTakesItIn;
+
     // Quest partners (QuestPartners.h) and guild farm groups (Farming.h): a member that has not met its leader yet
     // travels to it (StepPartnerMeet / StepRejoinTravel) instead of mod-playerbots straight follow.
-    uint32 const memberQuest = bot.guid == guild.leader ? 0 : sSquadService.GetPartnerQuest(bot.guid);
+    // (The guild leader's own character too, while the AI plays it: QuestPartnerService pairs it as a member.)
+    uint32 const memberQuest = sSquadService.GetPartnerQuest(bot.guid);
     uint32 const memberFarm = bot.guid == guild.leader ? 0 : sSquadService.GetFarmOrder(bot.guid);
     squad.partnerQuest = memberQuest ? memberQuest : sSquadService.GetLedPartnerQuest(bot.guid);
     squad.farmOrder = memberFarm ? memberFarm : sSquadService.GetLedFarmOrder(bot.guid);
     bool meeting = false;
-    if (following && (memberQuest || memberFarm) && !sSquadService.HasMet(bot.guid))
+    if (following && !leaderTakesItIn && (memberQuest || memberFarm) && !sSquadService.HasMet(bot.guid))
     {
         // (Not while either of the two flies: Thunderhoof counted as met in the air above its farm group's leader, and
         // the group's hunting never started for it.)
@@ -381,7 +395,7 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     // catch-up put it beside its leader, round 223. In the open world; a dungeon run's group keeps its own rule. Once
     // on its way it walks until it stands within 20 yd of its leader on its level (a lift's ride on the way included).
     bool rejoining = false;
-    if (following && !meeting && !player->GetMap()->IsDungeon() && !leader->GetMap()->IsDungeon() && player->IsAlive())
+    if (following && !meeting && !leaderTakesItIn && !player->GetMap()->IsDungeon() && !leader->GetMap()->IsDungeon() && player->IsAlive())
     {
         bool const sameMap = leader->GetMapId() == player->GetMapId();
         bool const beside = sameMap && player->IsWithinDistInMap(leader, LagEndYards) &&
@@ -456,9 +470,9 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
         LOG_INFO(ActivityLog, "activity: {} has no way on foot to its squad leader {} ({:.0f} yd away, {:.0f} yd {} it): it walks to it "
             "along the roads", bot.name, leader->GetName(), player->GetDistance(leader), std::fabs(player->GetPositionZ() - leader->GetPositionZ()),
             leader->GetPositionZ() > player->GetPositionZ() ? "above" : "below");
-    // (Only when it is back with it: a walk that ends because the quest partners parted, or the leader is gone, is no
-    // "back beside its squad leader ?", round 226; the task's line says why it ended.)
-    else if (!rejoining && squad.rejoining && !squad.meetFailed && following && leader)
+    // (Only when it is back with it: a walk that ends because the quest partners parted, a dungeon teleport took over,
+    // or the leader is gone, is no "back beside its squad leader ?", round 226; the task's line says why it ended.)
+    else if (!rejoining && squad.rejoining && !leaderTakesItIn && !squad.meetFailed && following && leader)
         LOG_INFO(ActivityLog, "activity: {} is back {} its squad leader {}{}: it follows it again", bot.name, squad.rejoinFar ? "near" : "beside",
             leader->GetName(), squad.meetWaiting ? Acore::StringFormat(", which fetched it at {}", squad.meetName) : std::string());
     if (!rejoining)
@@ -472,8 +486,11 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     if (rejoining)
         meeting = true;
     if (!meeting && rt.task.partnerMeet)
-        ClearTask(rt, 0, following ? (squad.rejoined ? "back beside its squad leader" : "met its quest partner") :
+        ClearTask(rt, 0, leaderTakesItIn ? "the dungeon run takes it in" :
+            following ? (squad.rejoined ? "back beside its squad leader" : "met its quest partner") :
             leaderCatchUp ? "its squad leader catches up a profession" : "the quest partners parted");
+    if (leaderTakesItIn && (rt.task.kind == TaskKind::Travel || rt.task.kind == TaskKind::Voyage))
+        ClearTask(rt, 0, "the dungeon run takes it in");
     squad.rejoined = rejoining;
     squad.meeting = meeting;
     if (!meeting || rejoining)
@@ -502,6 +519,10 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
         {
             LOG_INFO(ActivityLog, "activity: {} (level {}) follows its squad leader {} (level {}) now", bot.name,
                 uint32(player->GetLevel()), leader->GetName(), uint32(leader->GetLevel()));
+            rt.trailOut.clear();
+            rt.trailOutStraight = false;
+            rt.trailOutIndex = 0;
+            rt.trailOutForCutOff = false;
             ClearTask(rt, 0, "joined its squad");
         }
         else
@@ -636,24 +657,8 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
         if (dungeonRun && leader->GetMapId() == 531)
             if (GuildAdventure::BotRuntime const* leaderRt = GetRuntime(leader->GetGUID()); leaderRt && !leaderRt->dungeon.cthunSlot.empty())
                 isFar = false;
-        // Not for a leader on its way to a dungeon run with the run's teleport: the run takes the group in from wherever
-        // its characters are. (The owner's Upper Blackrock Spire group: eight of its fifteen set out after their leader by
-        // ship from Silithus and Dustwallow, and the leader waited for those that caught up, two and a half minutes
-        // before the group went in, 2026-11-26.)
-        bool const runTakesItIn = GetSettings().dungeonsTeleport && !leader->GetMap()->IsDungeon() && [&guild, leader]()
-        {
-            GuildBot const* leaderBot = guild.FindMember(leader->GetGUID());
-            return leaderBot && leaderBot->order.type == OrderType::Dungeon;
-        }();
-        if (runTakesItIn && squad.rejoining && squad.rejoinFar)
-        {
-            squad.rejoining = false;
-            squad.rejoinFar = false;
-            if (rt.task.kind == TaskKind::Travel || rt.task.kind == TaskKind::Voyage)
-                ClearTask(rt, 0, "the dungeon run takes it in");
-        }
         // A member that rests finishes its rest first (it would arrive half dead beside a leader that fights).
-        if (!isFar || runTakesItIn || (leaderBusy && !dungeonRun) || !player->IsAlive() || (player->IsInCombat() && !fightingAlone) || player->IsInFlight() ||
+        if (!isFar || leaderTakesItIn || (leaderBusy && !dungeonRun) || !player->IsAlive() || (player->IsInCombat() && !fightingAlone) || player->IsInFlight() ||
             player->IsBeingTeleported() || (rt.rest.active && !dungeonRun))
             squad.farSince = 0;
         else if (!squad.farSince)
@@ -1146,6 +1151,14 @@ void OrderService::RunSquadMember(AdventureGuild& /*guild*/, GuildBot& bot, Play
         BotDriver::PauseAI(player, 2 * std::max(TickMs, rt.stepGapMs));
         rt.why = Acore::StringFormat("Squad: waiting where it is for {} to come back for it", leader->GetName());
         return;
+    }
+    // While the leader prepares an open-world dungeon/raid teleport, hold position instead of coasting along a
+    // leftover walk/follow spline into mobs (Reconcile switches the profile to Hold, leaving food/buffs active).
+    if (rt.squad.dungeonTeleportHold && !player->IsInCombat() && !player->IsInFlight() && !player->GetTransport() &&
+        player->isMoving())
+    {
+        player->StopMoving();
+        player->GetMotionMaster()->Clear();
     }
     std::string const with = rt.squad.farmOrder ? Acore::StringFormat("{}, farm group for \"{}\"", leader->GetName(),
         FarmItemName(rt.squad.farmOrder)) :

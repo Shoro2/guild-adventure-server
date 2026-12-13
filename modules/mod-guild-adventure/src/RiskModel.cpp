@@ -8,6 +8,7 @@
 #include "CreatureGroups.h"
 #include "DatabaseEnv.h"
 #include "DBCStores.h"
+#include "DungeonNav.h"
 #include "FightEscape.h"
 #include "GameTime.h"
 #include "GuildAdventureMgr.h"
@@ -69,6 +70,8 @@ namespace
     constexpr float RareShare = 0.15f;
     constexpr float MaxPullYards = 45.0f;
     constexpr float PullHeight = 12.0f;
+    // Indoors/caves (e.g. Fargodeep Mine's upper/mid shafts 11 yd apart vertically): solid rock separates floors.
+    constexpr float IndoorPullHeight = 6.5f;
     // A pet takes this share of a fight's cost off its master.
     constexpr float PetShare = 0.6f;
     // Hostile creatures beyond the pull distance but this near still come into a fight that lasts (they wander, a
@@ -314,12 +317,21 @@ namespace
 
     // How surely a hostile spawn `distance` yards from a spot is in the fight there, for a bot of `level`:
     // 1 = it joins, MaybeShare = it may walk into it, CampShare / FarCampShare = the camp around.
+    float AggroReachOf(MobSpawn const& mob, int32 level)
+    {
+        return std::clamp(20.0f + float(int32(mob.maxLevel) - level), 5.0f, 45.0f) * sWorld->getRate(RATE_CREATURE_AGGRO);
+    }
+
     float JoinWeight(MobSpawn const& mob, float distance, int32 level, uint32 targetFaction)
     {
         // Its own aggro radius, and the target's call for help when it is of the target's faction.
-        float pull = std::clamp(20.0f + float(int32(mob.maxLevel) - level), 5.0f, 45.0f) * sWorld->getRate(RATE_CREATURE_AGGRO) + AggroMargin;
+        // Cross-faction neighbours do not answer CallAssistance; require walking within their actual aggro radius (+1 yd)
+        // rather than +AggroMargin so a ranged pull away from a bystander wolf/bear is not counted as a guaranteed joiner.
+        float const aggro = AggroReachOf(mob, level);
+        bool const sameFaction = targetFaction && mob.factionTemplate == targetFaction;
+        float pull = aggro + (sameFaction ? AggroMargin : 1.0f);
         float const assistYards = sWorld->getFloatConfig(CONFIG_CREATURE_FAMILY_ASSISTANCE_RADIUS);
-        if (targetFaction && mob.factionTemplate == targetFaction && assistYards > 0.0f)
+        if (sameFaction && assistYards > 0.0f)
             pull = std::max(pull, assistYards + AssistMargin);
         pull = std::min(pull, MaxPullYards);
         if (distance <= pull)
@@ -337,10 +349,9 @@ namespace
 
     // How surely a hostile creature near a spot is in the fight there. JoinWeight, with two corrections:
     //  - a patrol's path counts as "may walk in" at most (and less on a long round);
-    //  - a creature the bot cannot beat alone counts in full when it stands, or walks, within CampYards. A share of
-    //    a creature's cost stands for the fights it joins; a share of a creature that kills the bot is a share of
-    //    its deaths (a level-25 mage was sent to lumber piles 23 yards from level-28 scouts, "near, counts a third",
-    //    and died there).
+    //  - a creature the bot cannot beat alone counts in full when it stands, or walks, within its aggro reach (scaled by
+    //    Rate.Creature.Aggro so long-round patrols passing 25 yd off a friendly NPC outside a 13 yd aggro radius do not
+    //    permanently lock out the NPC, while a patrol walking over a grind spot at 3 yd still counts in full).
     float SpotWeight(Player const* player, BotRuntime const& rt, MobSpawn const& mob, float distance, int32 level, uint32 targetFaction,
         float limit, bool* tooStrong = nullptr)
     {
@@ -353,16 +364,31 @@ namespace
             (mob.elite ? EliteCostFactor : 1.0f);
         // (Four levels above the bot is too strong whatever the estimate says: the cost per level is capped at five
         // levels, and a bot whose fights are cheap had "48 %" for a boar seven levels above it that killed it.)
-        // However long its round: a spot on the road of a creature that kills the bot is a spot it dies at when the
-        // creature comes by, and a grind or a quest's spawns keep it there for minutes. The Nerubian Overseer walks a
-        // round of 1135 yd through the Eastern Plaguelands; it counted 9 % at grind spots three yards from its road, and
-        // a level-60 shaman died there (round 172). Packs on long rounds counted as too strong since round 161.
         bool const strong = !mob.rare && (alone > limit || int32(EffectiveLevel(mob)) >= level + TooStrongLevels);
         if (tooStrong)
             *tooStrong = strong;
-        // (Farther off one such creature is a risk worth taking, two are not.)
         if (strong)
-            return distance <= CampYards ? 1.0f : std::max(weight, TooStrongFarShare);
+        {
+            float const aggro = AggroReachOf(mob, level);
+            if (mob.patrol && mob.round > PatrolRoundFull)
+            {
+                // Long-round patrol: only a full threat where its path actually enters aggro range (+5 yd margin).
+                // Outside aggro range + 10 yd it never aggros a character standing at the spot (live RoamerNear still guards).
+                float const patrolHit = aggro + AggroMargin + 2.0f;
+                if (distance <= patrolHit)
+                    return 1.0f;
+                if (distance <= patrolHit + 6.0f)
+                    return std::max(weight, MaybeShare);
+                return weight;
+            }
+            float const strongFull = std::min(CampYards, std::max(16.0f, aggro + AggroMargin + 6.0f));
+            float const strongFar = std::min(MaxPullYards, strongFull + 12.0f);
+            if (distance <= strongFull)
+                return 1.0f;
+            if (distance <= strongFar)
+                return std::max(weight, TooStrongFarShare);
+            return weight;
+        }
         return weight;
     }
 
@@ -525,6 +551,8 @@ namespace
         float helperDistance = 0.0f;
         float const limit = Risk::EffectiveFightCostLimit(player);
         int32 const groupBelow = Risk::GroupLevelsBelowFor(player);
+        float const zReach = IsIndoors(player, spot) ? IndoorPullHeight : PullHeight;
+        bool petTankAssigned = false;
         std::vector<std::pair<ObjectGuid::LowType, std::size_t>> counted; // spawn id -> its part
         // Where each part's spawn stands and whether it is of the target's faction (the helper's neighbours come with it).
         struct Where
@@ -558,7 +586,7 @@ namespace
             if (!spot.gameObject && mob.spawn.spawnId == spot.spawnId)
                 return;
             float const distance = Dist2d(mob.spawn.x, mob.spawn.y, spot.x, spot.y);
-            if (std::fabs(mob.spawn.z - spot.z) > PullHeight || !IsAggressive(mob, player))
+            if (std::fabs(mob.spawn.z - spot.z) > zReach || !IsAggressive(mob, player))
                 return;
             if (distance <= PackRadius && !mob.rare)
                 fight.strongest = std::max(fight.strongest, EffectiveLevel(mob));
@@ -566,8 +594,16 @@ namespace
             if (callYards > 0.0f && targetFaction && mob.factionTemplate == targetFaction && !mob.rare && distance <= callYards + 2.0f)
                 weight = std::max(weight, 1.0f);
             bool const joins = weight >= 1.0f;
-            // (What comes with the target is not held by a pet: FoeCostAlone.)
-            parts.push_back({ JoinerCost(player, rt, mob, level), weight, int32(mob.maxLevel) + groupBelow >= level });
+            // On a non-target spot (gameobject / friendly NPC), a pet still tanks the first engaging mob.
+            float mobCost = JoinerCost(player, rt, mob, level);
+            if (!fight.target && joins && !petTankAssigned && player->GetPet())
+            {
+                petTankAssigned = true;
+                float const withPet = Escape::FoeCost(rt, botLevel, int32(mob.maxLevel) - level, mob.spawn.entry) *
+                    (mob.elite ? EliteCostFactor : 1.0f);
+                mobCost = !mob.rare && int32(EffectiveLevel(mob)) >= level + TooStrongLevels ? std::max(withPet, 1.0f) : withPet;
+            }
+            parts.push_back({ mobCost, weight, int32(mob.maxLevel) + groupBelow >= level });
             where.resize(parts.size(), Where{ spot.x, spot.y, false });
             where.back() = { mob.spawn.x, mob.spawn.y, targetFaction && mob.factionTemplate == targetFaction && !mob.rare };
             counted.push_back({ mob.spawn.spawnId, parts.size() - 1 });
@@ -594,8 +630,8 @@ namespace
         });
 
         // Patrols: the nearest point of each one's path. A creature already counted where it spawns keeps the higher
-        // of the two weights. One of a pack the bot cannot take counts as too strong for it, however long its round.
-        std::vector<PatrolNear> const patrols = PatrolsNear(spot.mapId, spot.x, spot.y, spot.z, MaxPullYards, PullHeight);
+        // of the two weights. One of a pack the bot cannot take counts as too strong where its path enters aggro range.
+        std::vector<PatrolNear> const patrols = PatrolsNear(spot.mapId, spot.x, spot.y, spot.z, MaxPullYards, zReach);
         std::vector<uint8> const packs = PatrolPacks(player, rt, patrols, level, limit);
         for (std::size_t p = 0; p < patrols.size(); ++p)
         {
@@ -605,8 +641,17 @@ namespace
                 continue;
             float weight = SpotWeight(player, rt, mob, patrol.distance, level, targetFaction, limit);
             if (packs[p])
-                weight = patrol.distance <= CampYards ? 1.0f : std::max(weight, TooStrongFarShare);
-            if (patrol.distance <= PackRadius && !mob.rare)
+            {
+                float const packHit = AggroReachOf(mob, level) + AggroMargin + 2.0f;
+                if (patrol.distance <= packHit)
+                    weight = 1.0f;
+                else if (patrol.distance <= packHit + 6.0f)
+                    weight = std::max(weight, MaybeShare);
+                else if (mob.round <= PatrolRoundFull && patrol.distance <= CampYards)
+                    weight = std::max(weight, TooStrongFarShare);
+            }
+            if (patrol.distance <= PackRadius && !mob.rare &&
+                (!mob.patrol || mob.round <= PatrolRoundFull || patrol.distance <= AggroReachOf(mob, level) + AggroMargin + 2.0f))
                 fight.strongest = std::max(fight.strongest, EffectiveLevel(mob));
             // (A pack of a formation: its followers come with it, as heavy as it.)
             if (packs[p])
@@ -652,12 +697,15 @@ namespace
         if (helper && fight.foes)
         {
             // (A target that runs early in every fight surely fetches: Escape::JudgePull, round 229.)
-            float const share = sWorldIndex.FleesForHelpEarly(spot.entry) ? 1.0f : Escape::FetchedShare(player);
+            bool const earlyFlee = sWorldIndex.FleesForHelpEarly(spot.entry);
+            bool const greenFlee = !earlyFlee && fight.target && int32(Risk::ThreatLevel(player, spot)) + 3 <= level;
+            float const share = earlyFlee ? 1.0f : (Escape::FetchedShare(player) * (greenFlee ? 0.5f : 1.0f));
             parts[helper].weight = std::max(parts[helper].weight, share);
-            // What stands with the helper comes with it (two more at most).
+            // What stands with the helper comes with it (up to two more, or one for low green targets that die quickly).
             float const assistYards = sWorld->getFloatConfig(CONFIG_CREATURE_FAMILY_ASSISTANCE_RADIUS) + AssistMargin;
+            uint32 const maxMore = greenFlee ? 1u : 2u;
             uint32 more = 0;
-            for (std::size_t i = 1; i < parts.size() && i < where.size() && more < 2; ++i)
+            for (std::size_t i = 1; i < parts.size() && i < where.size() && more < maxMore; ++i)
                 if (i != helper && where[i].kin && parts[i].weight < share &&
                     Dist2d(where[i].x, where[i].y, where[helper].x, where[helper].y) <= assistYards)
                 {
@@ -765,29 +813,121 @@ Risk::SpotVerdict Risk::JudgeSpot(Player const* player, BotRuntime const& rt, Sp
     verdict.cost = fight.need;
     verdict.foes = fight.foes;
     verdict.strongest = std::max(foe, fight.strongest);
-    // A place to walk up to (a quest giver, an ender, a vendor, an object to hand a quest in at: nothing to pull) is
-    // judged by what stands around it too, not only by who would join a fight at the place itself: the bot has to
-    // get there. Three or more creatures that would attack it within GuardYards, more than it can take together
-    // (four at most are counted): the place is guarded. A priest rode 355 seconds to Dalinda Malem in Thunder Axe
-    // Fortress (eight Burning Blade within 31 yards of her, one of them six yards away, "would work there": one or two
-    // would join a fight at her side) and turned round at the gate; a warrior died at the Bloodsail Correspondence
-    // (six pirates within 30 yards). Hubs have no such spawns. An object to use counts as such a place too (a
-    // shaman of level 42 opening The Emperor's Tomb of "Kurzen's Mystery" in the Bloodscalp ruins, "11%: it would
-    // work there", had five trolls on it in the next minute and died; four or more within 30 yards there, none within
-    // three levels of it).
+    // A place to walk up to (a quest giver, an ender, a vendor, an object to interact with: nothing to pull) is
+    // judged by the hostile creatures that will actually engage on approach/interaction (within their aggro reach
+    // scaled by Rate.Creature.Aggro + approach margin, plus same-faction neighbours within assistance radius of those
+    // immediate guards), rather than every spawn in a fixed 30 yd circle cloned at the strongest level. Still blocks
+    // dense guarded fortresses/ruins (Dalinda Malem, Bloodsail Correspondence, Emperor's Tomb) while letting bots
+    // work gameobjects and road NPCs whose nearby mobs stand well outside aggro range or can be peeled one by one.
     if (spot.gameObject)
     {
-        constexpr float GuardYards = 30.0f;
+        constexpr float GuardScanYards = 30.0f;
+        constexpr float GuardHeight = 16.0f;
         constexpr uint32 MinGuards = 3;
         constexpr uint32 GuardsAtOnce = 4;
+        constexpr int32 GuardLevelsBelow = 8;
+        float const assistYards = sWorld->getFloatConfig(CONFIG_CREATURE_FAMILY_ASSISTANCE_RADIUS) + AssistMargin;
+        float const guardZ = IsIndoors(player, spot) ? IndoorPullHeight : GuardHeight;
+
+        struct GuardCand
+        {
+            MobSpawn mob;
+            float dist = 0.0f;
+        };
+        std::vector<GuardCand> allNear;
+        ForEachMobNear(spot.mapId, spot.x, spot.y, GuardScanYards, [&](MobSpawn const& mob)
+        {
+            if (mob.rare || std::fabs(mob.spawn.z - spot.z) > guardZ || !IsAggressive(mob, player))
+                return;
+            float const d = Dist2d(mob.spawn.x, mob.spawn.y, spot.x, spot.y);
+            if (d <= GuardScanYards)
+                allNear.push_back({ mob, d });
+        });
+
+        auto guardedAt = [&](uint8 atLevel, uint32& outCount, uint8& outStrongest) -> bool
+        {
+            outCount = 0;
+            outStrongest = 0;
+            std::vector<std::size_t> active;
+            for (std::size_t i = 0; i < allNear.size(); ++i)
+            {
+                MobSpawn const& mob = allNear[i].mob;
+                if (int32(mob.maxLevel) + GuardLevelsBelow < int32(atLevel))
+                    continue;
+                float const reach = std::min(28.0f, std::max(14.0f, AggroReachOf(mob, int32(atLevel)) + 6.0f));
+                if (allNear[i].dist <= reach)
+                    active.push_back(i);
+            }
+            // Same-faction buddies within assistance range of an immediate guard join the engagement as well.
+            if (assistYards > 0.0f && !active.empty())
+            {
+                std::size_t const direct = active.size();
+                for (std::size_t a = 0; a < direct; ++a)
+                {
+                    MobSpawn const& g = allNear[active[a]].mob;
+                    if (!g.factionTemplate)
+                        continue;
+                    for (std::size_t j = 0; j < allNear.size(); ++j)
+                    {
+                        if (std::find(active.begin(), active.end(), j) != active.end())
+                            continue;
+                        MobSpawn const& other = allNear[j].mob;
+                        if (other.factionTemplate != g.factionTemplate || int32(other.maxLevel) + GuardLevelsBelow < int32(atLevel))
+                            continue;
+                        if (Dist2d(other.spawn.x, other.spawn.y, g.spawn.x, g.spawn.y) <= assistYards)
+                            active.push_back(j);
+                    }
+                }
+            }
+            outCount = uint32(active.size());
+            if (outCount < MinGuards)
+                return false;
+            std::sort(active.begin(), active.end(), [&](std::size_t a, std::size_t b) { return allNear[a].dist < allNear[b].dist; });
+            int32 const groupBelow = GroupLevelsBelowFor(player);
+            std::vector<Part> guardParts;
+            bool petUsed = false;
+            int32 const cap = int32(atLevel) + capAbove;
+            for (std::size_t k = 0; k < active.size() && k < GuardsAtOnce; ++k)
+            {
+                MobSpawn const& mob = allNear[active[k]].mob;
+                uint8 const eff = EffectiveLevel(mob);
+                outStrongest = std::max(outStrongest, eff);
+                if (int32(eff) > cap)
+                    return true;
+                float mobCost = 0.0f;
+                if (!petUsed && player->GetPet())
+                {
+                    petUsed = true;
+                    mobCost = Escape::FoeCost(rt, atLevel, int32(mob.maxLevel) - int32(atLevel), mob.spawn.entry) *
+                        (mob.elite ? EliteCostFactor : 1.0f);
+                }
+                else
+                    mobCost = JoinerCost(player, rt, mob, int32(atLevel));
+                guardParts.push_back({ mobCost, 1.0f, int32(mob.maxLevel) + groupBelow >= int32(atLevel) });
+            }
+            float const need = NeedOf(player, guardParts, Escape::OthersShareOf(player)) * PetFactor(player, rt);
+            return need > limit;
+        };
+
+        uint32 guards = 0;
         uint8 strongest = 0;
-        uint32 const guards = GuardsNear(player, spot.mapId, spot.x, spot.y, spot.z, GuardYards, &strongest);
-        if (guards >= MinGuards && !CanFight(player, rt, strongest, std::min(guards, GuardsAtOnce)))
+        if (guardedAt(level, guards, strongest))
         {
             verdict.usable = false;
             verdict.reason = "the place is guarded";
             verdict.foes = uint8(std::min<uint32>(guards, 255));
             verdict.strongest = std::max(verdict.strongest, strongest);
+            constexpr uint8 LookAhead = 8;
+            for (uint32 next = uint32(level) + 1; next <= uint32(level) + LookAhead && next <= 255; ++next)
+            {
+                uint32 nextGuards = 0;
+                uint8 nextStrongest = 0;
+                if (!guardedAt(uint8(next), nextGuards, nextStrongest) && !why(uint8(next), FightAt(player, rt, spot, uint8(next))))
+                {
+                    verdict.retryLevel = uint8(next);
+                    break;
+                }
+            }
             return verdict;
         }
     }
@@ -1046,25 +1186,25 @@ std::string Risk::DescribeSpot(Player const* player, BotRuntime const& rt, Spawn
     uint32 count = 0;
     uint32 const targetFaction = FactionOf(spot);
     float const limit = Risk::EffectiveFightCostLimit(player);
+    float const zReach = IsIndoors(player, spot) ? IndoorPullHeight : PullHeight;
     ForEachMobNear(spot.mapId, spot.x, spot.y, MaxPullYards, [&](MobSpawn const& mob)
     {
         float const distance = Dist2d(mob.spawn.x, mob.spawn.y, spot.x, spot.y);
         // (The target itself is not listed; its minion, which stands where it stands, is: JudgeSpot counts it.)
-        if (std::fabs(mob.spawn.z - spot.z) > PullHeight || (distance < 0.5f && mob.spawn.spawnId) || !IsAggressive(mob, player))
+        if (std::fabs(mob.spawn.z - spot.z) > zReach || (distance < 0.5f && mob.spawn.spawnId) || !IsAggressive(mob, player))
             return;
         CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(mob.spawn.entry);
-        float const weight = JoinWeight(mob, distance, level, targetFaction);
         bool tooStrong = false;
-        SpotWeight(player, rt, mob, distance, level, targetFaction, limit, &tooStrong);
+        float const weight = SpotWeight(player, rt, mob, distance, level, targetFaction, limit, &tooStrong);
         if (++count <= 8)
             joiners += Acore::StringFormat("{}{} {}{}{} at {:.0f} yd{}", joiners.empty() ? "" : ", ", info ? info->Name : "?",
                 uint32(mob.maxLevel), mob.elite ? " elite" : "", mob.rare ? " rare" : "", distance,
-                mob.rare ? " (seldom there, counts little)" : (tooStrong ? (distance <= CampYards ?
-                    " (too strong for it alone, counts in full)" : " (too strong for it alone, counts 60%)") :
+                mob.rare ? " (seldom there, counts little)" : (tooStrong ? (weight >= 1.0f ?
+                    " (too strong for it alone, counts in full)" : Acore::StringFormat(" (too strong for it alone, counts {:.0f}%)", weight * 100.0f)) :
                     (weight >= 1.0f ? "" : (weight >= MaybeShare ? " (may walk in, counts a quarter)" :
                         (weight >= CampShare ? " (near, counts a fifth)" : " (farther off, counts a tenth)")))));
     });
-    std::vector<PatrolNear> const patrols = PatrolsNear(spot.mapId, spot.x, spot.y, spot.z, MaxPullYards, PullHeight);
+    std::vector<PatrolNear> const patrols = PatrolsNear(spot.mapId, spot.x, spot.y, spot.z, MaxPullYards, zReach);
     std::vector<uint8> const packs = PatrolPacks(player, rt, patrols, level, limit);
     for (std::size_t p = 0; p < patrols.size(); ++p)
     {
@@ -1076,7 +1216,15 @@ std::string Risk::DescribeSpot(Player const* player, BotRuntime const& rt, Spawn
         bool tooStrong = false;
         float weight = SpotWeight(player, rt, mob, patrol.distance, level, targetFaction, limit, &tooStrong);
         if (packs[p])
-            weight = patrol.distance <= CampYards ? 1.0f : std::max(weight, TooStrongFarShare);
+        {
+            float const packHit = AggroReachOf(mob, level) + AggroMargin + 2.0f;
+            if (patrol.distance <= packHit)
+                weight = 1.0f;
+            else if (patrol.distance <= packHit + 6.0f)
+                weight = std::max(weight, MaybeShare);
+            else if (mob.round <= PatrolRoundFull && patrol.distance <= CampYards)
+                weight = std::max(weight, TooStrongFarShare);
+        }
         if (++count <= 8)
             joiners += Acore::StringFormat("{}{} {}{} on patrol, its way {:.0f} yd from here (a round of {:.0f} yd; {})",
                 joiners.empty() ? "" : ", ", info ? info->Name : "?", uint32(mob.maxLevel), mob.elite ? " elite" : "", patrol.distance,
@@ -1391,6 +1539,13 @@ void Risk::Load()
             DeathPlace place;
             place.slot = fields[1].Get<uint16>();
             place.mapId = fields[2].Get<uint16>();
+            // Prune legacy dungeon/raid wipe death places: instance runs are managed by the dungeon conductor, never open-world avoidAreas.
+            if (MapEntry const* mapEntry = sMapStore.LookupEntry(place.mapId); mapEntry && mapEntry->Instanceable())
+            {
+                CharacterDatabase.Execute("DELETE FROM ga_bot_death_place WHERE bot_guid = {} AND slot = {}",
+                    fields[0].Get<uint32>(), place.slot);
+                continue;
+            }
             place.x = fields[3].Get<float>();
             place.y = fields[4].Get<float>();
             place.level = fields[5].Get<uint8>();
@@ -1413,6 +1568,8 @@ uint32 Risk::RestorePlaces(BotRuntime& rt, ObjectGuid guid)
     for (DeathPlace const& place : itr->second)
         if (place.setAsideUntil > now)
         {
+            if (MapEntry const* mapEntry = sMapStore.LookupEntry(place.mapId); mapEntry && mapEntry->Instanceable())
+                continue;
             rt.AddAvoidArea(place.mapId, place.x, place.y, place.level,
                 uint32(std::min<uint64>(uint64(place.setAsideUntil - now) * IN_MILLISECONDS, MaxPlaceAreaMs)), true);
             ++restored;
@@ -1495,6 +1652,8 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
     // above its own level) left a level-3 character without any quest work in its starting area. `danger` gets the
     // spot's danger for the ranking.
     // A squad takes on more: the limit grows with the characters that stand together in it (Squads.h).
+    std::optional<SpawnPoint> flankBest;
+    float flankBestCost = 0.0f;
     auto usable = [&](SpawnPoint const& spawn, float& danger)
     {
         // The verdict every planner path uses (JudgeSpot): the level cap, what stands around, the fight's cost.
@@ -1563,6 +1722,16 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
                 EntersCamp(player, rt, spawn.mapId, player->GetPositionX(), player->GetPositionY(), spawn.x, spawn.y, &camp, &at,
                     OwnGroupYards, OwnCompanyYards))
             {
+                // Keep as a flank fallback in case every spawn is behind a camp on the straight chord (e.g. cave spawn
+                // reachable along a curved corridor that skirts another spawn's camp).
+                float const fCost = distance + danger * YardsPerDangerPoint;
+                if ((!flankBest || fCost < flankBestCost) &&
+                    (!zoneId || sWorldIndex.GetSpawnZone(spawn) == zoneId) &&
+                    sWorldIndex.GetSpawnRegion(spawn) == GetRegion(player))
+                {
+                    flankBest = spawn;
+                    flankBestCost = fCost;
+                }
                 LOG_DEBUG("module.ga.activity", "activity: {} leaves the spawn at ({:.0f}, {:.0f}) alone: its approach leads into the "
                     "middle of a camp ({} spawns of level {}-{}) after {:.0f} of {:.0f} yd", player->GetName(), spawn.x, spawn.y,
                     uint32(camp.count), uint32(camp.minLevel), uint32(camp.maxLevel), at, distance);
@@ -1734,6 +1903,27 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
             bestCost = cost;
             if (danger <= CalmDanger)
                 break;
+        }
+    }
+    // If no direct-chord spawn succeeded anywhere in the zone, check whether a usable non-camp spawn that only clipped
+    // another camp on its straight chord actually has a clean curved navmesh way around that camp (e.g. Fel Rock Spawn 2).
+    if (!best && flankBest && !player->GetMap()->Instanceable())
+    {
+        std::vector<NavPoint> corners;
+        float navLen = 0.0f;
+        if (sDungeonNav.FindWay(flankBest->mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+                flankBest->x, flankBest->y, flankBest->z, &corners, &navLen, player->GetMap()) &&
+            !corners.empty() && navLen <= StraightApproachYards * 2.5f)
+        {
+            bool waySafe = true;
+            for (std::size_t ci = 1; ci < corners.size() && waySafe; ++ci)
+            {
+                float const segEndDist = Dist2d(corners[ci].x, corners[ci].y, flankBest->x, flankBest->y);
+                if (segEndDist > 30.0f && InCampItCannotTake(player, rt, flankBest->mapId, corners[ci].x, corners[ci].y, corners[ci].z))
+                    waySafe = false;
+            }
+            if (waySafe)
+                return flankBest;
         }
     }
     return best;
@@ -2116,6 +2306,8 @@ uint32 Risk::GuardsNear(Player const* player, uint32 mapId, float x, float y, fl
 
 void Risk::SetPlaceAside(Player const* player, BotRuntime& rt, uint32 mapId, float x, float y, uint32 ms, uint8 level)
 {
+    if (MapEntry const* mapEntry = sMapStore.LookupEntry(mapId); mapEntry && mapEntry->Instanceable())
+        return;
     uint32 const unixNow = uint32(GameTime::GetGameTime().count());
     std::vector<DeathPlace>& places = deathPlaces[player->GetGUID().GetCounter()];
     DeathPlace* place = nullptr;
@@ -2141,6 +2333,10 @@ void Risk::SetPlaceAside(Player const* player, BotRuntime& rt, uint32 mapId, flo
 
 std::string Risk::OnDeath(Player* player, BotRuntime& rt, uint8 foeLevel, uint8 foes)
 {
+    // Dungeon/raid wipe deaths are managed by the dungeon conductor: never pollute open-world avoidAreas,
+    // ga_bot_death_place, guild-wide 8h broadcasts, or open-world IsStruggling from instance wipes.
+    if (player && player->GetMap() && player->GetMap()->Instanceable())
+        return "";
     NoteStruggle(player);
     Settings const settings = sBotSettings.For(player);
     if (!settings.riskEnable)
@@ -2349,7 +2545,7 @@ bool Risk::IsCautious(BotRuntime const& rt, uint8 level)
 
 void Risk::NoteStruggle(Player const* player)
 {
-    if (!player)
+    if (!player || (player->GetMap() && player->GetMap()->Instanceable()))
         return;
     struggleNotes[player->GetGUID().GetCounter()] = { std::max<uint32>(getMSTime(), 1), player->GetLevel() };
 }
@@ -2372,12 +2568,16 @@ bool Risk::IsStruggling(Player const* player)
 float Risk::EffectiveFightCostLimit(Player const* player)
 {
     float const base = sBotSettings.GetFloat(player, Setting::RiskMaxFightCostPercent);
-    return base * (IsStruggling(player) ? 0.8f : 1.2f);
+    // Confident bots get a 1.2x bonus; a single struggle drops the bonus back to the exact configured limit (1.0x)
+    // rather than slashing to 0.8x and refusing winnable 86-96% pulls at 100% HP.
+    return base * (IsStruggling(player) ? 1.0f : 1.2f);
 }
 
 int32 Risk::GroupLevelsBelowFor(Player const* player)
 {
-    return IsStruggling(player) ? Escape::GroupLevelsBelow : ConfidentGroupLevelsBelow;
+    // Confident: within 3 levels; struggling: within 5 levels (avoid jumping straight to 8 levels on one setback).
+    constexpr int32 StrugglingGroupLevelsBelow = 5;
+    return IsStruggling(player) ? StrugglingGroupLevelsBelow : ConfidentGroupLevelsBelow;
 }
 
 float Risk::CrowdTailFor(Player const* player, float foesAtOnce)

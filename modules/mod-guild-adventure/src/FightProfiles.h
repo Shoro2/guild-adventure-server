@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+class Action;
 class Player;
 class Spell;
 
@@ -73,6 +74,11 @@ namespace GuildAdventure::FightProfiles
 
     // What a character plays by now in an engine (nullptr: the default).
     Played const* Active(Player* player, uint8 engine);
+    // Millisecond timestamp (getMSTime()) of the character's most recent recorded cast (0: none yet).
+    uint32 LastCastMs(Player* player);
+    // Resolves the first-rank spell id (or on-use item spell id) of a FightProfiles action (0 if not a FightProfiles
+    // action). Sets optional flags for basic attacks (Auto Attack, Shoot Wand, Auto Shot, Throw) or usable items.
+    uint32 ActionSpellId(Player* bot, Action const* action, bool* isBasicAttack = nullptr, bool* isItem = nullptr);
     // Active combat profile's pull range in yards (0 = default by class/spec; 5..40 = approach range on pull only, no kiting).
     uint8 PullRange(Player* player);
     // Why the character does not play the profile of its slot (empty: it does, or it has none).
@@ -89,6 +95,9 @@ namespace GuildAdventure::FightProfiles
     void Keep(Player* player, bool groupSlot);
     // Every planner step of an AI-played character in a fight: the fallback of FC9.
     void WatchFight(Player* player);
+    // Mid-cast hygiene (combat and OOC): cancels resurrection if target is already alive/gone, and cancels
+    // FightProfile single-target casted heals when the target is topped or dead.
+    void StepCastCancel(Player* player);
     // Takes a character's profiles out at once (its AI goes away; a command).
     void Forget(Player* player);
 

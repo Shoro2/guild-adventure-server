@@ -8,12 +8,18 @@
 #include "Bag.h"
 #include "BotDriver.h"
 #include "BotSettings.h"
+#include "CellImpl.h"
+#include "Farming.h"
 #include "GameObject.h"
+#include "GridNotifiers.h"
+#include "GridNotifiersImpl.h"
 #include "GuildAdventureMgr.h"
+#include "GuildAdventureUtil.h"
 #include "Item.h"
 #include "Log.h"
 #include "LootMgr.h"
 #include "Map.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "OrderService.h"
 #include "MotionMaster.h"
@@ -23,6 +29,7 @@
 #include "QuestDef.h"
 #include "RiskModel.h"
 #include "Spell.h"
+#include "StorageService.h"
 #include "StringFormat.h"
 #include "Timer.h"
 #include "WorldSession.h"
@@ -440,6 +447,102 @@ bool Fishing::FindShore(Player* player, float x, float y, float z, float reach, 
     return found;
 }
 
+GameObject* Fishing::FindLiveSchool(Player* player, SpawnPoint const& spot, float range)
+{
+    if (!player || !player->IsInWorld())
+        return nullptr;
+    struct SchoolCheck
+    {
+        Player const* player;
+        SpawnPoint const& spot;
+        float range;
+        bool operator()(GameObject* go) const
+        {
+            if (!go || go->GetGoType() != GAMEOBJECT_TYPE_FISHINGHOLE || !go->isSpawned())
+                return false;
+            if (spot.entry && go->GetEntry() != spot.entry)
+                return false;
+            return go->GetExactDist2d(spot.x, spot.y) <= range && player->IsWithinDistInMap(go, range + 40.0f);
+        }
+    };
+    std::list<GameObject*> objects;
+    SchoolCheck check{ player, spot, range };
+    Acore::GameObjectListSearcher<SchoolCheck> searcher(player, objects, check);
+    Cell::VisitObjects(player, searcher, range + 40.0f);
+    GameObject* best = nullptr;
+    float bestDist = 0.0f;
+    for (GameObject* go : objects)
+    {
+        if (spot.spawnId && go->GetSpawnId() == spot.spawnId)
+            return go;
+        float const d = go->GetExactDist2d(spot.x, spot.y);
+        if (!best || d < bestDist)
+        {
+            best = go;
+            bestDist = d;
+        }
+    }
+    return best;
+}
+
+bool Fishing::FindShoreForSchool(Player* player, GameObject const* school, SpawnPoint& stand, float& orientation)
+{
+    if (!player || !school)
+        return false;
+    Map* map = player->GetMap();
+    float const sx = school->GetPositionX();
+    float const sy = school->GetPositionY();
+    float const sz = school->GetPositionZ();
+    constexpr float Radii[] = { 14.0f, 16.5f, 12.0f, 18.5f };
+    constexpr int Directions = 24;
+    bool found = false;
+    float bestScore = 0.0f;
+    for (float radius : Radii)
+    {
+        for (int i = 0; i < Directions; ++i)
+        {
+            float const angle = 2.0f * float(M_PI) * float(i) / float(Directions);
+            float const px = sx + std::cos(angle) * radius;
+            float const py = sy + std::sin(angle) * radius;
+            float const ground = map->GetHeight(player->GetPhaseMask(), px, py, sz + 15.0f, true, 60.0f);
+            if (ground <= INVALID_HEIGHT || sz < ground - 8.0f || sz > ground + 2.0f)
+                continue;
+            LiquidData const liquid = map->GetLiquidData(player->GetPhaseMask(), px, py, ground, player->GetCollisionHeight(), {});
+            if (liquid.Level > INVALID_HEIGHT && liquid.Status != LIQUID_MAP_NO_WATER && liquid.Level - ground > 0.5f)
+                continue;
+            SpawnPoint cand;
+            cand.mapId = uint16(player->GetMapId());
+            cand.x = px;
+            cand.y = py;
+            cand.z = ground;
+            if (!IsQuietWater(player, cand))
+                continue;
+            float pathLen = 0.0f;
+            float const walk = player->GetExactDist(px, py, ground);
+            if (walk > StandDistance)
+            {
+                if (!WalkReaches(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), px, py, ground, &pathLen))
+                    continue;
+                if (pathLen > std::max(ShoreReach * 2.5f, 90.0f))
+                    continue;
+            }
+            float const score = pathLen > 0.0f ? pathLen : walk;
+            if (found && score >= bestScore)
+                continue;
+            found = true;
+            bestScore = score;
+            stand = cand;
+            stand.entry = school->GetEntry();
+            stand.spawnId = school->GetSpawnId();
+            stand.gameObject = true;
+            orientation = std::atan2(sy - py, sx - px);
+        }
+        if (found)
+            break;
+    }
+    return found;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The task
 // ---------------------------------------------------------------------------------------------------------------
@@ -703,6 +806,286 @@ bool OrderService::PlanFishing(GuildBot const& bot, Player* player, BotRuntime& 
     return true;
 }
 
+bool OrderService::PlanFarmFish(AdventureGuild& guild, GuildBot& bot, Player* player, BotRuntime& rt, uint32 item,
+    GuildFarmOrder const* guildOrder, std::string& reason)
+{
+    reason.clear();
+    uint32 const guildOrderId = guildOrder ? guildOrder->id : 0u;
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
+    std::string const itemName = proto ? proto->Name1 : Acore::StringFormat("item {}", item);
+    if (!Fishing::CanFish(player))
+    {
+        reason = Acore::StringFormat("{} does not know Fishing (professions are not taught for farm orders)", bot.name);
+        return false;
+    }
+    uint32 const fishSkill = player->GetSkillValue(SKILL_FISHING);
+    uint8 const level = player->GetLevel();
+    Region const here = GetRegion(player);
+    float const minChance = float(std::clamp(sBotSettings.Get(player, Setting::FarmMinDropChance), 0, 100)) / 100.0f;
+    float const floorChance = sFarming.SourceFloor(item, player->GetTeamId(), minChance);
+
+    std::unordered_map<uint32, float> validSchools;
+    uint16 lowestNeed = 0;
+    for (auto const& [goEntry, yield] : sFarming.FarmSchoolYields(item))
+    {
+        if (yield < floorChance)
+            continue;
+        uint16 const req = sFarming.SchoolFishSkill(goEntry);
+        if (!req)
+            continue;
+        if (!lowestNeed || req < lowestNeed)
+            lowestNeed = req;
+        if (fishSkill >= req)
+            validSchools[goEntry] = yield;
+    }
+
+    std::unordered_map<uint32, float> validAreas;
+    std::unordered_set<uint32> validZones;
+    for (auto const& [areaOrZone, yield] : sFarming.FishZoneYields(item))
+    {
+        if (yield < floorChance)
+            continue;
+        AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaOrZone);
+        if (!area || (area->mapid != 0 && area->mapid != 1 && area->mapid != 530 && area->mapid != 571))
+            continue;
+        uint32 const zone = area->zone ? area->zone : areaOrZone;
+        if (sWorldIndex.IsRegionBeyondCap(GetRegion(area->mapid, zone)))
+            continue;
+        uint16 const req = Farming::FishSkillOfArea(areaOrZone, area->zone);
+        if (!lowestNeed || req < lowestNeed)
+            lowestNeed = req;
+        if (fishSkill < req)
+            continue;
+        ZoneTemplate const* zt = sGuildAdventureMgr.GetZone(zone);
+        if (zt && zt->minLevel > level)
+            continue;
+        validAreas[areaOrZone] = yield;
+        validZones.insert(zone);
+    }
+
+    if (validSchools.empty() && validAreas.empty())
+    {
+        if (lowestNeed && fishSkill < lowestNeed)
+            reason = Acore::StringFormat("{} needs Fishing {} (it has {}; professions are not taught for farm orders)",
+                bot.name, uint32(lowestNeed), fishSkill);
+        else
+            reason = "no safe fishing water or school of it fits its level and skill";
+        return false;
+    }
+
+    // Separate multiple guild workers across different schools/spots.
+    std::vector<SpawnPoint> otherFishSpots;
+    for (auto const& [otherGuid, otherBot] : guild.bots)
+    {
+        if (otherGuid == bot.guid)
+            continue;
+        if (BotRuntime const* ort = GetRuntime(otherGuid); ort && ort->task.hasSpot && ort->task.spot.mapId == player->GetMapId() &&
+            (ort->task.kind == TaskKind::Fish || (ort->task.kind == TaskKind::Travel && ort->task.fishTrip)))
+            otherFishSpots.push_back(ort->task.spot);
+    }
+    auto nearOther = [&](SpawnPoint const& sp) -> bool
+    {
+        for (SpawnPoint const& o : otherFishSpots)
+            if (std::hypot(o.x - sp.x, o.y - sp.y) <= 45.0f)
+                return true;
+        return false;
+    };
+
+    auto startFish = [&](SpawnPoint const& spot, std::string const& targetName, bool isSchool, bool haveStand, float orient) -> bool
+    {
+        float const dist = Dist2d(player, spot);
+        std::string const zone = GetAreaName(sWorldIndex.GetSpawnZone(spot));
+        if (!haveStand && dist > 140.0f)
+        {
+            BotTask trip;
+            trip.kind = TaskKind::Travel;
+            trip.gatherRound = true;
+            trip.fishTrip = true;
+            trip.fishNear = spot.gameObject || isSchool;
+            trip.fishSchool = isSchool;
+            trip.farmItem = item;
+            trip.farmGuildOrder = guildOrderId;
+            trip.hasSpot = true;
+            trip.spot = spot;
+            trip.targetName = targetName;
+            StartTask(player, rt, trip);
+            LOG_INFO(ActivityLog, "activity: {} (level {}) farms {} by fishing: travels to {} in {} ({:.0f} yd away, Fishing {}{})",
+                bot.name, uint32(level), itemName, targetName, zone.empty() ? "the open world" : zone, dist,
+                player->GetPureSkillValue(SKILL_FISHING),
+                guildOrderId ? Acore::StringFormat("; guild farm order #{}", guildOrderId) : std::string());
+            rt.why = Acore::StringFormat("{} {}: travelling to {} to fish", guildOrder ? "Guild farm" : "Farming",
+                itemName, targetName);
+            return true;
+        }
+        BotTask task;
+        task.kind = TaskKind::Fish;
+        task.hasSpot = true;
+        task.spot = spot;
+        task.targetName = targetName;
+        task.farmItem = item;
+        task.fishItem = item;
+        task.fishSchool = isSchool;
+        task.farmGuildOrder = guildOrderId;
+        task.fishStand = haveStand;
+        task.fishOrientation = orient;
+        StartTask(player, rt, task);
+        LOG_INFO(ActivityLog, "activity: {} (level {}) farms {} by fishing at {} in {} (Fishing {}{})",
+            bot.name, uint32(level), itemName, targetName, zone.empty() ? "the open world" : zone,
+            player->GetPureSkillValue(SKILL_FISHING),
+            guildOrderId ? Acore::StringFormat("; guild farm order #{}", guildOrderId) : std::string());
+        rt.why = Acore::StringFormat("{} {}: fishing at {}", guildOrder ? "Guild farm" : "Farming", itemName, targetName);
+        return true;
+    };
+
+    // 1. Prefer live fishing schools that hold the item (100 % catch rate + high school drop chance, e.g. Stonescale Eel Swarm).
+    if (!validSchools.empty())
+    {
+        struct SchoolCand
+        {
+            float score = 0.0f;
+            SpawnPoint const* pool = nullptr;
+        };
+        std::vector<SchoolCand> cands;
+        for (SpawnPoint const& pool : sProfessions.GetFishingPools(player->GetMapId()))
+        {
+            auto sItr = validSchools.find(pool.entry);
+            if (sItr == validSchools.end())
+                continue;
+            if (sWorldIndex.GetSpawnRegion(pool) != here)
+                continue;
+            if (rt.IsAvoided(pool) || rt.IsInAvoidedArea(pool.mapId, pool.x, pool.y, level))
+                continue;
+            if (IsSpawnDown(player, pool))
+                continue;
+            uint32 const zone = sWorldIndex.GetSpawnZone(pool);
+            uint32 const area = sWorldIndex.GetSpawnArea(pool);
+            if (fishSkill < Farming::FishSkillOfArea(area, zone))
+                continue;
+            ZoneTemplate const* zt = sGuildAdventureMgr.GetZone(zone);
+            if (zt && zt->minLevel > level)
+                continue;
+            float const dist = Dist2d(player, pool);
+            float const score = (dist + 300.0f) / std::sqrt(std::clamp(sItr->second, 0.05f, 5.0f)) + (nearOther(pool) ? 3000.0f : 0.0f);
+            cands.push_back({ score, &pool });
+        }
+        std::sort(cands.begin(), cands.end(), [](SchoolCand const& a, SchoolCand const& b) { return a.score < b.score; });
+        std::size_t const looked = std::min<std::size_t>(cands.size(), 30);
+        for (std::size_t i = 0; i < looked; ++i)
+        {
+            SpawnPoint const& pool = *cands[i].pool;
+            if (!Risk::JudgeSpot(player, rt, pool).usable || !Fishing::IsQuietWater(player, pool))
+                continue;
+            GameObjectTemplate const* goInfo = sObjectMgr->GetGameObjectTemplate(pool.entry);
+            std::string const label = goInfo ? goInfo->name : std::string("a school of fish");
+            return startFish(pool, label, true, false, 0.0f);
+        }
+    }
+
+    // 2. Open water in a matching zone/area on the current landmass.
+    if (!validAreas.empty())
+    {
+        auto areaMatches = [&](uint32 areaId, uint32 zoneId) -> bool
+        {
+            return validAreas.count(areaId) > 0 || validAreas.count(zoneId) > 0;
+        };
+        // Already in a matching zone/area: fish at quiet water nearby.
+        if (areaMatches(player->GetAreaId(), player->GetZoneId()) &&
+            Fishing::CatchChance(player, player->GetZoneId(), player->GetAreaId()) >= 25)
+        {
+            SpawnPoint stand;
+            float orient = 0.0f;
+            if (Fishing::FindShore(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), 100.0f, stand, orient) &&
+                !rt.IsInAvoidedArea(stand.mapId, stand.x, stand.y, level) && Fishing::IsQuietWater(player, stand))
+                return startFish(stand, GetAreaName(player->GetZoneId()), false, true, orient);
+        }
+
+        // Any fishing pool in a matching zone marks deep, fishable water.
+        std::vector<std::pair<float, SpawnPoint const*>> waterSpots;
+        for (SpawnPoint const& pool : sProfessions.GetFishingPools(player->GetMapId()))
+        {
+            if (sWorldIndex.GetSpawnRegion(pool) != here)
+                continue;
+            if (rt.IsAvoided(pool) || rt.IsInAvoidedArea(pool.mapId, pool.x, pool.y, level))
+                continue;
+            uint32 const zone = sWorldIndex.GetSpawnZone(pool);
+            uint32 const area = sWorldIndex.GetSpawnArea(pool);
+            if (!areaMatches(area, zone) || Fishing::CatchChance(player, zone, area) < 25)
+                continue;
+            float const yield = validAreas.count(area) ? validAreas[area] : validAreas[zone];
+            float const score = (Dist2d(player, pool) + 300.0f) / std::sqrt(std::clamp(yield, 0.05f, 5.0f));
+            waterSpots.emplace_back(score, &pool);
+        }
+        std::sort(waterSpots.begin(), waterSpots.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+        std::size_t const looked = std::min<std::size_t>(waterSpots.size(), 30);
+        for (std::size_t i = 0; i < looked; ++i)
+        {
+            SpawnPoint const& pool = *waterSpots[i].second;
+            if (!Risk::JudgeSpot(player, rt, pool).usable || !Fishing::IsQuietWater(player, pool))
+                continue;
+            std::string const zName = GetAreaName(sWorldIndex.GetSpawnZone(pool));
+            return startFish(pool, zName.empty() ? "the water" : ("the water in " + zName), false, false, 0.0f);
+        }
+
+        // Fallback: shore near an inn, flight master or zone hub in a matching zone.
+        for (uint32 zone : validZones)
+        {
+            ZoneHub const* hub = sWorldIndex.GetHub(zone, player->GetTeamId());
+            if (!hub || hub->mapId != player->GetMapId())
+                continue;
+            SpawnPoint spot;
+            spot.mapId = uint16(hub->mapId);
+            spot.x = hub->x;
+            spot.y = hub->y;
+            spot.z = hub->z;
+            if (sWorldIndex.GetSpawnRegion(spot) != here || rt.IsInAvoidedArea(spot.mapId, spot.x, spot.y, level))
+                continue;
+            if (!Risk::JudgeSpot(player, rt, spot).usable)
+                continue;
+            std::string const zName = GetAreaName(zone);
+            return startFish(spot, zName.empty() ? "the water" : ("the water in " + zName), false, false, 0.0f);
+        }
+    }
+
+    // 3. Cross-continent voyage to a matching school or open-water zone on another landmass within the level cap.
+    constexpr uint32 OpenMaps[] = { 0, 1, 530, 571 };
+    for (uint32 mapId : OpenMaps)
+    {
+        if (sWorldIndex.IsRegionBeyondCap(GetRegion(mapId, 0)))
+            continue;
+        for (SpawnPoint const& pool : sProfessions.GetFishingPools(mapId))
+        {
+            Region const targetRegion = sWorldIndex.GetSpawnRegion(pool);
+            if (targetRegion == Region::None || targetRegion == here || sWorldIndex.IsRegionBeyondCap(targetRegion))
+                continue;
+            uint32 const zone = sWorldIndex.GetSpawnZone(pool);
+            uint32 const area = sWorldIndex.GetSpawnArea(pool);
+            bool const matchSchool = validSchools.count(pool.entry) && fishSkill >= Farming::FishSkillOfArea(area, zone);
+            bool const matchArea = validAreas.count(area) || validAreas.count(zone);
+            if (!matchSchool && !matchArea)
+                continue;
+            ZoneTemplate const* zt = sGuildAdventureMgr.GetZone(zone);
+            if (zt && zt->minLevel > level)
+                continue;
+            if (TravelLink const* link = CrossingTowards(player, rt, here, targetRegion, pool.mapId, pool.x, pool.y, pool.z, 0, 0, true))
+            {
+                LOG_INFO(ActivityLog, "activity: {} (level {}) farms {} by fishing: travelling from {} to {} ({} from {} to {})",
+                    bot.name, uint32(level), itemName, ToString(here), ToString(targetRegion), link->name, link->fromName, link->toName);
+                StartVoyage(player, rt, *link);
+                rt.task.farmItem = item;
+                rt.task.fishTrip = true;
+                rt.task.farmGuildOrder = guildOrderId;
+                rt.why = Acore::StringFormat("{} {}: travelling to {} to fish ({})", guildOrder ? "Guild farm" : "Farming",
+                    itemName, ToString(targetRegion), link->name);
+                return true;
+            }
+            break;
+        }
+    }
+
+    reason = "no safe fishing water or school of it is currently reachable";
+    return false;
+}
+
 bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildBot& bot, Player* player, BotRuntime& rt)
 {
     BotTask& task = rt.task;
@@ -724,7 +1107,7 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
         RestoreWeapon(player, rt);
         return false;
     }
-    // What it is here for: the fish of a quest, or its skill.
+    // What it is here for: the fish of a quest, a farm order (FA-4), or its skill.
     Quest const* quest = task.questId ? sObjectMgr->GetQuestTemplate(task.questId) : nullptr;
     if (task.questId)
     {
@@ -738,6 +1121,46 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
             ClearTask(rt, 0, "objective done");
             RestoreWeapon(player, rt);
             return false;
+        }
+    }
+    else if (task.farmItem)
+    {
+        if (task.farmGuildOrder)
+        {
+            GuildFarmOrder const* gfo = sFarming.FindOrder(task.farmGuildOrder);
+            if (!gfo || (gfo->targetStock && gfo->progress >= gfo->targetStock))
+            {
+                ClearTask(rt, 0, "guild farm target reached");
+                RestoreWeapon(player, rt);
+                return false;
+            }
+        }
+        else if (bot.order.type == OrderType::Farm && bot.order.farmTarget)
+        {
+            uint32 const owner = sStorageService.GetStorageOwnerOf(player);
+            uint32 const stock = (owner ? sStorageService.GetStoredOfEntry(owner, task.farmItem) : 0) + player->GetItemCount(task.farmItem);
+            if (stock >= bot.order.farmTarget)
+            {
+                ClearTask(rt, 0, "farm target reached");
+                RestoreWeapon(player, rt);
+                return false;
+            }
+        }
+        // When fishing a specific school, stop as soon as it despawns (no channel running) so PlanFarm picks the next school.
+        if (task.fishSchool && task.fishStand && !player->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
+        {
+            GameObject* school = Fishing::FindLiveSchool(player, task.spot, 35.0f);
+            if (!school)
+            {
+                LOG_INFO(ActivityLog, "activity: {} finished fishing {} (school despawned after {} catches in {} casts)",
+                    bot.name, task.targetName, task.fishCaught, task.fishCasts);
+                rt.Avoid(task.spot, 5 * MINUTE * IN_MILLISECONDS);
+                ClearTask(rt, 0, "school fished out");
+                RestoreWeapon(player, rt);
+                return false;
+            }
+            task.fishOrientation = std::atan2(school->GetPositionY() - player->GetPositionY(),
+                school->GetPositionX() - player->GetPositionX());
         }
     }
     else if (task.fishCasts >= (task.fishCastLimit ? task.fishCastLimit : SkillCasts) || !Professions::HasWork(bot, player, SKILL_FISHING))
@@ -787,7 +1210,23 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
         SpawnPoint stand;
         float orientation = 0.0f;
         SpawnPoint const place = task.spot;
-        if (!Fishing::FindShore(player, place.x, place.y, player->GetPositionZ(), ShoreReach, stand, orientation))
+        bool shoreFound = false;
+        if (task.fishSchool)
+        {
+            GameObject* school = Fishing::FindLiveSchool(player, place, 55.0f);
+            if (!school)
+            {
+                LOG_INFO(ActivityLog, "activity: {} reached {} at ({:.0f}, {:.0f}) map {}, but the school is gone",
+                    bot.name, task.targetName, place.x, place.y, uint32(place.mapId));
+                rt.Avoid(place, 5 * MINUTE * IN_MILLISECONDS);
+                ClearTask(rt, 0, "school gone");
+                return false;
+            }
+            shoreFound = Fishing::FindShoreForSchool(player, school, stand, orientation);
+        }
+        if (!shoreFound)
+            shoreFound = Fishing::FindShore(player, place.x, place.y, player->GetPositionZ(), ShoreReach, stand, orientation);
+        if (!shoreFound)
         {
             LOG_INFO(ActivityLog, "activity: {} finds no spot to fish from at ({:.0f}, {:.0f}) map {}", bot.name, place.x, place.y,
                 uint32(place.mapId));
@@ -886,13 +1325,16 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
         GameObject* bobber = player->GetGameObject(spell);
         if (bobber && bobber->getLootState() == GO_READY)
         {
-            ObjectGuid const guid = bobber->GetGUID();
             bobber->Use(player);
-            if (player->GetLootGUID() == guid)
+            // Open water opens loot on the bobber itself; a fishing school (GAMEOBJECT_TYPE_FISHINGHOLE) opens loot
+            // on the school gameobject (GameObject.cpp:1912 -> fishingHole->Use(player) -> SendLoot(fishingHole)).
+            ObjectGuid const lootGuid = player->GetLootGUID();
+            if (!lootGuid.IsEmpty())
             {
-                if (TakeCatch(player, bobber))
+                GameObject* lootObj = (lootGuid == bobber->GetGUID()) ? bobber : ObjectAccessor::GetGameObject(*player, lootGuid);
+                if (lootObj && TakeCatch(player, lootObj))
                     ++task.fishCaught;
-                player->GetSession()->DoLootRelease(guid);
+                player->GetSession()->DoLootRelease(lootGuid);
             }
         }
         return true;
@@ -932,8 +1374,19 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
     }
     task.fishFailed = 0;
     ++task.fishCasts;
-    rt.why = task.questId ? Acore::StringFormat("Fishing for \"{}\" ({} of {} casts caught something)", quest ? quest->GetTitle() : "a quest",
-        task.fishCaught, task.fishCasts) : Acore::StringFormat("Profession mode: fishing (Fishing {} of {}, cast {} of {})",
-        player->GetPureSkillValue(SKILL_FISHING), player->GetPureMaxSkillValue(SKILL_FISHING), task.fishCasts, SkillCasts);
+    if (task.questId)
+        rt.why = Acore::StringFormat("Fishing for \"{}\" ({} of {} casts caught something)", quest ? quest->GetTitle() : "a quest",
+            task.fishCaught, task.fishCasts);
+    else if (task.farmItem)
+    {
+        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(task.farmItem);
+        rt.why = Acore::StringFormat("{} {}: fishing at {} ({} caught, {} casts)",
+            task.farmGuildOrder ? "Guild farm" : "Farming",
+            proto ? proto->Name1 : Acore::StringFormat("item {}", task.farmItem),
+            task.targetName, task.fishCaught, task.fishCasts);
+    }
+    else
+        rt.why = Acore::StringFormat("Profession mode: fishing (Fishing {} of {}, cast {} of {})",
+            player->GetPureSkillValue(SKILL_FISHING), player->GetPureMaxSkillValue(SKILL_FISHING), task.fishCasts, SkillCasts);
     return true;
 }

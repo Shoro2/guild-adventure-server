@@ -28,8 +28,12 @@ function State.Reset()
     -- Dungeons and raids by id (docs/protocol.md §7.20): { id, map, n, min, max, tgt, size, raid, gl }
     State.dungeons = {}
     State.dungeonsLoaded = false
-    -- The guild's dungeon runs (docs/protocol.md "Dungeon runs"): { g, d, dn, ph, b, of, nb, w, left, done, min, m, why }
+    -- The guild's dungeon runs (docs/protocol.md "Dungeon runs"): { g, d, dn, ph, b, of, nb, w, left, done, min, m, why, rid }
     State.dungeonRuns = {}
+    -- Persistent dungeon & raid run chronicle (DHIST / DRDET)
+    State.dungeonHistory = {}
+    State.dungeonHistoryLoaded = false
+    State.dungeonRunDetail = nil
     -- The preparation step: the server's fight rules { tl, em, cp, cpon, ff } and what the guild storage holds for a
     -- run: { e, n, q, k, amt, lvl }
     State.dungeonPrep = { rules = {}, items = {}, loaded = false }
@@ -66,6 +70,8 @@ function State.Reset()
     -- Bot behaviour settings (docs/bot-settings.md): the schema (SETDEFS) and the values (SETVALS / SETVAL).
     -- values[0] = the guild's own values, values[g] = one guild character's own values; each { [id] = value }.
     State.settings = { sv = 0, cats = {}, defs = {}, byId = {}, byKey = {}, values = { [0] = {} }, loaded = false }
+    -- Configurable gear stat weights (StatWeights.h): summary counts + lazily fetched SWVALS views.
+    State.statWeights = { on = true, loaded = false, guildCounts = {}, botCounts = {}, views = {} }
     -- Wave 5: per-bot order queues, guild attention inbox, daily zone bounties.
     State.orderQueues = {}
     State.inbox = {}
@@ -431,6 +437,38 @@ function State.SetDungeonRuns(list)
     State.dungeonRuns = list or {}
 end
 
+function State.SetDungeonHistory(list)
+    State.dungeonHistory = list or {}
+    State.dungeonHistoryLoaded = true
+    GA.Fire("DUNGEON_HISTORY")
+end
+
+function State.SetDungeonRunDetail(meta, items)
+    meta = meta or {}
+    if meta.found == false then
+        State.dungeonRunDetail = nil
+        GA.Fire("DUNGEON_HISTORY")
+        return
+    end
+    local bosses, loot, deaths = {}, {}, {}
+    for _, row in ipairs(items or {}) do
+        if row._op == "DRBOSS" then
+            bosses[#bosses + 1] = row
+        elseif row._op == "DRLOOT" then
+            loot[#loot + 1] = row
+        elseif row._op == "DRDEATH" then
+            deaths[#deaths + 1] = row
+        end
+    end
+    State.dungeonRunDetail = {
+        summary = meta,
+        bosses = bosses,
+        loot = loot,
+        deaths = deaths,
+    }
+    GA.Fire("DUNGEON_HISTORY")
+end
+
 -- The dungeon run a bot is part of (it leads it or is in its group), nil: none.
 function State.BotDungeonRun(g)
     for _, run in ipairs(State.dungeonRuns) do
@@ -676,7 +714,7 @@ local function ApplyTuples(tuples, qi)
             if n > 0 then
                 -- sell: vendor price per item; ds: Enchanting skill to disenchant it from the storage, -1 = cannot;
                 -- inv: the inventory type (the slot it goes in), nil from an older server; res: what the bots leave there;
-                -- cat: the category when the class does not say it ("darkmoon"), nil otherwise
+                -- cat: the category when the class does not say it ("darkmoon", "tokens", "reputation", "collection"), nil otherwise
                 local cat = t[10]
                 if cat == "" then
                     cat = nil
@@ -1237,4 +1275,52 @@ function State.SetBugSaved(res)
     end
     State.bugReport.lastSaved = res
     GA.Fire("BUG_SAVED", res)
+end
+
+-------------------------------------------------------------------------------
+-- Configurable gear stat weights
+-------------------------------------------------------------------------------
+
+function State.SWSpecKey(cls, tab, var, ph)
+    return string.format("%d:%d:%d:%d", tonumber(cls) or 0, tonumber(tab) or 0, tonumber(var) or 0, tonumber(ph) or 0)
+end
+
+function State.SWViewKey(g, cls, tab, var, ph)
+    if (tonumber(g) or 0) > 0 then
+        return "bot:" .. tostring(tonumber(g))
+    end
+    return "guild:" .. State.SWSpecKey(cls, tab, var, ph)
+end
+
+function State.ReplaceStatWeightsSummary(meta, records)
+    local sw = State.statWeights
+    sw.on = not meta or meta.on ~= false
+    sw.guildCounts = {}
+    sw.botCounts = {}
+    for _, r in ipairs(records or {}) do
+        if r.cls then
+            sw.guildCounts[State.SWSpecKey(r.cls, r.tab, r.var, r.ph)] = r.n or 0
+        elseif r.g then
+            sw.botCounts[r.g] = r.n or 0
+        end
+    end
+    sw.loaded = true
+    GA.Fire("STAT_WEIGHTS")
+end
+
+function State.ReplaceStatWeights(meta, records)
+    meta = meta or {}
+    local sw = State.statWeights
+    sw.on = meta.on ~= false
+    local key = State.SWViewKey(meta.g or 0, meta.cls or 0, meta.tab or 0, meta.var or 0, meta.ph or 0)
+    sw.views[key] = { meta = meta, rows = records or {} }
+    GA.Fire("STAT_WEIGHTS")
+end
+
+function State.StatWeightCountForGuildTotal()
+    local total = 0
+    for _, n in pairs(State.statWeights.guildCounts or {}) do
+        total = total + (n or 0)
+    end
+    return total
 end

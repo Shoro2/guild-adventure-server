@@ -16,7 +16,6 @@ local ICONS = {
     instant_flight = "Interface\\Icons\\Ability_Mount_Gryphon_01",
     all_flight_paths = "Interface\\Icons\\INV_Misc_Map_01",
     shared_flight_paths = "Interface\\Icons\\INV_Letter_08",
-    materials_storage = "Interface\\Icons\\INV_Misc_Bag_10",
     drop_chance = "Interface\\Icons\\INV_Misc_Gem_01",
     craft_speed = "Interface\\Icons\\Trade_BlackSmithing",
     gather_speed = "Interface\\Icons\\Trade_Mining",

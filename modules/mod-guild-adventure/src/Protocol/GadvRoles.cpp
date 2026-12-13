@@ -7,6 +7,7 @@
 #include "BotSettings.h"
 #include "StorageService.h"
 #include <optional>
+#include "DungeonHistory.h"
 #include "DungeonRoles.h"
 #include "DungeonSupplies.h"
 #include "GuildAdventureMgr.h"
@@ -118,7 +119,7 @@ void GadvProtocol::OnDungeonStart(uint32 accountId, AdventureGuild& guild, Messa
         options.hasRules = true;
         options.rules = OrderService::DefaultFightRules();
         options.rules.tankLeadSeconds = uint32(std::max<int64>(message.GetInt("tl").value_or(options.rules.tankLeadSeconds), 0));
-        options.rules.emergencyHealth = uint32(std::max<int64>(message.GetInt("em").value_or(options.rules.emergencyHealth), 0));
+        options.rules.emergencyHealth = uint32(std::clamp<int64>(message.GetInt("em").value_or(options.rules.emergencyHealth), 30, 100));
         options.rules.carefulPullPack = uint32(std::max<int64>(message.GetInt("cp").value_or(options.rules.carefulPullPack), 2));
         options.rules.carefulPulls = message.GetBool("cpon").value_or(options.rules.carefulPulls);
         options.rules.focusFleeing = message.GetBool("ff").value_or(options.rules.focusFleeing);
@@ -175,12 +176,14 @@ void GadvProtocol::SendDungeonRuns(uint32 accountId, AdventureGuild& guild, bool
         record.Set("g", run.leader.GetCounter()).Set("d", run.dungeon).Set("dn", run.name).Set("ph", uint32(run.phase))
             .Set("b", uint32(run.bossesDown)).Set("of", uint32(run.bosses)).Set("nb", run.nextBoss).Set("w", uint32(run.wipes))
             .Set("left", run.runsLeft).Set("done", run.runsDone).Set("min", run.minutes).Set("m", members).Set("why", run.why);
+        if (run.historyRunId)
+            record.Set("rid", run.historyRunId);
         if (run.farmItem)
             record.Set("fi", run.farmItem).Set("fin", run.farmItemName).Set("fd", run.farmDone).Set("ft", run.farmTotal);
         // (The minutes are left out of what counts as a change: the block would go out every minute for nothing.)
-        text += Acore::StringFormat("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{};", run.leader.GetCounter(), run.dungeon, uint32(run.phase),
+        text += Acore::StringFormat("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{};", run.leader.GetCounter(), run.dungeon, uint32(run.phase),
             uint32(run.bossesDown), run.nextBoss, uint32(run.wipes), run.runsLeft, run.runsDone, members, run.why,
-            run.farmItem, run.farmDone, run.farmTotal);
+            run.farmItem, run.farmDone, run.farmTotal, run.historyRunId);
         records.push_back(std::move(record));
     }
     Link& link = _links[accountId];
@@ -216,4 +219,107 @@ void GadvProtocol::SendDungeonPrep(uint32 accountId, AdventureGuild& guild)
     SendBlock(accountId, "DPREP", records, Message("DPREP_BEGIN").Set("tl", rules.tankLeadSeconds).Set("em", rules.emergencyHealth)
         .Set("cp", rules.carefulPullPack).Set("cpon", rules.carefulPulls).Set("ff", rules.focusFleeing).Set("md", uint32(rules.mode))
         .Set("gr", rules.gatherYards).Set("gc", rules.gatherCount));
+}
+
+// GET what=drunhist [d=<dungeonId>]: block DHIST with DHIST_ROW records (live runs first, then recent past runs).
+void GadvProtocol::SendDungeonHistory(uint32 accountId, AdventureGuild& guild, uint32 dungeonFilter)
+{
+    std::vector<Message> records;
+    for (DungeonHistory::RunSummary const& s : sDungeonHistory.ListRuns(guild.ownerAccount, dungeonFilter, 50))
+    {
+        records.push_back(Message("DHIST_ROW")
+            .Set("id", s.runId)
+            .Set("d", s.dungeonId)
+            .Set("dn", s.dungeonName)
+            .Set("raid", s.isRaid)
+            .Set("lg", s.leaderGuid)
+            .Set("ln", s.leaderName)
+            .Set("st", s.startedAt)
+            .Set("et", s.endedAt)
+            .Set("dur", s.durationSec)
+            .Set("out", uint32(s.outcome))
+            .Set("ot", s.outcomeText)
+            .Set("bk", uint32(s.bossesKilled))
+            .Set("bt", uint32(s.bossesTotal))
+            .Set("tk", s.trashKilled)
+            .Set("dt", s.deathsTotal)
+            .Set("wt", s.wipesTotal)
+            .Set("gc", s.goldCopper)
+            .Set("lc", s.lootCount)
+            .Set("rc", uint32(s.rosterCount)));
+    }
+    SendBlock(accountId, "DHIST", records, Message("DHIST_BEGIN").Set("d", dungeonFilter));
+}
+
+// GET what=drundetail id=<runId>: block DRDET with run summary in DRDET_BEGIN + DRBOSS, DRLOOT, DRDEATH records.
+void GadvProtocol::SendDungeonRunDetail(uint32 accountId, AdventureGuild& guild, uint32 runId)
+{
+    std::optional<DungeonHistory::RunDetail> detail = sDungeonHistory.GetRunDetail(guild.ownerAccount, runId);
+    if (!detail)
+    {
+        SendBlock(accountId, "DRDET", {}, Message("DRDET_BEGIN").Set("id", runId).Set("found", false));
+        return;
+    }
+    DungeonHistory::RunSummary const& s = detail->summary;
+    Message begin("DRDET_BEGIN");
+    begin.Set("found", true)
+        .Set("id", s.runId)
+        .Set("d", s.dungeonId)
+        .Set("dn", s.dungeonName)
+        .Set("raid", s.isRaid)
+        .Set("lg", s.leaderGuid)
+        .Set("ln", s.leaderName)
+        .Set("st", s.startedAt)
+        .Set("et", s.endedAt)
+        .Set("dur", s.durationSec)
+        .Set("out", uint32(s.outcome))
+        .Set("ot", s.outcomeText)
+        .Set("bk", uint32(s.bossesKilled))
+        .Set("bt", uint32(s.bossesTotal))
+        .Set("tk", s.trashKilled)
+        .Set("dt", s.deathsTotal)
+        .Set("wt", s.wipesTotal)
+        .Set("gc", s.goldCopper)
+        .Set("lc", s.lootCount)
+        .Set("rc", uint32(s.rosterCount))
+        .Set("ros", s.rosterText);
+
+    std::vector<Message> records;
+    records.reserve(detail->bosses.size() + detail->loot.size() + detail->deaths.size());
+    for (DungeonHistory::BossMarker const& b : detail->bosses)
+    {
+        records.push_back(Message("DRBOSS")
+            .Set("ord", uint32(b.bossOrder))
+            .Set("e", b.bossEntry)
+            .Set("n", b.bossName)
+            .Set("t", b.offsetSec)
+            .Set("w", uint32(b.wipesBefore)));
+    }
+    for (DungeonHistory::LootRow const& l : detail->loot)
+    {
+        records.push_back(Message("DRLOOT")
+            .Set("t", l.offsetSec)
+            .Set("e", l.itemEntry)
+            .Set("n", l.itemName)
+            .Set("q", uint32(l.quality))
+            .Set("c", uint32(l.count))
+            .Set("dp", uint32(l.disposition))
+            .Set("rt", uint32(l.rollType))
+            .Set("wg", l.winnerGuid)
+            .Set("wn", l.winnerName)
+            .Set("wc", uint32(l.winnerClass))
+            .Set("src", l.sourceName));
+    }
+    for (DungeonHistory::DeathRow const& d : detail->deaths)
+    {
+        records.push_back(Message("DRDEATH")
+            .Set("t", d.offsetSec)
+            .Set("w", d.isWipe)
+            .Set("vn", d.victimName)
+            .Set("vc", uint32(d.victimClass))
+            .Set("ke", d.killerEntry)
+            .Set("kn", d.killerName)
+            .Set("sp", d.spellName));
+    }
+    SendBlock(accountId, "DRDET", records, begin);
 }

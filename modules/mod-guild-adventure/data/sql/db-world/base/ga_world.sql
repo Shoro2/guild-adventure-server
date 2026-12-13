@@ -196,7 +196,7 @@ INSERT INTO `ga_perk_template` (`id`, `perk_key`, `name`, `costs`, `vals`, `unit
 (6,  'no_reagents',       'Reagent-Free',       '150',                '1',              '',  'class spells need no reagents'),
 (7,  'instant_flight',    'Instant Flights',    '400',                '1',              '',  'flights from a flight master land at once'),
 (8,  'all_flight_paths',  'Cartographers',      '250',                '1',              '',  'every flight path of your faction is known'),
-(9,  'materials_storage', 'Material Haulers',   '100',                '1',              '',  'loot goes into the guild storage by itself: what the bots loot, and the crafting materials you loot yourself'),
+-- id 9 ('materials_storage', Material Haulers) retired: the guild storage is permanently unlocked from the start (per-bot access: Storage.Access).
 (10, 'drop_chance',       'Lucky Finds',        '50,100,200,350,500', '5,10,15,20,25',  '%', '+{}% drop chance for items up to rare'),
 (11, 'craft_speed',       'Master Crafters',    '50,100,200,350,500', '10,20,30,40,50', '%', '+{}% crafting speed'),
 (12, 'gather_speed',      'Quick Hands',        '50,100,200,350,500', '10,20,30,40,50', '%', '+{}% mining, herb gathering and skinning speed'),
@@ -277,9 +277,6 @@ INSERT INTO `ga_quest_event_template` (`quest_id`, `kind`, `npc_entry`, `end_ent
 (4740,  'clear', 10323, 0,  'WANTED: Murkdeep!: no Greymist Warrior or Hunter alive near his spot, three waves, then he comes'),
 (4491,  'lead', 9999, 9997, 'A Little Help From My Friends: Ringo follows to Spraggle Frock and faints (Spraggle''s Canteen)'),
 (5321,  'lead', 11218, 11219, 'The Sleeper Has Awakened: Kerlonian follows to Liladris and falls asleep (Horn of Awakening)'),
-(4285,  'talk_go', 164955, 0, 'The Northern Pylon: inspect Northern Crystal Pylon in Un''Goro Crater'),
-(4287,  'talk_go', 164957, 0, 'The Eastern Pylon: inspect Eastern Crystal Pylon in Un''Goro Crater'),
-(4288,  'talk_go', 164956, 0, 'The Western Pylon: inspect Western Crystal Pylon in Un''Goro Crater'),
 (5943,  'none', 11626, 0,   'Gizelton Caravan: a caravan escort in a C++ script'),
 (11198, 'none', 23905, 0,   'Take Down Tethyr!: needs the cannons of Theramore');
 

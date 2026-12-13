@@ -272,7 +272,7 @@ public:
     // A mining or herb node within `range` that is ready and that the character's skill opens.
     // With `skipGrey`: ignores grey nodes (skill >= required + 100) and prefers the highest-skill available tier
     // (smallest skill - required), then closest. With `onlySkill`: restricts to SKILL_MINING or SKILL_HERBALISM.
-    static GameObject* FindNode(Player* player, float range, bool skipGrey = false, uint32 onlySkill = 0);
+    static GameObject* FindNode(Player* player, float range, bool skipGrey = false, uint32 onlySkill = 0, uint32 farmItem = 0);
 
     // Tracks characters currently on a profession-leveling mission (OrderType::Craft or gathering catch-up) so both
     // the world-thread planner and map-thread AutoLoot ignore grey mining/herbalism nodes for them. Thread-safe.
@@ -309,6 +309,8 @@ public:
     // of fish of a map (they mark water).
     [[nodiscard]] std::vector<uint32> const& GetFishZones(uint32 itemId) const;
     [[nodiscard]] std::vector<GuildAdventure::SpawnPoint> const& GetFishingPools(uint32 mapId) const;
+    // Every fished item with its zones and areas (the farm orders' source index reads it once at startup).
+    [[nodiscard]] std::unordered_map<uint32, std::vector<uint32>> const& GetAllFishZones() const { return _fishZones; }
 
     // The profession recipes (spells) that create an item; empty for most items.
     [[nodiscard]] std::vector<uint32> const& RecipesFor(uint32 itemId) const;

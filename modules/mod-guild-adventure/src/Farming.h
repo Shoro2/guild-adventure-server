@@ -4,6 +4,9 @@
  * Supports:
  *   - open-world creature drops (creature_loot_template + reference_loot_template), normal and elite;
  *   - open-world skinning drops (skinning_loot_template + reference_loot_template), normal and elite;
+ *   - mining veins and herbs (gameobject_loot_template, by-products such as gems and Arcane Crystal included);
+ *   - fishing: open water by zone (fishing_loot_template) and schools of fish (their gameobject loot);
+ *   - containers a creature drops (item_loot_template, spell_loot_template of clams): their content counts as a drop;
  *   - open-world vendors selling the item for gold (paid from the guild bank into guild storage);
  *   - dungeon / raid drop discovery (maps items to their DungeonPlan so the UI can jump to the Dungeon Run window);
  *   - guild-wide farm orders (ga_guild_farm_order): auto-assigning N free AUTO/IDLE bots or specific assigned bots,
@@ -38,7 +41,7 @@ namespace GuildAdventure
     {
         None,          // it has one
         UnknownItem,
-        NoCreatures,   // no creature drops or skins it (it is gathered, fished, crafted, a quest's)
+        NoCreatures,   // no creature drops, skins or holds it in a container (it is gathered, fished, crafted, a quest's)
         NotGrindable,  // only dungeon creatures, elites needing a group/skinner, or unattackable creatures give it
         TooHigh,       // every creature that gives it is above the bot's level limit
         Elsewhere,     // the creatures it can farm it from live on another land mass: it travels there
@@ -61,6 +64,7 @@ namespace GuildAdventure
         bool usable = false;       // the risk model lets the bot work there now
         bool elite = false;        // elite creatures (needs a farm group or high level margin)
         bool skin = false;         // obtained by skinning the creatures there
+        float patrol = 0.0f;       // the farthest one of them walks from its spawn on its patrol path (0: they stand)
         std::string verdict;       // not usable: why
     };
 
@@ -107,9 +111,27 @@ namespace GuildAdventure
     // Chosen acquisition method for a guild farm order when an item has multiple sources.
     enum class FarmSource : uint8
     {
-        Auto   = 0, // open-world mobs if available, else vendor
-        World  = 1, // open-world creatures (normal drops, skinning, elites)
-        Vendor = 2  // open-world faction-friendly vendor (nearest free bot buys into guild storage)
+        Auto   = 0, // best-yield open-world source a bot can work, else vendor
+        World  = 1, // any open-world source (mobs, skinning, elites, nodes, fishing) — best yield/hr
+        Vendor = 2, // open-world faction-friendly vendor (nearest free bot buys into guild storage)
+        Mobs   = 3, // open-world creatures only (drops, skinning, elites, creature containers)
+        Nodes  = 4, // gathering nodes only (Mining veins / Herbalism herbs)
+        Fish   = 5  // fishing only (open water and schools of fish)
+    };
+
+    // Estimated hourly yields across source types (FA-2, FA-8 ".ga admin farm").
+    struct FarmYieldEstimate
+    {
+        float mobPerHour = 0.0f;       // best normal / skin / creature-container mob source (est. items/hr)
+        float elitePerHour = 0.0f;     // best elite-group mob source (est. items/hr)
+        float nodePerHour = 0.0f;      // best gathering node source (pool-adjusted est. items/hr)
+        float fishPerHour = 0.0f;      // best fishing source: max(openWaterPerHour, schoolPerHour)
+        float openWaterPerHour = 0.0f; // open-water fishing only (est. items/hr)
+        float schoolPerHour = 0.0f;    // fishing schools only (pool-adjusted est. items/hr)
+        uint32 nodeTotalSpawns = 0;    // spawns of matching node kinds within the level cap
+        float nodeActiveSpawns = 0.0f; // expected concurrent spawns within cap (pool_template.max_limit)
+        float schoolActiveSpawns = 0.0f;
+        float bestFishYield = 0.0f;    // best yield per catch (open water or school)
     };
 
     // A row of the item picker (GADV FARM_ITEMS).
@@ -139,7 +161,19 @@ namespace GuildAdventure
         bool dungeonRaid = false;
         bool dungeonSupported = false;
         uint8 suggestedBots = 1;   // 3 for elite-only open-world items, else 1
-        bool farmable = false;     // true when hasNormal || hasSkin || hasElite || hasVendor
+        bool hasNode = false;      // an open-world mining vein or herb holds it
+        uint16 nodeSkill = 0;      // SKILL_MINING or SKILL_HERBALISM of the easiest such node
+        uint16 nodeRequired = 0;   // the skill that node asks for
+        float nodeYield = 0.0f;    // the most one gather of such a node gives of it
+        bool hasFish = false;      // fished in open water or from a school of fish
+        uint16 fishSkill = 0;      // the least Fishing skill that catches it somewhere (25 % catch chance)
+        float fishYield = 0.0f;    // the most one catch (open water or school) gives of it
+        bool hasContainer = false; // it lies in a container an open-world creature drops or that is fished
+        uint32 containerEntry = 0; // the best such container
+        std::string containerName;
+        float bestPerHour = 0.0f;  // estimated items/hour of the best open-world source
+        bool lowYield = false;     // every source gives it at less than Farm.MinDropChance (FQ3: still offered)
+        bool farmable = false;     // true when any of the sources above is there
     };
 
     // Persistent guild-wide farm order (ga_guild_farm_order) plus live runtime worker tracking.
@@ -203,8 +237,51 @@ public:
     std::unordered_map<uint32, float> const& SkinYields(uint32 item);
     float SkinYieldOf(uint32 creatureEntry, uint32 item);
 
+    // What a kill gives of an item, its drops plus what the containers it drops hold of it (FA-5, a clam's pearl).
+    std::unordered_map<uint32, float> const& FarmYields(uint32 item);
+    float FarmYieldOf(uint32 creatureEntry, uint32 item);
+    // Per opening: container item entry -> items of it inside (item_loot_template and a clam's spell loot).
+    std::unordered_map<uint32, float> const& ContainerYields(uint32 item);
+
+    // Gathering nodes (FA-3): gameobject entry -> items of it per gather; only open-world veins and herbs.
+    struct NodeKind
+    {
+        uint16 skill = 0;      // SKILL_MINING or SKILL_HERBALISM
+        uint16 required = 0;   // the skill the node asks for
+        uint32 lootId = 0;
+        bool withinCap = false; // a spawn of it lies within the content of the level cap
+        uint32 totalSpawns = 0; // open-world spawns within the level cap
+        float activeSpawns = 0.0f; // expected concurrent spawns within cap (accounting for pool_template.max_limit)
+    };
+    std::unordered_map<uint32, float> const& NodeYields(uint32 item);
+    float NodeYieldOf(uint32 goEntry, uint32 item);
+    [[nodiscard]] NodeKind const* NodeKindOf(uint32 goEntry) const;
+    // Schools of fish (FA-4): gameobject entry of the fishing hole -> items of it per catch (direct only / with containers).
+    std::unordered_map<uint32, float> const& SchoolYields(uint32 item);
+    std::unordered_map<uint32, float> const& FarmSchoolYields(uint32 item);
+    float SchoolYieldOf(uint32 goEntry, uint32 item);
+    // Open-water fishing (FA-4): area or zone id -> items of it per catch (direct + fished containers).
+    std::unordered_map<uint32, float> const& FishZoneYields(uint32 item);
+    // The Fishing skill a school asks for: the lowest over its open-world spawns within the level cap (0: none).
+    uint16 SchoolFishSkill(uint32 goEntry);
+    // The Fishing skill an area or zone asks for (25 % catch chance; Fishing::CatchChance).
+    static uint16 FishSkillOfArea(uint32 areaId, uint32 zoneId);
+    // FQ3: a source that gives an item at less than `minChance` per kill/gather/catch is no source when the item has a
+    // better one (a vendor, a node, a school, open water, a creature at or above `minChance`); else every source counts (0).
+    float SourceFloor(uint32 item, TeamId team, float minChance);
+    // Estimated hourly yields across every source of `item` (FA-2, FA-8).
+    GuildAdventure::FarmYieldEstimate EstimateYields(uint32 item, TeamId team, float minChance = -1.0f);
+    // Best open-world source type for `player` under `orderSource` (Nodes, Fish, Mobs, or Auto when none fits).
+    // Respects FQ4 (never picks Nodes/Fish without the bot's real skill) and prefers highest estimated yield/hr.
+    GuildAdventure::FarmSource BestSourceForBot(Player const* player, uint32 item, GuildAdventure::FarmSource orderSource,
+        uint32 groupSize = 1, uint32 groupSkinSkill = 0, float* outPerHour = nullptr);
+    // Straight-line yards from `player` to the nearest cap-valid node / fishing spot it has the skill for (< 0: none).
+    float NodeSourceDistance(Player const* player, uint32 item, float minChance = -1.0f);
+    float FishSourceDistance(Player const* player, uint32 item, float minChance = -1.0f);
+
     // Full source inspection for one item (normal, skin, elite, vendor, dungeon/raid).
-    GuildAdventure::FarmItem InspectItem(uint32 item, TeamId team);
+    // `minChance` < 0: the conf default of Farm.MinDropChance.
+    GuildAdventure::FarmItem InspectItem(uint32 item, TeamId team, float minChance = -1.0f);
     // Compact source tag string for protocol/UI (e.g. "mob", "elite,skin", "vendor", "dungeon", "raid").
     static std::string SourceTag(GuildAdventure::FarmItem const& info);
     static char const* SourceModeToken(GuildAdventure::FarmSource source);
@@ -226,13 +303,18 @@ public:
         uint32 groupSkinSkill = 0);
 
     // The item picker: searches normal drops, skinning drops, elite drops, vendor items, and dungeon/raid drops.
-    std::vector<GuildAdventure::FarmItem> Search(std::string const& text, TeamId team, std::size_t limit);
+    std::vector<GuildAdventure::FarmItem> Search(std::string const& text, TeamId team, std::size_t limit,
+        float minChance = -1.0f);
 
     // For ".ga admin farm": the sources of an item and the grounds of a character, spelled out.
     std::vector<std::string> Describe(Player const* player, GuildAdventure::BotRuntime const& rt, uint32 item);
 
-    // True for a guild character currently farming `item` (personal FARM order or active guild farm order).
+    // True for a guild character currently farming `item` (personal FARM order, active guild farm order, or dungeon farm).
     static bool IsOrderItem(ObjectGuid character, uint32 item);
+    // Item entry currently farmed by `character` (0 when none).
+    static uint32 ActiveFarmItemOf(ObjectGuid character);
+    // True when `character` is actively farming an item that comes out of `containerEntry` (FA-5).
+    static bool IsOrderContainer(ObjectGuid character, uint32 containerEntry);
 
     // --- Guild-wide farm orders ---
     bool AddOrder(GuildAdventure::AdventureGuild& guild, uint32 item, uint32 targetStock, uint8 botCount,
@@ -311,6 +393,10 @@ private:
     bool NeedsSkinnerOnly(uint32 item, TeamId team);
     bool IsEliteOnlyOpenWorld(uint32 item, TeamId team);
     void ReleaseOrderWorkers(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildFarmOrder& order);
+    // The owners (creature, node, school, container) of every loot that holds an item, with the yield per loot.
+    void OwnerYields(uint32 item, std::unordered_map<uint32, LootTable> const& store,
+        std::unordered_map<uint32, std::vector<uint32>> const& ofItem, std::unordered_map<uint32, std::vector<uint32>> const& ofRef,
+        std::unordered_map<uint32, std::vector<uint32>> const& ownersOfLoot, std::unordered_map<uint32, float>& out) const;
 
     // Where the creatures of an item stand (worker choice of guild farm orders): every open-world spawn of a kind that
     // drops or skins it, with what FindGrounds asks of a kind.
@@ -330,6 +416,9 @@ private:
     float SourceDistance(Player* player, uint32 item, uint32 groupSize, bool skinWaived);
     [[nodiscard]] bool IsBarred(uint32 orderId, ObjectGuid bot, uint32 now) const;
     void SaveOrder(GuildAdventure::GuildFarmOrder const& order) const;
+    // Writes the display-only columns (workers, elite_group, status_note) of an order: what a person reading the
+    // database or a bug report sees of who works it and what it waits for (FA-1).
+    void SaveOrderDisplay(GuildAdventure::AdventureGuild const& guild, GuildAdventure::GuildFarmOrder const& order) const;
     void DeleteOrderRow(uint32 orderId) const;
 
     std::unordered_map<uint32, LootTable> _creatureLoot;
@@ -349,6 +438,32 @@ private:
     std::unordered_map<uint32, std::unordered_map<uint32, float>> _yields;
     std::unordered_map<uint32, std::unordered_map<uint32, float>> _skinYields;
     std::unordered_set<uint32> _searchableItems;
+    // Gathering nodes, fishing waters/schools and containers (FA-2 to FA-5).
+    std::unordered_map<uint32, LootTable> _objectLoot;
+    std::unordered_map<uint32, LootTable> _fishLoot;
+    std::unordered_map<uint32, LootTable> _itemLoot;
+    std::unordered_map<uint32, LootTable> _spellLoot;
+    std::unordered_map<uint32, std::vector<uint32>> _objectLootsOfItem;
+    std::unordered_map<uint32, std::vector<uint32>> _objectLootsOfRef;
+    std::unordered_map<uint32, std::vector<uint32>> _fishLootsOfItem;
+    std::unordered_map<uint32, std::vector<uint32>> _fishLootsOfRef;
+    std::unordered_map<uint32, std::vector<uint32>> _itemLootsOfItem;
+    std::unordered_map<uint32, std::vector<uint32>> _itemLootsOfRef;
+    std::unordered_map<uint32, std::vector<uint32>> _spellLootsOfItem;
+    std::unordered_map<uint32, std::vector<uint32>> _spellLootsOfRef;
+    std::unordered_map<uint32, NodeKind> _nodeKinds;
+    std::unordered_map<uint32, std::vector<uint32>> _nodesOfLoot;
+    std::unordered_map<uint32, std::vector<uint32>> _schoolsOfLoot;
+    std::unordered_map<uint32, float> _schoolActiveSpawns;
+    std::unordered_map<uint32, std::vector<uint32>> _containersOfItemLoot;
+    std::unordered_map<uint32, std::vector<uint32>> _containersOfSpellLoot;
+    std::unordered_map<uint32, std::unordered_map<uint32, float>> _nodeYields;
+    std::unordered_map<uint32, std::unordered_map<uint32, float>> _schoolYields;
+    std::unordered_map<uint32, std::unordered_map<uint32, float>> _farmSchoolYields;
+    std::unordered_map<uint32, std::unordered_map<uint32, float>> _fishZoneYields;
+    std::unordered_map<uint32, std::unordered_map<uint32, float>> _containerYields;
+    std::unordered_map<uint32, std::unordered_map<uint32, float>> _farmYields;
+    std::unordered_map<uint32, uint16> _schoolFishSkill;
 
     // Lazy dungeon/raid creature -> DungeonSource mapping (built once sDungeons.GetPlans() is ready).
     bool _dungeonIndexBuilt = false;
@@ -370,6 +485,8 @@ private:
     };
     std::unordered_map<uint64, SourceDistanceEntry> _sourceDistances;  // (item << 32 | bot counter) -> SourceDistance
     std::unordered_map<uint64, uint32> _workerBars;  // (order id << 32 | bot counter) -> getMSTime() until it may take the bot again
+    std::unordered_map<uint64, uint32> _startEvents; // (order id << 32 | bot counter) -> getMSTime() of its last "takes the order" event
+    std::unordered_map<uint32, uint32> _nothingEvents; // order id -> getMSTime() of its last "nothing to farm" event (FA-1)
     uint32 _nextOrderId = 1;
 };
 

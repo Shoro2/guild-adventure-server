@@ -6,6 +6,7 @@
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "QuestInteraction.h"
+#include "QuestSupport.h"
 #include "Creature.h"
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
@@ -191,6 +192,7 @@ void WorldIndex::Build()
     _mobSpawns.clear();
     _strongSpawns.clear();
     _patrolPoints.clear();
+    _patrolExtents.clear();
     _links.clear();
     _spawnZones.clear();
     _spawnCount = 0;
@@ -1492,6 +1494,30 @@ void WorldIndex::IndexMobs()
                 round += std::hypot(path->Nodes[i].X - path->Nodes[i - 1].X, path->Nodes[i].Y - path->Nodes[i - 1].Y);
             mob.patrol = true;
             mob.round = round;
+            PatrolReach reach;
+            for (WaypointNode const& node : path->Nodes)
+                if (float const away = std::hypot(node.X - spawn.x, node.Y - spawn.y); away > reach.extent)
+                {
+                    reach.extent = away;
+                    reach.x = node.X;
+                    reach.y = node.Y;
+                    reach.z = node.Z;
+                }
+            if (reach.extent > 0.0f)
+            {
+                std::size_t const n = path->Nodes.size();
+                if (n >= 6 && reach.extent > 160.0f)
+                {
+                    for (std::size_t idx : { n / 4, n / 2, (3 * n) / 4 })
+                    {
+                        WaypointNode const& wp = path->Nodes[idx];
+                        reach.sweep.push_back({ wp.X, wp.Y, wp.Z });
+                    }
+                }
+                else
+                    reach.sweep.push_back({ reach.x, reach.y, reach.z });
+            }
+            _patrolExtents[spawn.spawnId] = std::move(reach);
             float lastX = spawn.x, lastY = spawn.y, lastZ = spawn.z;
             for (WaypointNode const& node : path->Nodes)
             {
@@ -1872,7 +1898,7 @@ TravelLink const* WorldIndex::NextTravelLink(Region from, Region to, TeamId team
     // The straight lines say nothing of the way on from an arrival: a Horde bot took the Portal to Blasted Lands for a
     // ground in the Badlands, and every way north from the Dark Portal passes Nethergarde Keep (L15). With a check, the
     // last leg is the nearest link whose arrival it lets through.
-    if (!arrivalOk || total != 1)
+    if (!arrivalOk)
         return candidates.front().second;
     for (std::pair<float, TravelLink const*> const& candidate : candidates)
         if (arrivalOk(*candidate.second))
@@ -2044,7 +2070,7 @@ namespace
     constexpr float LowSourceFactor = 5.0f;
 }
 
-std::vector<uint32> WorldIndex::GetItemSourceCreatures(uint32 itemId) const
+std::vector<uint32> WorldIndex::GetItemSourceCreatures(uint32 itemId, Player* forPlayer) const
 {
     std::vector<uint32> result;
     auto itr = _itemSources.find(itemId);
@@ -2052,7 +2078,8 @@ std::vector<uint32> WorldIndex::GetItemSourceCreatures(uint32 itemId) const
         return result;
     float best = 0.0f;
     for (auto const& [entry, gameObject] : itr->second)
-        best = std::max(best, GetItemSourceChance(itemId, entry, gameObject));
+        if (!gameObject || !forPlayer || QuestSupport::CanOpenGameObjectLock(forPlayer, entry))
+            best = std::max(best, GetItemSourceChance(itemId, entry, gameObject));
     for (auto const& [entry, gameObject] : itr->second)
     {
         float const chance = GetItemSourceChance(itemId, entry, gameObject);
@@ -2068,7 +2095,7 @@ float WorldIndex::GetItemSourceChance(uint32 itemId, uint32 entry, bool gameObje
     return itr != _itemSourceChance.end() ? itr->second : 0.0f;
 }
 
-std::vector<SpawnPoint> WorldIndex::GetItemSources(uint32 itemId) const
+std::vector<SpawnPoint> WorldIndex::GetItemSources(uint32 itemId, Player* forPlayer) const
 {
     auto itr = _itemSources.find(itemId);
     if (itr == _itemSources.end())
@@ -2076,13 +2103,20 @@ std::vector<SpawnPoint> WorldIndex::GetItemSources(uint32 itemId) const
     // Not from a source that hardly ever has the item while another has it for certain. The Wyrmtail of "Catch a
     // Dragon by the Tail" lies on the ground of the Wyrmbog (71 objects, 100 %), and the whelps and daggermaws there
     // carry one in a hundred kills: the planner took the nearest source, and a paladin killed 25 of them for nothing.
+    // An object the player cannot open is no source and no measure for the others: Rethban Ore comes out of Copper and
+    // Tin Veins for certain and from a third of the Redridge Drudgers, and a warrior without Mining was sent to the
+    // veins (a player's report, 2026-12-06).
+    std::vector<std::pair<uint32, bool>> usable;
+    for (auto const& source : itr->second)
+        if (!source.second || !forPlayer || QuestSupport::CanOpenGameObjectLock(forPlayer, source.first))
+            usable.push_back(source);
     float best = 0.0f;
-    for (auto const& [entry, gameObject] : itr->second)
+    for (auto const& [entry, gameObject] : usable)
         best = std::max(best, GetItemSourceChance(itemId, entry, gameObject));
     if (best <= 0.0f)
-        return SpawnsOf(itr->second);
+        return SpawnsOf(usable);
     std::vector<std::pair<uint32, bool>> kept;
-    for (auto const& source : itr->second)
+    for (auto const& source : usable)
     {
         float const chance = GetItemSourceChance(itemId, source.first, source.second);
         if (chance <= 0.0f || chance * LowSourceFactor >= best)
@@ -2136,6 +2170,7 @@ bool WorldIndex::FindLocalPortalInto(uint32 mapId, float x, float y, float z, fl
             continue;
         best = distance;
         found = true;
+        portal.triggerId = triggerId;
         portal.x = trigger->x;
         portal.y = trigger->y;
         portal.z = trigger->z;
@@ -2169,6 +2204,7 @@ bool WorldIndex::FindLocalPortalFrom(uint32 mapId, float x, float y, float z, fl
             continue;
         best = distance;
         found = true;
+        portal.triggerId = triggerId;
         portal.x = trigger->x;
         portal.y = trigger->y;
         portal.z = trigger->z;
@@ -2250,6 +2286,31 @@ std::vector<MobSpawn> const& WorldIndex::GetPatrolPoints(uint32 mapId) const
     return itr != _patrolPoints.end() ? itr->second : empty;
 }
 
+float WorldIndex::GetPatrolExtent(ObjectGuid::LowType spawnId) const
+{
+    auto const itr = _patrolExtents.find(spawnId);
+    return itr != _patrolExtents.end() ? itr->second.extent : 0.0f;
+}
+
+bool WorldIndex::GetPatrolFarthest(ObjectGuid::LowType spawnId, float& x, float& y, float& z) const
+{
+    auto const itr = _patrolExtents.find(spawnId);
+    if (itr == _patrolExtents.end() || itr->second.extent <= 0.0f)
+        return false;
+    x = itr->second.x;
+    y = itr->second.y;
+    z = itr->second.z;
+    return true;
+}
+
+void WorldIndex::GetPatrolSweepPoints(ObjectGuid::LowType spawnId, std::vector<std::array<float, 3>>& out) const
+{
+    auto const itr = _patrolExtents.find(spawnId);
+    if (itr == _patrolExtents.end() || itr->second.sweep.empty())
+        return;
+    out.insert(out.end(), itr->second.sweep.begin(), itr->second.sweep.end());
+}
+
 void WorldIndex::LookupSpawn(SpawnPoint const& spawn, uint32& zone, uint32& area) const
 {
     zone = area = 0;
@@ -2317,15 +2378,15 @@ bool WorldIndex::IsFriendlyFaction(uint32 factionTemplateId, Player const* playe
         return false;
     if (ReputationRank const* forced = player->GetReputationMgr().GetForcedRankIfAny(faction))
         return *forced >= REP_NEUTRAL;
-    if (faction->IsHostileTo(*own))
-        return false;
-    // Also honor per-player reputation standing (matches Player::GetNPCIfCanInteractWith <= REP_UNFRIENDLY):
-    // neutral-template factions that start Unfriendly/Hostile/Hated (Timbermaw Hold, Bloodsail Buccaneers,
-    // Gelkis/Magram Clan, Syndicate, or soured neutral towns) are not usable until the bot reaches Neutral.
+    // Match Unit::GetFactionReactionTo(faction, player) and Player::GetNPCIfCanInteractWith (<= REP_UNFRIENDLY):
+    // when a faction has a player reputation track, per-player standing overrides the static hostileMask
+    // (Timbermaw Hold ft=414, Bloodsail Buccaneers ft=119, Syndicate ft=87/472, Gelkis/Magram ft=132/133 all carry
+    // hostileMask=Player in FactionTemplate.dbc even once Neutral/Friendly; opposite-team cities stay false via
+    // BaseRepValue=-42000 Hated).
     if (FactionEntry const* fe = faction->faction ? sFactionStore.LookupEntry(faction->faction) : nullptr)
-        if (fe->CanHaveReputation() && player->GetReputationMgr().GetRank(fe) < REP_NEUTRAL)
-            return false;
-    return true;
+        if (fe->CanHaveReputation())
+            return player->GetReputationMgr().GetRank(fe) >= REP_NEUTRAL;
+    return !faction->IsHostileTo(*own);
 }
 
 bool WorldIndex::IsFriendlyFaction(uint32 factionTemplateId, TeamId team)

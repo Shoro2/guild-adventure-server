@@ -246,7 +246,8 @@ namespace
     bool IsStorageCategory(std::string const& category)
     {
         static char const* const known[] = { "cloth", "leather", "metal", "herb", "meat", "elemental", "enchanting", "gems",
-            "trade", "recipes", "consumables", "weapons", "armor", "bags", "darkmoon", "other" };
+            "trade", "recipes", "glyphs", "consumables", "weapons", "armor", "bags", "tokens", "reputation", "collection",
+            "darkmoon", "other" };
         for (char const* name : known)
             if (category == name)
                 return true;
@@ -533,7 +534,8 @@ void AuctionService::OnBeforeExpiredMail(AuctionEntry* entry, bool& sendMail)
     uint32 back = count;
     uint32 keep = 0;
     if (sBotSettings.GetForGuild(owner, Setting::AuctionSellUnsold) && proto->SellPrice && !Professions::IsTool(proto->ItemId) &&
-        !StorageService::IsDarkmoonCard(proto->ItemId) && !StorageService::IsReputationTurnIn(proto->ItemId))
+        !StorageService::IsDarkmoonCard(proto->ItemId) && !StorageService::IsSetToken(proto->ItemId) &&
+        !StorageService::IsReputationTurnIn(proto->ItemId) && !StorageService::IsCollectionPage(proto->ItemId))
     {
         keep = sStorageService.GetReserve(owner, proto->ItemId, property);
         if (std::optional<AuctionRule> const rule = EffectiveRule(owner, proto->ItemId, property))

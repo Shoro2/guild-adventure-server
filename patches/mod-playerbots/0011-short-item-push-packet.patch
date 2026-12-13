@@ -1,0 +1,35 @@
+diff --git a/src/Ai/Base/Actions/EquipAction.cpp b/src/Ai/Base/Actions/EquipAction.cpp
+index 4d917872..9c5b7fcc 100644
+--- a/src/Ai/Base/Actions/EquipAction.cpp
++++ b/src/Ai/Base/Actions/EquipAction.cpp
+@@ -417,6 +417,10 @@ bool EquipUpgradesPacketAction::Execute(Event event)
+     if (source == "trade status")
+     {
+         WorldPacket p(event.getPacket());
++        // GuildAdventure: an event can carry a short or empty copy of its packet; reading past its end throws
++        // ByteBufferException, which nothing catches on a map thread (the worldserver crashed on 2026-12-09).
++        if (p.size() < sizeof(uint32))
++            return false;
+         p.rpos(0);
+         uint32 status;
+         p >> status;
+@@ -428,6 +432,10 @@ bool EquipUpgradesPacketAction::Execute(Event event)
+     else if (source == "item push result")
+     {
+         WorldPacket p(event.getPacket());
++        // GuildAdventure: SMSG_ITEM_PUSH_RESULT holds 8 + 4 + 4 + 4 + 1 + 4 + 4 bytes up to the item id; a shorter copy
++        // threw ByteBufferException here and crashed the worldserver (2026-12-09).
++        if (p.size() < sizeof(uint64) + 3 * sizeof(uint32) + sizeof(uint8) + 2 * sizeof(uint32))
++            return false;
+         p.rpos(0);
+         ObjectGuid playerGuid;
+         uint32 received, created, sendChatMessage, itemSlot, itemId;
+@@ -442,7 +450,7 @@ bool EquipUpgradesPacketAction::Execute(Event event)
+         p >> itemId;
+ 
+         ItemTemplate const* item = sObjectMgr->GetItemTemplate(itemId);
+-        if (item->InventoryType == INVTYPE_NON_EQUIP)
++        if (!item || item->InventoryType == INVTYPE_NON_EQUIP)
+             return false;
+     }
+ 

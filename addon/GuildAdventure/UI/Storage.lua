@@ -17,8 +17,8 @@ local Protocol = GA.Protocol
 local QUESTION = "Interface\\Icons\\INV_Misc_QuestionMark"
 
 -- Categories (the server's StorageCategory, docs/protocol.md §7.10). The server names a category the class does not
--- say in the storage tuple's tenth field: "darkmoon" for the Darkmoon Faire cards and decks, "reputation" for the
--- reputation turn-ins (quest items to the game, both).
+-- say in the storage tuple's tenth field: "darkmoon" for the Darkmoon Faire cards and decks, "tokens" for raid/tier
+-- set tokens, "reputation" for reputation turn-ins, "collection" for collection pages.
 local CATEGORIES = {
     { key = "all", label = "All" },
     { key = "cloth", label = "Cloth", cls = 7, sub = 5 },
@@ -31,11 +31,14 @@ local CATEGORIES = {
     { key = "gems", label = "Gems & Jewelcrafting" },
     { key = "trade", label = "Other trade goods" },
     { key = "recipes", label = "Recipes", cls = 9 },
+    { key = "glyphs", label = "Glyphs", cls = 16 },
     { key = "consumables", label = "Consumables" },
     { key = "weapons", label = "Weapons", cls = 2 },
     { key = "armor", label = "Armor", cls = 4 },
     { key = "bags", label = "Bags" },
+    { key = "tokens", label = "Set tokens" },
     { key = "reputation", label = "Reputation turn-ins" },
+    { key = "collection", label = "Collection pages" },
     { key = "darkmoon", label = "Darkmoon cards" },
     { key = "other", label = "Other" },
 }
@@ -60,6 +63,9 @@ local function CategoryOf(cls, sub, cat)
     end
     if cls == 9 then
         return "recipes"
+    end
+    if cls == 16 then
+        return "glyphs"
     end
     if cls == 0 or cls == 5 or cls == 6 then
         return "consumables"
@@ -109,6 +115,8 @@ local SUBTYPE_LABELS = {
     [12] = { [0] = "Quest items" },
     [13] = { [0] = "Keys", [1] = "Lockpicks" },
     [15] = { [0] = "Junk", [1] = "Reagents", [2] = "Pets", [3] = "Holiday", [4] = "Other", [5] = "Mounts" },
+    [16] = { [1] = "Warrior", [2] = "Paladin", [3] = "Hunter", [4] = "Rogue", [5] = "Priest", [6] = "Death Knight",
+        [7] = "Shaman", [8] = "Mage", [9] = "Warlock", [11] = "Druid" },
 }
 -- Inventory types (item_template.InventoryType) as the slot filter shows them; robes count as chest, the guns' and
 -- wands' "ranged right" as ranged.
@@ -920,10 +928,7 @@ function UI.StorageEmptyText(storage, shown, search, category, filtered)
     elseif shown > 0 then
         return ""
     elseif (storage.kinds or 0) == 0 and next(storage.items) == nil then
-        local how = (#State.perks > 0 and not State.HasPerk("materials_storage"))
-            and "The bots' loot lands here once the guild has the perk Material Haulers (Perks tab)."
-            or "What the bots loot lands here (see Loot filter)."
-        return "The guild storage is empty.\n\n" .. how
+        return "The guild storage is empty.\n\nWhat the bots loot lands here (see Loot filter)."
             .. "\nDeposit materials or Alt+click an item in your bags to put your own things in."
     elseif search ~= "" then
         return "Nothing matches \"" .. search .. "\"."
@@ -1369,8 +1374,8 @@ local function CreateLootView(parent)
         SendOptions(v, { dpl = value })
     end
     W.SetTooltip(aiLabel, "Loot no rule decides", {
-        "For a character the AI plays (the bots, and the leader while you play a bot): by default it goes into the guild storage,",
-        "once the guild has the perk Material Haulers (Perks tab); until then it stays in the bags.",
+        "For a character the AI plays (the bots, and the leader while you play a bot): by default it goes into the guild storage",
+        "(unless guild storage access is turned off for that character in its Behaviour settings).",
         "Quest items are never touched. What a bot will use itself (an equipment upgrade, its food, drink, potions, ammunition) stays with it.",
     })
 
@@ -1436,9 +1441,7 @@ local function RefreshLootView(v)
     v.totals:SetText(string.format("So far: %s stored, sold for %s, %s disenchanted, %s deleted.%s%s",
         s.st or 0, GA.Data.FormatMoney(s.sold or 0), s.de or 0, s.del or 0,
         s.srv == false and "  |cffff8040The loot filter is off on this server.|r" or "",
-        s.reag == false and "  |cffff8040Crafting from the storage is off on this server.|r" or "")
-        .. ((#State.perks > 0 and not State.HasPerk("materials_storage"))
-            and "  |cffff8040Loot goes into the storage by itself once the guild has the perk Material Haulers (Perks tab).|r" or ""))
+        s.reag == false and "  |cffff8040Crafting from the storage is off on this server.|r" or ""))
     local rows = {}
     for _, rule in ipairs(State.loot.rules) do
         rows[#rows + 1] = rule
@@ -2235,7 +2238,8 @@ local function HasOpenWorldSource(entry)
         return false
     end
     local src = tostring(entry.src or "")
-    return entry.mb == true or entry.el == true or entry.sk == true or (entry.k or 0) > 0
+    return entry.mb == true or entry.el == true or entry.sk == true or entry.nd == true or entry.fi == true
+        or (entry.k or 0) > 0
         or string.find(src, "mob", 1, true) ~= nil or string.find(src, "elite", 1, true) ~= nil
         or string.find(src, "skin", 1, true) ~= nil
 end
@@ -2258,7 +2262,12 @@ function UI.FarmSourceChoices(entry)
         local hasMob = entry.mb or (string.find(src, "mob", 1, true) ~= nil)
         local lvlText = (entry.lv or 0) > 0 and ("lvl " .. entry.lv) or ""
         local label
-        if entry.el and not hasMob and entry.sk then
+        local creatures = hasMob or entry.el or entry.sk or (entry.k or 0) > 0
+        local gather = UI.FarmGatherNeed and UI.FarmGatherNeed(entry) or ""
+        if not creatures and gather ~= "" then
+            label = "Open world: " .. (entry.nd and (entry.nsk == 182 and "Herbs" or "Ore veins") or "Fishing")
+                .. " (" .. gather .. ")"
+        elseif entry.el and not hasMob and entry.sk then
             label = "Open world: Elites + Skin" .. (lvlText ~= "" and (" (" .. lvlText .. ")") or "")
         elseif entry.el and not hasMob then
             label = "Open world: Elites" .. (lvlText ~= "" and (" (" .. lvlText .. ", group)") or " (group)")
@@ -2269,7 +2278,28 @@ function UI.FarmSourceChoices(entry)
         else
             label = "Open world mobs" .. (lvlText ~= "" and (" (" .. lvlText .. ")") or "")
         end
+        if creatures and gather ~= "" then
+            label = label .. ", or " .. gather
+        end
+        if entry.low then
+            label = label .. " |cff9d9d9d(low yield)|r"
+        end
         list[#list + 1] = { key = "world", label = label }
+        -- Explicit open-world source override when an item has more than one open-world source type (FA-2).
+        local openKinds = (creatures and 1 or 0) + (entry.nd and 1 or 0) + (entry.fi and 1 or 0)
+        if openKinds >= 2 then
+            if entry.nd then
+                local nodeLabel = (entry.nsk == 182 and "Herbs only" or "Ore veins only") ..
+                    string.format(" (%s %d)", entry.nsk == 182 and "Herbalism" or "Mining", entry.nrq or 0)
+                list[#list + 1] = { key = "nodes", label = nodeLabel }
+            end
+            if entry.fi then
+                list[#list + 1] = { key = "fish", label = string.format("Fishing only (Fishing %d)", entry.fsk or 0) }
+            end
+            if creatures then
+                list[#list + 1] = { key = "mobs", label = "Creatures only" .. (lvlText ~= "" and (" (" .. lvlText .. ")") or "") }
+            end
+        end
     end
     if entry.vn then
         local detailParts = {}
@@ -2318,7 +2348,11 @@ local function FormatOrderSource(src, grp, mode)
     end
     src = tostring(src or "")
     local parts = {}
-    if grp then
+    if mode == "nodes" then
+        parts[#parts + 1] = string.find(src, "herb", 1, true) and "|cffc0a060Herbs|r" or "|cffc0a060Ore|r"
+    elseif mode == "fish" then
+        parts[#parts + 1] = "|cff60c0ffFish|r"
+    elseif grp then
         parts[#parts + 1] = "|cffff8040Elite Group|r"
         if string.find(src, "skin", 1, true) then
             parts[#parts + 1] = "|cffffd100Skin|r"
@@ -2331,6 +2365,17 @@ local function FormatOrderSource(src, grp, mode)
         end
         if string.find(src, "skin", 1, true) then
             parts[#parts + 1] = "|cffffd100Skin|r"
+        end
+        if string.find(src, "ore", 1, true) then
+            parts[#parts + 1] = "|cffc0a060Ore|r"
+        elseif string.find(src, "herb", 1, true) then
+            parts[#parts + 1] = "|cffc0a060Herb|r"
+        end
+        if string.find(src, "fish", 1, true) then
+            parts[#parts + 1] = "|cff60c0ffFish|r"
+        end
+        if string.find(src, "container", 1, true) then
+            parts[#parts + 1] = "|cffd0d0d0Container|r"
         end
         if #parts == 0 and string.find(src, "vendor", 1, true) then
             parts[#parts + 1] = "|cff40ff80Vendor Buy|r"

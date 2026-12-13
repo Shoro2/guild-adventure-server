@@ -104,7 +104,7 @@ public:
     void FlushNow();
 
     // Hook (any thread): a character looted an item (Player::StoreLootItem, auto loot).
-    void OnLooted(Player* player, Item* item);
+    void OnLooted(Player* player, Item* item, uint32 count = 0);
     // Bag sweep (world thread): every item in the bags of a character the AI plays goes through the loot filter as if
     // it had just been looted (what it carried from before, what it was given). Runs by itself for AI-played guild
     // characters whose bags fill up (Update); returns how many stacks it looked at.
@@ -114,6 +114,9 @@ public:
     uint32 StoreDarkmoonCards(Player* player);
     // The reputation turn-ins (Storage.ReputationTurnIns, StorageService::IsReputationTurnIn) likewise, at the same look.
     uint32 StoreReputationTurnIns(Player* player);
+    // The pages of a collection (Storage.CollectionPages, StorageService::IsCollectionPage) likewise, at the same look;
+    // what an open quest of the character asks for stays with it.
+    uint32 StoreCollectionPages(Player* player);
     // Gear it has worn (the design log section 7 WG1, docs/storage.md "Gear it has worn"; world thread): a green or blue
     // weapon or armour piece in the bags of an AI-played guild character that it has worn (soulbound: the guild storage
     // cannot take it) and will not wear again is disenchanted by the character itself when its Enchanting is high
@@ -130,6 +133,9 @@ public:
     // LootFilter.SpareQuestItems. Returns how many stacks went.
     uint32 HandleSpareQuestItems(Player* player, Creature* vendor);
     char const* QuestItemKeeps(Player* player, Item* item) const;
+    // A bag in the bags no bag slot takes any more (every slot holds one at least as big), empty, and bound or without a sell
+    // price: HandleSpareQuestItems sells or deletes it.
+    static bool IsSpareBag(Player* player, Item* item);
 
     // --- rules and settings (world thread; the protocol and the commands) ---
     std::vector<GuildAdventure::LootRules::Rule> const& GetRules(uint32 owner);
@@ -247,6 +253,8 @@ public:
     // What of the guild storage is junk now (the guild's setting); with `sell` it is sold at the vendor price and the
     // copper goes into the guild bank; `player` is who ordered it.
     GuildAdventure::JunkSale SellStoredJunk(uint32 owner, Player* player, bool sell);
+    // Clears the cached WornByGuild verdicts (called when guild/bot stat weights change).
+    void ClearWornCache() { _wornCache.clear(); }
 
 private:
     // What an AI-played character carries of one kind (`kind`: an item entry is of it) through the loot filter now.
@@ -270,6 +278,7 @@ private:
     {
         ObjectGuid character;
         ObjectGuid item;
+        uint32 count = 0; // newly looted quantity (0 = fall back to item->GetCount())
     };
 
     // What the owner's own character looted in one tick, for one chat line.

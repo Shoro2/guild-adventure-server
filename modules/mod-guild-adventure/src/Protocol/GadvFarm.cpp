@@ -73,22 +73,45 @@ void GadvProtocol::OnFarmSearch(uint32 accountId, AdventureGuild& guild, Message
     GuildBot const* bot = g ? (guid == guild.leader ? &guild.leaderPlan : guild.FindBot(guid)) : nullptr;
     uint32 level = 0;
     int32 margin = 0;
+    Player* player = nullptr;
     if (bot)
     {
-        Player* player = ObjectAccessor::FindConnectedPlayer(bot->guid);
+        player = ObjectAccessor::FindConnectedPlayer(bot->guid);
         level = player ? player->GetLevel() : bot->snapshot.level;
         margin = sBotSettings.Get(bot->guid, Setting::FarmLevelsBelow);
     }
+    // FQ4: a node or a fishing water counts for the bot only with the profession and the skill for it (never taught).
+    auto skillOf = [&](uint32 skill) -> uint32
+    {
+        if (!bot || !skill)
+            return 0;
+        if (player)
+            return player->GetSkillValue(skill);
+        std::istringstream in(bot->snapshot.skills);
+        std::string part;
+        while (std::getline(in, part, ','))
+        {
+            std::size_t const colon = part.find(':');
+            if (colon == std::string::npos || std::strtoul(part.substr(0, colon).c_str(), nullptr, 10) != skill)
+                continue;
+            return uint32(std::strtoul(part.c_str() + colon + 1, nullptr, 10));
+        }
+        return 0;
+    };
+    float const minChance = float(std::clamp(sBotSettings.GetForGuild(accountId, Setting::FarmMinDropChance), 0, 100)) / 100.0f;
 
     std::vector<Message> records;
-    for (FarmItem const& item : sFarming.Search(text, guild.team, MaxSearchResults))
+    for (FarmItem const& item : sFarming.Search(text, guild.team, MaxSearchResults, minChance))
     {
-        bool const hasWorld = item.hasNormal || item.hasSkin || item.hasElite;
+        bool const creatures = item.hasNormal || item.hasSkin || item.hasElite;
+        bool const hasWorld = creatures || item.hasNode || item.hasFish;
         bool const eliteOnly = item.hasElite && !item.hasNormal && item.suggestedBots >= 2;
-        uint32 const need = (!hasWorld && item.hasVendor) ? 1u :
+        uint32 const need = !creatures ? 1u :
             eliteOnly ? (uint32(item.lowestLevel) + uint32(std::max(margin + 6, 10))) :
             (uint32(item.lowestLevel) + uint32(std::max(margin, 0)));
-        bool const ok = !item.farmable ? false : (((!hasWorld && item.hasVendor) || !bot) ? true : level >= need);
+        bool const gatherOk = (item.hasNode && skillOf(item.nodeSkill) > 0 && skillOf(item.nodeSkill) >= item.nodeRequired) ||
+            (item.hasFish && skillOf(SKILL_FISHING) > 0 && skillOf(SKILL_FISHING) >= item.fishSkill);
+        bool const ok = item.farmable && (!bot || (creatures && level >= need) || gatherOk || (!hasWorld && item.hasVendor));
         records.push_back(Message("FARM_ITEM")
             .Set("item", item.item)
             .Set("n", item.name)
@@ -116,6 +139,13 @@ void GadvProtocol::OnFarmSearch(uint32 accountId, AdventureGuild& guild, Message
             .Set("dr", item.dungeonRaid)
             .Set("ds", item.dungeonSupported)
             .Set("sb", uint32(item.suggestedBots))
+            .Set("nd", item.hasNode)
+            .Set("nsk", uint32(item.nodeSkill))
+            .Set("nrq", uint32(item.nodeRequired))
+            .Set("fi", item.hasFish)
+            .Set("fsk", uint32(item.fishSkill))
+            .Set("ct", item.containerName)
+            .Set("low", item.lowYield)
             .Set("farm", item.farmable));
     }
     SendBlock(accountId, "FARM_ITEMS", records, Message("FARM_ITEMS_BEGIN").Set("q", text).Set("g", g ? uint32(*g) : 0u));

@@ -16,6 +16,7 @@
 #include "DatabaseEnv.h"
 #include "DungeonRoles.h"
 #include "DungeonSupplies.h"
+#include "Farming.h"
 #include "GameObject.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
@@ -710,7 +711,7 @@ uint32 Professions::LearnPlanned(GuildBot const& bot, Player* player) const
                 if (last && getMSTimeDiff(last, now) < ToolGapMs)
                     continue;
                 last = now;
-                uint32 const owner = sStorageService.GetOwnerOf(player);
+                uint32 const owner = sStorageService.GetStorageOwnerOf(player);
                 bool const stored = owner && sStorageService.GetAmount(owner, tool.item, 0) > 0 &&
                     sStorageService.Remove(owner, tool.item, 0, 1) == 1;
                 if (player->AddItem(tool.item, 1))
@@ -758,10 +759,14 @@ namespace
         uint32 perCast = 1;
         uint32 const product = MadeBy(info, &perCast);
         ItemTemplate const* proto = product ? sObjectMgr->GetItemTemplate(product) : nullptr;
-        if (!owner || !proto || proto->GetMaxStackSize() <= 1)
+        if (!owner || !proto)
             return std::numeric_limits<uint32>::max();
         uint32 cap = 0;
-        if (proto->Class == ITEM_CLASS_PROJECTILE)
+        if (proto->Class == ITEM_CLASS_GLYPH)
+            cap = 4; // keep leveling scribes from flooding guild storage with dozens of copies of one glyph
+        else if (proto->GetMaxStackSize() <= 1)
+            return std::numeric_limits<uint32>::max();
+        else if (proto->Class == ITEM_CLASS_PROJECTILE)
             cap = uint32(sBotSettings.Get(player, Setting::ProfessionsAmmoStock));
         // (Explosives are trade goods in this client: Rough Dynamite, Coarse Dynamite, the bombs.)
         else if (proto->Class == ITEM_CLASS_CONSUMABLE || (proto->Class == ITEM_CLASS_TRADE_GOODS && proto->SubClass == ITEM_SUBCLASS_EXPLOSIVES))
@@ -961,24 +966,59 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
     // past the change of colour, while the yellow Guardian Pants could be made: 66 kits, about half of them green.)
     struct Pick
     {
-        uint32 spell = 0, count = 0, skill = 0, value = 0, grey = 0, yellow = 0, top = 0;
-        bool green = false, other = false, tool = false;
+        uint32 spell = 0, count = 0, skill = 0, value = 0, grey = 0, yellow = 0, top = 0, stock = 0;
+        bool overStock = false, green = false, other = false, tool = false;
         float score = 0.0f;
     };
-    auto const better = [](bool green, bool other, float score, Pick const& than)
+    auto const better = [](bool overStock, bool green, bool other, uint32 stock, float score, Pick const& than)
     {
-        if (!than.spell || green != than.green)
-            return !than.spell || !green;
+        if (!than.spell || overStock != than.overStock)
+            return !than.spell || !overStock;
+        if (green != than.green)
+            return !green;
         if (other != than.other)
             return other;
+        if (overStock && stock != than.stock)
+            return stock < than.stock;
         return score < than.score;
     };
     Pick best;
     CraftNeed blocked, blockedTop;   // the best blocked recipe of any colour; the best orange or yellow one it can make
+    // A pigment that `recipe` (an ink) lacks for `casts` and that the scribe can mill out of the guild storage's herbs
+    // now; `count` is how many of it the storage is to hold. (Every glyph a scribe of 100 and more learns takes Lion's
+    // Ink, and that ink's own recipe is grey from 105: with the ink "nothing the bot can get", no Golden Pigment was ever
+    // milled, and the owner's scribes stood at Inscription 107 to 145 beside thousands of herbs, "nothing left to craft".)
+    auto const millable = [this, player](uint32 owner, SpellInfo const* recipe, uint32 casts, uint32& count) -> uint32
+    {
+        if (!owner || !recipe || !player->HasSkill(SKILL_INSCRIPTION))
+            return 0;
+        uint32 const skill = player->GetSkillValue(SKILL_INSCRIPTION);
+        for (uint8 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+        {
+            if (recipe->Reagent[r] <= 0 || !recipe->ReagentCount[r])
+                continue;
+            uint32 const pigment = uint32(recipe->Reagent[r]);
+            auto const herbs = _pigmentHerbs.find(pigment);
+            uint32 const needed = recipe->ReagentCount[r] * casts;
+            if (herbs == _pigmentHerbs.end() || player->GetItemCount(pigment) + sStorageService.GetAmount(owner, pigment, 0) >= needed)
+                continue;
+            for (uint32 herb : herbs->second)
+            {
+                ItemTemplate const* proto = sObjectMgr->GetItemTemplate(herb);
+                if (proto && proto->HasFlag(ITEM_FLAG_IS_MILLABLE) && proto->RequiredSkillRank <= skill &&
+                    sStorageService.GetAmount(owner, herb, 0) >= 5)
+                {
+                    count = needed;
+                    return pigment;
+                }
+            }
+        }
+        return 0;
+    };
     Pick blockedPick, blockedTopPick;
     batch = std::max<uint32>(batch, 1);
-    uint32 const owner = GetSettings().storageReagents ? sStorageService.GetOwnerOf(player) : 0;
-    uint32 const stockOwner = GetSettings().storageEnable ? sStorageService.GetOwnerOf(player) : 0;
+    uint32 const owner = GetSettings().storageReagents ? sStorageService.GetStorageOwnerOf(player) : 0;
+    uint32 const stockOwner = GetSettings().storageEnable ? sStorageService.GetStorageOwnerOf(player) : 0;
     std::vector<uint32> const planned = Planned(bot);
     // What the bot can make at all (any profession it has: a smith smelts with its Mining), by product: a material a
     // blocked recipe lacks that it makes itself comes first (`need`).
@@ -1033,11 +1073,18 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
             if (player->HasSpellCooldown(spellId))
                 continue;
             // Not what the guild has plenty of: ammunition the storage holds Professions.AmmoStock of, a consumable it
-            // holds Professions.SkillCraftStock of. Two death knights with Engineering 1 to 75 made 8400 Crafted Light
-            // Shot for their skill in one round (round 174); nothing is sold or deleted, another recipe gets its turn.
+            // holds Professions.SkillCraftStock of, glyphs up to 4 copies. Two death knights with Engineering 1 to 75
+            // made 8400 Crafted Light Shot for their skill in one round (round 174); nothing is sold or deleted,
+            // another recipe gets its turn. For non-ammunition recipes (notably Inscription where a bracket has only
+            // glyphs and scrolls, or multiple scribes share one guild storage), keep over-stock recipes as a fallback
+            // tier (preferring lowest guild stock) so leveling never deadlocks with "nothing left to craft".
+            uint32 const productEntry = MadeBy(info);
+            ItemTemplate const* productProto = productEntry ? sObjectMgr->GetItemTemplate(productEntry) : nullptr;
             uint32 const stockRoom = stockOwner ? CastsBelowStock(player, stockOwner, info) : std::numeric_limits<uint32>::max();
-            if (!stockRoom)
+            bool const overStock = stockRoom == 0;
+            if (overStock && productProto && productProto->Class == ITEM_CLASS_PROJECTILE)
                 continue;
+            uint32 const guildStock = overStock && stockOwner && productEntry ? GuildStock(player, stockOwner, productEntry) : 0;
             uint32 const count = CraftService::CraftableCount(player, info);
             if (!count && !need)
                 continue;
@@ -1049,23 +1096,24 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
                         cost += float(item->SellPrice) * float(info->ReagentCount[r]);
             float const chance = CraftChance(value, grey, yellow);
             float const score = cost / std::max(chance, 0.05f);
-            ItemTemplate const* product = lackedTools.empty() ? nullptr : sObjectMgr->GetItemTemplate(MadeBy(info));
+            ItemTemplate const* product = lackedTools.empty() ? nullptr : productProto;
             bool const tool = product && product->TotemCategory && lackedTools.count(product->TotemCategory);
             bool const green = IsGreen(value, grey, yellow) && !tool;
             if (green && skill != SKILL_MINING && chance < greenMin)
                 continue;
             bool const other = skill != notSkill;
-            Pick const pick{ spellId, count, skill, value, grey, yellow, player->GetPureMaxSkillValue(skill), green, other, tool, score };
+            Pick const pick{ spellId, count, skill, value, grey, yellow, player->GetPureMaxSkillValue(skill), guildStock, overStock, green, other, tool, score };
             // Made at an anvil, a forge, a fire: only where one stands.
             bool const placeHere = !info->RequiresSpellFocus || FocusNear(player, info->RequiresSpellFocus);
             // (A recipe whose tool is not in the bags cannot be cast: the scribe's inking set, a rod.)
             if (count && placeHere && HasTools(player, info))
             {
-                if (better(green, other, score, best))
+                if (better(overStock, green, other, guildStock, score, best))
                     best = pick;
                 continue;
             }
-            if (!need || (!better(green, other, score, blockedPick) && (green || !better(green, other, score, blockedTopPick))))
+            if (!need || (!better(overStock, green, other, guildStock, score, blockedPick) &&
+                (green || !better(overStock, green, other, guildStock, score, blockedTopPick))))
                 continue;
             // What it lacks, if the bot can get that by itself: the place, or materials vendors sell (the first of
             // them: the next look names the next).
@@ -1074,7 +1122,9 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
             bool possible = true;
             bool subBuy = false;   // the vendor's material is one a material it makes takes (counted already)
             uint32 matPer = 0, matPerCast = 1, matHave = 0, matLeast = 0; // the material made here: per cast, per make
-            uint32 others = batch; // how often what is there of the other materials lets it be made
+            uint32 others = batch;    // how often what is there of the other materials lets it be made
+            uint32 buyOthers = batch; // vendor purchase batch size (not clamped by self-crafted intermediates like ink)
+            uint32 const effectiveRoom = stockRoom ? stockRoom : 1u;
             for (uint8 r = 0; r < MAX_SPELL_REAGENTS && possible; ++r)
             {
                 if (info->Reagent[r] <= 0 || !info->ReagentCount[r])
@@ -1084,6 +1134,8 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
                 if (have >= info->ReagentCount[r])
                 {
                     others = std::min(others, have / info->ReagentCount[r]);
+                    if (!makers.count(entry))
+                        buyOthers = std::min(buyOthers, have / info->ReagentCount[r]);
                     continue;
                 }
                 // A material it makes itself with a recipe it knows, whatever its colour for the skill that makes it:
@@ -1099,6 +1151,23 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
                     uint32 const least = sub && MadeBy(sub, &perCast) ? (info->ReagentCount[r] - have + perCast - 1) / perCast : 0;
                     GearStep const way = least ? WayToCast(player, sub, least, owner, makers, 1) : GearStep();
                     made = way.kind != GearStep::Kind::None;
+                    // An ink whose pigment the scribe mills first: ask for up to a full batch of casts (MillStored caps
+                    // the herbs milled per pass) so scribes mill and craft inks in batches instead of 1 herb stack at a time.
+                    uint32 pigmentCount = 0;
+                    uint32 const millTargetCasts = std::max<uint32>(1u, std::min<uint32>(batch, stockRoom ? stockRoom : 4u));
+                    uint32 const wantSub = sub && MadeBy(sub, &perCast) && info->ReagentCount[r] * millTargetCasts > have ?
+                        (info->ReagentCount[r] * millTargetCasts - have + perCast - 1) / perCast : least;
+                    if (uint32 const pigment = made || !least ? 0 : millable(owner, sub, std::max(least, wantSub), pigmentCount))
+                    {
+                        made = true;
+                        if (!lacks.makeItem)
+                        {
+                            lacks.makeItem = pigment;
+                            lacks.makeCount = pigmentCount;
+                        }
+                        else if (!lacks.makeItem2)
+                            lacks.makeItem2 = pigment;
+                    }
                     switch (way.kind)
                     {
                         case GearStep::Kind::Piece:
@@ -1178,13 +1247,13 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
             if (!possible || !HasTools(player, info))
                 continue;
             if (lacks.buyItem && !subBuy)
-                lacks.buyCount = lacks.buyCount * std::max<uint32>(others, 1) - std::min(player->GetItemCount(lacks.buyItem) +
-                    (owner ? sStorageService.GetAmount(owner, lacks.buyItem, 0) : 0), lacks.buyCount * std::max<uint32>(others, 1) - 1);
+                lacks.buyCount = lacks.buyCount * std::max<uint32>(buyOthers, 1) - std::min(player->GetItemCount(lacks.buyItem) +
+                    (owner ? sStorageService.GetAmount(owner, lacks.buyItem, 0) : 0), lacks.buyCount * std::max<uint32>(buyOthers, 1) - 1);
             // As much of the material as the other materials let the recipe be made (a batch at most).
             if (matPer)
             {
                 // (No more than the casts the guild storage takes up to its stock: round 174.)
-                uint32 const casts = std::max<uint32>(std::min<uint32>(others, stockRoom), 1);
+                uint32 const casts = std::max<uint32>(std::min<uint32>(others, effectiveRoom), 1);
                 lacks.matCount = std::max(matLeast, std::min(lacks.matCount,
                     (matPer * casts - std::min(matHave, matPer * casts - 1) + matPerCast - 1) / matPerCast));
             }
@@ -1194,23 +1263,24 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
             if (lacks.matFocus && !lacks.matSpell)
                 lacks.focus = lacks.matFocus;
             if (lacks.focus && !lacks.buyItem && !lacks.makeItem && !lacks.farmItem)
-                lacks.focusCasts = std::min<uint32>(others, stockRoom);
-            if (better(green, other, score, blockedPick))
+                lacks.focusCasts = std::min<uint32>(others, effectiveRoom);
+            if (better(overStock, green, other, guildStock, score, blockedPick))
             {
                 blocked = lacks;
                 blockedPick = pick;
             }
             // (What creatures drop does not make a recipe one it can make: the hunt takes it away for long.)
-            if (!green && !lacks.farmItem && better(green, other, score, blockedTopPick))
+            if (!green && !lacks.farmItem && better(overStock, green, other, guildStock, score, blockedTopPick))
             {
                 blockedTop = lacks;
                 blockedTopPick = pick;
             }
         }
     }
-    if (best.spell && best.green && need && blockedTop.spell)
+    if (best.spell && (best.green || best.overStock) && need && blockedTop.spell &&
+        better(blockedTopPick.overStock, blockedTopPick.green, blockedTopPick.other, blockedTopPick.stock, blockedTopPick.score, best))
     {
-        // An orange or yellow recipe it can make once it has seen to what it lacks comes before a green one.
+        // A below-stock or orange/yellow recipe it can make once it has seen to what it lacks comes before a green or over-stock one.
         *need = blockedTop;
         need->greenSpell = best.spell;
         return false;
@@ -1231,9 +1301,12 @@ bool Professions::CraftForSkill(GuildBot const& bot, Player* player, uint32 batc
     uint32 casts = best.tool || (info && (info->RecoveryTime || info->CategoryRecoveryTime)) ? 1 :
         CastsInColour(best.value, best.grey, best.yellow, best.top, best.count, batch);
     // (And no more than the guild storage takes up to its stock: a batch of 20 casts of Crafted Light Shot is 4000
-    // rounds.)
+    // rounds; over-stock fallback recipes craft 1 cast at a time so newly unlocked recipes take over immediately.)
     if (info && GetSettings().storageEnable)
-        casts = std::max<uint32>(1, std::min(casts, CastsBelowStock(player, sStorageService.GetOwnerOf(player), info)));
+    {
+        uint32 const room = CastsBelowStock(player, sStorageService.GetStorageOwnerOf(player), info);
+        casts = best.overStock ? 1u : std::max<uint32>(1u, std::min(casts, room));
+    }
     if (!sCraftService.Start(player, best.spell, casts, error, text))
         return false;
     if (best.green && need)
@@ -1247,7 +1320,7 @@ bool Professions::LackedTool(GuildBot const& bot, Player* player, uint32 skill, 
     std::unordered_set<uint32> const lacked = LackedTools(player, Planned(bot), skill);
     if (lacked.empty())
         return false;
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     // What the bot makes itself, by product.
     std::unordered_map<uint32, uint32> makers;
     for (auto const& [spellId, state] : player->GetSpellMap())
@@ -1318,7 +1391,7 @@ bool Professions::CookForGuild(Player* player, std::vector<uint8> const& levels,
     constexpr uint32 FoodLevelsBelow = 12;
     if (focus)
         *focus = 0;
-    uint32 const owner = GetSettings().storageEnable ? sStorageService.GetOwnerOf(player) : 0;
+    uint32 const owner = GetSettings().storageEnable ? sStorageService.GetStorageOwnerOf(player) : 0;
     if (!owner || !stock || levels.empty() || !player->HasSkill(SKILL_COOKING))
         return false;
 
@@ -1390,7 +1463,7 @@ bool Professions::AmmoForGuild(Player* player, std::vector<Player*> const& shoot
 {
     if (focus)
         *focus = 0;
-    uint32 const owner = GetSettings().storageEnable ? sStorageService.GetOwnerOf(player) : 0;
+    uint32 const owner = GetSettings().storageEnable ? sStorageService.GetStorageOwnerOf(player) : 0;
     if (!owner || !stock || shooters.empty())
         return false;
 
@@ -1487,7 +1560,7 @@ bool Professions::ConsumablesForGuild(Player* player, uint8 topLevel, uint32 sto
     // at a dungeon's start, round 229; Dense Sharpening Stone is 45, Elixir of the Mongoose 56).
     constexpr uint32 EndgameLevelsBelow = 15;
     step = GearStep();
-    uint32 const owner = GetSettings().storageEnable ? sStorageService.GetOwnerOf(player) : 0;
+    uint32 const owner = GetSettings().storageEnable ? sStorageService.GetStorageOwnerOf(player) : 0;
     if (!owner || !stock || !topLevel)
         return false;
 
@@ -1670,7 +1743,7 @@ bool Professions::ProcessForGuild(Player* player, uint32 above, uint32 stock, ui
     bool start) const
 {
     step = GearStep();
-    uint32 const owner = GetSettings().storageEnable ? sStorageService.GetOwnerOf(player) : 0;
+    uint32 const owner = GetSettings().storageEnable ? sStorageService.GetStorageOwnerOf(player) : 0;
     if (!owner || !above)
         return false;
     batch = std::max<uint32>(batch, 1);
@@ -1806,7 +1879,7 @@ bool Professions::KeysForGuild(Player* player, uint32 batch, std::string& text, 
 {
     constexpr uint32 KeyStock = 10;
     step = GearStep();
-    uint32 const owner = GetSettings().storageEnable ? sStorageService.GetOwnerOf(player) : 0;
+    uint32 const owner = GetSettings().storageEnable ? sStorageService.GetStorageOwnerOf(player) : 0;
     if (!owner || !player->HasSkill(SKILL_BLACKSMITHING))
         return false;
     struct KeyRecipe
@@ -2015,7 +2088,8 @@ uint32 Professions::LearnStoredRecipes(AdventureGuild const& guild) const
     auto consider = [&](ObjectGuid guid)
     {
         Player* player = sGuildBotHolder.GetPlannedPlayer(guid);
-        if (player && player->IsInWorld() && player->IsAlive() && !player->IsDuringRemoveFromWorld())
+        if (player && player->IsInWorld() && player->IsAlive() && !player->IsDuringRemoveFromWorld() &&
+            sStorageService.HasAccess(player))
             members.push_back(player);
     };
     for (auto const& [guid, bot] : guild.bots)
@@ -2142,7 +2216,7 @@ bool Professions::EnchantForSkill(GuildBot const& bot, Player* player, uint32 ba
     for (std::size_t i = 0; i < 2; ++i)
         if (bot.professions.primary[i] == Skill && bot.professions.target[i] && value >= bot.professions.target[i])
             return false;
-    uint32 const owner = GetSettings().storageReagents ? sStorageService.GetOwnerOf(player) : 0;
+    uint32 const owner = GetSettings().storageReagents ? sStorageService.GetStorageOwnerOf(player) : 0;
 
     // The enchantments its own recipes put on things: a piece that carries one of them got it from this bot.
     std::unordered_set<uint32> own;
@@ -2297,7 +2371,7 @@ bool Professions::EnchantScrollForGuild(Player* player, std::vector<Player*> con
     bool start)
 {
     lackVellum = 0;
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     if (!owner || !player->HasSkill(SKILL_ENCHANTING) || _enchanting.count(player->GetGUID()))
         return false;
 
@@ -2424,7 +2498,7 @@ bool Professions::EnchantScrollForGuild(Player* player, std::vector<Player*> con
 
 bool Professions::UseEnchantScroll(Player* player, std::string& text)
 {
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     if (!owner || !BotDriver::GetAI(player) || _enchanting.count(player->GetGUID()) || !player->IsAlive() || player->IsInCombat())
         return false;
     std::vector<std::pair<uint32, SpellInfo const*>> const stored = StoredScrolls(owner);
@@ -2578,7 +2652,7 @@ bool Professions::StepEnchanting(Player* player)
         LOG_INFO(ActivityLogName, "activity: {} cannot cast {} on {} (result {})", player->GetName(), GuildAdventure::DbcText(info->SpellName),
             job.vellum ? std::string("a vellum") : "its " + std::string(item->GetTemplate()->Name1), uint32(result));
     }
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     if (job.vellum)
     {
         // The scroll into the guild storage; a vellum it did not write on goes back there.
@@ -2618,7 +2692,7 @@ bool Professions::StepEnchanting(Player* player)
 bool Professions::CraftGearFor(GuildBot const& bot, Player* player, std::vector<Player*> const& wearers, std::string& text, uint32& item,
     Player*& wearer, bool& forRole, GearStep* step, bool mayWalk, std::unordered_set<uint32> const* failed) const
 {
-    uint32 const store = sStorageService.GetOwnerOf(player);
+    uint32 const store = sStorageService.GetStorageOwnerOf(player);
     uint32 const owner = GetSettings().storageReagents ? store : 0;
     std::vector<uint32> const planned = Planned(bot);
     forRole = false;
@@ -2795,7 +2869,7 @@ bool Professions::IsNodeIndoors(GameObject const* go)
     return gridZ > INVALID_HEIGHT && go->GetPositionZ() < gridZ - 4.0f;
 }
 
-GameObject* Professions::FindNode(Player* player, float range, bool skipGrey, uint32 onlySkill)
+GameObject* Professions::FindNode(Player* player, float range, bool skipGrey, uint32 onlySkill, uint32 farmItem)
 {
     bool const mining = (!onlySkill || onlySkill == SKILL_MINING) && player->HasSkill(SKILL_MINING);
     bool const herbs = (!onlySkill || onlySkill == SKILL_HERBALISM) && player->HasSkill(SKILL_HERBALISM);
@@ -2811,6 +2885,7 @@ GameObject* Professions::FindNode(Player* player, float range, bool skipGrey, ui
     Acore::GameObjectListSearcher<ChestInRange> searcher(player, objects, check);
     Cell::VisitObjects(player, searcher, range);
     GameObject* best = nullptr;
+    bool bestMatchesFarm = false;
     uint32 bestGap = std::numeric_limits<uint32>::max();
     float bestDistance = 0.0f;
     for (GameObject* go : objects)
@@ -2818,7 +2893,8 @@ GameObject* Professions::FindNode(Player* player, float range, bool skipGrey, ui
         if (go->GetGoType() != GAMEOBJECT_TYPE_CHEST || go->getLootState() != GO_READY || !go->isSpawned() ||
             !sProfessions.IsNode(go->GetEntry()))
             continue;
-        if (skipIndoor && IsNodeIndoors(go))
+        bool const matchesFarm = farmItem && sFarming.NodeYieldOf(go->GetEntry(), farmItem) > 0.0f;
+        if (skipIndoor && !matchesFarm && IsNodeIndoors(go))
             continue;
         LockEntry const* lock = sLockStore.LookupEntry(go->GetGOInfo()->GetLockId());
         if (!lock)
@@ -2840,7 +2916,7 @@ GameObject* Professions::FindNode(Player* player, float range, bool skipGrey, ui
             uint32 const required = lock->Skill[i];
             if (required > value)
                 continue;
-            if (effectiveSkipGrey && value >= required + 100)
+            if (effectiveSkipGrey && !matchesFarm && value >= required + 100)
                 continue;
             opens = true;
             gap = value - required;
@@ -2848,10 +2924,13 @@ GameObject* Professions::FindNode(Player* player, float range, bool skipGrey, ui
         if (!opens)
             continue;
         float const distance = player->GetDistance(go);
-        bool const better = !best || (skipGrey ? (gap < bestGap || (gap == bestGap && distance < bestDistance)) : (distance < bestDistance));
+        bool const better = !best ||
+            (matchesFarm != bestMatchesFarm ? matchesFarm :
+                (skipGrey && !matchesFarm ? (gap < bestGap || (gap == bestGap && distance < bestDistance)) : (distance < bestDistance)));
         if (better)
         {
             best = go;
+            bestMatchesFarm = matchesFarm;
             bestGap = gap;
             bestDistance = distance;
         }

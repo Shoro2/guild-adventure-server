@@ -16,6 +16,7 @@
 #include "GuildBudget.h"
 #include "Item.h"
 #include "Log.h"
+#include "Map.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "Professions.h"
@@ -28,6 +29,8 @@
 #include "WorldIndex.h"
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -80,6 +83,85 @@ namespace
     // How much of a kind of ammunition a character took out of the guild storage and still may give back (world
     // thread; forgotten with a restart, after which what it carries counts as its own).
     std::unordered_map<ObjectGuid, std::unordered_map<uint32, uint32>> takenFromStorage;
+
+    // A hunter's mode by its planner (Ammo::NoteMode, world thread); read from map threads too (the vendor hook).
+    enum class Mode : uint8
+    {
+        Auto,
+        Profession,
+        Dungeon,
+        Raid
+    };
+    std::shared_mutex modeLock;
+    std::unordered_map<ObjectGuid, Mode> modes;
+
+    char const* ModeName(Mode mode)
+    {
+        switch (mode)
+        {
+            case Mode::Profession: return "profession";
+            case Mode::Dungeon: return "dungeon";
+            case Mode::Raid: return "raid";
+            default: return "auto";
+        }
+    }
+}
+
+void Ammo::NoteMode(Player const* player, bool dungeonRun, bool professions)
+{
+    if (!player)
+        return;
+    Mode const mode = dungeonRun ? Mode::Dungeon : professions ? Mode::Profession : Mode::Auto;
+    {
+        std::shared_lock lock(modeLock);
+        auto found = modes.find(player->GetGUID());
+        if (found != modes.end() && found->second == mode)
+            return;
+    }
+    std::unique_lock lock(modeLock);
+    modes[player->GetGUID()] = mode;
+}
+
+Ammo::Preference Ammo::PreferenceOf(Player const* player, uint32* fixed, char const** modeName)
+{
+    static_assert(sizeof(FixedKinds) / sizeof(FixedKinds[0]) == 24, "PreferenceOptions lists 24 fixed kinds");
+    if (fixed)
+        *fixed = 0;
+    if (modeName)
+        *modeName = ModeName(Mode::Auto);
+    if (!player || player->getClass() != CLASS_HUNTER)
+        return Preference::Best;
+    Mode mode = Mode::Auto;
+    Map const* map = player->FindMap();
+    if (map && map->IsRaid())
+        mode = Mode::Raid;
+    else if (map && map->IsDungeon())
+        mode = Mode::Dungeon;
+    else
+    {
+        std::shared_lock lock(modeLock);
+        auto found = modes.find(player->GetGUID());
+        if (found != modes.end())
+            mode = found->second;
+    }
+    if (modeName)
+        *modeName = ModeName(mode);
+    Settings const settings = sBotSettings.For(player);
+    uint32 const value = mode == Mode::Raid ? settings.ammoHunterRaid : mode == Mode::Dungeon ? settings.ammoHunterDungeon :
+        mode == Mode::Profession ? settings.ammoHunterProfession : settings.ammoHunterAuto;
+    if (value == 1)
+        return Preference::Worst;
+    if (value >= 2 && value - 2 < sizeof(FixedKinds) / sizeof(FixedKinds[0]))
+    {
+        // A kind its weapon does not shoot (arrows for a gun) or it cannot use yet: the best.
+        if (Fits(player, sObjectMgr->GetItemTemplate(FixedKinds[value - 2])))
+        {
+            if (fixed)
+                *fixed = FixedKinds[value - 2];
+            return Preference::Fixed;
+        }
+    }
+    return Preference::Best;
 }
 
 void Ammo::NoteTaken(Player const* player, uint32 entry, uint32 count)
@@ -193,11 +275,39 @@ uint32 Ammo::BestInStorage(Player const* player, uint32* amount)
         return 0;
     uint32 const kind = KindOf(player);
     Settings const settings = sBotSettings.For(player);
-    if (!kind || !settings.storageEnable || !settings.storageSupplyProvisions)
+    if (!kind || !settings.storageEnable || !settings.storageAccess || !settings.storageSupplyProvisions)
         return 0;
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     if (!owner)
         return 0;
+    uint32 fixed = 0;
+    Preference const preference = PreferenceOf(player, &fixed);
+    if (preference != Preference::Best)
+    {
+        // Its fixed kind when the storage holds it (else as for the best, below), or the worst fitting kind there:
+        // a hunter told to shoot the worst first uses up what lies in the storage too.
+        ItemTemplate const* pick = nullptr;
+        for (StorageItem const& item : sStorageService.List(owner))
+        {
+            if (item.itemClass != ITEM_CLASS_PROJECTILE || item.subClass != kind || !item.amount)
+                continue;
+            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item.entry);
+            if (!Fits(player, proto))
+                continue;
+            if (preference == Preference::Fixed ? proto->ItemId == fixed : (!pick || Better(pick, proto)))
+            {
+                pick = proto;
+                if (amount)
+                    *amount = item.amount;
+            }
+        }
+        if (pick)
+            return pick->ItemId;
+        if (amount)
+            *amount = 0;
+        if (preference == Preference::Worst)
+            return 0;
+    }
     // Not worse than what it carries: a level-30 hunter with Sharp Arrows filled its quiver with the storage's Rough
     // Arrows, and the vendor hook then refused the better ones a vendor sold.
     uint32 carried = 0;
@@ -232,14 +342,49 @@ bool Ammo::InStorage(Player const* player)
     return BestInStorage(player) != 0;
 }
 
-bool Ammo::MayBuy(Player const* player, ItemTemplate const* proto, uint32 rounds)
+namespace
+{
+    // The rounds a purchase of `proto` adds to, against the stock: the best first counts what is no worse than it
+    // (the worse is parted with once the better is in its bags), the worst first counts every fitting round (it shoots
+    // those first, nothing is sold to make room), and a fixed kind counts itself (the other kinds go first when it is
+    // over its stock) or, for another kind, every fitting round.
+    uint32 PurchaseCount(Player const* player, ItemTemplate const* proto)
+    {
+        uint32 fixed = 0;
+        switch (Ammo::PreferenceOf(player, &fixed))
+        {
+            case Ammo::Preference::Worst:
+                return Ammo::Count(player);
+            case Ammo::Preference::Fixed:
+                return proto && proto->ItemId == fixed ? player->GetItemCount(fixed) : Ammo::Count(player);
+            default:
+                return Ammo::CountAtLeast(player, proto);
+        }
+    }
+
+    // Whether a vendor (creature entry) sells that kind for money.
+    bool VendorHas(uint32 vendorEntry, uint32 entry)
+    {
+        VendorItemData const* items = vendorEntry && entry ? sObjectMgr->GetNpcVendorItemList(vendorEntry) : nullptr;
+        if (!items)
+            return false;
+        for (uint32 slot = 0; slot < items->GetItemCount(); ++slot)
+            if (VendorItem const* item = items->GetItem(slot); item && item->item == entry && !item->ExtendedCost)
+                return true;
+        return false;
+    }
+}
+
+bool Ammo::MayBuy(Player const* player, ItemTemplate const* proto, uint32 rounds, uint32 vendorEntry)
 {
     if (!Fits(player, proto))
         return false;
     uint32 const have = Count(player);
-    // (Ammunition worse than what it buys does not count against its stock: it is parted with once the better one is
-    // in its bags, the worst kind first.)
-    if (CountAtLeast(player, proto) + rounds > Stock(player, proto))
+    if (PurchaseCount(player, proto) + rounds > Stock(player, proto))
+        return false;
+    // A hunter on a fixed kind buys no other kind where the vendor sells its own (mod-playerbots buys the best).
+    uint32 fixed = 0;
+    if (PreferenceOf(player, &fixed) == Preference::Fixed && proto->ItemId != fixed && VendorHas(vendorEntry, fixed))
         return false;
     // The guild storage first: a hunter buys nothing while it holds ammunition for it (it takes that within a
     // minute), unless it is nearly out where it stands.
@@ -253,6 +398,9 @@ uint32 Ammo::VendorSells(uint32 vendorEntry, Player const* player)
     VendorItemData const* items = sObjectMgr->GetNpcVendorItemList(vendorEntry);
     if (!items || !player)
         return 0;
+    uint32 fixed = 0;
+    if (PreferenceOf(player, &fixed) == Preference::Fixed && VendorHas(vendorEntry, fixed))
+        return fixed;
     ItemTemplate const* best = nullptr;
     for (uint32 slot = 0; slot < items->GetItemCount(); ++slot)
     {
@@ -271,14 +419,35 @@ void Ammo::UseBest(Player* player)
     if (!player)
         return;
     uint32 best = 0;
-    if (!Count(player, &best) || !best || player->GetUInt32Value(PLAYER_AMMO_ID) == best)
+    if (!Count(player, &best) || !best)
         return;
-    // (What is in the slot stays when it is as good: two kinds of the same damage.)
+    uint32 fixed = 0;
+    Preference const preference = PreferenceOf(player, &fixed);
+    uint32 pick = best;
+    if (preference == Preference::Fixed && player->HasItemCount(fixed, 1))
+        pick = fixed;
+    else if (preference == Preference::Worst)
+    {
+        ItemTemplate const* worst = nullptr;
+        ForEachInBags(player, [&](Item* item)
+        {
+            ItemTemplate const* proto = item->GetTemplate();
+            if (Fits(player, proto) && (!worst || Better(worst, proto)))
+                worst = proto;
+        });
+        if (worst)
+            pick = worst->ItemId;
+    }
+    if (player->GetUInt32Value(PLAYER_AMMO_ID) == pick)
+        return;
+    // (What is in the slot stays when it is as good, or as bad: two kinds of the same damage.)
     ItemTemplate const* inSlot = sObjectMgr->GetItemTemplate(player->GetUInt32Value(PLAYER_AMMO_ID));
-    if (inSlot && Fits(player, inSlot) && player->HasItemCount(inSlot->ItemId, 1) && !Better(sObjectMgr->GetItemTemplate(best), inSlot))
+    ItemTemplate const* pickProto = sObjectMgr->GetItemTemplate(pick);
+    if (preference != Preference::Fixed && inSlot && Fits(player, inSlot) && player->HasItemCount(inSlot->ItemId, 1) &&
+        !Better(pickProto, inSlot) && !Better(inSlot, pickProto))
         return;
-    if (player->CanUseAmmo(best) == EQUIP_ERR_OK)
-        player->SetAmmo(best);
+    if (player->CanUseAmmo(pick) == EQUIP_ERR_OK)
+        player->SetAmmo(pick);
 }
 
 std::string Ammo::BuyAt(Player* player, Creature* vendor)
@@ -297,8 +466,9 @@ std::string Ammo::BuyAt(Player* player, Creature* vendor)
     uint32 const stock = Stock(player, proto);
     uint32 const bundle = std::max<uint32>(1, proto->BuyCount);
     // What it carries that is worse than this vendor's best does not count: it fills its stock with the better kind,
-    // and Trim parts with the worse (what it took out of the guild storage goes back there).
-    uint32 const good = CountAtLeast(player, proto);
+    // and Trim parts with the worse (what it took out of the guild storage goes back there). Worst first: every
+    // fitting round counts; a fixed kind: what it carries of it (PurchaseCount).
+    uint32 const good = PurchaseCount(player, proto);
     uint32 const wanted = good < stock ? (stock - good) / bundle : 0;
     // The guild storage first (StorageSupply brings what it holds for this hunter within a minute).
     if (!wanted || (have >= settings.ammoRestockBelow && InStorage(player)))
@@ -403,7 +573,7 @@ std::string Ammo::Trim(Player* player)
     // sale is for what was bought): ammunition of a kind a recipe makes, and as much of any kind as this character
     // took out of the storage. A hunter took 1603 Sharp Arrow out of the storage and a gun in the same look, and the
     // arrows were deleted in the same second. Returns how many of the stack went back.
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     std::string returned;
     auto giveBack = [&](Stack const& stack, uint32 count) -> uint32
     {
@@ -465,16 +635,22 @@ std::string Ammo::Trim(Player* player)
                 stack.proto->SubClass != kind ? "its weapon does not shoot it" : "it cannot use it");
     }
 
-    // What is over its stock: the worst kind first, of a kind the smallest stacks first.
+    // What is over its stock: the worst kind first, of a kind the smallest stacks first; a hunter on a fixed kind
+    // parts with the other kinds first.
     ItemTemplate const* bestProto = nullptr;
     for (Stack const& stack : fitting)
         if (!bestProto || Ammo::Better(stack.proto, bestProto))
             bestProto = stack.proto;
     uint32 const stock = Stock(player, bestProto);
+    uint32 fixed = 0;
+    if (PreferenceOf(player, &fixed) != Preference::Fixed)
+        fixed = 0;
     if (total > stock)
     {
-        std::sort(fitting.begin(), fitting.end(), [](Stack const& a, Stack const& b)
+        std::sort(fitting.begin(), fitting.end(), [fixed](Stack const& a, Stack const& b)
         {
+            if (fixed && (a.proto->ItemId == fixed) != (b.proto->ItemId == fixed))
+                return b.proto->ItemId == fixed;
             if (a.proto != b.proto)
                 return Ammo::Better(b.proto, a.proto) || (!Ammo::Better(a.proto, b.proto) && a.proto->ItemId < b.proto->ItemId);
             return a.item->GetCount() < b.item->GetCount();
@@ -526,6 +702,17 @@ std::vector<std::string> Ammo::Describe(Player* player)
         player->GetName(), uint32(player->GetLevel()), ranged ? ranged->GetTemplate()->Name1 : "nothing",
         kind == ITEM_SUBCLASS_ARROW ? "arrows" : kind == ITEM_SUBCLASS_BULLET ? "bullets" : "nothing", have, Stock(player, bestProto),
         bestProto ? Acore::StringFormat(" (best: {})", bestProto->Name1) : std::string(), inSlot ? inSlot->Name1 : "empty"));
+    if (player->getClass() == CLASS_HUNTER)
+    {
+        uint32 fixed = 0;
+        char const* mode = "auto";
+        Preference const preference = PreferenceOf(player, &fixed, &mode);
+        ItemTemplate const* fixedProto = sObjectMgr->GetItemTemplate(fixed);
+        lines.push_back(Acore::StringFormat("its ammunition in the {} mode: {}", mode,
+            preference == Preference::Worst ? "the worst kind first" :
+            preference == Preference::Fixed && fixedProto ? Acore::StringFormat("{} (a fixed kind)", fixedProto->Name1) :
+            "the best kind first"));
+    }
     std::string other;
     ForEachInBags(player, [&](Item* item)
     {
@@ -635,7 +822,7 @@ namespace
         // mod-playerbots buys ammunition by its own count (eight stacks for a hunter, two for anyone else with a bow
         // or gun) at every vendor it visits. The core takes "item = 0" as "the script handled it": nothing is bought.
         // Only characters the AI plays (both checks are safe on a map thread): what the owner buys by hand is his.
-        void OnPlayerBeforeBuyItemFromVendor(Player* player, ObjectGuid /*vendorguid*/, uint32 /*vendorslot*/, uint32& item,
+        void OnPlayerBeforeBuyItemFromVendor(Player* player, ObjectGuid vendorguid, uint32 /*vendorslot*/, uint32& item,
             uint8 count, uint8 /*bag*/, uint8 /*slot*/) override
         {
             if (!IsModuleEnabled() || !player || !item)
@@ -694,7 +881,7 @@ namespace
             if (!BotDriver::GetAI(player) || !sStorageService.GetOwnerOf(player))
                 return;
             uint32 const rounds = std::max<uint32>(1, proto->BuyCount) * std::max<uint32>(1, count);
-            if (!Ammo::MayBuy(player, proto, rounds))
+            if (!Ammo::MayBuy(player, proto, rounds, vendorguid.GetEntry()))
             {
                 LOG_DEBUG(ActivityLog, "activity: {} does not buy {} x {}: it carries {} of the {} it stocks", player->GetName(),
                     rounds, proto->Name1, Ammo::Count(player), Ammo::Stock(player, proto));

@@ -63,6 +63,7 @@
 #include "Creature.h"
 #include "CraftOrders.h"
 #include "CraftService.h"
+#include "DungeonHistory.h"
 #include "GadvProtocol.h"
 #include "Group.h"
 #include "GuildAdventureConfig.h"
@@ -84,6 +85,7 @@
 #include "WorldSession.h"
 #include <algorithm>
 #include <limits>
+#include <string_view>
 
 using namespace Acore::ChatCommands;
 using namespace GuildAdventure;
@@ -221,11 +223,14 @@ public:
         return true;
     }
 
-    void OnPlayerLootItem(Player* player, Item* item, uint32 /*count*/, ObjectGuid /*lootguid*/) override
+    void OnPlayerLootItem(Player* player, Item* item, uint32 count, ObjectGuid lootguid) override
     {
         if (IsModuleEnabled())
+        {
             sStorageService.MarkUnworn(player, item, "looted");
-        sLootService.OnLooted(player, item);
+            sDungeonHistory.OnItemLooted(player, item, count, lootguid);
+        }
+        sLootService.OnLooted(player, item, count);
     }
 
     // A quest's reward item is a never-worn piece as much as loot is (DL1; Wardps carried eight bind-on-pickup quest
@@ -252,8 +257,11 @@ public:
             LOG_INFO("module.ga.activity", "activity: {} won {} x {} in its group's roll ({})", player->GetName(), count,
                 item->GetTemplate()->Name1, voteType == NEED ? "need" : voteType == GREED ? "greed" : "disenchant");
         if (IsModuleEnabled())
+        {
             sStorageService.MarkUnworn(player, item, "won in a roll");
-        sLootService.OnLooted(player, item);
+            sDungeonHistory.OnGroupRollWon(player, item, count, uint8(voteType));
+        }
+        sLootService.OnLooted(player, item, count);
     }
 
     void OnPlayerUpdate(Player* player, uint32 diff) override
@@ -264,6 +272,8 @@ public:
     // A creature the character (or its group) has the loot of died: auto loot looks for corpses (PF-3).
     void OnPlayerCreatureKillCredit(Player* player, Creature* killed) override
     {
+        if (IsModuleEnabled() && player && killed)
+            sDungeonHistory.OnCreatureKilled(player, killed);
         sLootService.OnKillCredit(player, killed);
     }
 
@@ -467,6 +477,7 @@ public:
             handler->SendErrorMessage("This character is no character of an adventure guild.", false);
             return false;
         }
+        StorageService::OwnerOrder ownerOrder;
         std::vector<StorageItem> moved;
         auto const [stacks, items] = sStorageService.DepositMaterials(player, &moved);
         for (StorageItem const& kind : moved)
@@ -1046,10 +1057,18 @@ public:
         auto lookQuest = [&](Item* item)
         {
             ItemTemplate const* proto = item ? item->GetTemplate() : nullptr;
-            if (!proto || (proto->Class != ITEM_CLASS_QUEST && !proto->StartQuest && proto->Bonding != BIND_QUEST_ITEM &&
-                proto->Bonding != BIND_QUEST_ITEM1))
+            if (!proto)
                 return;
+            if (LootService::IsSpareBag(player, item))
+            {
+                handler->PSendSysMessage("  bag {} ({} slots): goes ({}): no bag slot takes it any more", proto->Name1, proto->ContainerSlots,
+                    proto->SellPrice ? "sold at its next vendor visit" : "deleted");
+                return;
+            }
+            // Quest items and what QuestItemKeeps counts as one (white or grey weapons and armour a quest asks for).
             char const* keeps = sLootService.QuestItemKeeps(player, item);
+            if (keeps && std::string_view(keeps) == "no quest item")
+                return;
             handler->PSendSysMessage("  quest item {} x {}: {}", item->GetCount(), proto->Name1, keeps ? Acore::StringFormat("stays ({})", keeps) :
                 proto->SellPrice ? std::string("goes: sold at its next vendor visit") : std::string("goes: deleted"));
         };

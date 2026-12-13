@@ -3,6 +3,7 @@
  */
 
 #include "GuildAdventureSettings.h"
+#include "Ammunition.h"
 #include "Config.h"
 #include "Log.h"
 #include <algorithm>
@@ -38,6 +39,7 @@ void GuildAdventure::LoadSettings()
     settings.milestonesScanSeconds = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Milestones.ScanSeconds", 30), 5, 600);
     settings.milestonesLastTierFactor = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Milestones.LastTierFactor", 2), 1, 10);
     settings.storageEnable = sConfigMgr->GetOption<bool>("GuildAdventure.Storage.Enable", true);
+    settings.storageAccess = sConfigMgr->GetOption<bool>("GuildAdventure.Storage.Access", true);
     settings.storageReagents = sConfigMgr->GetOption<bool>("GuildAdventure.Storage.Reagents", true);
     settings.lootFilterEnable = sConfigMgr->GetOption<bool>("GuildAdventure.LootFilter.Enable", true);
     settings.lootAllowSell = sConfigMgr->GetOption<bool>("GuildAdventure.LootFilter.AllowSell", true);
@@ -55,6 +57,7 @@ void GuildAdventure::LoadSettings()
     settings.storageOpenContainers = sConfigMgr->GetOption<bool>("GuildAdventure.Storage.OpenContainers", true);
     settings.storageDarkmoonCards = sConfigMgr->GetOption<bool>("GuildAdventure.Storage.DarkmoonCards", true);
     settings.storageReputationTurnIns = sConfigMgr->GetOption<bool>("GuildAdventure.Storage.ReputationTurnIns", true);
+    settings.storageCollectionPages = sConfigMgr->GetOption<bool>("GuildAdventure.Storage.CollectionPages", true);
     settings.auctionSellUnsold = sConfigMgr->GetOption<bool>("GuildAdventure.Auction.SellUnsold", true);
     settings.storageLockboxMinutes = sConfigMgr->GetOption<uint32>("GuildAdventure.Storage.LockboxMinutes", 2);
     settings.shoppingEnable = sConfigMgr->GetOption<bool>("GuildAdventure.Shopping.Enable", true);
@@ -118,6 +121,7 @@ void GuildAdventure::LoadSettings()
     settings.questsItemsFromGuild = sConfigMgr->GetOption<bool>("GuildAdventure.Quests.ItemsFromGuild", true);
     settings.questsAbandonGrey = sConfigMgr->GetOption<bool>("GuildAdventure.Quests.AbandonGrey", true);
     settings.questsSkipReputation = sConfigMgr->GetOption<bool>("GuildAdventure.Quests.SkipReputation", true);
+    settings.questsAutoAcceptShared = sConfigMgr->GetOption<bool>("GuildAdventure.Quests.AutoAcceptShared", true);
     settings.professionsLearnInPlace = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.LearnInPlace", true);
     settings.professionsGatherDetour = std::clamp(sConfigMgr->GetOption<float>("GuildAdventure.Professions.GatherDetour", 40.0f), 0.0f, 100.0f);
     settings.professionsSkipIndoorNodes = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.SkipIndoorNodes", false);
@@ -134,6 +138,7 @@ void GuildAdventure::LoadSettings()
     settings.professionsConsumableStock = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Professions.ConsumableStock", 20), 200);
     settings.professionsEnchantScrolls = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.EnchantScrolls", true);
     settings.professionsEnchantMinItemLevel = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Professions.EnchantMinItemLevel", 60), 1, 300);
+    settings.professionsGlyphs = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.Glyphs", true);
     settings.professionsProcessAbove = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Professions.ProcessAbove", 1000), 100000);
     settings.professionsProcessStock = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Professions.ProcessStock", 200), 100000);
     settings.professionsBuyRecipes = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.BuyRecipes", true);
@@ -163,6 +168,8 @@ void GuildAdventure::LoadSettings()
     settings.consecrationMinFoes = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Fight.ConsecrationMinFoes", 2), 1, 10);
     settings.fightInterrupt = sConfigMgr->GetOption<bool>("GuildAdventure.Fight.Interrupt", true);
     settings.fightTemplatesByDefault = sConfigMgr->GetOption<bool>("GuildAdventure.Fight.TemplatesByDefault", true);
+    settings.fightPetControl = sConfigMgr->GetOption<bool>("GuildAdventure.Fight.PetControl", true);
+    settings.fightRacials = sConfigMgr->GetOption<bool>("GuildAdventure.Fight.Racials", true);
     settings.provisionsConjureBelow = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Provisions.ConjureBelow", 4), 40);
     settings.restAirAfterSeconds = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Rest.AirAfterSeconds", 90), 170);
     settings.restBeforeWalk = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Rest.BeforeWalk", 0), 100);
@@ -178,6 +185,10 @@ void GuildAdventure::LoadSettings()
     settings.ammoRestockBelow = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Ammo.RestockBelow", 100), 5000);
     settings.ammoOthersStacks = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Ammo.OthersStacks", 1), 1, 10);
     settings.ammoTopUpYards = std::clamp(sConfigMgr->GetOption<float>("GuildAdventure.Ammo.TopUpYards", 200.0f), 0.0f, 3000.0f);
+    settings.ammoHunterAuto = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Ammo.Hunter.Auto", 0), Ammo::PreferenceMax);
+    settings.ammoHunterProfession = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Ammo.Hunter.Profession", 0), Ammo::PreferenceMax);
+    settings.ammoHunterDungeon = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Ammo.Hunter.Dungeon", 0), Ammo::PreferenceMax);
+    settings.ammoHunterRaid = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Ammo.Hunter.Raid", 0), Ammo::PreferenceMax);
     settings.provisionsDrinkStack = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Provisions.DrinkStack", 40), 2, 200);
     settings.provisionsHubYards = std::clamp(sConfigMgr->GetOption<float>("GuildAdventure.Provisions.HubYards", 150.0f), 0.0f, 3000.0f);
     settings.provisionsTripWhenLow = sConfigMgr->GetOption<bool>("GuildAdventure.Provisions.TripWhenLow", false);
@@ -231,7 +242,7 @@ void GuildAdventure::LoadSettings()
     settings.dungeonsTeleport = sConfigMgr->GetOption<bool>("GuildAdventure.Dungeons.Teleport", true);
     settings.dungeonsUnlockInOrder = sConfigMgr->GetOption<bool>("GuildAdventure.Dungeons.UnlockInOrder", true);
     settings.dungeonsTankLeadSeconds = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Dungeons.TankLeadSeconds", 4), 30);
-    settings.dungeonsEmergencyHealth = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Dungeons.EmergencyHealth", 50), 100);
+    settings.dungeonsEmergencyHealth = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Dungeons.EmergencyHealth", 50), 30, 100);
     settings.dungeonsCarefulPulls = sConfigMgr->GetOption<bool>("GuildAdventure.Dungeons.CarefulPulls", true);
     settings.dungeonsCarefulPullPack = std::max<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Dungeons.CarefulPullPack", 3), 2);
     settings.dungeonsFocusFleeing = sConfigMgr->GetOption<bool>("GuildAdventure.Dungeons.FocusFleeing", true);
@@ -288,6 +299,11 @@ void GuildAdventure::LoadSettings()
     settings.bugReportMaxFiles = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.BugReport.MaxFiles", 50), 1000);
     settings.bugReportRecentMinutes = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.BugReport.RecentMinutes", 10), 1, 120);
     settings.bugReportCooldownSeconds = std::min<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.BugReport.CooldownSeconds", 5), 3600);
+    settings.runTraceDir = sConfigMgr->GetOption<std::string>("GuildAdventure.RunTrace.Dir", "traces");
+    if (settings.runTraceDir.empty())
+        settings.runTraceDir = "traces";
+    settings.runTraceIntervalMs = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.RunTrace.IntervalMs", 500), 250, 10000);
+    settings.runTraceMaxFileMb = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.RunTrace.MaxFileMb", 64), 1, 1024);
 
     // Account names: prefix + 5-digit owner id + 2-digit pool index must fit MAX_ACCOUNT_STR (16).
     if (settings.botAccountPrefix.empty() || settings.botAccountPrefix.size() > 9)

@@ -212,7 +212,14 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
     if (questTemplate && QuestSupport::OwnsUniqueQuestReward(player, questTemplate))
         return no("already owns its unique reward item");
     bool const classSpell = sWorldIndex.QuestTeachesUnlearnedSpell(player, questId);
-    bool const grey = !classSpell && questTemplate && uint32(player->GetQuestLevel(questTemplate)) <= Acore::XP::GetGrayLevel(level);
+    // Scaling quests (QuestLevel == -1, e.g. level-12 Paladin "The Tome of Divinity" whose spell is already known)
+    // report player level via GetQuestLevel(); judge their greyness by MinLevel when no class spell remains to learn.
+    uint32 const effectiveQuestLevel = questTemplate
+        ? (questTemplate->GetQuestLevel() == -1 && questTemplate->GetMinLevel() > 0
+            ? questTemplate->GetMinLevel()
+            : uint32(player->GetQuestLevel(questTemplate)))
+        : 0;
+    bool const grey = !classSpell && questTemplate && effectiveQuestLevel <= Acore::XP::GetGrayLevel(level);
 
     auto block = bot.questBlocks.find(questId);
     if (block != bot.questBlocks.end() && block->second.blocked)
@@ -292,7 +299,14 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
                 reason = "another map";
                 return std::nullopt;
             }
-            float const distance = Dist2d(player, spot);
+            float const direct = Dist2d(player, spot);
+            float distance = direct;
+            if (distance <= ErrandWalkDistance && distance >= NearbyTurnInDistance)
+            {
+                float const roadWalk = WalkLength(player, spot.mapId, spot.x, spot.y, spot.z);
+                if (roadWalk >= 0.0f)
+                    distance = std::max(distance, roadWalk);
+            }
             float flightCost = -1.0f;
             if (distance >= ErrandFlightTryDistance)
             {
@@ -348,6 +362,13 @@ std::optional<OrderService::ErrandOption> OrderService::FindErrand(GuildBot cons
         }
 
         float toDock = Dist2d(player->GetPositionX(), player->GetPositionY(), link->from.x, link->from.y);
+        // Straight-line distance hides mountain ranges (Felwood Jadefire Run -> Darkshore dock is 1,715 yd straight
+        // but 13,147 yd by road around the ridge): weigh real road length before treating the dock as walkable.
+        if (toDock <= ErrandWalkDistance)
+        {
+            float const roadWalk = WalkLength(player, link->from.mapId, link->from.x, link->from.y, link->from.z);
+            toDock = roadWalk >= 0.0f ? std::max(toDock, roadWalk) : ErrandWalkDistance + 1.0f;
+        }
         if (toDock > ErrandWalkDistance)
         {
             FlightPlan flight;
@@ -463,11 +484,30 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
         {
             return sWorldIndex.QuestTeachesUnlearnedSpell(player, errand.questId);
         });
+        // Completed quests within 2 levels of going grey (same continent, reachable within ErrandBatchMaxCost) also
+        // bypass batching so completed hand-ins are turned in for XP/gold/renown instead of expiring grey >1000 yd away (QR-23).
+        uint32 const soonGreyLevel = Acore::XP::GetGrayLevel(std::min<uint8>(uint8(player->GetLevel() + 2), 80));
+        Region const playerRegion = GetRegion(player);
+        auto isExpiringCompleted = [&](ErrandOption const& errand) -> bool
+        {
+            Quest const* q = sObjectMgr->GetQuestTemplate(errand.questId);
+            return q && q->GetQuestLevel() > 0 && uint32(q->GetQuestLevel()) <= soonGreyLevel &&
+                sWorldIndex.GetSpawnRegion(errand.spot) == playerRegion && errand.cost <= ErrandBatchMaxCost;
+        };
+        bool const hasExpiringCompleted = !hasClassSpell && std::any_of(errands.begin(), errands.end(), isExpiringCompleted);
         if (hasClassSpell)
             std::erase_if(errands, [&](ErrandOption const& errand)
             {
                 return !sWorldIndex.QuestTeachesUnlearnedSpell(player, errand.questId);
             });
+        else if (hasExpiringCompleted)
+        {
+            // Keep the expiring same-continent hand-ins plus any co-located cheap errands along the way.
+            std::erase_if(errands, [&](ErrandOption const& errand)
+            {
+                return !isExpiringCompleted(errand) && errand.cost > ErrandChainCost;
+            });
+        }
         else
         {
             // While actively questing inside the target zone with quest work left (!distant) and healthy quest-log
@@ -1110,7 +1150,7 @@ void OrderService::RunDungeonQuests(AdventureGuild& guild, GuildBot& bot, Player
                 uint32 const item = q->RequiredItemId[i];
                 if (!item || !q->RequiredItemCount[i])
                     continue;
-                auto s = sWorldIndex.GetItemSources(item);
+                auto s = sWorldIndex.GetItemSources(item, player);
                 spots.insert(spots.end(), s.begin(), s.end());
                 if (spots.empty())
                 {

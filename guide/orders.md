@@ -61,20 +61,29 @@ minutes.
 You can farm items either on one bot (in the bot's **Orders** sub-tab) or as a **guild-wide farm order** (in the
 **Storage** tab's **Farm orders** view, or via the inline **Farm** / **Buy** buttons on storage items and recipes):
 
-- **Sources:** choose between **World** (mobs, gathering nodes, skinning, elites in small groups, travelling to a richer
-  continent when local spawns are sparse), **Vendor** (routes the nearest bot or uses the Shopping list with live vendor
-  stock caps), or **Dungeon** (targeted dungeon item runs that exit and reset automatically once the target drops or all
-  sources in the instance are cleared).
+- **Sources:** open-world farm orders automatically cover **creatures & elites** (including **skinning** and patrolling
+  creatures hunted along their patrol paths), **gathering nodes** (mining veins and herbs, including by-products like
+  *Arcane Crystal*), **fishing** (schools of fish first, then open water), and **openable containers** (clams and fished
+  trunks, opened automatically). When an item has several open-world sources, you can let bots pick the best rate
+  automatically or lock the order to **Mobs only**, **Ore veins / Herbs only**, **Fishing only**, **Vendor** (routes
+  the nearest bot or uses the Shopping list with live vendor stock caps), or **Dungeon** (targeted dungeon item runs
+  that exit and reset automatically once the target drops or all sources in the instance are cleared).
+- **Professions are never auto-taught for farm orders:** a mining vein, herb, or fishing water only counts for a bot
+  that already has the profession and required skill. If no free bot has the skill, the order's status note tells you
+  which profession and skill are missing.
+- **Low-yield sources:** creatures with a drop chance below **Farm.MinDropChance** (default 1 %) are ignored whenever a
+  better source exists. Items whose only sources are rare drops stay selectable and are marked as *low yield*.
 - **Multiple orders:** you can run several concurrent guild farm orders, even for the same item, each with its own
   persisted progress toward its target count.
 - **Target stock:** when the target count is reached, the order finishes and the bot returns to its previous order or
   the Autopilot. Setting 0 farms continuously.
 
-When nothing drops the item within the bot's reach, you get a message that says why, and the bot waits at an inn.
+When nothing provides the item within a bot's reach, you get a `FARM` event that says why, and the bot waits at an inn.
 
-A guild farm order takes the bots nearest to a source first and prefers bots that are not levelling; a levelling bot
-is only taken for a source near it. A bot that keeps failing at its ground (packs in the way, no way there) gives the
-order back and returns to its own order, and grounds that yield almost nothing are not chosen.
+A guild farm order picks the bots with the best expected hourly yield first, prefers nearby sources and bots that are
+not levelling (a levelling bot is only taken for a source near it), and spreads multiple gatherers or fishers apart. A
+bot that keeps failing at its ground (packs in the way, no way there) gives the order back and returns to its own order,
+and grounds that yield almost nothing are not chosen.
 
 ## Squads
 

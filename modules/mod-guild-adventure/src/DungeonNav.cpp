@@ -4,6 +4,7 @@
 #include "DetourNavMeshQuery.h"
 #include "Log.h"
 #include "Map.h"
+#include "MapMgr.h"
 #include "PathProbe.h"
 #include "StringFormat.h"
 #include "Timer.h"
@@ -21,6 +22,7 @@
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 using namespace GuildAdventure;
 
@@ -102,6 +104,312 @@ namespace
         filter.setIncludeFlags(NAV_GROUND | NAV_WATER);
         filter.setExcludeFlags(NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
         filter.setAreaCost(NAV_WATER, 5.0f);
+    }
+
+    // Fallback filter allowing 50-58 deg steep polygons (e.g. cave/hive entrance ramps like Slithering Scar) at 6x
+    // cost so normal flat routes always win when they exist.
+    void SteepFilter(dtQueryFilter& filter, bool dryOnly)
+    {
+        filter.setIncludeFlags(dryOnly ? (NAV_GROUND | NAV_GROUND_STEEP) : (NAV_GROUND | NAV_WATER | NAV_GROUND_STEEP));
+        filter.setExcludeFlags(dryOnly ? (NAV_WATER | NAV_MAGMA | NAV_SLIME) : (NAV_MAGMA | NAV_SLIME));
+        filter.setAreaCost(NAV_WATER, 5.0f);
+        filter.setAreaCost(NAV_GROUND_STEEP, 6.0f);
+    }
+
+    // Solve a Detour corridor and optionally accept a partial path whose closest point on the last polygon lands
+    // within `acceptGapXY` yards of `to` (used by the narrow mmap-seam stitcher). Caller holds `lock`.
+    bool PartialLeg(dtNavMeshQuery* query, dtPolyRef fromRef, float const* from, dtPolyRef toRef, float const* to,
+        dtQueryFilter const& filter, float acceptGapXY, std::vector<NavPoint>* corners, float* walked,
+        bool& outOfNodes, float actualEnd[3])
+    {
+        static dtPolyRef polys[MaxPolys];
+        int polyCount = 0;
+        dtStatus const status = query->findPath(fromRef, toRef, from, to, &filter, polys, &polyCount, MaxPolys);
+        outOfNodes = (status & DT_OUT_OF_NODES) != 0;
+        if (dtStatusFailed(status) || polyCount <= 0)
+            return false;
+
+        bool const exact = polys[polyCount - 1] == toRef;
+        if (exact)
+            dtVcopy(actualEnd, to);
+        else if (dtStatusFailed(query->closestPointOnPoly(polys[polyCount - 1], to, actualEnd, nullptr)))
+            return false;
+
+        bool const reached = exact ||
+            (acceptGapXY > 0.0f && dtVdist2D(actualEnd, to) <= acceptGapXY && std::fabs(actualEnd[1] - to[1]) <= 2.5f);
+        if (!reached)
+            return false;
+
+        if (!corners)
+            return true;
+
+        static float points[MaxCorners * 3];
+        int count = 0;
+        float const* endPt = exact ? to : actualEnd;
+        query->findStraightPath(from, endPt, polys, polyCount, points, nullptr, nullptr, &count, MaxCorners);
+        if (count < 1)
+            return false;
+        for (int i = 0; i < count; ++i)
+        {
+            float const* p = &points[i * 3];
+            if (!corners->empty())
+            {
+                NavPoint const& last = corners->back();
+                if (walked)
+                    *walked += std::sqrt((p[2] - last.x) * (p[2] - last.x) + (p[0] - last.y) * (p[0] - last.y) + (p[1] - last.z) * (p[1] - last.z));
+                if (i == 0 && std::fabs(p[2] - last.x) + std::fabs(p[0] - last.y) + std::fabs(p[1] - last.z) < 0.05f)
+                    continue;
+            }
+            corners->push_back(ToWorld(p));
+        }
+        return true;
+    }
+
+    // Verify a <= 4.5 yd XY, <= 2.2 yd Z micro-gap between two navmesh polygons has line of sight, solid walkable
+    // midpoint ground, and no deep water crossing (when dry or shallow-only).
+    bool SeamWalkable(Map const* map, float ax, float ay, float az, float bx, float by, float bz, bool dryOnly)
+    {
+        if (!map)
+            return false;
+        float const dXY = std::hypot(bx - ax, by - ay);
+        float const dZ = std::fabs(bz - az);
+        if (dXY > 4.5f || dZ > 2.2f)
+            return false;
+        if (!map->isInLineOfSight(ax, ay, az + 1.4f, bx, by, bz + 1.4f,
+                PHASEMASK_NORMAL, LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::M2))
+            return false;
+        float const mx = 0.5f * (ax + bx);
+        float const my = 0.5f * (ay + by);
+        float const hiZ = std::max(az, bz) + 2.0f;
+        float const midZ = map->GetHeight(PHASEMASK_NORMAL, mx, my, hiZ, true, 6.0f);
+        if (midZ <= INVALID_HEIGHT + 100.0f || std::fabs(midZ - 0.5f * (az + bz)) > 2.5f)
+            return false;
+        if (dryOnly)
+        {
+            if (map->IsInWater(PHASEMASK_NORMAL, mx, my, midZ, 2.0f))
+                return false;
+        }
+        else
+        {
+            float const water = map->GetWaterLevel(mx, my);
+            if (water > INVALID_HEIGHT && water - midZ > 1.8f)
+                return false;
+        }
+        return true;
+    }
+
+    // Automatic narrow mmap-seam stitcher: when a 1-4.5 yd navmesh micro-gap splits a tunnel or doorway (e.g.
+    // Slithering Scar x=-7965), the side trapped on the smaller island stops right at the seam lip. Probe across
+    // the lip with LOS + solid ground verification and stitch both legs. Caller holds `lock`.
+    bool TryStitchNarrowSeam(dtNavMeshQuery* query, dtQueryFilter const& filter, Map const* map,
+        dtPolyRef startRef, float const* startNear, dtPolyRef endRef, float const* endNear,
+        bool dryOnly, std::vector<NavPoint>& way, float& walked)
+    {
+        if (!query || !map || !startRef || !endRef)
+            return false;
+
+        float fwdLip[3]{}, revLip[3]{};
+        bool fwdOut = false, revOut = false;
+        bool const fwdReached = PartialLeg(query, startRef, startNear, endRef, endNear, filter, 0.0f, nullptr, nullptr, fwdOut, fwdLip);
+        bool const revReached = PartialLeg(query, endRef, endNear, startRef, startNear, filter, 0.0f, nullptr, nullptr, revOut, revLip);
+        if (fwdReached || revReached)
+            return false;
+
+        float const extents[3] = { 3.0f, 5.0f, 3.0f };
+        auto tryStitchAt = [&](float const lipDt[3], bool lipIsGoalSide) -> bool
+        {
+            if (dtVdist2D(lipDt, startNear) < 3.0f || dtVdist2D(lipDt, endNear) < 3.0f)
+                return false;
+            dtPolyRef lipRef = 0;
+            float lipSnap[3]{};
+            query->findNearestPoly(lipDt, extents, &filter, &lipRef, lipSnap);
+            if (!lipRef)
+                return false;
+            NavPoint const lipW = ToWorld(lipSnap);
+
+            if (lipIsGoalSide)
+            {
+                std::vector<NavPoint> leg1;
+                float leg1Walked = 0.0f;
+                bool leg1Out = false;
+                float leg1End[3]{};
+                if (!PartialLeg(query, startRef, startNear, lipRef, lipSnap, filter, 4.5f, &leg1, &leg1Walked, leg1Out, leg1End) ||
+                    leg1.size() < 2)
+                    return false;
+                NavPoint const leg1EndW = ToWorld(leg1End);
+                if (!SeamWalkable(map, leg1EndW.x, leg1EndW.y, leg1EndW.z, lipW.x, lipW.y, lipW.z, dryOnly))
+                    return false;
+                std::vector<NavPoint> leg2;
+                float leg2Walked = 0.0f;
+                bool leg2Out = false;
+                float leg2End[3]{};
+                if (!PartialLeg(query, lipRef, lipSnap, endRef, endNear, filter, 0.0f, &leg2, &leg2Walked, leg2Out, leg2End) ||
+                    leg2.size() < 2)
+                    return false;
+                float const seamDist = std::sqrt((lipW.x - leg1EndW.x) * (lipW.x - leg1EndW.x) +
+                    (lipW.y - leg1EndW.y) * (lipW.y - leg1EndW.y) + (lipW.z - leg1EndW.z) * (lipW.z - leg1EndW.z));
+                way = std::move(leg1);
+                for (NavPoint const& pt : leg2)
+                    way.push_back(pt);
+                walked = leg1Walked + seamDist + leg2Walked;
+                return true;
+            }
+            else
+            {
+                std::vector<NavPoint> leg2Rev;
+                float leg2Walked = 0.0f;
+                bool leg2Out = false;
+                float leg2End[3]{};
+                if (!PartialLeg(query, endRef, endNear, lipRef, lipSnap, filter, 4.5f, &leg2Rev, &leg2Walked, leg2Out, leg2End) ||
+                    leg2Rev.size() < 2)
+                    return false;
+                NavPoint const leg2EndW = ToWorld(leg2End);
+                if (!SeamWalkable(map, lipW.x, lipW.y, lipW.z, leg2EndW.x, leg2EndW.y, leg2EndW.z, dryOnly))
+                    return false;
+                std::vector<NavPoint> leg1;
+                float leg1Walked = 0.0f;
+                bool leg1Out = false;
+                float leg1End[3]{};
+                if (!PartialLeg(query, startRef, startNear, lipRef, lipSnap, filter, 2.0f, &leg1, &leg1Walked, leg1Out, leg1End) ||
+                    leg1.size() < 2)
+                    return false;
+                std::reverse(leg2Rev.begin(), leg2Rev.end());
+                float const seamDist = std::sqrt((lipW.x - leg2EndW.x) * (lipW.x - leg2EndW.x) +
+                    (lipW.y - leg2EndW.y) * (lipW.y - leg2EndW.y) + (lipW.z - leg2EndW.z) * (lipW.z - leg2EndW.z));
+                way = std::move(leg1);
+                for (NavPoint const& pt : leg2Rev)
+                    way.push_back(pt);
+                walked = leg1Walked + seamDist + leg2Walked;
+                return true;
+            }
+        };
+
+        if (!revOut && (revLip[0] != 0.0f || revLip[1] != 0.0f || revLip[2] != 0.0f) && tryStitchAt(revLip, true))
+            return true;
+        if (!fwdOut && (fwdLip[0] != 0.0f || fwdLip[1] != 0.0f || fwdLip[2] != 0.0f) && tryStitchAt(fwdLip, false))
+            return true;
+
+        // Small disconnected WMO island search (e.g. Night Elf treehouse / lodge 2nd-floor spiral ramps where a
+        // 1-2.5 yd seam splits the curved ramp away from the direct vertical chord between 1st and 2nd floors):
+        // if either endpoint lives on a small island (<= 160 polys), scan its border edges for a walkable seam to
+        // a polygon outside the island that connects to the opposite endpoint.
+        dtNavMesh const* mesh = query->getAttachedNavMesh();
+        if (!mesh)
+            return false;
+        constexpr std::size_t MaxIslandPolys = 160;
+        auto trySmallIslandStitch = [&](bool islandOnGoal) -> bool
+        {
+            dtPolyRef const seedRef = islandOnGoal ? endRef : startRef;
+            dtPolyRef const otherRef = islandOnGoal ? startRef : endRef;
+            float const* otherPos = islandOnGoal ? startNear : endNear;
+
+            std::unordered_set<dtPolyRef> island;
+            island.reserve(MaxIslandPolys);
+            std::vector<dtPolyRef> queue;
+            queue.reserve(MaxIslandPolys);
+            island.insert(seedRef);
+            queue.push_back(seedRef);
+            for (std::size_t qi = 0; qi < queue.size(); ++qi)
+            {
+                dtMeshTile const* tile = nullptr;
+                dtPoly const* poly = nullptr;
+                if (dtStatusFailed(mesh->getTileAndPolyByRef(queue[qi], &tile, &poly)) || !tile || !poly)
+                    continue;
+                for (unsigned int l = poly->firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
+                {
+                    dtPolyRef const nb = tile->links[l].ref;
+                    if (!nb || island.count(nb))
+                        continue;
+                    dtMeshTile const* nbTile = nullptr;
+                    dtPoly const* nbPoly = nullptr;
+                    if (dtStatusFailed(mesh->getTileAndPolyByRef(nb, &nbTile, &nbPoly)) || !nbTile || !nbPoly)
+                        continue;
+                    if (nbPoly->getType() != DT_POLYTYPE_GROUND || !filter.passFilter(nb, nbTile, nbPoly))
+                        continue;
+                    if (island.size() >= MaxIslandPolys)
+                        return false; // main continent mesh, not a small WMO floor
+                    island.insert(nb);
+                    queue.push_back(nb);
+                }
+            }
+
+            float const seamExtents[3] = { 3.5f, 2.5f, 3.5f };
+            for (dtPolyRef ref : queue)
+            {
+                dtMeshTile const* tile = nullptr;
+                dtPoly const* poly = nullptr;
+                if (dtStatusFailed(mesh->getTileAndPolyByRef(ref, &tile, &poly)) || !tile || !poly)
+                    continue;
+                for (int e = 0; e < poly->vertCount; ++e)
+                {
+                    if (poly->neis[e] != 0)
+                        continue;
+                    float const* va = &tile->verts[poly->verts[e] * 3];
+                    float const* vb = &tile->verts[poly->verts[(e + 1) % poly->vertCount] * 3];
+                    float edgeDt[3];
+                    dtVlerp(edgeDt, va, vb, 0.5f);
+                    dtPolyRef nearPolys[16];
+                    int nearCount = 0;
+                    if (dtStatusFailed(query->queryPolygons(edgeDt, seamExtents, &filter, nearPolys, &nearCount, 16)))
+                        continue;
+                    NavPoint const edgeW = ToWorld(edgeDt);
+                    for (int ni = 0; ni < nearCount; ++ni)
+                    {
+                        dtPolyRef const nb = nearPolys[ni];
+                        if (!nb || island.count(nb))
+                            continue;
+                        float nbDt[3]{};
+                        if (dtStatusFailed(query->closestPointOnPoly(nb, edgeDt, nbDt, nullptr)))
+                            continue;
+                        NavPoint const nbW = ToWorld(nbDt);
+                        if (!SeamWalkable(map, edgeW.x, edgeW.y, edgeW.z, nbW.x, nbW.y, nbW.z, dryOnly))
+                            continue;
+                        // Verify the outside polygon reaches the opposite endpoint and the island polygon reaches seedRef.
+                        std::vector<NavPoint> mainLeg, islandLeg;
+                        float mainWalked = 0.0f, islandWalked = 0.0f;
+                        bool mainOut = false, islandOut = false;
+                        float mainEnd[3]{}, islandEnd[3]{};
+                        if (islandOnGoal)
+                        {
+                            if (!PartialLeg(query, otherRef, otherPos, nb, nbDt, filter, 0.0f, &mainLeg, &mainWalked, mainOut, mainEnd) ||
+                                mainLeg.size() < 2)
+                                continue;
+                            if (!PartialLeg(query, ref, edgeDt, seedRef, endNear, filter, 0.0f, &islandLeg, &islandWalked, islandOut, islandEnd) ||
+                                islandLeg.size() < 2)
+                                continue;
+                            float const seamDist = std::sqrt((edgeW.x - nbW.x) * (edgeW.x - nbW.x) +
+                                (edgeW.y - nbW.y) * (edgeW.y - nbW.y) + (edgeW.z - nbW.z) * (edgeW.z - nbW.z));
+                            way = std::move(mainLeg);
+                            for (NavPoint const& pt : islandLeg)
+                                way.push_back(pt);
+                            walked = mainWalked + seamDist + islandWalked;
+                            return true;
+                        }
+                        else
+                        {
+                            if (!PartialLeg(query, seedRef, startNear, ref, edgeDt, filter, 0.0f, &islandLeg, &islandWalked, islandOut, islandEnd) ||
+                                islandLeg.size() < 2)
+                                continue;
+                            if (!PartialLeg(query, nb, nbDt, otherRef, otherPos, filter, 0.0f, &mainLeg, &mainWalked, mainOut, mainEnd) ||
+                                mainLeg.size() < 2)
+                                continue;
+                            float const seamDist = std::sqrt((edgeW.x - nbW.x) * (edgeW.x - nbW.x) +
+                                (edgeW.y - nbW.y) * (edgeW.y - nbW.y) + (edgeW.z - nbW.z) * (edgeW.z - nbW.z));
+                            way = std::move(islandLeg);
+                            for (NavPoint const& pt : mainLeg)
+                                way.push_back(pt);
+                            walked = islandWalked + seamDist + mainWalked;
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        if (trySmallIslandStitch(true) || trySmallIslandStitch(false))
+            return true;
+        return false;
     }
 
     // The parts of the navmesh a walk with the bots' filter joins, and the drops between them.
@@ -813,37 +1121,69 @@ bool DungeonNav::FindDryWay(uint32 mapId, float fromX, float fromY, float fromZ,
     float const start[3] = { fromY, fromZ, fromX };
     float const end[3] = { toY, toZ, toX };
     float const extents[3] = { 3.0f, 5.0f, 3.0f };
-    dtPolyRef startRef = 0, endRef = 0;
-    float startNear[3], endNear[3];
-    open->query->findNearestPoly(start, extents, &dryFilter, &startRef, startNear);
-    open->query->findNearestPoly(end, extents, &dryFilter, &endRef, endNear);
-    if (!startRef || !endRef)
-        return false;
-    if (startNear[1] > fromZ + 1.5f)
+    auto snapUnderFeet = [&](dtQueryFilter const& flt, dtPolyRef& sRef, float sNear[3], dtPolyRef& eRef, float eNear[3]) -> bool
     {
-        constexpr int MaxNear = 32;
-        float const downExtents[3] = { 3.0f, 8.0f, 3.0f };
-        dtPolyRef nearRefs[MaxNear];
-        int nearCount = 0;
-        open->query->queryPolygons(start, downExtents, &dryFilter, nearRefs, &nearCount, MaxNear);
-        float best = 1e30f;
-        for (int i = 0; i < nearCount; ++i)
+        sRef = 0;
+        eRef = 0;
+        open->query->findNearestPoly(start, extents, &flt, &sRef, sNear);
+        open->query->findNearestPoly(end, extents, &flt, &eRef, eNear);
+        if (!sRef || !eRef)
+            return false;
+        if (sNear[1] > fromZ + 1.5f)
         {
-            float point[3];
-            if (dtStatusFailed(open->query->closestPointOnPoly(nearRefs[i], start, point, nullptr)) || point[1] > fromZ + 1.5f)
-                continue;
-            if (float const away = dtVdist(start, point); away < best)
+            constexpr int MaxNear = 32;
+            float const downExtents[3] = { 3.0f, 8.0f, 3.0f };
+            dtPolyRef nearRefs[MaxNear];
+            int nearCount = 0;
+            open->query->queryPolygons(start, downExtents, &flt, nearRefs, &nearCount, MaxNear);
+            float best = 1e30f;
+            for (int i = 0; i < nearCount; ++i)
             {
-                best = away;
-                startRef = nearRefs[i];
-                dtVcopy(startNear, point);
+                float point[3];
+                if (dtStatusFailed(open->query->closestPointOnPoly(nearRefs[i], start, point, nullptr)) || point[1] > fromZ + 1.5f)
+                    continue;
+                if (float const away = dtVdist(start, point); away < best)
+                {
+                    best = away;
+                    sRef = nearRefs[i];
+                    dtVcopy(sNear, point);
+                }
             }
         }
-    }
+        return true;
+    };
 
+    dtPolyRef startRef = 0, endRef = 0;
+    float startNear[3]{}, endNear[3]{};
     std::vector<NavPoint> way;
     float walked = 0.0f;
-    if (!Leg(open->query, startRef, startNear, endRef, endNear, way, walked, &dryFilter) || way.size() < 2)
+    bool found = snapUnderFeet(dryFilter, startRef, startNear, endRef, endNear) &&
+        Leg(open->query, startRef, startNear, endRef, endNear, way, walked, &dryFilter) && way.size() >= 2;
+
+    // Fallback 1: allow steep dry ramps (e.g. cave/hive entrances) at 6x cost when no flat dry route exists.
+    if (!found)
+    {
+        dtQueryFilter steepDry;
+        SteepFilter(steepDry, true);
+        dtPolyRef sSteep = 0, eSteep = 0;
+        float sNear[3]{}, eNear[3]{};
+        way.clear();
+        walked = 0.0f;
+        found = snapUnderFeet(steepDry, sSteep, sNear, eSteep, eNear) &&
+            Leg(open->query, sSteep, sNear, eSteep, eNear, way, walked, &steepDry) && way.size() >= 2;
+    }
+
+    // Fallback 2: stitch across a narrow (<= 4.5 yd) dry mmap seam with LOS + solid ground verification.
+    if (!found && startRef && endRef)
+    {
+        way.clear();
+        walked = 0.0f;
+        if (Map const* baseMap = sMapMgr->FindBaseMap(mapId))
+            found = TryStitchNarrowSeam(open->query, dryFilter, baseMap, startRef, startNear, endRef, endNear, true, way, walked) &&
+                way.size() >= 2;
+    }
+
+    if (!found)
         return false;
     corners = std::move(way);
     if (length)
@@ -907,38 +1247,75 @@ bool DungeonNav::FindWayLocked(uint32 mapId, float fromX, float fromY, float fro
         dtQueryFilter filter;
         BotFilter(filter);
         float const extents[3] = { 3.0f, 5.0f, 3.0f };
-        dtPolyRef startRef = 0, endRef = 0;
-        float startNear[3], endNear[3];
-        open->query->findNearestPoly(start, extents, &filter, &startRef, startNear);
-        open->query->findNearestPoly(end, extents, &filter, &endRef, endNear);
-        if (!startRef || !endRef)
-            return Fail(why, !endRef ? "no navmesh at the end" : "no navmesh at the start");
-        // (On foot the start is the part under the feet, as in a dungeon.)
-        if (startNear[1] > fromZ + 1.5f)
+        auto snapUnderFeet = [&](dtQueryFilter const& flt, dtPolyRef& sRef, float sNear[3], dtPolyRef& eRef, float eNear[3]) -> bool
         {
-            constexpr int MaxNear = 32;
-            float const downExtents[3] = { 3.0f, 8.0f, 3.0f };
-            dtPolyRef nearRefs[MaxNear];
-            int nearCount = 0;
-            open->query->queryPolygons(start, downExtents, &filter, nearRefs, &nearCount, MaxNear);
-            float best = 1e30f;
-            for (int i = 0; i < nearCount; ++i)
+            sRef = 0;
+            eRef = 0;
+            open->query->findNearestPoly(start, extents, &flt, &sRef, sNear);
+            open->query->findNearestPoly(end, extents, &flt, &eRef, eNear);
+            if (!sRef || !eRef)
+                return false;
+            // (On foot the start is the part under the feet, as in a dungeon.)
+            if (sNear[1] > fromZ + 1.5f)
             {
-                float point[3];
-                if (dtStatusFailed(open->query->closestPointOnPoly(nearRefs[i], start, point, nullptr)) || point[1] > fromZ + 1.5f)
-                    continue;
-                if (float const away = dtVdist(start, point); away < best)
+                constexpr int MaxNear = 32;
+                float const downExtents[3] = { 3.0f, 8.0f, 3.0f };
+                dtPolyRef nearRefs[MaxNear];
+                int nearCount = 0;
+                open->query->queryPolygons(start, downExtents, &flt, nearRefs, &nearCount, MaxNear);
+                float best = 1e30f;
+                for (int i = 0; i < nearCount; ++i)
                 {
-                    best = away;
-                    startRef = nearRefs[i];
-                    dtVcopy(startNear, point);
+                    float point[3];
+                    if (dtStatusFailed(open->query->closestPointOnPoly(nearRefs[i], start, point, nullptr)) || point[1] > fromZ + 1.5f)
+                        continue;
+                    if (float const away = dtVdist(start, point); away < best)
+                    {
+                        best = away;
+                        sRef = nearRefs[i];
+                        dtVcopy(sNear, point);
+                    }
                 }
             }
-        }
+            return true;
+        };
+
+        dtPolyRef startRef = 0, endRef = 0;
+        float startNear[3]{}, endNear[3]{};
+        bool const snapped = snapUnderFeet(filter, startRef, startNear, endRef, endNear);
         std::vector<NavPoint> way;
         float walked = 0.0f;
-        if (!Leg(open->query, startRef, startNear, endRef, endNear, way, walked) || way.size() < 2)
+        bool found = snapped && Leg(open->query, startRef, startNear, endRef, endNear, way, walked) && way.size() >= 2;
+
+        // Fallback 1: allow steep ramps (50-58 deg cave/hive entrances) at 6x cost when no flat path exists.
+        if (!found)
+        {
+            dtQueryFilter steepFilter;
+            SteepFilter(steepFilter, false);
+            dtPolyRef sSteep = 0, eSteep = 0;
+            float sNear[3]{}, eNear[3]{};
+            way.clear();
+            walked = 0.0f;
+            found = snapUnderFeet(steepFilter, sSteep, sNear, eSteep, eNear) &&
+                Leg(open->query, sSteep, sNear, eSteep, eNear, way, walked, &steepFilter) && way.size() >= 2;
+        }
+
+        // Fallback 2: automatic narrow mmap-seam stitcher (<= 4.5 yd XY, <= 2.2 yd Z, LOS + solid non-deep-water midpoint).
+        if (!found && snapped)
+        {
+            way.clear();
+            walked = 0.0f;
+            Map const* useMap = (map && map->GetId() == mapId) ? map : sMapMgr->FindBaseMap(mapId);
+            found = TryStitchNarrowSeam(open->query, filter, useMap, startRef, startNear, endRef, endNear, false, way, walked) &&
+                way.size() >= 2;
+        }
+
+        if (!found)
+        {
+            if (!snapped)
+                return Fail(why, !endRef ? "no navmesh at the end" : "no navmesh at the start");
             return Fail(why, "no walk on the navmesh between them");
+        }
         if (corners)
             *corners = std::move(way);
         if (length)
@@ -1110,9 +1487,62 @@ bool DungeonNav::FindWayLocked(uint32 mapId, float fromX, float fromY, float fro
     }
     if (!startRef)
         return Fail(why, "no navmesh at the start (in the water, none 25 yd up or down)");
+    // Gentle corridor-centering post-pass for dungeon/raid paths: Detour's funnel hugs wall corners tightly, causing
+    // bots and followers to clip pillars or body-pull rooms. Nudge interior non-drop corners slightly away from walls
+    // (<= 1.0 yd) only when the shifted point stays on the navmesh and preserves VMAP line of sight to both neighbours.
+    auto centerCorridorCorners = [&](std::vector<NavPoint>& route)
+    {
+        if (!map || !map->IsDungeon() || route.size() < 3)
+            return;
+        float const half[3] = { 1.5f, 2.0f, 1.5f };
+        for (std::size_t i = 1; i + 1 < route.size(); ++i)
+        {
+            if (route[i].drop || route[i - 1].drop || route[i + 1].drop)
+                continue;
+            float const cur[3] = { route[i].y, route[i].z, route[i].x };
+            dtPolyRef ref = 0;
+            float nearPt[3];
+            if (dtStatusFailed(nav->query->findNearestPoly(cur, half, &filter, &ref, nearPt)) || !ref)
+                continue;
+            float hitDist = 0.0f;
+            float hitPos[3]{}, hitNormal[3]{};
+            if (dtStatusFailed(nav->query->findDistanceToWall(ref, nearPt, 2.5f, &filter, &hitDist, hitPos, hitNormal)))
+                continue;
+            if (hitDist >= 1.2f || hitDist < 0.05f)
+                continue;
+            float const push = std::min(1.0f, 1.2f - hitDist);
+            // hitNormal points from hitPos back toward nearPt (away from the wall).
+            float const nx = route[i].x + hitNormal[2] * push;
+            float const ny = route[i].y + hitNormal[0] * push;
+            float const cand[3] = { ny, route[i].z, nx };
+            dtPolyRef candRef = 0;
+            float candNear[3]{};
+            if (dtStatusFailed(nav->query->findNearestPoly(cand, half, &filter, &candRef, candNear)) || !candRef)
+                continue;
+            if (std::fabs(candNear[1] - route[i].z) > 1.0f)
+                continue;
+            float newDist = 0.0f;
+            float dummyPos[3]{}, dummyNormal[3]{};
+            if (dtStatusFailed(nav->query->findDistanceToWall(candRef, candNear, 2.5f, &filter, &newDist, dummyPos, dummyNormal)) ||
+                newDist <= hitDist + 0.15f)
+                continue;
+            float const cx = candNear[2];
+            float const cy = candNear[0];
+            float const cz = candNear[1];
+            if (!map->isInLineOfSight(route[i - 1].x, route[i - 1].y, route[i - 1].z + 1.5f,
+                    cx, cy, cz + 1.5f, PHASEMASK_NORMAL, LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::M2) ||
+                !map->isInLineOfSight(cx, cy, cz + 1.5f,
+                    route[i + 1].x, route[i + 1].y, route[i + 1].z + 1.5f, PHASEMASK_NORMAL, LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::M2))
+                continue;
+            route[i].x = cx;
+            route[i].y = cy;
+            route[i].z = cz;
+        }
+    };
     if (!Route(nav, startRef, startNear, endRef, endNear, map, way, walked, why))
         return false;
     skipCrossedDrop(way, walked);
+    centerCorridorCorners(way);
     if (corners)
         *corners = std::move(way);
     if (length)

@@ -315,7 +315,7 @@ std::string DungeonSupplies::Use(Player* bot, std::vector<uint32> const& allowed
 {
     if (!bot || allowed.empty() || !bot->IsAlive() || bot->IsInCombat() || bot->IsMounted() || bot->IsBeingTeleported())
         return "";
-    uint32 const owner = sStorageService.GetOwnerOf(bot);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(bot);
     if (!owner)
         return "";
     // The guild storage's reserves (docs/storage.md "Reserves") are what the owner keeps for such uses: what he allowed

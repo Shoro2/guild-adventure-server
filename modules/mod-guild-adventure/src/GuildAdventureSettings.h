@@ -33,6 +33,7 @@ namespace GuildAdventure
         uint32 milestonesLastTierFactor = 2;    // the highest active tier of a series gives this times its points
         // Guild storage, loot filter, auto loot (docs/storage.md)
         bool storageEnable = true;              // the guild storage exists (loot routing, deposits, withdrawals)
+        bool storageAccess = true;              // bot setting (per character): character may deposit into and draw/craft from the guild storage
         bool storageReagents = true;            // spells of guild characters take missing reagents from it (CP-7)
         bool storageSupplyProvisions = true;    // AI-played characters take food and drink from it, one piece when they eat or drink
         bool storageSupplyPotions = true;       // ... a healing or mana potion in a fight (Fight.PotionBelowHealth / .PotionBelowMana)
@@ -68,6 +69,7 @@ namespace GuildAdventure
         bool storageOpenContainers = true;      // bots take the guild storage's containers out to open them
         bool storageDarkmoonCards = true;       // the Darkmoon Faire cards and decks bots carry go into the guild storage
         bool storageReputationTurnIns = true;   // the reputation turn-ins bots carry go into the guild storage (RT1)
+        bool storageCollectionPages = true;     // the pages of a collection bots carry go into the guild storage (CP1)
         bool auctionSellUnsold = true;          // the storage's unsold auctions are sold at the vendor price when they come back (AH2)
         uint32 storageLockboxMinutes = 2;       // a rogue or blacksmith opens one lockbox of the storage per this many minutes
         bool shoppingEnable = true;             // bots buy what the guild storage lacks of its shopping list (ShoppingList.h)
@@ -136,6 +138,7 @@ namespace GuildAdventure
         bool questsItemsFromGuild = true;       // a quest item the bot lacks comes from the storage, a member or a recipe
         bool questsAbandonGrey = true;          // an AI-played character abandons quests that are grey for it
         bool questsSkipReputation = true;       // nor takes nor works reputation turn-ins and cloth donations (L17)
+        bool questsAutoAcceptShared = true;     // AI-played bots auto-accept valid quests shared by group/guild members
         bool professionsLearnInPlace = true;    // planned professions, their ranks and recipes are learned in place
         float professionsGatherDetour = 40.0f;  // a node the bot can gather this close to its way is fetched (0 = off)
         bool professionsSkipIndoorNodes = false; // ignore mining/herb nodes that are indoors or inside caves
@@ -153,6 +156,7 @@ namespace GuildAdventure
         uint32 professionsConsumableStock = 20; // crafters keep this many of each endgame consumable for dungeon runs (0: none)
         bool professionsEnchantScrolls = true;  // enchanters write enchantments for the guild's gear on vellums, bots put them on
         uint32 professionsEnchantMinItemLevel = 60; // ... on blue or better pieces from this item level
+        bool professionsGlyphs = true;          // scribes research & craft Classic-60 glyphs into guild storage, bots socket them
         uint32 professionsProcessAbove = 1000;  // raw materials above this many in the storage are processed (ore into bars; 0: never)
         uint32 professionsProcessStock = 200;   // ... up to this stock of a processed material (bars out of ore: no cap; 0: no cap)
         bool professionsBuyRecipes = true;      // bots buy recipes of their professions that they can learn now at vendors in reach
@@ -183,6 +187,8 @@ namespace GuildAdventure
         uint32 consecrationMinFoes = 2;         // a paladin's Consecration only with this many foes in a fight within 8 yards
         bool fightInterrupt = true;             // a bot interrupts a foe's spellcast with its class's interrupt
         bool fightTemplatesByDefault = true;    // a bot without a fight profile of its own plays its spec's template
+        bool fightPetControl = true;            // centralized C++ pet management (auto-taunt, solo peel, specials, feeding, shard fallback)
+        bool fightRacials = true;               // CC-break-first racial priority and offensive-racial CC suppression
         uint32 provisionsConjureBelow = 4;      // a mage conjures water (and food) when it carries fewer pieces, up to twice that (0 = only in a rest without any)
         uint32 restAirAfterSeconds = 90;        // a bot with its head under water this long goes ashore to breathe (0 = never)
         uint32 restBeforeWalk = 0;              // before a walk past hostile creatures a bot rests up to this percentage of health and mana (0 = only the thresholds above)
@@ -198,6 +204,11 @@ namespace GuildAdventure
         uint32 ammoRestockBelow = 100;          // a hunter with fewer rounds walks to a vendor that sells some, from wherever it is
         uint32 ammoOthersStacks = 1;            // stacks of ammunition any other class with a bow, crossbow or gun carries at most
         float ammoTopUpYards = 200.0f;          // a vendor this near tops a hunter's ammunition up when it has come to a hub
+        // Which ammunition a hunter shoots first, by its mode (Ammo::PreferenceOptions: 0 best, 1 worst, 2.. a fixed kind)
+        uint32 ammoHunterAuto = 0;
+        uint32 ammoHunterProfession = 0;
+        uint32 ammoHunterDungeon = 0;
+        uint32 ammoHunterRaid = 0;
         uint32 provisionsDrinkStack = 40;       // ... and of drink (a caster drinks after nearly every fight)
         float provisionsHubYards = 150.0f;      // a vendor this near sells it provisions when it is below half of that (a hub it has come to)
         bool provisionsTripWhenLow = false;     // a walk to a vendor from the field when it is nearly out (else only at a hub)
@@ -290,6 +301,10 @@ namespace GuildAdventure
         uint32 bugReportMaxFiles = 50;
         uint32 bugReportRecentMinutes = 10;
         uint32 bugReportCooldownSeconds = 5;
+        // Opt-in bt-trace v1 run recorder (RunTrace.h, ".ga admin trace").
+        std::string runTraceDir = "traces";
+        uint32 runTraceIntervalMs = 500;
+        uint32 runTraceMaxFileMb = 64;
     };
 
     void LoadSettings();

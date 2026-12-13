@@ -293,14 +293,16 @@ void OrderService::BeginTribute(AdventureGuild& guild, GuildBot const& bot, Dung
         }
     if (run.tributeDoor == DoorMoldar && sStorageService.GetAmountOfEntry(guild.ownerAccount, ItemCharge))
         for (Player* member : group)
-            if (run.tributeDoor == DoorMoldar && member->GetSkillValue(SKILL_ENGINEERING) >= 200)
+            if (run.tributeDoor == DoorMoldar && member->GetSkillValue(SKILL_ENGINEERING) >= 200 &&
+                (member->HasItemCount(ItemCharge, 1) || sStorageService.HasAccess(member)))
             {
                 run.tributeDoor = DoorCharge;
                 run.tributeOpener = member->GetGUID();
             }
     if (run.tributeDoor == DoorMoldar && sStorageService.GetAmountOfEntry(guild.ownerAccount, ItemSkeletonKey))
         for (Player* member : group)
-            if (run.tributeDoor == DoorMoldar && member->GetSkillValue(SKILL_BLACKSMITHING) >= 200)
+            if (run.tributeDoor == DoorMoldar && member->GetSkillValue(SKILL_BLACKSMITHING) >= 200 &&
+                (member->HasItemCount(ItemSkeletonKey, 1) || sStorageService.HasAccess(member)))
             {
                 run.tributeDoor = DoorSkeletonKey;
                 run.tributeOpener = member->GetGUID();
@@ -900,7 +902,7 @@ bool OrderService::StepTribute(AdventureGuild& guild, GuildBot& bot, Player* lea
                     if (!opener || !opener->IsAlive() || opener->GetMapId() != leader->GetMapId())
                         break;
                     std::string error;
-                    if (opener->HasItemCount(item, 1) || sStorageService.Withdraw(opener, item, 0, 1, error))
+                    if (opener->HasItemCount(item, 1) || (sStorageService.HasAccess(opener) && sStorageService.Withdraw(opener, item, 0, 1, error)))
                     {
                         opener->DestroyItemCount(item, 1, true);
                         how = Acore::StringFormat("{} uses a {} of the guild storage on it", opener->GetName(), ItemName(item));
@@ -969,6 +971,7 @@ bool OrderService::StepTribute(AdventureGuild& guild, GuildBot& bot, Player* lea
                 targets.SetUnitTarget(leader);
                 leader->CastItemUseSpell(suit, targets, 1, 0);
                 ++run.tributeTries;
+                run.tributeHoldUntil = now + 3 * IN_MILLISECONDS;
                 LOG_INFO(ActivityLog, "activity: {} puts on the Gordok Ogre Suit in {} to talk to Captain Kromcrush", bot.name, plan.name);
                 return true;
             }

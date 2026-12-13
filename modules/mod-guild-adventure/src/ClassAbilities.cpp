@@ -107,9 +107,69 @@ namespace
         return true;
     }
 
+    bool IsExoticHunterPet(PetStable::PetInfo const& info)
+    {
+        if (info.Type != HUNTER_PET)
+            return false;
+        CreatureTemplate const* beast = sObjectMgr->GetCreatureTemplate(info.CreatureId);
+        return beast && beast->IsExotic();
+    }
+
+    // The hunter's exotic pet that it cannot control (it has no Beast Mastery talent any more): Call Pet fails with
+    // "you cannot control exotic creatures", the core never loads the pet, and mod-playerbots casts Revive Pet and
+    // Call Pet for ever (a player's report after release 0.2.3: a hunter respecced from Beast Mastery to Survival).
+    PetStable::PetInfo const* UncontrollableExoticPet(Player* player)
+    {
+        if (player->getClass() != CLASS_HUNTER || player->CanTameExoticPets() || player->GetPet())
+            return nullptr;
+        PetStable const* stable = player->GetPetStable();
+        if (!stable)
+            return nullptr;
+        if (stable->CurrentPet && IsExoticHunterPet(*stable->CurrentPet))
+            return &*stable->CurrentPet;
+        if (PetStable::PetInfo const* unslotted = stable->GetUnslottedHunterPet())
+            if (IsExoticHunterPet(*unslotted))
+                return unslotted;
+        return nullptr;
+    }
+
+    // Puts the hunter's uncontrollable exotic pet into a free stable slot, as a player would at a stable master (the
+    // core's CMSG_STABLE_PET for a pet that is not summoned); false when no stable slot is free.
+    bool StableExoticPet(Player* player)
+    {
+        PetStable* stable = player->GetPetStable();
+        if (!stable)
+            return false;
+        bool const current = stable->CurrentPet && IsExoticHunterPet(*stable->CurrentPet);
+        bool const unslotted = !current && stable->GetUnslottedHunterPet() && IsExoticHunterPet(stable->UnslottedPets[0]);
+        if (!current && !unslotted)
+            return false;
+        for (uint32 slot = 0; slot < stable->MaxStabledPets && slot < MAX_PET_STABLES; ++slot)
+        {
+            if (stable->StabledPets[slot])
+                continue;
+            uint32 const number = current ? stable->CurrentPet->PetNumber : stable->UnslottedPets[0].PetNumber;
+            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_PET_SLOT_BY_ID);
+            stmt->SetData(0, uint8(PET_SAVE_FIRST_STABLE_SLOT + slot));
+            stmt->SetData(1, player->GetGUID().GetCounter());
+            stmt->SetData(2, number);
+            CharacterDatabase.Execute(stmt);
+            if (current)
+                std::swap(stable->StabledPets[slot], stable->CurrentPet);
+            else
+            {
+                stable->StabledPets[slot] = std::move(stable->UnslottedPets.back());
+                stable->UnslottedPets.pop_back();
+            }
+            return true;
+        }
+        return false;
+    }
+
     // The good pet replaces the hunter's pet (which is abandoned), wherever that one is: at its side, put away while the
-    // hunter rides (a level-60 bot rides nearly all the time), dismissed or dead. Pets in the stable stay.
-    bool ReplacePet(Player* player, uint32 creatureEntry)
+    // hunter rides (a level-60 bot rides nearly all the time), dismissed or dead. Pets in the stable stay. With
+    // keepExotic an exotic pet the hunter cannot control goes into a free stable slot first (stabled tells whether it did).
+    bool ReplacePet(Player* player, uint32 creatureEntry, bool keepExotic = false, bool* stabled = nullptr)
     {
         if (player->IsInCombat() || !player->IsAlive() || !player->IsInWorld() || player->IsBeingTeleported() || player->IsInFlight() ||
             player->GetTransport())
@@ -134,6 +194,10 @@ namespace
         }
         if (old)
             player->RemovePet(old, PET_SAVE_AS_DELETED);
+        if (stabled)
+            *stabled = false;
+        if (keepExotic && !old && StableExoticPet(player) && stabled)
+            *stabled = true;
         if (PetStable* stable = player->GetPetStable())
         {
             if (stable->CurrentPet)
@@ -211,8 +275,11 @@ void ClassAbilities::Load()
 
 bool ClassAbilities::IsPetPending(Player* player)
 {
-    if (!player || !sBotSettings.IsOn(player, Setting::ClassAbilitiesEnable) || !sBotSettings.IsOn(player, Setting::ClassAbilitiesHunterPet) || player->getClass() != CLASS_HUNTER ||
-        upgraded.count(player->GetGUID().GetCounter()))
+    if (!player || !sBotSettings.IsOn(player, Setting::ClassAbilitiesEnable) || !sBotSettings.IsOn(player, Setting::ClassAbilitiesHunterPet) || player->getClass() != CLASS_HUNTER)
+        return false;
+    if (UncontrollableExoticPet(player))
+        return true;
+    if (upgraded.count(player->GetGUID().GetCounter()))
         return false;
     for (Row const& row : rows)
         if (row.classId == CLASS_HUNTER && row.creature && row.petKind != PetFirst && row.minLevel <= player->GetLevel())
@@ -353,6 +420,26 @@ std::string ClassAbilities::Grant(Player* player)
                 add(Acore::StringFormat("a new pet ({}{})", beast->Name, wanted == exoticPet ? ", exotic" : ""));
         }
     }
+
+    // An exotic pet the hunter cannot control any more (its Beast Mastery talent is gone after a respec): it goes into a
+    // free stable slot (else it is abandoned) and the hunter gets the good pet of its level, or its first pet.
+    if (settings.classAbilitiesHunterPet && player->getClass() == CLASS_HUNTER)
+        if (PetStable::PetInfo const* exotic = UncontrollableExoticPet(player))
+            if (Row const* instead = goodPet ? goodPet : petRow)
+            {
+                CreatureTemplate const* oldBeast = sObjectMgr->GetCreatureTemplate(exotic->CreatureId);
+                std::string const oldName = oldBeast ? oldBeast->Name : std::string("its pet");
+                bool stabled = false;
+                if (ReplacePet(player, instead->creature, true, &stabled))
+                {
+                    upgraded.insert(player->GetGUID().GetCounter());
+                    CharacterDatabase.Execute("REPLACE INTO ga_bot_pet_upgrade (bot_guid, creature_id, given_at) VALUES ({}, {}, {})",
+                        player->GetGUID().GetCounter(), instead->creature, uint32(GameTime::GetGameTime().count()));
+                    if (CreatureTemplate const* beast = sObjectMgr->GetCreatureTemplate(instead->creature))
+                        add(Acore::StringFormat("a new pet ({}) in place of its exotic {}, which it cannot control without the "
+                            "Beast Mastery talent ({})", beast->Name, oldName, stabled ? "put into its stable" : "no stable slot free: abandoned"));
+                }
+            }
 
     return given;
 }

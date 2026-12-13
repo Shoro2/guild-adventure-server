@@ -822,3 +822,147 @@ self-cast burst cooldowns (`Cold Blood`, `Adrenaline Rush`, `Blade Flurry`, `Rap
 outside active combat initiation (`<= 30 yd` hostile `IntendedTarget`), covering existing guild-owned copies of older
 templates too.
 
+## 13. Combat & Fight-Class Overhaul — Phases 0–5 (2026-12-10)
+
+A full end-to-end overhaul of the combat stack, engine rules, all 56 Classic Cap-60 templates, centralized pet control,
+racials, and target selection (decisions FC13–FC18 in the design log §7). Design patterns and class rotations draw on
+[Talamin/AIO3](https://github.com/Talamin/AIO3) and [Talamin/AIO-Public](https://github.com/Talamin/AIO-Public) (free
+code reuse confirmed by the authors; per FC17 no third-party project names appear anywhere in player-facing UI text or
+template names).
+
+### 13.1 Conflict Elimination & Bridges (Phase 0)
+
+- **`StepDungeonHealer` (`OrderDungeons.cpp`)**: tracks all alive tanks for multi-tank raid coverage (`lowestTank` HP /
+  3 s drop + deduplicated tank attackers) and stops hijacking active `FightProfiles` healers on `pump` ticks (emergency
+  fallback only if target `< 35%` HP and `FightProfiles::LastCastMs` stalled `>= 2.5 s`); respects `hasOwnWand`.
+- **`StepSelfHeal` / `StepWand` / `StepPotion` (`OrderServiceRest.cpp`)**: `StepSelfHeal` uses `sBotSettings`, skips
+  dungeons/raids, tanks, healers, and groups with a live healer within 40 yd, and never casts `Divine Shield` in groups;
+  `StepWand` skips dungeons/raids/healers and never breaks casts or calls `PauseAI(1300)` under an active FightProfile;
+  `StepPotion` allows healer/dungeon mana potions without a direct hostile `GetVictim()`, lifts the Vanilla Druid
+  shapeshift blocker, and prioritizes bag Healthstones and Mana Gems ahead of the 1-per-combat potion lock.
+- **`StepInterrupt` & `StepDefend` (`FightEscape.cpp`)**: checks power & GCD before `InterruptNonMeleeSpells`, adds 1 s
+  group dedup, preserves Warrior tank stance and restores DPS Warrior stance after `Pummel`; `StepDefend` skips
+  dungeons/raids/tanks and checks shield/stance requirements before `Shield Wall`.
+- **`FightProfiles` & `BotDriver` bridges**: real AoE/chain `ActionThreatType` on `RuleSpellAction`, `SwingAt` for Feral
+  Druid & Enhancement Shaman, `GuildDungeonCombatMultiplier` resolving `FightProfiles::ActionSpellId` for locale-safe
+  `Blink`/`Disengage` bans and `holdDps` coverage, and `BotDriver::ApplySoloPet` no longer forcing Voidwalker in
+  instances.
+
+### 13.2 Engine Upgrades (Phase 1)
+
+- **Schema & catalogue (`FightProfileStore.h/.cpp`, `Protocol/GadvFight.cpp`, `UI/Talents.lua`)**:
+  - `TemplateRole::TemplateGroupDps = 3` (`ga_fight_template.role = 3`), `MaxConditionsPerRule = 8`,
+    `TargetKind::Cluster = 6` (`"best cluster"`), and `RuleForceCast = 0x04` (`force`/`!force` CLI + editor checkbox
+    *"Interrupt own cast (emergency)"*).
+  - Condition catalogue expanded from **44 -> 64** conditions (pushed over `FCONDS`): `auraleft`, `rooted`, `debufftype`,
+    `offhandweapon`, `hastalent`, `canshiftheal`, `nototem`, `totemdist`, `enemiesmissingdebuff`, `petready`, `tankinlos`,
+    `healermana`, `tcastingfear` (also scanning live `attackers` when evaluated on friendly/absent targets such as
+    `Fear Ward` on Tank/Self, `Tremor Totem`, or `Berserker Rage`), `tbleedimmune`, `tcaster`, `tgroupattacker`,
+    `tdotsfinish`, `partymembernear`, `membershurtnear`, `ptargetsme`.
+- **Targeting, pre-flight & cast cancel (`FightProfiles.cpp`, `OrderService.cpp`)**:
+  - `IsModuleRow` preserves `"reach party member to heal"` and `"reach party member to resurrect"`.
+  - `TargetKind::Lowest` sorts alive members by incoming-heal-aware `EffectiveHealthPct` (80% credit for allied direct
+    heals in progress) and filters by `SpellRangeAndLosOk` + `AllHold(..., targetOnly=true)`.
+  - `TargetKind::Enemy` filters attackers by range/LoS + conditions; `TargetKind::Cluster` picks optimal friendly or
+    hostile AoE clusters using DBC/triggered radius.
+  - `RuleSpellAction::isPossible()` checks power, reagents, item requirements, stealth, shapeshift, moving-cast
+    interruptibility, exact `Spell::CheckRange(true)` + LoS, behind-arc + `PositionalGuard` exponential backoff
+    (`2s -> 4s -> 6s -> 8s`), and `RuleForceCast` mid-cast interrupt (never self-cancelling the same first-rank spell).
+  - `Ready()` enforces `max(1500, castMs + 800)` ms same-target apply-latency grace on missing/expiring aura rules.
+  - `FightProfiles::StepCastCancel` cancels stale resurrection casts and single-target overheals (`>= 1200 ms` cast,
+    `>= 250 ms` remaining, `min(95%, thpLimit + 18%)`, `98%` on actively-attacked tanks).
+
+### 13.3 56 Self-Contained Classic Cap-60 Templates & `Cap60Oracle` (Phases 2–3)
+
+- **DK Cap-60 rule (`ga_class_ability.sql`, FC15)**: `Dark Command` (`56222`) unlocked at level 57 (`trainer_spell` +
+  `ga_class_ability` id `600`, alongside `Frost Presence`); all other >Lv-60 DK spells (`Obliterate`, `Icebound
+  Fortitude`, `Blood Tap`, `Horn of Winter`, `Rune Strike`, `Anti-Magic Shell`, `Unholy Presence`, `Empower Rune
+  Weapon`, `Army of the Dead`) stay strictly locked out.
+- **Shared Combat Data (`CombatData.h`)**: Classic boss list (`IsClassicBossEntry`), fear recognizer
+  (`IsSpecialFearSpell`), and curated priority dispel list (`IsPriorityDispelSpell`, `+350` weight in
+  `GuildPartyMemberToDispelValue` and used by Felhunter `Devour Magic`).
+- **Template set (`tools/fightclass/*.json` -> `ga_fight_template.sql`, 56 templates, 1,264 rules, 293 options)**:
+  - **24 Solo templates (`1000001`–`1000024`, `role = 0`)**
+  - **4 Tank + 5 Healer templates (`1000025`–`1000033`, `role = 1/2`)** — Tank-Safe AoE gates (`tankhp>=50`) + `Cluster`
+    healing, Resto Druid Cap-60 55–90% heal gap closed (`Wild Growth`/`Swiftmend`/`Regrowth`/`Rejuvenation` +
+    `!aura:33891` on `Healing Touch`), Priority Taunts (`partymembernear:7>=1`), Blood DK with `Dark Command 56222`,
+    Prot Paladin `Seal of Wisdom`/`Righteousness` hysteresis (zero `Divine Shield`, `!ingroup` self-blessings).
+  - **23 Group-DPS templates (`1000034`–`1000056`, `role = 3`)** — selected automatically by `FightProfiles::DefaultFor(player, true)`
+    with fallback to Solo; zero solo-CC/knockbacks/taunts, threat drops (`Feint`, `Fade`, `Feign Death`, `Cower`, `Ice
+    Block`), `myattackers=0` `Cluster` channeled AoEs, multi-DoT spreading on `Enemy`, safe `partymembernear:7>=1`
+    gap-closers, and all class interrupts targeting `Enemy` + `RuleForceCast` + `tinterrupt`.
+  - **`RangedPull` group safety (`FightEscape.cpp`)**: `Dark Command` in DK `PullOpener`, plus immediate `StepPull`
+    breakouts during `PullBack`/`PullWait`/`PullLure` if a loose add engages a party member/pet or the pulled mob comes
+    within `13 yd` of a teammate while `> 10 yd` from the tank.
+- **Offline validator (`tools/gen_fight_templates.py`, `tools/tests/test_fight_templates.py`)**: `Cap60Oracle` validates
+  all 56 templates against `Spell.dbc`, `SpellCastTimes.dbc`, `Talent.dbc`, `trainer_spell.sql`, and
+  `ga_class_ability.sql` (0 Cap-60 errors, 0 passive casts, 0 moving-cast bugs, exact `Spell.dbc` target compatibility,
+  neutral FC17 UI names, interrupt/Group-DPS/Tank/Healer safety invariants). Following Phase-5 T2 A/B benchmarks, the
+  legacy `wowbot335` importer and 22 `*.patch.json` files were retired; `tools/fightclass/*.json` is now the sole,
+  self-contained template source.
+
+### 13.4 Centralized `PetController` (FP-4), Racials & Target Redirect (Phase 4)
+
+- **`PetController` (`PetController.h/.cpp`, `BotDriver.cpp` `GuildTogglePetSpellAction`, `Setting::FightPetControl = 137`)**:
+  replaces `mod-playerbots`'s `TogglePetSpellAutoCastAction` so `Growl`/`Torment`/`Anguish` stay ON solo and strictly
+  OFF in groups/dungeons/raids; handles solo target peeling + proactive solo taunts (`Suffering` at `>= 2` foes),
+  reactive pet specials (Hunter `Dash`/`Dive`/`Howl`/`Rabid`/`Call of the Wild`/defensives, Voidwalker OOC `Consume
+  Shadows` + solo `Sacrifice`, Felhunter 30-yd `Spell Lock` + priority `Devour Magic`, Unholy DK Ghoul `Gnaw`/safe
+  `Leap`/`Huddle`), OOC diet-aware Hunter `Feed Pet` (`HaveInDiet` + `GetCurrentFoodBenefitLevel`), `PetStable`
+  dead-pet-corpse-gone `Revive Pet` + untamed backoff, Warlock shard-safe free `Imp` fallback with asymmetric swap-back,
+  and `Master of Ghouls` `Raise Dead`.
+- **CC-break Racials & Guard (`FightEscape.cpp` `StepRacials`, `BotDriver.cpp` `GuildGuardedAction`, `Setting::FightRacials = 138`)**:
+  prioritizes `Will of the Forsaken`, `Every Man for Himself`, `Escape Artist`, `Stoneform`, and group non-tank panic
+  `Shadowmeld` ahead of utility/offensive racials; suppresses offensive racials while hard-CC'd, blocks `War Stomp` while
+  Druids are shapeshifted (`FORM_NONE`), runs `Arcane Torrent` (8-yd interrupt / `< 20%` mana), `Gift of the Naaru`, and
+  standing OOC `Cannibalize`; guards `use trinket` on ready on-use trinkets (eliminating open-world `use trinket` loops).
+- **Target Selection (`BotDriver.cpp` `RedirectEnemyPetTarget` & `GuildStableTargetAction`)**: redirects off enemy pets
+  onto their live, attackable, in-LOS owner (`<= 45 yd`) without cancelling queued next-swing melee spells, and uses
+  estimated TTK (`travel + remaining HP`, `0.80x` hysteresis) for target stability.
+
+### 13.5 Phase-5 T2 A/B Benchmark & Regression Results (2026-12-10)
+
+Controlled live A/B comparison on `_work\server` (identical 5-man Lv-38 `rare` Scarlet Monastery - Library `165` squad:
+Prot Paladin, Resto Druid, Frost Mage, Shadow Priest, Combat Rogue + 4 open-world baseline solo bots):
+
+| Metric | Legacy `wowbot335` (`006f1bf`, 33 templates) | New Cap-60 Suite (56 templates) | Delta |
+|---|---|---|---|
+| Trace duration | `143.3 s` | `140.8 s` | Matched |
+| Dungeon XP gains (kills) | `25` | **`30`** | **+20.0%** |
+| Dungeon avg fight duration | `11.6 s` | **`9.7 s`** | **-16.4%** |
+| Dungeon cast tempo | `15.8 / min` | **`17.8 / min`** | **+12.7%** |
+| Dungeon non-OK actions | `628` | **`451`** | **-28.2%** |
+| Dungeon solo-CC violations (`Frost Nova`) | `3` | **`0`** | **-100%** |
+| Solo avg fight duration | `11.8 s` | **`10.8 s`** | **-8.5%** |
+| Total guild action loops | `19` | **`5`** | **-73.7%** |
+| Deaths (dungeon + solo) | `0` | **`0`** | Clean |
+| `.ga perf` world tick / planner CPU | `15.4 ms` / `5.4 ms/s` (`max 14.36 ms`, 1 over-budget) | **`15.3 ms` / `4.8 ms/s`** (`max 3.12 ms`, 0 over-budget) | **-11.1% planner CPU** |
+
+Final `ga-probe` regression suite (`_work\ga-probe\reports\20261210_223234\report.md`): `bot-settings` **28/28**,
+`dungeon-role` **20/20**, `fight-tab` **33/33**, `fight-profile` **52/52** (133/133 PASS, 0 Lua errors, `+0` runtime
+lines in `Errors.log`).
+
+## 14. v0.2.3 Discord Bugfix Pass — Editable Tree, Full Spell Catalog, OOC Heals & Role-Slot Guard (2026-12-13)
+
+- **Editable profile talent tree (`tab`)**: `FIGHT_COPY` and `FIGHT_SAVE` accept an optional `tab` (`0..2`), `.ga admin
+  fightprofile <id> tree <0|1|2>` updates it from console/SOAP, and the editor top bar (`UI/Talents.lua`) adds a **Tree**
+  dropdown so guild profiles copied from one spec (e.g. Retribution) can be reassigned to another tree (Holy/Protection)
+  without rebuilding rules.
+- **Visible tree-mismatch warning (`BOT^fpw`)**: when a bot's assigned custom profile targets a different talent tree than
+  its active talents, `FightProfiles::Keep` falls back to the active tree's default template and surfaces a clear warning
+  in `watch.refusal` (shown in the Combat sub-tab banner) instead of failing silently.
+- **Role-mode slot isolation & `healer dps` strip**: `FightProfiles::Keep` no longer falls back from an empty Group slot
+  to a custom Solo profile while a dungeon tank/healer role set is active (`roleModeActive`), so a Feral Cat / Blood DPS
+  custom solo profile never overrides Bear/Blood Tank dungeon templates. `"healer dps"` is now included in `RotationSet()`
+  so custom healer profiles actually control healer DPS behaviour.
+- **Out-of-combat top-off heals in `"Between fights"`**: `OwnsRow(engine = 1)` now checks `CastHealingSpellAction` before
+  `IsPartyBuffRow`, bringing OOC top-off heals (`renew on party`, `flash of light on party`, etc.) under the Fight Profile
+  `"Between fights"` list (while `ResurrectPartyMemberAction` stays hidden/preserved). All 5 healer templates
+  (`tools/fightclass/*_heal_*.json` -> `ga_fight_template.sql`, now **56 templates, 1,275 rules, 293 options**) include
+  editable `oocSpells` top-off rules.
+- **Full level-60 class/talent + racial/profession spell catalog (`FSPELLS`)**: `SendFightCatalog` enumerates all active
+  class and talent spells up to `CONFIG_MAX_PLAYER_LEVEL` via `sSkillLineAbilityStore` + `sTalentStore` (including
+  `SPELLFAMILY_GENERIC` class abilities such as `Vigilance`, `Heroic Fury`, `Redemption`, totem calls, `Call Pet`,
+  `Inferno`, `Path of Frost`, with `hi = 0` for unlearned spells shown in grey in the picker), plus the bot's known active
+  racials and profession combat skills (e.g. `Lifeblood`) under `"Racials & Professions"`.
+

@@ -26,6 +26,8 @@ void AddGuildAdventurePoisonsScripts();
 void AddGuildAdventurePerfScripts();
 void AddGuildAdventureRaidScripts();
 void AddGuildAdventureFightProfileScripts();
+void AddGuildAdventureStatWeightsScripts();
+void AddGuildAdventureGlyphScripts();
 
 // Entry point invoked by the AzerothCore module loader.
 // The function name is the module folder name with '-' replaced by '_'.
@@ -75,4 +77,8 @@ void Addmod_guild_adventureScripts()
     AddGuildAdventureRaidScripts();
     // Fight profiles: the bots' combat logic as profiles (FightProfiles.h, docs/fight-profiles.md).
     AddGuildAdventureFightProfileScripts();
+    // Configurable gear stat weights (.ga statweights, StatWeights.h).
+    AddGuildAdventureStatWeightsScripts();
+    // Authentic bot glyphs (.ga glyphs, Glyphs.h).
+    AddGuildAdventureGlyphScripts();
 }

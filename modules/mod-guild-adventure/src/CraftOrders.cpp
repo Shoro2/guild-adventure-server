@@ -13,6 +13,7 @@
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
 #include "Farming.h"
+#include "Fishing.h"
 #include "GadvProtocol.h"
 #include "GameTime.h"
 #include "GuildAdventureConfig.h"
@@ -39,6 +40,7 @@
 #include "StorageService.h"
 #include "StringFormat.h"
 #include "Timer.h"
+#include "WorldIndex.h"
 #include <algorithm>
 #include <functional>
 #include <limits>
@@ -335,7 +337,7 @@ SpellInfo const* CraftOrders::KnownRecipe(Player const* player, uint32 item)
 
 std::string CraftOrders::MissingMaterials(Player* player, SpellInfo const* spell)
 {
-    uint32 const owner = sStorageService.GetOwnerOf(player);
+    uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     std::string missing;
     for (uint8 i = 0; i < MAX_SPELL_REAGENTS; ++i)
     {
@@ -637,7 +639,8 @@ Player* CraftOrders::BestEnchanter(AdventureGuild const& guild, uint32* skill)
 {
     Player* best = nullptr;
     for (Player* member : Members(guild))
-        if (member->HasSkill(SKILL_ENCHANTING) && (!best || member->GetSkillValue(SKILL_ENCHANTING) > best->GetSkillValue(SKILL_ENCHANTING)))
+        if (sStorageService.HasAccess(member) && member->HasSkill(SKILL_ENCHANTING) &&
+            (!best || member->GetSkillValue(SKILL_ENCHANTING) > best->GetSkillValue(SKILL_ENCHANTING)))
             best = member;
     if (skill)
         *skill = best ? best->GetSkillValue(SKILL_ENCHANTING) : 0;
@@ -648,7 +651,8 @@ Player* CraftOrders::BestScribe(AdventureGuild const& guild, uint32* skill)
 {
     Player* best = nullptr;
     for (Player* member : Members(guild))
-        if (member->HasSkill(SKILL_INSCRIPTION) && (!best || member->GetSkillValue(SKILL_INSCRIPTION) > best->GetSkillValue(SKILL_INSCRIPTION)))
+        if (sStorageService.HasAccess(member) && member->HasSkill(SKILL_INSCRIPTION) &&
+            (!best || member->GetSkillValue(SKILL_INSCRIPTION) > best->GetSkillValue(SKILL_INSCRIPTION)))
             best = member;
     if (skill)
         *skill = best ? best->GetSkillValue(SKILL_INSCRIPTION) : 0;
@@ -737,7 +741,8 @@ CraftOrders::Surplus CraftOrders::SurplusOf(std::vector<Player*> const& members,
 
 uint32 CraftOrders::DisenchantSurplus(AdventureGuild const& guild, Player* player)
 {
-    if (!player->HasSkill(SKILL_ENCHANTING) || !sBotSettings.IsOn(player, Setting::ProfessionsDisenchantSurplus))
+    if (!player->HasSkill(SKILL_ENCHANTING) || !sBotSettings.IsOn(player, Setting::ProfessionsDisenchantSurplus) ||
+        !sStorageService.HasAccess(player))
         return 0;
     std::vector<Player*> const members = Members(guild);
     uint32 const skill = player->GetSkillValue(SKILL_ENCHANTING);
@@ -791,7 +796,7 @@ uint32 CraftOrders::DisenchantForMaterials(AdventureGuild const& guild, Player* 
     char const* purpose, uint32 maxItems)
 {
     if (targetAmounts.empty() || !maxItems || !player || !sBotSettings.IsOn(player, Setting::ProfessionsDisenchantForOrders) ||
-        !player->HasSkill(SKILL_ENCHANTING))
+        !player->HasSkill(SKILL_ENCHANTING) || !sStorageService.HasAccess(player))
         return 0;
     std::vector<Player*> const members = Members(guild);
     uint32 const skill = player->GetSkillValue(SKILL_ENCHANTING);
@@ -925,7 +930,7 @@ bool CraftOrders::DisenchantForOrder(AdventureGuild const& guild, Player* player
 
 bool CraftOrders::MillForOrder(AdventureGuild const& guild, Player* player, SpellInfo const* spell)
 {
-    Player* scribe = player && player->HasSkill(SKILL_INSCRIPTION) ? player : BestScribe(guild);
+    Player* scribe = player && sStorageService.HasAccess(player) && player->HasSkill(SKILL_INSCRIPTION) ? player : BestScribe(guild);
     if (!scribe)
         return false;
     uint32 const owner = guild.ownerAccount;
@@ -1027,11 +1032,37 @@ void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
     auto classify = [&](uint32 entry, uint32 shortfall, std::vector<uint32>& path, uint8 depth, std::string const& root)
     {
         needFor.try_emplace(entry, root);
-        FarmItem const farmInfo = sFarming.InspectItem(entry, guild.team);
         // A creature that drops it now and then is no source to farm: Solid Stone at 0.02 % from a creature made a guild
-        // farm order whose workers travelled to grounds that yield nothing. Farmed only at Farm.MinDropChance per kill.
+        // farm order whose workers travelled to grounds that yield nothing. Farmed only at Farm.MinDropChance per kill,
+        // gather or catch. Gathering nodes and fishing only count when a bot of the guild already has that skill (FQ4).
         float const minChance = float(std::clamp(sBotSettings.GetForGuild(owner, Setting::FarmMinDropChance), 0, 100)) / 100.0f;
-        bool const hasWorldFarm = (farmInfo.hasNormal || farmInfo.hasSkin || farmInfo.hasElite) && farmInfo.bestYield >= minChance;
+        FarmItem const farmInfo = sFarming.InspectItem(entry, guild.team, minChance);
+        bool const hasMobFarm = (farmInfo.hasNormal || farmInfo.hasSkin || farmInfo.hasElite) && farmInfo.bestYield >= minChance;
+        bool hasGatherFarm = false;
+        if ((farmInfo.hasNode && farmInfo.nodeYield >= minChance) || (farmInfo.hasFish && farmInfo.fishYield >= minChance))
+        {
+            for (auto const& [bguid, bot] : guild.bots)
+            {
+                if (bot.state != BotState::Active)
+                    continue;
+                Player* p = ObjectAccessor::FindConnectedPlayer(bguid);
+                if (!p || !p->IsInWorld())
+                    continue;
+                if (farmInfo.hasNode && farmInfo.nodeYield >= minChance &&
+                    p->HasSkill(farmInfo.nodeSkill) && p->GetSkillValue(farmInfo.nodeSkill) >= farmInfo.nodeRequired)
+                {
+                    hasGatherFarm = true;
+                    break;
+                }
+                if (farmInfo.hasFish && farmInfo.fishYield >= minChance &&
+                    Fishing::CanFish(p) && p->GetSkillValue(SKILL_FISHING) >= farmInfo.fishSkill)
+                {
+                    hasGatherFarm = true;
+                    break;
+                }
+            }
+        }
+        bool const hasWorldFarm = hasMobFarm || hasGatherFarm;
         Player* maker = nullptr;
         // (No long-cooldown transmute for what creatures drop in the open world.)
         SpellInfo const* sub = depth <= MaxSupplyDepth ? findGuildRecipe(entry, path, !hasWorldFarm, maker) : nullptr;
@@ -1312,7 +1343,7 @@ void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
 
 bool CraftOrders::Work(AdventureGuild& guild, Player* player, std::string& text)
 {
-    if (!sBotSettings.IsOn(player, Setting::ProfessionsCraftOrders))
+    if (!sBotSettings.IsOn(player, Setting::ProfessionsCraftOrders) || !sStorageService.HasAccess(player))
         return false;
     ObjectGuid const guid = player->GetGUID();
     if (_jobs.count(guid) || sCraftService.IsCrafting(guid))
@@ -1432,6 +1463,8 @@ void CraftOrders::StoreCrafted(AdventureGuild& guild, Player* player, uint32 job
                 BotDriver::EquipUpgrades(player);
                 break;
             }
+    if (!sStorageService.HasAccess(player))
+        return;
     for (auto const& [entry, count] : made)
     {
         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(entry);
@@ -1488,7 +1521,7 @@ void CraftOrders::StoreUnworn(AdventureGuild& guild, Player* player, bool now)
     constexpr time_t LookSeconds = MINUTE;
     time_t const time = GameTime::GetGameTime().count();
     time_t& next = _unwornLook[player->GetGUID()];
-    if ((!now && time < next) || !player->IsAlive() || player->IsInCombat())
+    if ((!now && time < next) || !player->IsAlive() || player->IsInCombat() || !sStorageService.HasAccess(player))
         return;
     next = time + LookSeconds;
 
@@ -1568,7 +1601,7 @@ uint32 CraftOrders::FinishJob(AdventureGuild& guild, Player* player)
         if (order->id != job.orderId)
             continue;
         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(job.item);
-        if (!proto)
+        if (!proto || !sStorageService.HasAccess(player))
             return job.item;
         // Out of the bags, into the guild storage: the same items, nothing is made or lost on the way.
         uint32 const stored = sStorageService.Add(guild.ownerAccount, proto, 0, made) ? made : 0;
@@ -1603,7 +1636,7 @@ uint32 CraftOrders::FinishJob(AdventureGuild& guild, Player* player)
 std::string CraftOrders::BuyAt(AdventureGuild const& guild, Player* player, Creature* vendor)
 {
     std::string bought;
-    if (!vendor || !sBotSettings.IsOn(player, Setting::ProfessionsCraftOrders))
+    if (!vendor || !sBotSettings.IsOn(player, Setting::ProfessionsCraftOrders) || !sStorageService.HasAccess(player))
         return bought;
     auto itr = _orders.find(guild.ownerAccount);
     if (itr == _orders.end())
@@ -1737,6 +1770,24 @@ namespace
             if (!IsModuleEnabled() || !player || !item || !BotDriver::GetAI(player) || !sStorageService.GetOwnerOf(player))
                 return true;
             ItemTemplate const* proto = item->GetTemplate();
+            // Keep one stack of vendor-sold crafting reagents (parchment, thread, vials, flux) that one of the bot's
+            // own learned crafting recipes uses: otherwise playerbots sells freshly bought parchment/thread right back
+            // to the vendor during the same visit.
+            if (proto->Class == ITEM_CLASS_TRADE_GOODS && !sWorldIndex.GetItemVendors(proto->ItemId).empty() &&
+                player->GetItemCount(proto->ItemId) <= std::max<uint32>(proto->GetMaxStackSize(), 20u))
+            {
+                for (auto const& [spellId, state] : player->GetSpellMap())
+                {
+                    if (!state || state->State == PLAYERSPELL_REMOVED || !state->Active)
+                        continue;
+                    SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+                    if (!info || !CraftService::IsCraftRecipe(info))
+                        continue;
+                    for (uint8 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+                        if (info->Reagent[r] == int32(proto->ItemId))
+                            return false;
+                }
+            }
             // (One stays; a second one may go.)
             if (!sLootService.IsToolOf(player, proto) || player->GetItemCount(proto->ItemId) > item->GetCount())
                 return true;

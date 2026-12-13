@@ -523,6 +523,9 @@ std::string BotTelemetry::BuildBlackboxJson(Player* player, BotRuntime const* rt
     w.FieldBool("inCombat", player->IsInCombat());
     w.FieldBool("resting", rt && rt->rest.active);
     w.FieldBool("mounted", player->IsMounted());
+    w.FieldBool("falling", player->HasUnitMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR));
+    if (std::string const mountBlock = BotDriver::LastMountBlockReason(player->GetGUID()); !mountBlock.empty())
+        w.FieldString("lastMountBlockReason", mountBlock);
     w.FieldBool("inWater", player->IsInWater());
     w.FieldBool("swimming", IsSwimming(player));
     bool const indoors = player->GetMap() &&
@@ -678,6 +681,7 @@ std::string BotTelemetry::BuildBlackboxJson(Player* player, BotRuntime const* rt
             Creature* c = sortedC[i].second;
             char const* react = player->IsHostileTo(c) ? "hostile" : (c->IsFriendlyTo(player) ? "friendly" : "neutral");
             w.BeginObject();
+            w.FieldUInt("guid", c->GetGUID().GetCounter());
             w.FieldUInt("entry", c->GetEntry());
             w.FieldString("name", c->GetName());
             w.FieldUInt("lvl", c->GetLevel());

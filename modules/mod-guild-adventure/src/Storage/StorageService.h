@@ -56,8 +56,8 @@ namespace GuildAdventure
     };
 
     // Category of an item in the storage window (docs/protocol.md §7.10); the addon shows the same list. With the item's
-    // entry the Darkmoon Faire cards and decks are a category of their own ("darkmoon", StorageService::IsDarkmoonCard),
-    // and so are the reputation turn-ins ("reputation", StorageService::IsReputationTurnIn).
+    // entry the Darkmoon Faire cards and decks ("darkmoon"), set tokens ("tokens"), reputation turn-ins ("reputation")
+    // and collection pages ("collection") each have a category of their own.
     char const* StorageCategory(uint8 itemClass, uint8 subClass, uint32 entry = 0);
 }
 
@@ -86,10 +86,19 @@ public:
     // make with their use spell (the Ace through Eight of the set); the cards are those eight. Map fragments and the
     // halves of a book make their quest item too, but in twos and threes.
     static bool IsDarkmoonCard(uint32 entry);
-    // A quest item a repeatable (or daily, weekly) quest that gives reputation asks for: the Argent Dawn's Core of
-    // Elements, Bone Fragments and Scourgestones, the Darkmoon Faire's Evil Bat Eyes (the owner, 2026-11-25: into the guild
-    // storage, the design log section 7 RT1). The storage takes them, soulbound ones too; a category of their own.
+    // A reputation turn-in (repeatable reputation quest items, On-Use SPELL_EFFECT_REPUTATION items such as ZG Bijous
+    // and Honor Tokens, AQ Qiraji Lord's Insignia / Ancient Qiraji Artifact, Scourgestones, etc.): category "reputation".
     static bool IsReputationTurnIn(uint32 entry);
+    // A raid or tier set / gear-exchange token (AQ20/AQ40 bindings, carapace/husk/diadem/circlet/hide/skin, armaments/
+    // regalia, rings/drapes/hilts, scarabs and idols; ZG Primal Hakkari armour tokens; Naxx40 Desecrated T3 tokens and
+    // Wartorn scraps; TBC/WotLK ItemExtendedCost tier tokens): category "tokens" (the owner, 2026-12-13).
+    static bool IsSetToken(uint32 entry);
+    // A page of a collection a quest asks for in a set, the pages of the Green Hills of Stranglethorn for its four
+    // chapters (the owner, 2026-12-08: [quote left out]): a
+    // quest that is not repeatable asks for three or more different unbound quest items that stack, one of each. They
+    // drop one by one to whoever of the guild kills the creature; the storage gathers them, and a bot whose log has the
+    // chapter takes the pages it lacks (QuestSupply). A category of their own.
+    static bool IsCollectionPage(uint32 entry);
 
     // --- never-worn bind-on-pickup loot (DL1; any thread) ---
     // The kinds this is for: bind-on-pickup weapons and armour of green quality or better.
@@ -115,6 +124,10 @@ public:
     // --- owners ---
     // The adventure guild (owner account) a character's storage is, 0 if none. Any thread.
     uint32 GetOwnerOf(Player const* player) const;
+    // Whether this character may deposit into and draw/craft from the guild storage (bot setting Storage.Access). Any thread.
+    bool HasAccess(Player const* player) const;
+    // Like GetOwnerOf, but returns 0 when Storage.Access is turned off for this character. Any thread.
+    uint32 GetStorageOwnerOf(Player const* player) const;
 
     // --- reserves (the owner, 2026-11-13: [quote left out]; docs/storage.md "Reserves") ---
     // GetAmount, GetAmountOfEntry, List, Remove and Withdraw are what every automatic use calls (the bots' supplies,

@@ -10,6 +10,7 @@
 #include "JsonUtil.h"
 #include "OrderService.h"
 #include "RoadMap.h"
+#include "RunTrace.h"
 #include "DBCStores.h"
 #include "Log.h"
 #include "ObjectAccessor.h"
@@ -287,6 +288,14 @@ DebugHttpServer::Response DebugHttpServer::Dispatch(std::string const& method, s
         return RunOnWorldThread([limit]() -> Response
         {
             return Response{ 200, sBotTelemetry.BuildRecentIncidentsJson(limit) };
+        });
+    }
+
+    if (method == "GET" && path == "/debug/trace")
+    {
+        return RunOnWorldThread([]() -> Response
+        {
+            return Response{ 200, sRunTrace.BuildStatusJson() };
         });
     }
 

@@ -81,6 +81,8 @@ public:
     // outside the addon (character empty = the guild's), and the schema to every connected addon after a config reload.
     void PushSettingValues(uint32 ownerAccount, ObjectGuid character);
     void PushSettingDefs();
+    // Configurable stat weights (GadvStatWeights.cpp).
+    void PushStatWeights(uint32 ownerAccount, ObjectGuid botGuid, uint8 cls, uint8 tab, uint8 variant, uint8 phase);
     // Wave 5: per-bot order queue (P2.1), guild attention inbox (P2.2), daily zone bounties (P2.3).
     void PushOrderQueue(GuildAdventure::AdventureGuild const& guild, ObjectGuid bot);
     void PushInbox(GuildAdventure::AdventureGuild const& guild);
@@ -156,6 +158,9 @@ private:
     void SendDungeonRuns(uint32 accountId, GuildAdventure::AdventureGuild& guild, bool force);
     // Block DPREP: what the run window's preparation step offers (the storage's items a run can use, the fight rules).
     void SendDungeonPrep(uint32 accountId, GuildAdventure::AdventureGuild& guild);
+    // Blocks DHIST / DRDET: persistent dungeon & raid run chronicle (live + past runs, loot, boss markers, deaths/wipes).
+    void SendDungeonHistory(uint32 accountId, GuildAdventure::AdventureGuild& guild, uint32 dungeonFilter);
+    void SendDungeonRunDetail(uint32 accountId, GuildAdventure::AdventureGuild& guild, uint32 runId);
     void SendRoleGear(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void SendPlan(uint32 accountId, ObjectGuid guid);
     // Fight profiles (GadvFight.cpp, docs/protocol.md "Fight profiles").
@@ -196,6 +201,11 @@ private:
     void OnCraftOrderDelete(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     // Bot behaviour settings (GadvSettings.cpp)
     void OnSettingSet(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    // Configurable stat weights (GadvStatWeights.cpp)
+    void SendStatWeightsSummary(uint32 accountId, GuildAdventure::AdventureGuild const& guild);
+    void SendStatWeights(uint32 accountId, GuildAdventure::AdventureGuild const& guild, ObjectGuid botGuid, uint8 cls,
+        uint8 tab, uint8 variant, uint8 phase);
+    void OnStatWeightSet(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     // The item picker and guild-wide farm orders (GadvFarm.cpp)
     void OnFarmSearch(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnFarmOrderAdd(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);

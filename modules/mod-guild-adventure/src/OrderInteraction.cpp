@@ -410,6 +410,25 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
         {
             if (waitBrought)
                 tendBrought();
+            // An object put down beside the creature: its script looks at a player that moves in its sight (the Andorhal
+            // towers of 5097), so the bot takes a few steps towards it once the object stands.
+            if (plan.placesObject && task.lastActOk && !player->isMoving() && getMSTimeDiff(task.actedAt, now) >= 500)
+            {
+                // (The world thread's: the planner. Once per act.)
+                static std::unordered_map<ObjectGuid, uint32> steppedAfter;
+                uint32& stepped = steppedAfter[player->GetGUID()];
+                if (stepped != task.actedAt && !plan.targetEntries.empty())
+                    if (Creature const* creature = player->FindNearestCreature(plan.targetEntries.front(), 15.0f, true))
+                    {
+                        stepped = task.actedAt;
+                        float const angle = player->GetAngle(creature) + float(M_PI) / 3.0f;
+                        float x = player->GetPositionX() + std::cos(angle) * 3.0f, y = player->GetPositionY() + std::sin(angle) * 3.0f;
+                        float z = player->GetPositionZ();
+                        player->UpdateAllowedPositionZ(x, y, z);
+                        BotDriver::PauseAI(player, 1500);
+                        player->GetMotionMaster()->MovePoint(0, x, y, z);
+                    }
+            }
             return true;
         }
         if (have > task.lastHave || task.holdGain)
@@ -547,6 +566,16 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
         task.nearSince = now;
         rt.stuckSince = 0;
         task.lastAssert = 0;
+        // Clear any approach route/navigation state from walking to the spot so local object approach starts clean.
+        task.route = RoadRoute();
+        task.routePlanned = false;
+        task.routeTarget = -1;
+        task.ownSteps = false;
+        task.openWay = false;
+        task.navActive = false;
+        task.noWay = false;
+        rt.osc.ResetCommit();
+        rt.osc.breaksInTask = 0;
         BotDriver::Rest(player);
         if (plan.kind == InteractionKind::CastSpells)
         {
@@ -804,7 +833,7 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
     {
         std::list<GameObject*> objects;
         player->GetGameObjectListWithEntryInGrid(objects, plan.targetEntries, lookFar);
-        float best = lookFar + 1.0f;
+        float bestScore = lookFar + 1000.0f;
         for (GameObject* object : objects)
         {
             if (!object->isSpawned() || !object->IsInWorld() || !unused(object->GetGUID()))
@@ -820,10 +849,14 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
             // it was sent to, fled from the Apparition twice and went home by hearthstone, 2026-11-25.
             if (plan.kind == InteractionKind::UseObject && TrapRefused(player, rt, object))
                 continue;
-            float const distance = player->GetDistance(object);
-            if (distance < best)
+            // Prefer objects on the bot's own floor/elevation over spawns on upper/lower cave ledges (e.g. Scaber Stalk
+            // 15 yd above in a cave), unless the bot is swimming above an underwater object.
+            bool const dive = SwimsAbove(player, object->GetPositionX(), object->GetPositionY(), object->GetPositionZ());
+            float const dz = std::fabs(object->GetPositionZ() - player->GetPositionZ());
+            float const score = player->GetDistance(object) + (!dive && dz > InteractClimb ? 60.0f : 0.0f);
+            if (score < bestScore)
             {
-                best = distance;
+                bestScore = score;
                 target = object;
             }
         }
@@ -994,6 +1027,24 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
         }
         if (outOfReach || blocked)
         {
+            // If the oscillation breaker flagged this approach as unnavigable (3+ breaks), skip this specific object
+            // immediately instead of oscillating indefinitely against an upper/lower cave ledge (NAV-7).
+            if (task.noWay)
+            {
+                LOG_INFO(ActivityLog, "activity: {} quest {}: oscillating trying to reach {} ({:.1f} yd, dz {:.1f}): the next one",
+                    bot.name, task.questId, anchor->GetName(), player->GetDistance(anchor),
+                    std::fabs(anchor->GetPositionZ() - player->GetPositionZ()));
+                if (unused(anchor->GetGUID()))
+                    task.usedTargets.push_back(anchor->GetGUID());
+                task.approachTarget.Clear();
+                task.approachSince = 0;
+                task.leading = false;
+                task.noWay = false;
+                rt.osc.breaksInTask = 0;
+                player->GetMotionMaster()->Clear(false);
+                player->StopMoving();
+                return true;
+            }
             if (now - task.lastAssert >= 2 * IN_MILLISECONDS)
             {
                 // Far above or below (the crates in a mine under the bot): NewRpg's walk finds the way round, a point
@@ -1019,14 +1070,14 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
                 ClearTask(rt, 5 * IN_MILLISECONDS, "cannot get close");
                 return false;
             }
-            // Each target gets a minute of its own: after the first act the task used to try one it could not reach
-            // until its 15 minutes were over (Shammpower stood a quarter of an hour below a Sand Pear, "took too long").
+            // Each target gets a minute of its own: avoid getting stuck on an unreachable spawn (upper ledge, cliff)
+            // whether before or after the first act (Shammpower below a Sand Pear; Oakshade below a Scaber Stalk).
             if (task.approachTarget != anchor->GetGUID())
             {
                 task.approachTarget = anchor->GetGUID();
                 task.approachSince = now;
             }
-            else if (task.acts && getMSTimeDiff(task.approachSince, now) > InteractApproachMs)
+            else if (getMSTimeDiff(task.approachSince, now) > InteractApproachMs)
             {
                 LOG_INFO(ActivityLog, "activity: {} quest {}: cannot get close to {} ({:.1f} yd): the next one", bot.name, task.questId,
                     anchor->GetName(), player->GetDistance(anchor));
@@ -1034,6 +1085,7 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
                     task.usedTargets.push_back(anchor->GetGUID());
                 task.approachTarget.Clear();
                 task.approachSince = 0;
+                task.leading = false;
                 player->GetMotionMaster()->Clear(false);
                 return true;
             }
@@ -1145,7 +1197,9 @@ bool OrderService::StepInteraction(AdventureGuild& guild, GuildBot& bot, Player*
                 }
                 return true;
             }
-            WorldObject* useOn = plan.target != InteractionTarget::None ? target : (task.acts % 2 == 1 ? anchor : nullptr);
+            // (An item that puts an object down where it stands: no target.)
+            WorldObject* useOn = plan.placesObject ? nullptr : plan.target != InteractionTarget::None ? target :
+                (task.acts % 2 == 1 ? anchor : nullptr);
             // Out of a shapeshift form the item cannot be used in, the AI held a moment so it does not shift back first.
             if (QuestInteraction::LeaveFormFor(player, sSpellMgr->GetSpellInfo(plan.spellId)))
                 BotDriver::PauseAI(player, 3000);

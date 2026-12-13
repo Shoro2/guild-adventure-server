@@ -138,6 +138,8 @@ namespace
                 rule.flags = uint8(word == "once" ? (rule.flags | FP::RuleOncePerTarget) : (rule.flags & ~FP::RuleOncePerTarget));
             else if (word == "notwice" || word == "!notwice")
                 rule.flags = uint8(word == "notwice" ? (rule.flags | FP::RuleNotTwiceInARow) : (rule.flags & ~FP::RuleNotTwiceInARow));
+            else if (word == "force" || word == "!force")
+                rule.flags = uint8(word == "force" ? (rule.flags | FP::RuleForceCast) : (rule.flags & ~FP::RuleForceCast));
             else if (key == "rel")
             {
                 if (!Number(value, rule.relevance))
@@ -150,7 +152,7 @@ namespace
             {
                 if (!FP::ParseTarget(value, rule.target))
                 {
-                    why = "target= is target, self, pet, lowest, tank or enemy";
+                    why = "target= is target, self, pet, lowest, tank, enemy or cluster";
                     return false;
                 }
             }
@@ -346,10 +348,15 @@ namespace
                         profile->CountRules(FP::ListKind::Combat), profile->CountRules(FP::ListKind::OutOfCombat),
                         profile->options.size(), sFightProfileStore.UsedBy(profile->id).size()));
                 for (FP::StoredProfile const* profile : sFightProfileStore.Templates(member.classId))
-                    handler->SendSysMessage(Acore::StringFormat("#{} \"{}\" (a template, read-only): talent tree {}, {} rules in the fight, "
-                        "{} between fights, {} options, used by {} characters", profile->id, profile->name, uint32(profile->tab),
+                {
+                    uint8 const role = sFightProfileStore.RoleOf(profile->id);
+                    char const* roleName = role == FP::TemplateTank ? "tank" : role == FP::TemplateHeal ? "heal" :
+                        role == FP::TemplateGroupDps ? "group dps" : "solo";
+                    handler->SendSysMessage(Acore::StringFormat("#{} \"{}\" (template, {}, read-only): talent tree {}, {} rules in the fight, "
+                        "{} between fights, {} options, used by {} characters", profile->id, profile->name, roleName, uint32(profile->tab),
                         profile->CountRules(FP::ListKind::Combat), profile->CountRules(FP::ListKind::OutOfCombat),
                         profile->options.size(), sFightProfileStore.UsedBy(profile->id).size()));
+                }
                 return true;
             }
             if (what == "assign")
@@ -493,6 +500,14 @@ namespace
                 (what == "rename" ? profile.name : profile.note) = JoinFrom(words, 0);
                 return SaveAndReport(handler, std::move(profile));
             }
+            if (what == "tree" || what == "tab")
+            {
+                uint32 tab = 0;
+                if (words.empty() || !Unsigned(words[0], tab) || tab > 2)
+                    return Fail(handler, "Usage: tree <0|1|2>");
+                profile.tab = uint8(tab);
+                return SaveAndReport(handler, std::move(profile));
+            }
             if (what == "rule")
             {
                 FP::ListKind list = FP::ListKind::Combat;
@@ -595,7 +610,7 @@ namespace
                     profile.options.push_back(option);
                 return SaveAndReport(handler, std::move(profile));
             }
-            return Fail(handler, "Usage: .ga admin fightprofile <id> show|check|delete|rename <name>|note <text>|rule ...|option ...");
+            return Fail(handler, "Usage: .ga admin fightprofile <id> show|check|delete|rename <name>|note <text>|tree <0|1|2>|rule ...|option ...");
         }
     };
 }

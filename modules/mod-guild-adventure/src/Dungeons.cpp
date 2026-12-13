@@ -11,6 +11,8 @@
 #include "ObjectMgr.h"
 #include "QueryResult.h"
 #include "Readiness.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "StringFormat.h"
 #include <unordered_map>
 #include "Optional.h"
@@ -36,6 +38,28 @@ void Dungeons::Load()
     for (DungeonInfo const& dungeon : sReadiness.GetDungeons())
         if (!dungeon.raid)
             ++perMap[dungeon.mapId];
+
+    // Map death-summoned bosses (e.g. Sneed 643 ejected when Sneed's Shredder 642 dies in Deadmines) back to their
+    // spawned pre-phase creature so instance_encounters without a static spawn are still loaded and counted.
+    std::unordered_map<uint32, uint32> deathSummonedBy;
+    if (QueryResult ds = WorldDatabase.Query("SELECT entryorguid, action_type, action_param1 FROM smart_scripts WHERE "
+            "source_type = 0 AND entryorguid > 0 AND event_type = 6 AND action_type IN (11, 12)"))
+    {
+        do
+        {
+            Field* f = ds->Fetch();
+            uint32 const summoner = uint32(f[0].Get<int32>());
+            uint8 const actType = f[1].Get<uint8>();
+            uint32 const param = f[2].Get<uint32>();
+            if (actType == 12 && param)
+                deathSummonedBy.emplace(param, summoner);
+            else if (actType == 11 && param)
+                if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(param))
+                    for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                        if (spell->Effects[e].Effect == SPELL_EFFECT_SUMMON && spell->Effects[e].MiscValue > 0)
+                            deathSummonedBy.emplace(uint32(spell->Effects[e].MiscValue), summoner);
+        } while (ds->NextRow());
+    }
 
     uint32 supported = 0;
     for (DungeonInfo const& dungeon : sReadiness.GetDungeons())
@@ -128,6 +152,7 @@ void Dungeons::Load()
                 CreatureTemplate const* proto = sObjectMgr->GetCreatureTemplate(encounter->creditEntry);
                 if (!proto)
                     continue;
+                bool matched = false;
                 for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
                 {
                     if (data.mapid != dungeon.mapId || data.id != encounter->creditEntry)
@@ -142,8 +167,28 @@ void Dungeons::Load()
                     boss.last = encounter->lastEncounterDungeon != 0;
                     boss.lastDungeon = encounter->lastEncounterDungeon;
                     found.emplace_back(encounter->dbcEntry ? encounter->dbcEntry->id : 0, std::move(boss));
+                    matched = true;
                     break;
                 }
+                if (!matched)
+                    if (auto itr = deathSummonedBy.find(encounter->creditEntry); itr != deathSummonedBy.end())
+                        if (CreatureTemplate const* preProto = sObjectMgr->GetCreatureTemplate(itr->second))
+                            for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+                            {
+                                if (data.mapid != dungeon.mapId || data.id != itr->second)
+                                    continue;
+                                DungeonBoss boss;
+                                boss.entry = itr->second;
+                                boss.spawnId = spawnId;
+                                boss.name = preProto->Name;
+                                boss.x = data.posX;
+                                boss.y = data.posY;
+                                boss.z = data.posZ;
+                                boss.last = encounter->lastEncounterDungeon != 0;
+                                boss.lastDungeon = encounter->lastEncounterDungeon;
+                                found.emplace_back(encounter->dbcEntry ? encounter->dbcEntry->id : 0, std::move(boss));
+                                break;
+                            }
             }
             std::sort(found.begin(), found.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
             for (auto& [id, boss] : found)

@@ -5,7 +5,11 @@
 #include "BotDriver.h"
 #include "Ammunition.h"
 #include "AiFactory.h"
+#include "AttackAction.h"
+#include "GenericSpellActions.h"
+#include "PartyMemberToDispel.h"
 #include "Pet.h"
+#include "PetController.h"
 #include "PlayerbotRepository.h"
 #include "Spell.h"
 #include <algorithm>
@@ -15,16 +19,19 @@
 #include "AiObjectContext.h"
 #include "Bag.h"
 #include "BotSettings.h"
+#include "CombatData.h"
 #include "Creature.h"
 #include "DBCStores.h"
 #include "Engine.h"
 #include "FightEscape.h"
 #include "FightProfiles.h"
 #include "Fishing.h"
+#include "GameTime.h"
 #include "GenericTriggers.h"
 #include "GrindTargetValue.h"
 #include "PvpValues.h"
 #include "Group.h"
+#include "GroundGuard.h"
 #include "GuildAdventureSettings.h"
 #include "GuildAdventureUtil.h"
 #include "GuildBotHolder.h"
@@ -43,6 +50,7 @@
 #include "PaladinActions.h"
 #include "PaladinBlessingAction.h"
 #include "HunterActions.h"
+#include "InventoryChangeFailureAction.h"
 #include "MageActions.h"
 #include "ShamanActions.h"
 #include "MovementActions.h"
@@ -65,10 +73,12 @@
 #include "QuestDef.h"
 #include "QuestPackets.h"
 #include "QuestSupport.h"
+#include "RunTrace.h"
 #include "SpellAuraDefines.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "StatWeights.h"
 #include "StatsWeightCalculator.h"
 #include "Timer.h"
 #include "Transport.h"
@@ -490,6 +500,69 @@ void BotDriver::SetMountAllowed(Player* bot, bool allowed)
     }
 }
 
+namespace
+{
+    std::mutex sMountBlockLock;
+    std::unordered_map<ObjectGuid, std::string> sMountBlockReason;
+
+    void NoteMountBlock(ObjectGuid guid, char const* reason)
+    {
+        std::lock_guard<std::mutex> guard(sMountBlockLock);
+        if (!reason || !reason[0])
+            sMountBlockReason.erase(guid);
+        else
+            sMountBlockReason[guid] = reason;
+    }
+
+    bool IsCapitalWmoZone(uint32 zoneId)
+    {
+        switch (zoneId)
+        {
+            case 1519: // Stormwind City
+            case 1537: // Ironforge
+            case 1657: // Darnassus
+            case 1637: // Orgrimmar
+            case 1497: // Undercity
+            case 1638: // Thunder Bluff
+            case 3487: // Silvermoon City
+            case 3557: // The Exodar
+                return true;
+            default:
+                return false;
+        }
+    }
+}
+
+std::string BotDriver::LastMountBlockReason(ObjectGuid guid)
+{
+    std::lock_guard<std::mutex> guard(sMountBlockLock);
+    auto const it = sMountBlockReason.find(guid);
+    return it != sMountBlockReason.end() ? it->second : std::string();
+}
+
+bool BotDriver::ClearStaleFallingFlag(Player* bot)
+{
+    if (!bot || !bot->IsInWorld() || bot->IsInFlight() || bot->GetTransport())
+        return false;
+    if (!bot->HasUnitMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR))
+        return false;
+    float const pz = bot->GetPositionZ();
+    bool const onNonFallingSpline = bot->movespline && !bot->movespline->Finalized() && !bot->movespline->isFalling();
+    bool const splineFinalized = !bot->movespline || bot->movespline->Finalized();
+    bool onGround = false;
+    if (splineFinalized && bot->GetMap())
+    {
+        float const groundZ = bot->GetMap()->GetHeight(
+            bot->GetPhaseMask(), bot->GetPositionX(), bot->GetPositionY(), pz + 2.0f, true, 6.0f);
+        onGround = (groundZ > INVALID_HEIGHT && (pz - groundZ) <= 2.0f);
+    }
+    if (!onNonFallingSpline && !onGround)
+        return false;
+    bot->RemoveUnitMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR);
+    bot->SetFallInformation(uint32(GameTime::GetGameTime().count()), pz);
+    return true;
+}
+
 bool BotDriver::TryMountForTravel(Player* bot, float nextX, float nextY, float nextZ, float totalDist)
 {
     constexpr float MinTravelYards = 45.0f;
@@ -499,29 +572,47 @@ bool BotDriver::TryMountForTravel(Player* bot, float nextX, float nextY, float n
     constexpr uint32 RetryCastMs = 10 * IN_MILLISECONDS;
     constexpr uint32 RetryNoMountMs = 30 * IN_MILLISECONDS;
 
-    if (!bot || !bot->IsAlive() || !bot->IsInWorld() || bot->IsMounted() || bot->IsInCombat() || bot->IsInFlight() ||
-        bot->GetTransport() || bot->GetVehicle() || bot->IsFalling() || bot->IsSitState() ||
-        bot->IsNonMeleeSpellCast(false) || bot->IsInWater() || bot->IsUnderWater())
+    if (!bot || !bot->IsAlive() || !bot->IsInWorld())
         return false;
+    if (bot->IsMounted())
+    {
+        NoteMountBlock(bot->GetGUID(), "");
+        return false;
+    }
+    ClearStaleFallingFlag(bot);
+
+    auto block = [&](char const* reason) -> bool
+    {
+        NoteMountBlock(bot->GetGUID(), reason);
+        return false;
+    };
+
+    if (bot->IsInCombat() || bot->IsInFlight() || bot->IsSitState() || bot->IsNonMeleeSpellCast(false) ||
+        bot->HasUnitState(UNIT_STATE_CASTING | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING | UNIT_STATE_ROOT))
+        return block("busy_or_combat");
+    if (bot->GetTransport() || bot->GetVehicle())
+        return block("transport");
+    if (bot->IsFalling())
+        return block("falling");
+    if (bot->IsInWater() || bot->IsUnderWater())
+        return block("swimming");
     if (totalDist < MinTravelYards)
-        return false;
-    if (bot->HasUnitState(UNIT_STATE_CASTING | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING | UNIT_STATE_ROOT))
-        return false;
+        return block("too_short");
     Map* map = bot->FindMap();
     if (!map || map->IsDungeon() || map->IsBattlegroundOrArena() || !bot->IsOutdoors())
-        return false;
+        return block("indoors");
     if (bot->HasAuraType(SPELL_AURA_TRANSFORM) && bot->IsInDisallowedMountForm())
-        return false;
+        return block("form_disallowed");
 
     PlayerbotAI* ai = GetAI(bot);
     if (!ai || !ai->HasStrategy("mount", BOT_STATE_NON_COMBAT))
-        return false;
+        return block("strategy_off");
     if (HasModuleHold(bot->GetGUID()))
-        return false;
+        return block("module_hold");
 
     uint32 const ridingSkill = bot->GetPureSkillValue(SKILL_RIDING);
     if (ridingSkill < 75)
-        return false;
+        return block("no_riding");
 
     static std::unordered_map<ObjectGuid, uint32> sNextMountTry;
     uint32 const now = getMSTime();
@@ -556,7 +647,7 @@ bool BotDriver::TryMountForTravel(Player* bot, float nextX, float nextY, float n
     if (!bestSpell || !bestInfo)
     {
         sNextMountTry[bot->GetGUID()] = now + RetryNoMountMs;
-        return false;
+        return block("no_mount_spell");
     }
 
     // Build sampled points along the next 20 yd of the route (use real navmesh path when available).
@@ -607,6 +698,7 @@ bool BotDriver::TryMountForTravel(Player* bot, float nextX, float nextY, float n
     }
 
     // (1) Check the next 20 yd for indoor/cave transitions or deep water that would immediately dismount the bot.
+    // Exempt capital WMOs (e.g. Ironforge 1537) whose outdoor floor sits inside/below terrain gridZ.
     uint32 const phase = bot->GetPhaseMask();
     float const colH = bot->GetCollisionHeight();
     for (std::size_t i = 1; i < ahead.size(); ++i)
@@ -618,11 +710,14 @@ bool BotDriver::TryMountForTravel(Player* bot, float nextX, float nextY, float n
         PositionFullTerrainStatus terrainStatus;
         map->GetFullTerrainStatusForPosition(phase, pt.x, pt.y, pt.z + 1.0f, colH, terrainStatus);
         float const gridZ = map->GetGridHeight(pt.x, pt.y);
-        bool const underCave = gridZ > INVALID_HEIGHT && pt.z < gridZ - 4.0f;
+        AreaTableEntry const* ptArea = terrainStatus.areaId ? sAreaTableStore.LookupEntry(terrainStatus.areaId) : nullptr;
+        uint32 const ptZoneId = (ptArea && ptArea->zone) ? ptArea->zone : terrainStatus.areaId;
+        bool const inCapitalWmo = IsCapitalWmoZone(terrainStatus.areaId) || IsCapitalWmoZone(ptZoneId);
+        bool const underCave = !inCapitalWmo && gridZ > INVALID_HEIGHT && pt.z < gridZ - 4.0f;
         if (!terrainStatus.outdoors || underCave || map->IsInWater(phase, pt.x, pt.y, pt.z, colH))
         {
             sNextMountTry[bot->GetGUID()] = now + RetryBlockedMs;
-            return false;
+            return block("way_ahead_terrain");
         }
     }
 
@@ -659,7 +754,7 @@ bool BotDriver::TryMountForTravel(Player* bot, float nextX, float nextY, float n
                 if (d <= threatRadius)
                 {
                     sNextMountTry[bot->GetGUID()] = now + RetryBlockedMs;
-                    return false;
+                    return block("way_ahead_mob");
                 }
             }
         }
@@ -676,9 +771,10 @@ bool BotDriver::TryMountForTravel(Player* bot, float nextX, float nextY, float n
     if (!ai->CanCastSpell(bestSpell, bot))
     {
         sNextMountTry[bot->GetGUID()] = now + RetryBlockedMs;
-        return false;
+        return block("cast_failed");
     }
 
+    NoteMountBlock(bot->GetGUID(), "");
     ai->CastSpell(bestSpell, bot);
     uint32 const castMs = std::clamp<uint32>(bestInfo->CalcCastTime(), 1500, 3500);
     PauseAI(bot, castMs + 350);
@@ -722,10 +818,16 @@ bool BotDriver::EquipForLevel(Player* bot, uint32 quality)
 {
     if (!GetAI(bot))
         return false;
-    PlayerbotFactory factory(bot, bot->GetLevel(), std::clamp<uint32>(quality, ITEM_QUALITY_UNCOMMON, ITEM_QUALITY_EPIC));
+    uint32 const clampedQuality = std::clamp<uint32>(quality, ITEM_QUALITY_UNCOMMON, ITEM_QUALITY_EPIC);
+    PlayerbotFactory factory(bot, bot->GetLevel(), clampedQuality);
     factory.InitBags(false);
+    PlayerbotFactory::DestroyEquippedGear(bot);
     factory.InitEquipment(false);
     factory.InitAmmo();
+    factory.InitReagents();
+    factory.InitConsumables();
+    factory.InitFood();
+    factory.InitPotions();
     return true;
 }
 
@@ -889,8 +991,10 @@ void BotDriver::DropTarget(Player* bot)
     if (!ai)
         return;
     ai->GetAiObjectContext()->GetValue<Unit*>("current target")->Set(nullptr);
+    ai->GetAiObjectContext()->GetValue<Unit*>("old target")->Set(nullptr);
     bot->AttackStop();
     bot->InterruptNonMeleeSpells(false);
+    bot->SetSelection(ObjectGuid::Empty);
     bot->SetTarget();
     bot->StopMoving();
     bot->GetMotionMaster()->Clear();
@@ -1157,6 +1261,124 @@ void BotDriver::KeepAvoidAoe(Player* bot)
 
 namespace
 {
+    // Short-term per-instance memory of hostile ground hazards (bridges 1 s repulse gaps such as Viscidus Toxin 25989
+    // which lasts 9 s on a 10 s periodic trigger) and tank hazard-drag hold timers.
+    struct HazardMemoryKey
+    {
+        uint32 mapId = 0;
+        uint32 instanceId = 0;
+        ObjectGuid casterGuid;
+        uint32 spellId = 0;
+        bool operator==(HazardMemoryKey const& o) const
+        {
+            return mapId == o.mapId && instanceId == o.instanceId && casterGuid == o.casterGuid && spellId == o.spellId;
+        }
+    };
+    struct HazardMemoryKeyHash
+    {
+        std::size_t operator()(HazardMemoryKey const& k) const noexcept
+        {
+            std::size_t h = std::hash<uint64>{}(k.casterGuid.GetRawValue());
+            h ^= std::hash<uint32>{}(k.spellId) * 2654435761u;
+            h ^= (std::size_t(k.mapId) << 16) ^ std::size_t(k.instanceId);
+            return h;
+        }
+    };
+    struct HazardMemoryEntry
+    {
+        BotDriver::CombatHazard hazard;
+        uint32 expiresAt = 0;
+    };
+    std::mutex sHazardMemoryLock;
+    std::unordered_map<HazardMemoryKey, HazardMemoryEntry, HazardMemoryKeyHash> sHazardMemory;
+    std::unordered_map<ObjectGuid, uint32> sTankDragUntil;
+    constexpr uint32 HazardMemoryTtlMs = 2500;
+
+    float ExtractSpellHazardRadius(SpellInfo const* info)
+    {
+        if (!info)
+            return 0.0f;
+        float maxRadius = 0.0f;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (!info->Effects[i].IsEffect())
+                continue;
+            float const r = info->Effects[i].CalcRadius();
+            if (r > maxRadius)
+                maxRadius = r;
+        }
+        return maxRadius;
+    }
+
+    bool IsHarmfulTrapSpell(SpellInfo const* info)
+    {
+        if (!info || info->IsPositive())
+            return false;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            switch (info->Effects[i].Effect)
+            {
+                case SPELL_EFFECT_SCHOOL_DAMAGE:
+                case SPELL_EFFECT_PERSISTENT_AREA_AURA:
+                case SPELL_EFFECT_ENVIRONMENTAL_DAMAGE:
+                    return true;
+                case SPELL_EFFECT_APPLY_AURA:
+                case SPELL_EFFECT_APPLY_AREA_AURA_ENEMY:
+                    if (info->Effects[i].ApplyAuraName == SPELL_AURA_PERIODIC_DAMAGE)
+                        return true;
+                    break;
+                default:
+                    break;
+            }
+        }
+        return false;
+    }
+
+    bool SegmentHitsHazard2d(float x1, float y1, float x2, float y2, float z, BotDriver::CombatHazard const& h, float margin)
+    {
+        if (std::fabs(z - h.z) > 6.0f)
+            return false;
+        float const dx = x2 - x1;
+        float const dy = y2 - y1;
+        float const len2 = dx * dx + dy * dy;
+        float t = len2 > 0.0f ? ((h.x - x1) * dx + (h.y - y1) * dy) / len2 : 0.0f;
+        t = std::clamp(t, 0.0f, 1.0f);
+        float const cx = x1 + t * dx;
+        float const cy = y1 + t * dy;
+        return std::hypot(cx - h.x, cy - h.y) <= h.radius + margin;
+    }
+
+    bool HasIdleHostileNearSpot(Player* bot, float x, float y, float z)
+    {
+        if (!bot || !bot->GetMap() || !bot->GetMap()->IsDungeon())
+            return false;
+        std::list<Creature*> creatures;
+        Acore::AnyUnitInObjectRangeCheck check(bot, 40.0f);
+        Acore::CreatureListSearcher<Acore::AnyUnitInObjectRangeCheck> searcher(bot, creatures, check);
+        Cell::VisitObjects(bot, searcher, 40.0f);
+        for (Creature const* c : creatures)
+        {
+            if (!c || !c->IsAlive() || c->IsInCombat() || !c->IsHostileTo(bot) || c->IsCritter() ||
+                c->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE) || c->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE))
+                continue;
+            if (std::fabs(c->GetPositionZ() - z) > 8.0f)
+                continue;
+            if (c->GetExactDist2d(x, y) < c->GetAggroRange(bot) + 3.0f)
+                return true;
+        }
+        return false;
+    }
+
+    bool IsResurrectSpellInfo(SpellInfo const* info)
+    {
+        if (!info)
+            return false;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            if (info->Effects[i].Effect == SPELL_EFFECT_RESURRECT || info->Effects[i].Effect == SPELL_EFFECT_RESURRECT_NEW)
+                return true;
+        return false;
+    }
+
     // The hostile area aura of a dynamic object the bot stands in (a cloud, a puddle, a fire), or none.
     Aura const* HostileGroundAura(Player* bot)
     {
@@ -1187,17 +1409,32 @@ DynamicObject const* BotDriver::GroundEffectObject(Player* bot)
     return aura ? const_cast<Aura*>(aura)->GetDynobjOwner() : nullptr;
 }
 
+uint32 BotDriver::GroundEffectSpellId(Player* bot)
+{
+    Aura const* aura = bot ? HostileGroundAura(bot) : nullptr;
+    return (aura && aura->GetSpellInfo()) ? aura->GetSpellInfo()->Id : 0u;
+}
+
 bool BotDriver::StepOutOfGroundEffect(Player* bot)
 {
     PlayerbotAI* ai = GetAI(bot);
     if (!ai)
         return false;
+    std::vector<CombatHazard> const hazards = CollectCombatHazards(bot, 35.0f);
+    if (!hazards.empty())
+    {
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+        if (FindSafeSpotFromHazards(bot, hazards, sx, sy, sz, 2.0f))
+        {
+            bot->GetMotionMaster()->Clear();
+            bot->GetMotionMaster()->MovePoint(0, sx, sy, sz, FORCED_MOVEMENT_RUN);
+            return true;
+        }
+    }
     ai->SetNextCheckDelay(0);
     if (ai->DoSpecificAction("avoid aoe", Event(), true))
         return true;
-    // mod-playerbots' action found nothing (its value of the aura is a second old, its flee point had no way, or the
-    // effect is wider than Playerbots.MaxAoeAvoidRadius): a step straight out of the effect's circle, away from its
-    // middle, else to either side of that.
+    // Fallback: a step straight out of the effect's circle, away from its middle, else to either side of that.
     Aura const* aura = HostileGroundAura(bot);
     DynamicObject const* dyn = aura ? const_cast<Aura*>(aura)->GetDynobjOwner() : nullptr;
     if (!dyn || !dyn->IsInWorld())
@@ -1214,10 +1451,405 @@ bool BotDriver::StepOutOfGroundEffect(Player* bot)
         float z = bot->GetMapHeight(x, y, bot->GetPositionZ() + 2.0f);
         if (z <= INVALID_HEIGHT || std::fabs(z - bot->GetPositionZ()) > 6.0f || !bot->IsWithinLOS(x, y, z + 1.0f))
             continue;
-        bot->GetMotionMaster()->MovePoint(0, x, y, z);
+        bot->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
         return true;
     }
     return false;
+}
+
+std::vector<BotDriver::CombatHazard> BotDriver::CollectCombatHazards(Player* bot, float range)
+{
+    std::vector<CombatHazard> hazards;
+    if (!bot || !bot->IsInWorld() || !bot->GetMap())
+        return hazards;
+
+    Map* map = bot->GetMap();
+    uint32 const mapId = map->GetId();
+    uint32 const instanceId = bot->GetInstanceId();
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    std::vector<std::pair<HazardMemoryKey, CombatHazard>> observedMemory;
+
+    std::list<WorldObject*> objects;
+    Acore::AllWorldObjectsInRange check(bot, range);
+    Acore::WorldObjectListSearcher<Acore::AllWorldObjectsInRange> searcher(
+        bot, objects, check, GRID_MAP_TYPE_MASK_DYNAMICOBJECT | GRID_MAP_TYPE_MASK_GAMEOBJECT | GRID_MAP_TYPE_MASK_CREATURE);
+    Cell::VisitObjects(bot, searcher, range);
+
+    for (WorldObject* obj : objects)
+    {
+        if (!obj || !obj->IsInWorld())
+            continue;
+        if (DynamicObject* dyn = obj->ToDynObject())
+        {
+            if (dyn->GetRadius() <= 0.0f)
+                continue;
+            Unit const* caster = dyn->GetCaster();
+            if (caster && !caster->IsHostileTo(bot))
+                continue;
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(dyn->GetSpellId());
+            if (!info || info->IsPositive())
+                continue;
+            bool const persistent = info->GetMaxDuration() < 0 || info->GetMaxDuration() >= 5000;
+            CombatHazard h{ dyn->GetPositionX(), dyn->GetPositionY(), dyn->GetPositionZ(), dyn->GetRadius(), persistent };
+            hazards.push_back(h);
+            HazardMemoryKey key{ mapId, instanceId, caster ? caster->GetGUID() : dyn->GetGUID(), dyn->GetSpellId() };
+            observedMemory.emplace_back(key, h);
+        }
+        else if (GameObject* go = obj->ToGameObject())
+        {
+            if (!go->isSpawned() || go->GetGoType() != GAMEOBJECT_TYPE_TRAP)
+                continue;
+            GameObjectTemplate const* proto = go->GetGOInfo();
+            if (!proto || proto->trap.type != 0 || !proto->trap.spellId)
+                continue;
+            Unit const* owner = go->GetOwner();
+            if (owner && !owner->IsHostileTo(bot))
+                continue;
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(proto->trap.spellId);
+            if (!IsHarmfulTrapSpell(info))
+                continue;
+            float radius = std::max(ExtractSpellHazardRadius(info), float(proto->trap.diameter) * 0.5f);
+            radius = std::clamp(radius, 4.0f, 15.0f);
+            hazards.push_back({ go->GetPositionX(), go->GetPositionY(), go->GetPositionZ(), radius, true });
+        }
+        else if (Creature* creature = obj->ToCreature())
+        {
+            if (!creature->IsAlive() || !creature->IsInCombat() || !creature->IsHostileTo(bot))
+                continue;
+            bool const isTriggerNpc = creature->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
+            float detectedRadius = 0.0f;
+            bool detectedPersistent = false;
+            uint32 detectedSpell = 0;
+
+            for (auto const& [spellId, aura] : creature->GetOwnedAuras())
+            {
+                if (!aura || aura->IsRemoved())
+                    continue;
+                SpellInfo const* auraInfo = aura->GetSpellInfo();
+                if (!auraInfo)
+                    continue;
+                for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+                {
+                    uint32 const apply = auraInfo->Effects[i].ApplyAuraName;
+                    if (apply != SPELL_AURA_PERIODIC_TRIGGER_SPELL && apply != SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE)
+                        continue;
+                    uint32 const trigId = auraInfo->Effects[i].TriggerSpell;
+                    SpellInfo const* trig = trigId ? sSpellMgr->GetSpellInfo(trigId) : nullptr;
+                    if (!trig || trig->IsPositive())
+                        continue;
+                    if (isTriggerNpc)
+                    {
+                        bool harmfulArea = false;
+                        bool persistArea = false;
+                        for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                        {
+                            uint32 const eff = trig->Effects[e].Effect;
+                            if (eff == SPELL_EFFECT_PERSISTENT_AREA_AURA)
+                            {
+                                harmfulArea = true;
+                                persistArea = true;
+                            }
+                            else if (eff == SPELL_EFFECT_SCHOOL_DAMAGE || eff == SPELL_EFFECT_APPLY_AREA_AURA_ENEMY)
+                                harmfulArea = true;
+                        }
+                        if (harmfulArea)
+                        {
+                            float const r = std::clamp(ExtractSpellHazardRadius(trig), 5.0f, 18.0f);
+                            if (r > detectedRadius)
+                            {
+                                detectedRadius = r;
+                                detectedPersistent = persistArea || auraInfo->GetMaxDuration() < 0;
+                                detectedSpell = trigId;
+                            }
+                        }
+                    }
+                    else if (!auraInfo->IsPassive())
+                    {
+                        // Active temporary self-AoE on a combat creature (e.g. Geddon Inferno, Whirlwinds).
+                        bool selfAreaDmg = false;
+                        for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                        {
+                            if (trig->Effects[e].Effect == SPELL_EFFECT_SCHOOL_DAMAGE &&
+                                (trig->Effects[e].TargetA.GetTarget() == TARGET_SRC_CASTER ||
+                                    trig->Effects[e].TargetB.GetTarget() == TARGET_UNIT_SRC_AREA_ENEMY ||
+                                    trig->Effects[e].TargetA.GetTarget() == TARGET_UNIT_SRC_AREA_ENEMY))
+                                selfAreaDmg = true;
+                        }
+                        if (selfAreaDmg)
+                        {
+                            float const r = ExtractSpellHazardRadius(trig);
+                            if (r >= 5.0f && r <= 22.0f && r > detectedRadius)
+                            {
+                                detectedRadius = r;
+                                detectedSpell = trigId;
+                            }
+                        }
+                    }
+                }
+            }
+            if (detectedRadius <= 0.0f)
+            {
+                if (creature->GetEntry() == 15925) // Viscidus Toxic Slime fallback between aura ticks
+                {
+                    detectedRadius = 6.0f;
+                    detectedPersistent = true;
+                    detectedSpell = 25989;
+                }
+                else if (creature->GetEntry() == 15712) // Ouro Dirt Mound
+                {
+                    detectedRadius = 8.0f;
+                    detectedPersistent = true;
+                    detectedSpell = 26093;
+                }
+            }
+            if (detectedRadius > 0.0f)
+            {
+                CombatHazard h{ creature->GetPositionX(), creature->GetPositionY(), creature->GetPositionZ(),
+                    detectedRadius, detectedPersistent };
+                hazards.push_back(h);
+                if (detectedPersistent && detectedSpell)
+                {
+                    HazardMemoryKey key{ mapId, instanceId, creature->GetGUID(), detectedSpell };
+                    observedMemory.emplace_back(key, h);
+                }
+            }
+        }
+    }
+
+    // Update and merge short-term hazard memory (bridges pulsing DynamicObject gaps like Viscidus 9 s / 10 s Toxin).
+    if (!observedMemory.empty() || !sHazardMemory.empty())
+    {
+        std::lock_guard<std::mutex> lock(sHazardMemoryLock);
+        for (auto const& [key, h] : observedMemory)
+            sHazardMemory[key] = { h, now + HazardMemoryTtlMs };
+        if (sHazardMemory.size() > 512)
+        {
+            for (auto it = sHazardMemory.begin(); it != sHazardMemory.end(); )
+                it = (now >= it->second.expiresAt) ? sHazardMemory.erase(it) : std::next(it);
+        }
+        for (auto it = sHazardMemory.begin(); it != sHazardMemory.end(); )
+        {
+            if (now >= it->second.expiresAt)
+            {
+                it = sHazardMemory.erase(it);
+                continue;
+            }
+            if (it->first.mapId == mapId && it->first.instanceId == instanceId)
+            {
+                CombatHazard const& mh = it->second.hazard;
+                if (bot->GetExactDist2d(mh.x, mh.y) <= range)
+                {
+                    // Drop remembered hazard immediately if its creature caster died or left combat.
+                    if (it->first.casterGuid.IsCreature())
+                    {
+                        Creature const* c = map->GetCreature(it->first.casterGuid);
+                        if (!c || !c->IsAlive() || !c->IsInCombat())
+                        {
+                            it = sHazardMemory.erase(it);
+                            continue;
+                        }
+                    }
+                    bool covered = false;
+                    for (CombatHazard const& existing : hazards)
+                        if (std::hypot(existing.x - mh.x, existing.y - mh.y) <= 1.5f && existing.radius >= mh.radius - 0.5f)
+                        {
+                            covered = true;
+                            break;
+                        }
+                    if (!covered)
+                        hazards.push_back(mh);
+                }
+            }
+            ++it;
+        }
+    }
+
+    return hazards;
+}
+
+bool BotDriver::IsPointInCombatHazard(float x, float y, float z, std::vector<CombatHazard> const& hazards, float margin)
+{
+    for (CombatHazard const& h : hazards)
+        if (std::fabs(z - h.z) <= 6.0f && std::hypot(x - h.x, y - h.y) <= h.radius + margin)
+            return true;
+    return false;
+}
+
+bool BotDriver::FindSafeSpotFromHazards(Player* bot, std::vector<CombatHazard> const& hazards,
+    float& outX, float& outY, float& outZ, float margin, bool tankDrag, Unit const* dragTarget)
+{
+    if (!bot || !bot->GetMap() || hazards.empty())
+        return false;
+    Map const* map = bot->GetMap();
+    float const px = bot->GetPositionX();
+    float const py = bot->GetPositionY();
+    float const pz = bot->GetPositionZ();
+    Unit const* victim = dragTarget ? dragTarget : bot->GetVictim();
+    bool const isMelee = FightsInMelee(bot);
+    bool const victimEngulfed = victim && IsPointInCombatHazard(victim->GetPositionX(), victim->GetPositionY(),
+        victim->GetPositionZ(), hazards, 1.0f);
+
+    // Tank drag searches farther first so the boss walks completely out of persistent clouds.
+    std::initializer_list<float> const radii = tankDrag
+        ? std::initializer_list<float>{ 14.0f, 18.0f, 10.0f, 22.0f }
+        : std::initializer_list<float>{ 5.0f, 8.0f, 11.0f, 15.0f, 19.0f };
+
+    float bestScore = -1e9f;
+    bool found = false;
+    for (float const yards : radii)
+    {
+        for (int step = 0; step < 16; ++step)
+        {
+            float const angle = float(step) * (float(M_PI) / 8.0f);
+            float const x = px + std::cos(angle) * yards;
+            float const y = py + std::sin(angle) * yards;
+            float const z = bot->GetMapHeight(x, y, pz + 3.0f);
+            if (z <= INVALID_HEIGHT || std::fabs(z - pz) > 4.0f)
+                continue;
+            if (IsPointInCombatHazard(x, y, z, hazards, margin))
+                continue;
+            if (!map->isInLineOfSight(px, py, pz + 1.5f, x, y, z + 1.5f, bot->GetPhaseMask(),
+                    LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                continue;
+            if (HasIdleHostileNearSpot(bot, x, y, z))
+                continue;
+            if (tankDrag && victim && !map->isInLineOfSight(victim->GetPositionX(), victim->GetPositionY(),
+                    victim->GetPositionZ() + 1.5f, x, y, z + 1.5f, bot->GetPhaseMask(),
+                    LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                continue;
+
+            // Minimum clearance from all nearby hazards (rewards spots cleanly away from clusters).
+            float minClearance = 100.0f;
+            for (CombatHazard const& h : hazards)
+                if (std::fabs(z - h.z) <= 6.0f)
+                    minClearance = std::min(minClearance, std::hypot(x - h.x, y - h.y) - h.radius);
+
+            float score = std::min(minClearance, 12.0f) * 3.0f - yards * 0.6f;
+            if (tankDrag && victim)
+            {
+                float const dv = victim->GetExactDist2d(x, y);
+                if (dv > 26.0f)
+                    score -= (dv - 26.0f) * 4.0f;
+                else if (dv >= 12.0f && dv <= 22.0f)
+                    score += 18.0f;
+            }
+            else if (victim)
+            {
+                float const dv = victim->GetExactDist2d(x, y);
+                if (isMelee)
+                {
+                    if (!victimEngulfed && dv <= victim->GetCombatReach() + 2.5f)
+                        score += 40.0f; // clean melee flank: keep attacking!
+                    else if (victimEngulfed)
+                        score -= std::fabs(dv - 12.0f) * 0.5f; // wait cleanly outside engulfed boss
+                    else
+                        score -= dv * 0.8f;
+                }
+                else
+                {
+                    // Ranged/healer: keep comfortable casting range (10..30 yd) with LOS.
+                    if (dv >= 10.0f && dv <= 30.0f && map->isInLineOfSight(victim->GetPositionX(), victim->GetPositionY(),
+                            victim->GetPositionZ() + 1.5f, x, y, z + 1.5f, bot->GetPhaseMask(),
+                            LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                        score += 20.0f;
+                }
+            }
+            if (!found || score > bestScore)
+            {
+                found = true;
+                bestScore = score;
+                outX = x;
+                outY = y;
+                outZ = z;
+            }
+        }
+        // For non-tank emergency exits, take the closest ring that yields a genuinely clear spot.
+        if (found && !tankDrag && bestScore > -10.0f)
+            break;
+    }
+    return found;
+}
+
+bool BotDriver::FindSafeMeleeSpot(Player* bot, Unit const* target, std::vector<CombatHazard> const& hazards,
+    float& outX, float& outY, float& outZ, float margin)
+{
+    if (!bot || !target || !bot->GetMap())
+        return false;
+    Map const* map = bot->GetMap();
+    float const tx = target->GetPositionX();
+    float const ty = target->GetPositionY();
+    float const tz = target->GetPositionZ();
+    float const reach = std::max(2.0f, target->GetCombatReach() + bot->GetCombatReach() * 0.5f);
+    bool const isTank = IsTank(bot);
+    float const behindAngle = target->GetOrientation() + float(M_PI);
+
+    float bestScore = -1e9f;
+    bool found = false;
+    for (float const ring : { reach, reach + 1.0f })
+    {
+        for (int step = 0; step < 16; ++step)
+        {
+            float const angle = float(step) * (float(M_PI) / 8.0f);
+            float const x = tx + std::cos(angle) * ring;
+            float const y = ty + std::sin(angle) * ring;
+            float const z = bot->GetMapHeight(x, y, tz + 3.0f);
+            if (z <= INVALID_HEIGHT || std::fabs(z - tz) > 4.0f)
+                continue;
+            if (IsPointInCombatHazard(x, y, z, hazards, margin))
+                continue;
+            if (!map->isInLineOfSight(tx, ty, tz + 1.5f, x, y, z + 1.5f, bot->GetPhaseMask(),
+                    LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                continue;
+            if (!map->isInLineOfSight(bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ() + 1.5f,
+                    x, y, z + 1.5f, bot->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                continue;
+            float score = 50.0f - bot->GetExactDist2d(x, y) * 1.5f;
+            if (!isTank)
+            {
+                float diff = std::fabs(Position::NormalizeOrientation(angle - behindAngle));
+                if (diff > float(M_PI))
+                    diff = 2.0f * float(M_PI) - diff;
+                score -= diff * 4.0f; // prefer clean flank behind boss for melee DPS
+            }
+            if (!found || score > bestScore)
+            {
+                found = true;
+                bestScore = score;
+                outX = x;
+                outY = y;
+                outZ = z;
+            }
+        }
+        if (found)
+            break;
+    }
+    return found;
+}
+
+void BotDriver::SetTankHazardDrag(ObjectGuid botGuid, uint32 durationMs)
+{
+    std::lock_guard<std::mutex> lock(sHazardMemoryLock);
+    sTankDragUntil[botGuid] = std::max<uint32>(getMSTime(), 1) + durationMs;
+}
+
+bool BotDriver::IsTankHazardDragging(ObjectGuid botGuid)
+{
+    std::lock_guard<std::mutex> lock(sHazardMemoryLock);
+    auto it = sTankDragUntil.find(botGuid);
+    if (it == sTankDragUntil.end())
+        return false;
+    if (getMSTime() >= it->second)
+    {
+        sTankDragUntil.erase(it);
+        return false;
+    }
+    return true;
+}
+
+void BotDriver::ClearCombatHazardState(ObjectGuid botGuid)
+{
+    std::lock_guard<std::mutex> lock(sHazardMemoryLock);
+    sTankDragUntil.erase(botGuid);
 }
 
 bool BotDriver::GiveUpQuestGiverAt(Player* bot, float x, float y, float z)
@@ -1272,7 +1904,28 @@ namespace
     {
         constexpr uint32 SummonVoidwalker = 697;
         constexpr uint32 SummonFelguard = 30146;
-        if (bot->getClass() != CLASS_WARLOCK || !bot->HasSpell(SummonVoidwalker) || bot->HasSpell(SummonFelguard))
+        constexpr uint32 SummonFelhunter = 691;
+        if (bot->getClass() != CLASS_WARLOCK)
+            return;
+        Map const* map = bot->FindMap();
+        if (map && (map->IsDungeon() || map->IsBattlegroundOrArena()))
+        {
+            // Never force Voidwalker inside dungeons/raids (it has low DPS and fights the tank on threat); swap back
+            // to the spec's group pet if Voidwalker was carried over from open-world solo levelling.
+            if (ai->HasStrategy("voidwalker", BOT_STATE_NON_COMBAT))
+            {
+                uint8 const tab = AiFactory::GetPlayerSpecTab(bot);
+                char const* groupPet = "imp";
+                if (tab == 1 && bot->HasSpell(SummonFelguard))
+                    groupPet = "felguard";
+                else if (tab == 0 && bot->HasSpell(SummonFelhunter))
+                    groupPet = "felhunter";
+                ai->ChangeStrategy("-voidwalker", BOT_STATE_NON_COMBAT);
+                ai->ChangeStrategy(std::string("+") + groupPet, BOT_STATE_NON_COMBAT);
+            }
+            return;
+        }
+        if (!bot->HasSpell(SummonVoidwalker) || bot->HasSpell(SummonFelguard))
             return;
         if (!ai->HasStrategy("voidwalker", BOT_STATE_NON_COMBAT))
             ai->ChangeStrategy("+voidwalker", BOT_STATE_NON_COMBAT);
@@ -1686,6 +2339,8 @@ float BotDriver::ItemScore(Player* bot, uint32 itemEntry, int32 randomProperty)
     if (!GetAI(bot) || !itemEntry)
         return 0.0f;
     StatsWeightCalculator calculator(bot);
+    calculator.SetItemSetBonus(false);
+    calculator.SetOverflowPenalty(false);
     return calculator.CalculateItem(itemEntry, randomProperty);
 }
 
@@ -1695,6 +2350,8 @@ void BotDriver::ItemScores(Player* bot, std::vector<std::pair<uint32, int32>> co
     if (!GetAI(bot) || items.empty())
         return;
     StatsWeightCalculator calculator(bot);
+    calculator.SetItemSetBonus(false);
+    calculator.SetOverflowPenalty(false);
     for (std::size_t i = 0; i < items.size(); ++i)
         if (items[i].first && sObjectMgr->GetItemTemplate(items[i].first))
             scores[i] = calculator.CalculateItem(items[i].first, items[i].second);
@@ -1707,82 +2364,6 @@ uint8 BotDriver::SpecTab(Player* bot)
 
 namespace
 {
-    // The stat weights of the wowbot335 profiles (ga_stat_weight): key class, tab, variant, phase.
-    struct StatProfile
-    {
-        float weight[STATS_TYPE_MAX] = {};
-        bool has[STATS_TYPE_MAX] = {};
-    };
-    std::unordered_map<uint32, StatProfile> statProfiles; // written at startup only (LoadStatWeights)
-    std::atomic<bool> statWeightsOn{ false };
-    std::shared_mutex roleModeLock;
-    std::unordered_map<ObjectGuid::LowType, uint8> roleModes;
-    // From this level on the preraid profile counts (the owner, 2026-11-26: leveling below 60, preraid at 60).
-    constexpr uint8 PreraidLevel = 60;
-
-    uint32 StatProfileKey(uint8 cls, uint8 tab, uint8 variant, uint8 phase)
-    {
-        return (uint32(cls) << 24) | (uint32(tab) << 16) | (uint32(variant) << 8) | uint32(phase);
-    }
-
-    int32 StatTypeByName(std::string const& name)
-    {
-        static std::unordered_map<std::string, int32> const names = {
-            { "AGILITY", STATS_TYPE_AGILITY }, { "STRENGTH", STATS_TYPE_STRENGTH }, { "INTELLECT", STATS_TYPE_INTELLECT },
-            { "SPIRIT", STATS_TYPE_SPIRIT }, { "STAMINA", STATS_TYPE_STAMINA }, { "HIT", STATS_TYPE_HIT },
-            { "CRIT", STATS_TYPE_CRIT }, { "HASTE", STATS_TYPE_HASTE }, { "DEFENSE", STATS_TYPE_DEFENSE },
-            { "DODGE", STATS_TYPE_DODGE }, { "PARRY", STATS_TYPE_PARRY }, { "BLOCK_VALUE", STATS_TYPE_BLOCK_VALUE },
-            { "BLOCK_RATING", STATS_TYPE_BLOCK_RATING }, { "SPELL_POWER", STATS_TYPE_SPELL_POWER },
-            { "HEAL_POWER", STATS_TYPE_HEAL_POWER }, { "MANA_REGENERATION", STATS_TYPE_MANA_REGENERATION },
-            { "ATTACK_POWER", STATS_TYPE_ATTACK_POWER }, { "ARMOR_PENETRATION", STATS_TYPE_ARMOR_PENETRATION },
-            { "EXPERTISE", STATS_TYPE_EXPERTISE } };
-        auto itr = names.find(name);
-        return itr == names.end() ? -1 : itr->second;
-    }
-
-    // The stats a profile speaks for: one it lists gets its weight; one it does not list is 0, unless mod-playerbots
-    // gave it a negative weight (spell power for a warrior, attack power for a priest: what the spec must not wear).
-    // Weapon damage, armour, threat, resistance and the bonus for unknown stats stay mod-playerbots' (wowbot335 has no
-    // weapon damage term, and its armour weight is on another scale).
-    constexpr StatsType ProfileStats[] = { STATS_TYPE_AGILITY, STATS_TYPE_STRENGTH, STATS_TYPE_INTELLECT, STATS_TYPE_SPIRIT,
-        STATS_TYPE_STAMINA, STATS_TYPE_HIT, STATS_TYPE_CRIT, STATS_TYPE_HASTE, STATS_TYPE_DEFENSE, STATS_TYPE_DODGE,
-        STATS_TYPE_PARRY, STATS_TYPE_BLOCK_VALUE, STATS_TYPE_BLOCK_RATING, STATS_TYPE_SPELL_POWER, STATS_TYPE_HEAL_POWER,
-        STATS_TYPE_MANA_REGENERATION, STATS_TYPE_ATTACK_POWER, STATS_TYPE_ARMOR_PENETRATION, STATS_TYPE_EXPERTISE };
-
-    bool ApplyStatProfile(uint8 cls, uint8 tab, uint8 variant, uint8 level, float* weights)
-    {
-        if (!statWeightsOn.load(std::memory_order_relaxed))
-            return false;
-        uint8 const phase = level >= PreraidLevel ? 1 : 0;
-        auto itr = statProfiles.find(StatProfileKey(cls, tab, variant, phase));
-        if (itr == statProfiles.end() && variant)
-            itr = statProfiles.find(StatProfileKey(cls, tab, 0, phase));
-        if (itr == statProfiles.end())
-            return false;
-        for (StatsType stat : ProfileStats)
-        {
-            if (itr->second.has[stat])
-                weights[stat] = itr->second.weight[stat];
-            else if (weights[stat] > 0.0f)
-                weights[stat] = 0.0f;
-        }
-        return true;
-    }
-
-    // mod-playerbots' stat weights hook (patch 0002): after its basic weights, before the talent extras. Any thread.
-    [[maybe_unused]] void FillGuildStatWeights(Player* player, float* weights)
-    {
-        if (!player || !weights)
-            return;
-        uint8 variant = 0;
-        {
-            std::shared_lock<std::shared_mutex> lock(roleModeLock);
-            auto itr = roleModes.find(player->GetGUID().GetCounter());
-            variant = itr != roleModes.end() && itr->second == 1 ? 1 : 0;
-        }
-        ApplyStatProfile(player->getClass(), AiFactory::GetPlayerSpecTab(player), variant, player->GetLevel(), weights);
-    }
-
     // The tree and variant of a dungeon role's profile (role 1 tank, 2 healer): RoleScore, EnchantScore, BuffScore.
     bool RoleProfileOf(uint8 cls, uint8 role, uint8& tab, uint8& variant)
     {
@@ -1811,37 +2392,7 @@ namespace
 
 void BotDriver::LoadStatWeights()
 {
-    statProfiles.clear();
-    uint32 rows = 0;
-    if (QueryResult result = WorldDatabase.Query("SELECT class, tab, variant, phase, stat, weight FROM ga_stat_weight"))
-    {
-        do
-        {
-            Field* fields = result->Fetch();
-            int32 const stat = StatTypeByName(fields[4].Get<std::string>());
-            if (stat < 0)
-            {
-                LOG_ERROR("module", "mod-guild-adventure: ga_stat_weight: unknown stat {}", fields[4].Get<std::string>());
-                continue;
-            }
-            StatProfile& profile = statProfiles[StatProfileKey(fields[0].Get<uint8>(), fields[1].Get<uint8>(), fields[2].Get<uint8>(),
-                fields[3].Get<uint8>())];
-            profile.weight[stat] = fields[5].Get<float>();
-            profile.has[stat] = true;
-            ++rows;
-        } while (result->NextRow());
-    }
-    bool const on = GuildAdventure::GetSettings().statWeightsEnable && !statProfiles.empty();
-#ifdef PLAYERBOTS_STAT_WEIGHTS_HOOK
-    StatsWeightCalculator::SetBasicWeightsHook(on ? &FillGuildStatWeights : nullptr);
-    statWeightsOn = on;
-    LOG_INFO("module", "mod-guild-adventure: stat weights: {} profiles ({} weights) from the wowbot335 research{}", statProfiles.size(),
-        rows, on ? "" : " (off: mod-playerbots' own weights)");
-#else
-    statWeightsOn = false;
-    LOG_WARN("module", "mod-guild-adventure: stat weights: mod-playerbots has no stat weights hook (patch 0002: "
-        "tools/apply-playerbots-patches.ps1): its own weights stay ({} profiles loaded, not used)", statProfiles.size());
-#endif
+    sStatWeights.Load();
 }
 
 void BotDriver::ConfigureNewRpg()
@@ -1857,11 +2408,7 @@ void BotDriver::ConfigureNewRpg()
 
 void BotDriver::SetRoleMode(ObjectGuid bot, uint8 role)
 {
-    std::unique_lock<std::shared_mutex> lock(roleModeLock);
-    if (role)
-        roleModes[bot.GetCounter()] = role;
-    else
-        roleModes.erase(bot.GetCounter());
+    sStatWeights.SetRoleMode(bot, role);
 }
 
 namespace
@@ -1934,15 +2481,18 @@ namespace
 
 namespace
 {
-    // The weights of a role (1 tank, 2 healer): mod-playerbots' tank or healer tree, then the role's wowbot335 profile in
-    // their place (ApplyStatProfile).
-    void FillRoleWeights(uint8 cls, uint8 role, uint8 level, float* weights)
+    // The weights of a role (1 tank, 2 healer): mod-playerbots' tank or healer tree, then the guild/bot stat weights
+    // profile in their place (StatWeightsService::Apply).
+    void FillRoleWeights(Player const* bot, uint8 role, float* weights)
     {
+        if (!bot)
+            return;
+        uint8 const cls = bot->getClass();
         FillPlayerbotsRoleWeights(cls, role, weights);
         uint8 tab = 0;
         uint8 variant = 0;
         if (RoleProfileOf(cls, role, tab, variant))
-            ApplyStatProfile(cls, tab, variant, level, weights);
+            sStatWeights.Apply(sBotSettings.GetOwner(bot->GetGUID()), bot->GetGUID(), cls, tab, variant, bot->GetLevel(), weights);
     }
 }
 
@@ -1972,7 +2522,7 @@ float BotDriver::RoleScore(Player const* bot, uint8 role, uint32 itemEntry, int3
     }
 
     float weights[STATS_TYPE_MAX] = {};
-    FillRoleWeights(cls, role, bot->GetLevel(), weights);
+    FillRoleWeights(bot, role, weights);
 
     float score = 0.0f;
     for (uint32 i = 0; i < STATS_TYPE_MAX; ++i)
@@ -2008,7 +2558,7 @@ float BotDriver::EnchantScore(Player* bot, int8 role, uint32 enchantId, Item con
         StatsCollector collector(role == 2 ? CollectorType::SPELL_HEAL : CollectorType::MELEE_TANK, cls, bot->GetLevel());
         collector.CollectEnchantStats(enchant, 0, delay, ranged);
         float weights[STATS_TYPE_MAX] = {};
-        FillRoleWeights(cls, uint8(role), bot->GetLevel(), weights);
+        FillRoleWeights(bot, uint8(role), weights);
         float score = 0.0f;
         for (uint32 i = 0; i < STATS_TYPE_MAX; ++i)
             score += weights[i] * collector.stats[i];
@@ -2030,7 +2580,7 @@ float BotDriver::BuffScore(Player* bot, int8 role, uint32 itemEntry, SpellInfo c
     bool ranged = false;
     if (role == 1 || role == 2)
     {
-        FillRoleWeights(cls, uint8(role), bot->GetLevel(), weights);
+        FillRoleWeights(bot, uint8(role), weights);
         melee = role == 1;
     }
     else
@@ -2247,6 +2797,8 @@ namespace
         Creature const* creature = unit->ToCreature();
         if (!creature)
             return false;
+        if (creature->GetSpawnId() && filter.avoidedSpawns.count(creature->GetSpawnId()))
+            return true;
         outWanted = IsWantedByFilter(creature, filter);
         if (IsBystanderCandidate(bot, creature, outWanted))
             return true;
@@ -2527,6 +3079,171 @@ namespace
     std::unordered_map<ObjectGuid, PlayerbotAI*> holdWatched;
     constexpr uint32 HoldNoteMs = 5500;
 
+    // Dungeon/raid per-bot action failure backoff (Paket D, inspired by TortoiseBots ActionFailureBackoff):
+    // After 3 consecutive failures of the same action on the same target within 10 s, suppress retries with
+    // exponential backoff 1 s -> 2 s -> 4 s. Resets immediately on success or target change so bots never
+    // hammer an impossible/OOR/LOS-blocked action on every tick while staying responsive to state changes.
+    struct ActionFailureEntry
+    {
+        ObjectGuid targetGuid;
+        uint32 windowStartMs = 0;
+        uint8 consecutiveFails = 0;
+        uint8 backoffStep = 0; // 0 none, 1 -> 1000 ms, 2 -> 2000 ms, 3 -> 4000 ms
+        uint32 backoffUntilMs = 0;
+    };
+    std::mutex actionBackoffLock;
+    std::unordered_map<ObjectGuid, std::unordered_map<std::string, ActionFailureEntry>> actionBackoffs;
+    constexpr uint32 ActionBackoffWindowMs = 10000;
+    constexpr uint8 ActionBackoffThreshold = 3;
+    constexpr uint8 ActionBackoffMaxStep = 3;
+
+    void NoteDungeonActionResult(ObjectGuid botGuid, std::string const& actionName, ObjectGuid targetGuid, bool executed)
+    {
+        if (actionName.empty())
+            return;
+        uint32 const now = std::max<uint32>(getMSTime(), 1);
+        std::lock_guard<std::mutex> guard(actionBackoffLock);
+        if (executed)
+        {
+            if (auto botIt = actionBackoffs.find(botGuid); botIt != actionBackoffs.end())
+            {
+                botIt->second.erase(actionName);
+                if (botIt->second.empty())
+                    actionBackoffs.erase(botIt);
+            }
+            return;
+        }
+
+        if (actionBackoffs.size() > 256)
+            actionBackoffs.clear();
+
+        ActionFailureEntry& entry = actionBackoffs[botGuid][actionName];
+        bool const targetChanged = !entry.targetGuid.IsEmpty() && !targetGuid.IsEmpty() && entry.targetGuid != targetGuid;
+        bool const windowExpired = !entry.windowStartMs || getMSTimeDiff(entry.windowStartMs, now) > ActionBackoffWindowMs;
+        if (targetChanged || windowExpired)
+        {
+            entry.targetGuid = targetGuid;
+            entry.windowStartMs = now;
+            entry.consecutiveFails = 0;
+            entry.backoffStep = 0;
+            entry.backoffUntilMs = 0;
+        }
+        else if (entry.targetGuid.IsEmpty())
+        {
+            entry.targetGuid = targetGuid;
+        }
+
+        if (entry.consecutiveFails < 255)
+            ++entry.consecutiveFails;
+        if (entry.consecutiveFails >= ActionBackoffThreshold)
+        {
+            if (entry.backoffStep < ActionBackoffMaxStep)
+                ++entry.backoffStep;
+            uint32 const delayMs = 1000u << (entry.backoffStep - 1);
+            entry.backoffUntilMs = now + delayMs;
+        }
+    }
+
+    bool IsDungeonActionBackedOff(ObjectGuid botGuid, std::string const& actionName, ObjectGuid currentTargetGuid)
+    {
+        uint32 const now = std::max<uint32>(getMSTime(), 1);
+        std::lock_guard<std::mutex> guard(actionBackoffLock);
+        auto botIt = actionBackoffs.find(botGuid);
+        if (botIt == actionBackoffs.end())
+            return false;
+        auto actIt = botIt->second.find(actionName);
+        if (actIt == botIt->second.end())
+            return false;
+        ActionFailureEntry const& entry = actIt->second;
+        bool const targetChanged = !entry.targetGuid.IsEmpty() && !currentTargetGuid.IsEmpty() &&
+            entry.targetGuid != currentTargetGuid;
+        bool const windowExpired = !entry.windowStartMs || getMSTimeDiff(entry.windowStartMs, now) > ActionBackoffWindowMs;
+        if (targetChanged || windowExpired)
+        {
+            botIt->second.erase(actIt);
+            if (botIt->second.empty())
+                actionBackoffs.erase(botIt);
+            return false;
+        }
+        return entry.backoffUntilMs != 0 && int32(entry.backoffUntilMs - now) > 0;
+    }
+
+    void ClearDungeonActionBackoff(ObjectGuid botGuid)
+    {
+        std::lock_guard<std::mutex> guard(actionBackoffLock);
+        actionBackoffs.erase(botGuid);
+    }
+
+    // Shared spell classification helpers used by HoldWatch (recording raid buff claims) and
+    // GuildDungeonCombatMultiplier (checking claims, AoE peel rules, and boss-sphere gap-closers).
+    bool IsHealingSpellInfo(SpellInfo const* info)
+    {
+        if (!info)
+            return false;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (info->Effects[i].Effect == SPELL_EFFECT_HEAL || info->Effects[i].Effect == SPELL_EFFECT_HEAL_PCT ||
+                info->Effects[i].Effect == SPELL_EFFECT_HEAL_MAX_HEALTH)
+                return true;
+            if (info->Effects[i].ApplyAuraName == SPELL_AURA_PERIODIC_HEAL ||
+                info->Effects[i].ApplyAuraName == SPELL_AURA_SCHOOL_ABSORB)
+                return true;
+        }
+        return false;
+    }
+
+    bool IsOffensiveAoeSpellInfo(SpellInfo const* info)
+    {
+        if (!info || info->IsPositive())
+            return false;
+        if (info->IsAffectingArea())
+            return true;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (!info->Effects[i].IsEffect())
+                continue;
+            if (info->Effects[i].ChainTarget > 1)
+                return true;
+            if (uint32 const trigId = info->Effects[i].TriggerSpell)
+                if (SpellInfo const* trig = sSpellMgr->GetSpellInfo(trigId); trig && !trig->IsPositive() && trig->IsAffectingArea())
+                    return true;
+        }
+        return false;
+    }
+
+    bool IsBossSphereGapCloserSpell(uint32 firstSpellId, SpellInfo const* info)
+    {
+        switch (firstSpellId)
+        {
+            case 100:   // Charge
+            case 20252: // Intercept
+            case 16979: // Feral Charge - Bear
+            case 49376: // Feral Charge - Cat
+            case 36554: // Shadowstep
+                return true;
+            default:
+                break;
+        }
+        if (!info || info->IsPositive())
+            return false;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            uint32 const eff = info->Effects[i].Effect;
+            if (eff == SPELL_EFFECT_CHARGE || eff == SPELL_EFFECT_CHARGE_DEST || eff == SPELL_EFFECT_TELEPORT_UNITS)
+                return true;
+        }
+        return false;
+    }
+
+    // Unified raid-buff claim key shared across stock CastBuffSpellAction and FightProfiles RuleSpellAction so mixed
+    // raid buffers deduplicate against each other by first-rank spell ID when resolvable.
+    uint32 RaidBuffClaimKey(uint32 firstSpellId, std::string const& actionName)
+    {
+        if (firstSpellId)
+            return 0x40000000u | (firstSpellId & 0x3FFFFFFFu);
+        return 0x40000000u | (uint32(std::hash<std::string>{}(actionName)) & 0x3FFFFFFFu);
+    }
+
     class HoldWatch : public ActionExecutionListener
     {
     public:
@@ -2534,15 +3251,67 @@ namespace
         bool Before(Action* /*action*/, Event /*event*/) override { return true; }
         bool AllowExecution(Action* /*action*/, Event /*event*/) override { return true; }
         bool OverrideResult(Action* /*action*/, bool executed, Event /*event*/) override { return executed; }
-        void After(Action* action, bool /*executed*/, Event /*event*/) override
+        void After(Action* action, bool executed, Event event) override
         {
             if (!action)
                 return;
+            std::string const actionName = action->getName();
+            Player* bot = _ai ? _ai->GetBot() : nullptr;
+            bool const inDungeon = bot && bot->GetMap() && bot->GetMap()->IsDungeon();
+            if (inDungeon)
+            {
+                ObjectGuid targetGuid;
+                if (Unit* tgt = action->GetTarget())
+                    targetGuid = tgt->GetGUID();
+                else if (Unit* sel = bot->GetSelectedUnit())
+                    targetGuid = sel->GetGUID();
+                NoteDungeonActionResult(_guid, actionName, targetGuid, executed);
+            }
+            if (sRunTrace.IsActive())
+                sRunTrace.RecordAction(_guid, actionName, executed ? "OK" : "FAILED", action->getRelevance(), event.GetSource());
+            if (executed)
+            {
+                if (inDungeon)
+                {
+                    // Record 4 s coordination claims when dispels or party buffs succeed so sibling raid healers/buffers
+                    // pick distinct targets instead of double-casting onto the same member.
+                    if (CastCureSpellAction* cure = dynamic_cast<CastCureSpellAction*>(action))
+                    {
+                        if (Unit* target = cure->GetTarget())
+                        {
+                            for (uint32 dt = DISPEL_MAGIC; dt <= DISPEL_POISON; ++dt)
+                                BotDriver::RecordCoordinationClaim(target->GetGUID(), 0x20000000u | dt, _guid, 4000);
+                        }
+                    }
+                    else
+                    {
+                        bool fpBasic = false;
+                        bool fpItem = false;
+                        uint32 const fpSpellId = FightProfiles::ActionSpellId(bot, action, &fpBasic, &fpItem);
+                        CastBuffSpellAction* buff = dynamic_cast<CastBuffSpellAction*>(action);
+                        uint32 resolvedId = fpSpellId;
+                        if (!resolvedId && buff && _ai && _ai->GetAiObjectContext())
+                            if (auto* val = _ai->GetAiObjectContext()->GetValue<uint32>("spell id", buff->getSpell()))
+                                resolvedId = val->Get();
+                        uint32 const firstId = resolvedId ? sSpellMgr->GetFirstSpellInChain(resolvedId) : 0;
+                        SpellInfo const* info = resolvedId ? sSpellMgr->GetSpellInfo(resolvedId) : nullptr;
+                        bool const isFpBuff = fpSpellId && !fpBasic && !fpItem && info && info->IsPositive() && !IsHealingSpellInfo(info);
+                        if (buff || isFpBuff)
+                        {
+                            if (Unit* target = action->GetTarget(); target && target != bot && target->IsPlayer())
+                            {
+                                uint32 const key = RaidBuffClaimKey(firstId, actionName);
+                                BotDriver::RecordCoordinationClaim(target->GetGUID(), key, _guid, 4000);
+                            }
+                        }
+                    }
+                }
+            }
             uint32 const hold = std::max(NextCheckPeek::Of(_ai), action->GetDuration());
             if (hold <= HoldNoteMs)
                 return;
             std::lock_guard<std::mutex> guard(holdSetterLock);
-            holdSetters[_guid] = HoldSetter{ action->getName(), hold, std::max<uint32>(getMSTime(), 1) };
+            holdSetters[_guid] = HoldSetter{ actionName, hold, std::max<uint32>(getMSTime(), 1) };
         }
 
     private:
@@ -2755,11 +3524,16 @@ namespace
                     float z = bot->GetPositionZ();
                     bool const exact = bot->GetMap()->CheckCollisionAndGetValidCoords(bot, bot->GetPositionX(),
                         bot->GetPositionY(), bot->GetPositionZ(), x, y, z);
+                    if (exact && std::fabs(z - bot->GetPositionZ()) > 3.0f)
+                        continue; // never kite off ledges or through WMO floors (e.g. Scarlet Monastery z=18 -> z=0)
                     if (!exact)
                     {
                         x = bot->GetPositionX() + std::cos(angle) * distance;
                         y = bot->GetPositionY() + std::sin(angle) * distance;
                         z = bot->GetPositionZ();
+                        // Inside WMO dungeons, skip unvalidated fallback coordinates that would push into voids/ledges.
+                        if (bot->GetMap() && bot->GetMap()->IsDungeon())
+                            continue;
                     }
                     Creature* wakes = nullptr;
                     if (Escape::StepWakes(bot, x, y, &wakes))
@@ -2786,8 +3560,8 @@ namespace
         uint32 _noteAt = 0;
     };
 
-    // A mage's "blink back" turns its back on the target and blinks twenty yards: not into creatures that are not in
-    // the fight yet.
+    // A mage's "blink back" turns its back on the target and blinks twenty yards: banned in dungeons/raids (blinking
+    // backward pulls adjacent packs or clips into boss rooms) and outdoors whenever it would wake unpulled creatures.
     class GuildBlinkBackAction : public CastBlinkBackAction
     {
     public:
@@ -2795,6 +3569,8 @@ namespace
 
         bool isUseful() override
         {
+            if (bot && bot->GetMap() && bot->GetMap()->IsDungeon())
+                return false;
             if (FightProfiles::PullRange(bot) > 0)
                 return false;
             if (Unit* target = AI_VALUE(Unit*, "current target"))
@@ -3050,9 +3826,144 @@ namespace
         uint32 _noteAt = 0;
     };
 
-    // Combat target-switching hysteresis (P1.1): once a bot is fighting a valid, reachable, un-CC'd target in combat,
-    // suppress switching to another mob whose health percentage is within 5% of the current target (unless the
-    // candidate is casting a spell and the current target is not). Dungeon tanks keep full threat-based switching.
+    // Phase 4: Enemy-pet -> owner redirect helper. Returns the live, attackable, in-LOS owner within 45 yd when
+    // `unit` is an enemy pet/minion, so bots kill the enemy Hunter/Warlock rather than wasting DPS on its pet.
+    Unit* ResolveEnemyPetOwner(Player* self, Unit* unit)
+    {
+        if (!self || !unit || !unit->IsInWorld() || !unit->IsAlive())
+            return nullptr;
+        if (!unit->IsPet() && !unit->IsSummon())
+            return nullptr;
+        Unit* owner = unit->GetCharmerOrOwner();
+        if (!owner || owner == unit || !owner->IsAlive() || !owner->IsInWorld() || !owner->IsInCombat())
+            return nullptr;
+        if (!self->IsValidAttackTarget(owner) || !self->IsWithinLOSInMap(owner))
+            return nullptr;
+        if (owner->HasBreakableByDamageCrowdControlAura() || self->GetDistance(owner) > 45.0f)
+            return nullptr;
+        return owner;
+    }
+
+    // Estimated seconds to kill `foe` (run-up time to combat reach + remaining HP kill time), used for target-switch
+    // hysteresis so melee/ranged bots finish an in-reach target instead of chasing a distant mob at similar HP.
+    float EstimateTargetTtk(Player* self, Unit* foe)
+    {
+        float const reach = BotDriver::FightsInMelee(self) ? 5.0f : BotDriver::StandRange(self);
+        float const dist = self->GetDistance(foe);
+        float const travel = std::max(0.0f, dist - reach) / 7.0f;
+        float const kill = (foe->GetHealthPct() / 100.0f) * 6.0f;
+        return travel + kill;
+    }
+
+    bool IsBotHardCrowdControlled(Player const* bot)
+    {
+        if (!bot)
+            return false;
+        return bot->HasUnitState(UNIT_STATE_FLEEING | UNIT_STATE_CONFUSED | UNIT_STATE_STUNNED) ||
+            bot->HasAuraType(SPELL_AURA_MOD_FEAR) || bot->HasAuraType(SPELL_AURA_MOD_CHARM);
+    }
+
+    bool HasReadyOnUseTrinket(Player const* bot)
+    {
+        if (!bot)
+            return false;
+        for (uint8 slot : { EQUIPMENT_SLOT_TRINKET1, EQUIPMENT_SLOT_TRINKET2 })
+        {
+            Item const* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!item)
+                continue;
+            ItemTemplate const* proto = item->GetTemplate();
+            if (!proto)
+                continue;
+            for (auto const& spellData : proto->Spells)
+                if (spellData.SpellId && spellData.SpellTrigger == ITEM_SPELLTRIGGER_ON_USE &&
+                    !bot->HasSpellCooldown(spellData.SpellId))
+                    return true;
+        }
+        return false;
+    }
+
+    // Replaces mod-playerbots' TogglePetSpellAutoCastAction so mod-playerbots never re-enables Growl/Torment/Suffering
+    // inside groups/dungeons/raids (routes through centralized PetController::SyncAutocast).
+    class GuildTogglePetSpellAction : public Action
+    {
+    public:
+        explicit GuildTogglePetSpellAction(PlayerbotAI* botAI) : Action(botAI, "toggle pet spell") { }
+
+        bool isUseful() override
+        {
+            return bot && bot->GetPet() && bot->GetPet()->IsAlive();
+        }
+
+        bool Execute(Event /*event*/) override
+        {
+            if (!bot)
+                return false;
+            Pet* pet = bot->GetPet();
+            if (!pet || !pet->IsAlive())
+                return false;
+            bool const inGroup = bot->GetGroup() != nullptr || (bot->FindMap() && bot->FindMap()->IsDungeon());
+            return GuildAdventure::PetController::SyncAutocast(bot, pet, inGroup, true);
+        }
+    };
+
+    enum class CombatGuardKind : uint8
+    {
+        OffensiveRacial,
+        WarStomp,
+        UseTrinket
+    };
+
+    // Lightweight delegating guard wrapping mod-playerbots offensive racials & "use trinket": suppresses them while
+    // hard-CC'd, keeps Tauren Druids from shifting out for War Stomp, and avoids "use trinket" failure loops when no
+    // equipped on-use trinket is off cooldown.
+    class GuildGuardedAction : public Action
+    {
+    public:
+        GuildGuardedAction(PlayerbotAI* botAI, Action* inner, CombatGuardKind kind)
+            : Action(botAI, inner ? inner->getName() : "guarded"), _inner(inner), _kind(kind) { }
+
+        bool isUseful() override
+        {
+            if (!_inner || !bot)
+                return false;
+            if (IsBotHardCrowdControlled(bot))
+                return false;
+            if (_kind == CombatGuardKind::OffensiveRacial || _kind == CombatGuardKind::WarStomp)
+            {
+                if (!sBotSettings.IsOn(bot, GuildAdventure::Setting::FightRacials))
+                    return false;
+                if (_kind == CombatGuardKind::WarStomp && bot->GetShapeshiftForm() != FORM_NONE)
+                    return false;
+            }
+            else if (_kind == CombatGuardKind::UseTrinket)
+            {
+                if (!HasReadyOnUseTrinket(bot))
+                    return false;
+            }
+            return _inner->isUseful();
+        }
+
+        bool isPossible() override { return _inner && _inner->isPossible(); }
+        bool Execute(Event event) override { return _inner && _inner->Execute(event); }
+        std::vector<NextAction> getPrerequisites() override { return _inner ? _inner->getPrerequisites() : std::vector<NextAction>{}; }
+        std::vector<NextAction> getAlternatives() override { return _inner ? _inner->getAlternatives() : std::vector<NextAction>{}; }
+        std::vector<NextAction> getContinuers() override { return _inner ? _inner->getContinuers() : std::vector<NextAction>{}; }
+        ActionThreatType getThreatType() override { return _inner ? _inner->getThreatType() : ActionThreatType::None; }
+        bool isUsefulWithoutControl() override { return false; }
+        Unit* GetTarget() override { return _inner ? _inner->GetTarget() : Action::GetTarget(); }
+        Value<Unit*>* GetTargetValue() override { return _inner ? _inner->GetTargetValue() : Action::GetTargetValue(); }
+        std::string const GetTargetName() override { return _inner ? _inner->GetTargetName() : Action::GetTargetName(); }
+
+    private:
+        Action* _inner;
+        CombatGuardKind _kind;
+    };
+
+    // Combat target-switching hysteresis & enemy-pet -> owner redirect (P1.1 / Phase 4): once a bot is fighting a valid,
+    // reachable, un-CC'd target in combat, keep it unless the candidate's estimated TTK (travel + remaining HP) is at
+    // least 20% faster, the candidate is casting while the current target is not, or the current target is an enemy pet
+    // whose owner is alive and attackable. Also blocks switching FROM a real target TO an enemy pet whose owner lives.
     template<class Base>
     class GuildStableTargetAction : public Base
     {
@@ -3065,6 +3976,11 @@ namespace
             PlayerbotAI* ai = this->botAI;
             if (self && ai && self->IsInCombat())
             {
+                // Hold target switches while a next-swing spell (Heroic Strike, Cleave, Maul, Raptor Strike) is queued
+                // on a live in-range victim, since switching targets cancels the queued swing as Interrupted.
+                if (self->GetCurrentSpell(CURRENT_MELEE_SPELL))
+                    if (Unit* victim = self->GetVictim(); victim && victim->IsAlive() && self->IsWithinMeleeRange(victim))
+                        return false;
                 Map const* map = self->FindMap();
                 bool const dungeonTank = map && map->IsDungeon() && ai->HasStrategy("tank", BOT_STATE_COMBAT);
                 if (!dungeonTank)
@@ -3075,16 +3991,26 @@ namespace
                         self->IsValidAttackTarget(cur) && self->IsWithinLOSInMap(cur) &&
                         !cur->HasBreakableByDamageCrowdControlAura())
                     {
+                        bool const curIsEnemyPet = ResolveEnemyPetOwner(self, cur) != nullptr;
                         auto* candVal = ctx->GetValue<Unit*>(this->GetTargetName());
                         Unit* cand = candVal ? candVal->Get() : nullptr;
                         if (cand && cand != cur && cand->IsAlive())
                         {
-                            bool const inReach = BotDriver::FightsInMelee(self) ?
-                                self->IsWithinMeleeRange(cur) :
-                                (self->GetDistance(cur) <= BotDriver::StandRange(self) + 5.0f);
-                            bool const urgentCast = cand->IsNonMeleeSpellCast(false) && !cur->IsNonMeleeSpellCast(false);
-                            if (inReach && !urgentCast && std::fabs(cand->GetHealthPct() - cur->GetHealthPct()) <= 5.0f)
+                            // Never switch from a real foe onto an enemy pet whose owner is alive.
+                            if (!curIsEnemyPet && ResolveEnemyPetOwner(self, cand) != nullptr)
                                 return false;
+                            // Always allow switching off an enemy pet onto its owner or another real target.
+                            if (!curIsEnemyPet)
+                            {
+                                bool const inReach = BotDriver::FightsInMelee(self) ?
+                                    self->IsWithinMeleeRange(cur) :
+                                    (self->GetDistance(cur) <= BotDriver::StandRange(self) + 5.0f);
+                                bool const urgentCast = cand->IsNonMeleeSpellCast(false) && !cur->IsNonMeleeSpellCast(false);
+                                float const curTtk = EstimateTargetTtk(self, cur);
+                                float const candTtk = EstimateTargetTtk(self, cand);
+                                if (inReach && !urgentCast && candTtk >= curTtk * 0.80f)
+                                    return false;
+                            }
                         }
                     }
                 }
@@ -3120,6 +4046,77 @@ namespace
         }
     };
 
+    // Hazard-aware replacement for mod-playerbots' AvoidAoeAction: fixes the upstream lastMoveTimer/TellWhenAvoidAoe
+    // throttle bug, avoids ALL active & remembered hazards at once (DynamicObjects, Traps, PERSISTENT_AREA_AURA trigger
+    // NPCs like Viscidus Toxic Slimes, and active channeled self-AoEs), and never returns false after moving.
+    class GuildAvoidAoeAction : public AvoidAoeAction
+    {
+    public:
+        explicit GuildAvoidAoeAction(PlayerbotAI* botAI) : AvoidAoeAction(botAI, 1000) { }
+
+        bool isUseful() override
+        {
+            if (!bot || !bot->IsAlive() || bot->HasSpiritOfRedemptionAura() || bot->IsInFlight() ||
+                bot->GetTransport() || bot->HasUnitState(UNIT_STATE_ROOT | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
+                return false;
+            uint32 const now = getMSTime();
+            if (_lastMoveAt && getMSTimeDiff(_lastMoveAt, now) < 800)
+                return false;
+            _hazards = BotDriver::CollectCombatHazards(bot, 35.0f);
+            if (_hazards.empty())
+                return false;
+            return BotDriver::IsPointInCombatHazard(bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), _hazards, 1.0f);
+        }
+
+        bool Execute(Event /*event*/) override
+        {
+            if (_hazards.empty())
+                _hazards = BotDriver::CollectCombatHazards(bot, 35.0f);
+            if (_hazards.empty() || !BotDriver::IsPointInCombatHazard(bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), _hazards, 1.0f))
+                return false;
+            float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+            if (!BotDriver::FindSafeSpotFromHazards(bot, _hazards, sx, sy, sz, 2.0f))
+                return false;
+            _lastMoveAt = std::max<uint32>(getMSTime(), 1);
+            bot->GetMotionMaster()->Clear();
+            bot->GetMotionMaster()->MovePoint(0, sx, sy, sz, FORCED_MOVEMENT_RUN);
+            return true;
+        }
+
+    private:
+        uint32 _lastMoveAt = 0;
+        std::vector<BotDriver::CombatHazard> _hazards;
+    };
+
+    class GuildSetBehindAction : public SetBehindTargetAction
+    {
+    public:
+        explicit GuildSetBehindAction(PlayerbotAI* botAI) : SetBehindTargetAction(botAI) { }
+
+        bool isUseful() override
+        {
+            if (!SetBehindTargetAction::isUseful())
+                return false;
+            if (!bot || !bot->IsInCombat())
+                return true;
+            if (BotDriver::IsTankHazardDragging(bot->GetGUID()))
+                return false;
+            Unit* target = AI_VALUE(Unit*, "current target");
+            if (!target || !target->IsAlive())
+                return false;
+            std::vector<BotDriver::CombatHazard> const hazards = BotDriver::CollectCombatHazards(bot, 30.0f);
+            if (hazards.empty())
+                return true;
+            float const behindAngle = target->GetOrientation() + float(M_PI);
+            float const dist = std::max(2.0f, target->GetCombatReach() + 1.5f);
+            float const bx = target->GetPositionX() + std::cos(behindAngle) * dist;
+            float const by = target->GetPositionY() + std::sin(behindAngle) * dist;
+            if (BotDriver::IsPointInCombatHazard(bx, by, target->GetPositionZ(), hazards, 1.5f))
+                return false;
+            return true;
+        }
+    };
+
     class GuildReachMeleeAction : public ReachMeleeAction
     {
     public:
@@ -3128,13 +4125,129 @@ namespace
         bool isUseful() override
         {
             distance = EffectivePullDistance(bot, botAI, true);
-            return ReachMeleeAction::isUseful();
+            _hasSafeSpot = false;
+            if (bot && BotDriver::IsTankHazardDragging(bot->GetGUID()))
+                return false;
+            if (bot && bot->GetMap() && bot->GetMap()->IsDungeon())
+            {
+                BotDriver::DungeonCombatHold hold;
+                if (BotDriver::GetDungeonCombatHold(bot, hold) && hold.avoidBossSphere && hold.bossSafeRadius > 0.0f)
+                    if (Unit* target = AI_VALUE(Unit*, "current target"))
+                        if (target->GetExactDist(hold.bossX, hold.bossY, hold.bossZ) < hold.bossSafeRadius)
+                            return false;
+            }
+            if (!ReachMeleeAction::isUseful())
+                return false;
+            if (bot && bot->IsInCombat())
+            {
+                Unit* target = AI_VALUE(Unit*, "current target");
+                if (target && target->IsAlive())
+                {
+                    std::vector<BotDriver::CombatHazard> const hazards = BotDriver::CollectCombatHazards(bot, 35.0f);
+                    if (!hazards.empty())
+                    {
+                        bool targetHazardous = BotDriver::IsPointInCombatHazard(target->GetPositionX(), target->GetPositionY(),
+                            target->GetPositionZ(), hazards, 1.5f);
+                        bool pathHazardous = false;
+                        for (BotDriver::CombatHazard const& h : hazards)
+                            if (SegmentHitsHazard2d(bot->GetPositionX(), bot->GetPositionY(),
+                                    target->GetPositionX(), target->GetPositionY(), bot->GetPositionZ(), h, 1.0f))
+                            {
+                                pathHazardous = true;
+                                break;
+                            }
+                        if (targetHazardous || pathHazardous)
+                        {
+                            float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+                            if (BotDriver::FindSafeMeleeSpot(bot, target, hazards, sx, sy, sz, 1.5f))
+                            {
+                                _hasSafeSpot = true;
+                                _safeX = sx;
+                                _safeY = sy;
+                                _safeZ = sz;
+                            }
+                            else
+                            {
+                                // Entire melee ring is inside active AoE hazards: hold outside instead of ping-ponging in.
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
         }
 
         bool Execute(Event event) override
         {
             distance = EffectivePullDistance(bot, botAI, true);
-            return ReachMeleeAction::Execute(event);
+            if (_hasSafeSpot && bot)
+            {
+                _hasSafeSpot = false;
+                bot->GetMotionMaster()->Clear();
+                bot->GetMotionMaster()->MovePoint(0, _safeX, _safeY, _safeZ, FORCED_MOVEMENT_RUN);
+                return true;
+            }
+            if (ReachMeleeAction::Execute(event))
+                return true;
+
+            // Work around mod-playerbots' SearchForBestPath returning modified_z == INVALID_HEIGHT on PATHFIND_SHORTCUT
+            // paths (e.g. cave slopes/ramps), which causes MoveTo() to return false silently while a melee bot stands
+            // 9-15 yd out of reach swinging in thin air.
+            if (!bot || bot->isMoving() || bot->IsNonMeleeSpellCast(false) ||
+                bot->HasUnitState(UNIT_STATE_ROOT | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING | UNIT_STATE_CONTROLLED))
+                return false;
+            Unit* target = AI_VALUE(Unit*, "current target");
+            if (!target || !target->IsAlive() || !target->IsInWorld() || target->GetMapId() != bot->GetMapId() ||
+                !bot->IsValidAttackTarget(target) || bot->IsWithinMeleeRange(target))
+                return false;
+            float const curDist = bot->GetExactDist(target);
+            if (curDist > 35.0f)
+                return false;
+            uint32 const now = std::max<uint32>(getMSTime(), 1);
+            if (_fallbackMoveAt && getMSTimeDiff(_fallbackMoveAt, now) < 900)
+                return false;
+            _fallbackMoveAt = now;
+
+            PathGenerator path(bot);
+            path.SetPathLengthLimit(60.0f);
+            bool const ok = path.CalculatePath(target->GetPositionX(), target->GetPositionY(), target->GetPositionZ(), false);
+            PathType const type = path.GetPathType();
+            if (!ok || !(type & (PATHFIND_NORMAL | PATHFIND_INCOMPLETE | PATHFIND_SHORTCUT)))
+                return false;
+            G3D::Vector3 const end = path.GetEndPosition();
+            float const endDist = target->GetExactDist(end.x, end.y, end.z);
+            if (endDist + 1.0f >= curDist)
+                return false;
+            if (sGroundGuard.WouldCancel(bot, end.x, end.y, end.z))
+                return false;
+            bot->GetMotionMaster()->Clear();
+            bot->GetMotionMaster()->MovePoint(0, end.x, end.y, end.z, FORCED_MOVEMENT_RUN);
+            return true;
+        }
+
+    private:
+        bool _hasSafeSpot = false;
+        float _safeX = 0.0f;
+        float _safeY = 0.0f;
+        float _safeZ = 0.0f;
+        uint32 _fallbackMoveAt = 0;
+    };
+
+    // mod-playerbots answers every SMSG_INVENTORY_CHANGE_FAILURE with this action (relevance 100): it tells the bot's
+    // master the error. In a fight that came before the combat engine's "drop target" (99) every tick while the errors
+    // kept coming, so a melee bot whose target had died stood beside its foes (Vosh'gajin: after his Hex). Only a
+    // master with a client is told, and never in a fight.
+    class GuildInventoryChangeFailureAction : public InventoryChangeFailureAction
+    {
+    public:
+        explicit GuildInventoryChangeFailureAction(PlayerbotAI* botAI) : InventoryChangeFailureAction(botAI) { }
+
+        bool isUseful() override
+        {
+            Player* master = botAI->GetMaster();
+            return master && master != bot && master->GetSession() && !master->GetSession()->IsSocketClosed() &&
+                !bot->IsInCombat();
         }
     };
 
@@ -3238,6 +4351,10 @@ namespace
     // member named through a derived class is the language's own way to it).
     struct ContextAccess : AiObjectContext
     {
+        static NamedObjectContextList<Strategy>& Strategies(AiObjectContext* context)
+        {
+            return context->*(&ContextAccess::strategyContexts);
+        }
         static NamedObjectContextList<Action>& Actions(AiObjectContext* context)
         {
             return context->*(&ContextAccess::actionContexts);
@@ -3249,6 +4366,439 @@ namespace
         static NamedObjectContextList<UntypedValue>& Values(AiObjectContext* context)
         {
             return context->*(&ContextAccess::valueContexts);
+        }
+    };
+
+    // Per-bot dungeon combat hold state, post-wipe OOC buff hold deadlines, instant pull-brake flags, and 4 s raid dispel/buff soft-claim registry.
+    std::mutex dungeonHoldLock;
+    std::unordered_map<ObjectGuid, BotDriver::DungeonCombatHold> dungeonHolds;
+    std::unordered_map<ObjectGuid, uint32> dungeonBuffHoldUntil;
+    std::unordered_set<ObjectGuid> pullWalkInBrakes;
+
+    // First-rank spell IDs of group/raid/party buffs held while dungeon/raid members are dead or regrouping after a wipe.
+    bool IsGroupOrRaidBuffSpell(uint32 firstSpellId)
+    {
+        switch (firstSpellId)
+        {
+            case 1459:  // Arcane Intellect
+            case 23028: // Arcane Brilliance
+            case 1126:  // Mark of the Wild
+            case 21849: // Gift of the Wild
+            case 1243:  // Power Word: Fortitude
+            case 21562: // Prayer of Fortitude
+            case 14752: // Divine Spirit
+            case 27681: // Prayer of Spirit
+            case 976:   // Shadow Protection
+            case 27683: // Prayer of Shadow Protection
+            case 19740: // Blessing of Might
+            case 25782: // Greater Blessing of Might
+            case 19742: // Blessing of Wisdom
+            case 25894: // Greater Blessing of Wisdom
+            case 20217: // Blessing of Kings
+            case 25898: // Greater Blessing of Kings
+            case 20911: // Blessing of Sanctuary
+            case 25899: // Greater Blessing of Sanctuary
+            case 467:   // Thorns
+            case 6673:  // Battle Shout
+            case 469:   // Commanding Shout
+            case 57330: // Horn of Winter
+            case 54646: // Focus Magic
+            case 50720: // Vigilance
+            case 6346:  // Fear Ward
+            case 1008:  // Amplify Magic
+            case 604:   // Dampen Magic
+            case 53563: // Beacon of Light
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    struct CoordClaimKey
+    {
+        ObjectGuid target;
+        uint32 key = 0;
+        bool operator==(CoordClaimKey const& o) const { return target == o.target && key == o.key; }
+    };
+    struct CoordClaimKeyHash
+    {
+        std::size_t operator()(CoordClaimKey const& k) const noexcept
+        {
+            return std::hash<uint64>{}(k.target.GetRawValue()) ^ (std::hash<uint32>{}(k.key) * 2654435761u);
+        }
+    };
+    struct CoordClaimEntry
+    {
+        ObjectGuid claimer;
+        uint32 expiresAt = 0;
+    };
+    std::mutex coordClaimLock;
+    std::unordered_map<CoordClaimKey, CoordClaimEntry, CoordClaimKeyHash> coordClaims;
+
+    // Classic-60 / WotLK raid debuffs that must never be dispelled by bots (removing them breaks boss mechanics or
+    // punishes the dispeller): Delusions of Jin'do (ZG shade-vision curse), Unstable Affliction, Vampiric Touch.
+    bool IsNeverDispelSpell(uint32 spellId)
+    {
+        switch (spellId)
+        {
+            case 24306: // Delusions of Jin'do (Zul'Gurub)
+            case 30108: case 30404: case 30405: case 47841: case 47843: // Unstable Affliction ranks
+            case 34914: case 34916: case 34917: case 48159: case 48160: // Vampiric Touch ranks
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool IsHardCrowdControlAura(Aura const* aura)
+    {
+        if (!aura)
+            return false;
+        SpellInfo const* info = aura->GetSpellInfo();
+        if (!info)
+            return false;
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            switch (info->Effects[i].ApplyAuraName)
+            {
+                case SPELL_AURA_MOD_FEAR:
+                case SPELL_AURA_MOD_CONFUSE:
+                case SPELL_AURA_MOD_STUN:
+                case SPELL_AURA_MOD_SILENCE:
+                case SPELL_AURA_MOD_PACIFY:
+                case SPELL_AURA_MOD_CHARM:
+                case SPELL_AURA_MOD_POSSESS:
+                    return true;
+                default:
+                    break;
+            }
+        }
+        return false;
+    }
+
+    bool IsHealingReductionAura(Aura const* aura)
+    {
+        if (!aura || !aura->GetSpellInfo())
+            return false;
+        SpellInfo const* info = aura->GetSpellInfo();
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            if (info->Effects[i].ApplyAuraName == SPELL_AURA_MOD_HEALING_PCT && info->Effects[i].BasePoints < 0)
+                return true;
+        return false;
+    }
+
+    // Dispel target selection policy for dungeons/raids: respects never-dispel debuffs, prioritizes Tank/Healer CC and
+    // low-HP / healing-reduction debuffs, and avoids multi-healer collisions via the 4 s soft-claim registry.
+    class GuildPartyMemberToDispelValue : public PartyMemberToDispel
+    {
+    public:
+        GuildPartyMemberToDispelValue(PlayerbotAI* ai, uint32 dispelType)
+            : PartyMemberToDispel(ai, "party member to dispel")
+        {
+            Qualify(int32(dispelType));
+        }
+
+    protected:
+        Unit* Calculate() override
+        {
+            if (!bot || !bot->GetMap() || !bot->GetMap()->IsDungeon())
+                return PartyMemberToDispel::Calculate();
+            uint32 const dispelType = uint32(std::atoi(qualifier.c_str()));
+            Group* group = bot->GetGroup();
+            if (!group)
+                return PartyMemberToDispel::Calculate();
+
+            bool const multiMember = group->GetMembersCount() >= 2;
+            uint32 const claimKey = 0x20000000u | dispelType;
+            Player* best = nullptr;
+            int32 bestScore = -100000;
+            for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+            {
+                Player* member = ref->GetSource();
+                if (!member || !member->IsInWorld() || !member->IsAlive() || member->GetMap() != bot->GetMap() ||
+                    !bot->IsWithinDistInMap(member, 45.0f) || !bot->IsWithinLOSInMap(member))
+                    continue;
+                int32 auraScore = 0;
+                bool hasEligible = false;
+                for (auto const& [spellId, aura] : member->GetOwnedAuras())
+                {
+                    if (!aura || aura->IsPassive())
+                        continue;
+                    SpellInfo const* info = aura->GetSpellInfo();
+                    if (!info || info->IsPositive() || info->Dispel != dispelType || IsNeverDispelSpell(spellId))
+                        continue;
+                    hasEligible = true;
+                    int32 s = 100;
+                    if (IsHardCrowdControlAura(aura))
+                        s += (PlayerbotAI::IsTank(member) || PlayerbotAI::IsHeal(member)) ? 1000 : 700;
+                    if (GuildAdventure::CombatData::IsPriorityDispelSpell(info))
+                        s += 350;
+                    if (IsHealingReductionAura(aura) || aura->GetStackAmount() >= 2)
+                        s += 200;
+                    if (s > auraScore)
+                        auraScore = s;
+                }
+                if (!hasEligible)
+                    continue;
+                bool const keyRole = PlayerbotAI::IsTank(member) || PlayerbotAI::IsHeal(member);
+                int32 total = auraScore + (keyRole ? 400 : 0);
+                if (member->GetHealthPct() < 55.0f)
+                    total += 300;
+                bool const claimed = multiMember && BotDriver::IsClaimedByOther(member->GetGUID(), claimKey, bot->GetGUID());
+                if (claimed)
+                {
+                    // Skip targets already claimed by another healer unless critical emergency.
+                    if (member->GetHealthPct() >= 45.0f)
+                        continue;
+                    total -= 800;
+                }
+                if (!best || total > bestScore)
+                {
+                    best = member;
+                    bestScore = total;
+                }
+            }
+            if (best && multiMember)
+                BotDriver::RecordCoordinationClaim(best->GetGUID(), claimKey, bot->GetGUID(), 1500);
+            return best;
+        }
+    };
+
+    bool IsOffensiveHoldActionName(std::string const& name)
+    {
+        return name == "dps assist" || name == "dps aoe" || name == "attack least hp target" ||
+            name == "aggressive target" || name == "attack anything" || name == "reach melee" ||
+            name == "reach spell" || name == "shoot" || name == "auto shot" || name == "melee" ||
+            name == "charge" || name == "intercept" || name == "feral charge" ||
+            name == "feral charge - bear" || name == "feral charge - cat" || name == "shadowstep" ||
+            name == "death grip" || name == "taunt";
+    }
+
+    bool IsBossSphereGapCloser(std::string const& name)
+    {
+        return name == "charge" || name == "intercept" || name == "feral charge" ||
+            name == "feral charge - bear" || name == "feral charge - cat" || name == "shadowstep" ||
+            name == "reach melee";
+    }
+
+    // Granular dungeon/raid combat multiplier (replaces coarse PauseAI(1500) during tank-lead/pulls):
+    //   - Always bans Blink / Blink Back and Hunter Disengage inside dungeons/raids.
+    //   - Suppresses "drop target" during active LOS/careful pulls on alive in-range targets.
+    //   - Guards sleeping boss aggro spheres against Charge/Intercept/Feral Charge/Reach Melee during clearingRoom.
+    //   - Holds offensive DPS actions during tank-lead/pulls while keeping heals, buffs, dispels, movement, self-defense,
+    //     and single-target party peel alive (preserving raid careful-pull healer hold unless emergency).
+    //   - Deduplicates raid buffs across sibling buffers via 4 s soft claims.
+    class GuildDungeonCombatMultiplier : public Multiplier
+    {
+    public:
+        explicit GuildDungeonCombatMultiplier(PlayerbotAI* ai) : Multiplier(ai, "ga dungeon combat") { }
+
+        float GetValue(Action* action) override
+        {
+            if (!action || !bot || !bot->GetMap() || !bot->GetMap()->IsDungeon())
+                return 1.0f;
+
+            std::string const name = action->getName();
+            auto veto = [&]() -> float
+            {
+                if (sRunTrace.IsActive())
+                    sRunTrace.RecordAction(bot->GetGUID(), name, "VETOED", 0.0f);
+                return 0.0f;
+            };
+
+            bool fpBasicAttack = false;
+            bool fpItem = false;
+            uint32 const fpSpellId = FightProfiles::ActionSpellId(bot, action, &fpBasicAttack, &fpItem);
+            CastSpellAction* spellAct = dynamic_cast<CastSpellAction*>(action);
+            uint32 resolvedSpellId = fpSpellId;
+            if (!resolvedSpellId && spellAct)
+                resolvedSpellId = AI_VALUE2(uint32, "spell id", spellAct->getSpell());
+            uint32 const firstSpellId = resolvedSpellId ? sSpellMgr->GetFirstSpellInChain(resolvedSpellId) : 0;
+            SpellInfo const* spellInfo = resolvedSpellId ? sSpellMgr->GetSpellInfo(resolvedSpellId) : nullptr;
+
+            // 0. Spirit of Redemption is already dead (15 s ghost form after CombatStop): never allow OOC Resurrection.
+            if (bot->HasSpiritOfRedemptionAura() || bot->HasAura(27827))
+            {
+                if (name == "resurrection" || IsResurrectSpellInfo(spellInfo))
+                    return veto();
+            }
+
+            // 1. Always ban hazardous leap/teleport movement abilities inside dungeons/raids (both stock actions and
+            //    FightProfiles rules, locale-safely by first-rank spell ID as well as English action/spell name).
+            constexpr uint32 BlinkSpell = 1953;
+            constexpr uint32 DisengageSpell = 781;
+            if (name == "blink" || name == "blink back" || name == "disengage" ||
+                firstSpellId == BlinkSpell || firstSpellId == DisengageSpell)
+                return veto();
+            if (spellAct)
+            {
+                std::string const sp = spellAct->getSpell();
+                if (sp == "blink" || sp == "blink back" || sp == "disengage")
+                    return veto();
+            }
+
+            // 1a. Block melee gap-closers (Charge/Intercept/Feral Charge/Shadowstep) into active ground AoE hazards.
+            if (bot->IsInCombat() && name != "reach melee" &&
+                (IsBossSphereGapCloser(name) || IsBossSphereGapCloserSpell(firstSpellId, spellInfo)))
+            {
+                Unit* target = action->GetTarget();
+                if (!target)
+                    target = AI_VALUE(Unit*, "current target");
+                if (target && target->IsAlive())
+                {
+                    std::vector<BotDriver::CombatHazard> const hazards = BotDriver::CollectCombatHazards(bot, 35.0f);
+                    if (!hazards.empty() && BotDriver::IsPointInCombatHazard(target->GetPositionX(), target->GetPositionY(),
+                            target->GetPositionZ(), hazards, 1.5f))
+                        return veto();
+                }
+            }
+
+            // 1b. Exponential failure backoff (1 s -> 2 s -> 4 s) after 3 consecutive failures on the same target.
+            {
+                ObjectGuid targetGuid;
+                if (Unit* tgt = action->GetTarget())
+                    targetGuid = tgt->GetGUID();
+                else if (Unit* sel = bot->GetSelectedUnit())
+                    targetGuid = sel->GetGUID();
+                if (IsDungeonActionBackedOff(bot->GetGUID(), name, targetGuid))
+                {
+                    if (sRunTrace.IsActive())
+                        sRunTrace.RecordAction(bot->GetGUID(), name, "BACKOFF", 0.0f);
+                    return 0.0f;
+                }
+            }
+
+            // 2. Raid buff soft-claim dedup: avoid multiple priests/druids/mages re-buffing the same raid member
+            //    (applies to both stock CastBuffSpellAction and FightProfiles positive non-heal spells).
+            bool const isStockBuff = dynamic_cast<CastBuffSpellAction*>(action) != nullptr;
+            bool const isFpBuff = fpSpellId && !fpBasicAttack && !fpItem && spellInfo && spellInfo->IsPositive() &&
+                !IsHealingSpellInfo(spellInfo);
+            // 2a. Post-wipe / dead-member OOC buff hold: wait until every dungeon/raid member is alive & regrouped
+            //     before casting party/raid buffs so buffers do not burn mana/reagents rebuffing multiple times.
+            //     Resurrection, heals, dispels, food/drink, self-only personal buffs, and combat casts stay unblocked.
+            if (!bot->IsInCombat() && BotDriver::IsDungeonBuffHeld(bot))
+            {
+                bool const isRes = name == "resurrection" || IsResurrectSpellInfo(spellInfo);
+                bool const isHealOrCure = dynamic_cast<CastHealingSpellAction*>(action) != nullptr ||
+                    IsHealingSpellInfo(spellInfo) || dynamic_cast<CastCureSpellAction*>(action) != nullptr;
+                if (!isRes && !isHealOrCure)
+                {
+                    bool const isPartyBuffAction =
+                        dynamic_cast<BuffOnPartyAction*>(action) != nullptr ||
+                        dynamic_cast<GroupBuffOnPartyAction*>(action) != nullptr ||
+                        dynamic_cast<GroupBuffSpellAction*>(action) != nullptr ||
+                        dynamic_cast<BuffOnMainTankAction*>(action) != nullptr ||
+                        dynamic_cast<CastBlessingAction*>(action) != nullptr ||
+                        name == "cast blessing";
+                    bool const isGroupSpell = (isStockBuff || isFpBuff) &&
+                        (IsGroupOrRaidBuffSpell(firstSpellId ? firstSpellId : resolvedSpellId) ||
+                            (action->GetTarget() && action->GetTarget() != bot && action->GetTarget()->IsPlayer()));
+                    if (isPartyBuffAction || isGroupSpell)
+                        return veto();
+                }
+            }
+            if (isStockBuff || isFpBuff)
+            {
+                if (Unit* target = action->GetTarget(); target && target != bot && target->IsPlayer())
+                {
+                    uint32 const key = RaidBuffClaimKey(firstSpellId, name);
+                    if (BotDriver::IsClaimedByOther(target->GetGUID(), key, bot->GetGUID()))
+                        return veto();
+                }
+            }
+
+            BotDriver::DungeonCombatHold hold;
+            if (!BotDriver::GetDungeonCombatHold(bot, hold))
+                return 1.0f;
+
+            // 3. Active pull: do not drop target solely because a mob went temporarily out of LOS behind a corner.
+            if (hold.suppressDropTarget && name == "drop target")
+            {
+                if (Unit* cur = AI_VALUE(Unit*, "current target"); cur && cur->IsAlive() && cur->IsInWorld() &&
+                    cur->GetMap() == bot->GetMap() && bot->IsValidAttackTarget(cur) && bot->IsWithinDistInMap(cur, 60.0f))
+                    return veto();
+            }
+
+            // 4. Clearing room: block gap-closers and melee approach into a sleeping boss's aggro sphere.
+            if (hold.avoidBossSphere && hold.bossSafeRadius > 0.0f &&
+                (IsBossSphereGapCloser(name) || IsBossSphereGapCloserSpell(firstSpellId, spellInfo)))
+            {
+                Unit* target = action->GetTarget();
+                if (!target)
+                    target = AI_VALUE(Unit*, "current target");
+                if (target && target->IsAlive() && target->GetExactDist(hold.bossX, hold.bossY, hold.bossZ) < hold.bossSafeRadius)
+                    return veto();
+            }
+
+            // 5. Granular tank-lead / careful-pull hold (keeps healers, dispels, buffs, self-defense & party peel alive).
+            if (hold.holdDps || hold.holdHeals)
+            {
+                // Self-defense exemption: if a mob is actively hitting this bot, allow defending itself.
+                bool attackedSelf = false;
+                for (Unit const* attacker : bot->getAttackers())
+                    if (attacker && attacker->IsAlive() && attacker->GetVictim() == bot)
+                    {
+                        attackedSelf = true;
+                        break;
+                    }
+                if (attackedSelf)
+                    return 1.0f;
+
+                bool const isHeal = dynamic_cast<CastHealingSpellAction*>(action) != nullptr || IsHealingSpellInfo(spellInfo);
+                bool const isCure = dynamic_cast<CastCureSpellAction*>(action) != nullptr;
+                bool const isBuff = isStockBuff || isFpBuff;
+
+                if (isHeal)
+                {
+                    if (!hold.holdHeals)
+                        return 1.0f;
+                    // Raid careful-pull drag: hold non-emergency heals so healing threat does not rip the dragged mob.
+                    Unit* target = action->GetTarget();
+                    if (target && target->IsAlive() && target->GetHealthPct() < hold.emergencyHealPct)
+                        return 1.0f;
+                    return veto();
+                }
+                if (isCure || isBuff || (spellInfo && spellInfo->IsPositive()))
+                    return 1.0f;
+
+                if (hold.holdDps)
+                {
+                    bool const isOffensive = dynamic_cast<AttackAction*>(action) != nullptr ||
+                        (spellAct != nullptr) || fpBasicAttack ||
+                        (fpItem && (!spellInfo || !spellInfo->IsPositive())) ||
+                        IsOffensiveHoldActionName(name);
+                    if (isOffensive)
+                    {
+                        // Single-target party-peel exemption: allow non-AoE peel on a mob hitting a non-tank ally.
+                        bool const isAoe = (spellAct && spellAct->getThreatType() == Action::ActionThreatType::Aoe) ||
+                            IsOffensiveAoeSpellInfo(spellInfo) || name == "dps aoe";
+                        if (!isAoe)
+                        {
+                            Unit* target = action->GetTarget();
+                            if (!target)
+                                target = AI_VALUE(Unit*, "current target");
+                            if (target && target->IsAlive())
+                                if (Unit* victim = target->GetVictim(); victim && victim->IsPlayer() && victim != bot)
+                                    if (Player* ally = victim->ToPlayer(); ally && !PlayerbotAI::IsTank(ally))
+                                        return 1.0f;
+                        }
+                        return veto();
+                    }
+                }
+            }
+
+            return 1.0f;
+        }
+    };
+
+    class GuildDungeonStrategy : public Strategy
+    {
+    public:
+        explicit GuildDungeonStrategy(PlayerbotAI* ai) : Strategy(ai) { }
+        std::string const getName() override { return "ga dungeon"; }
+        void InitMultipliers(std::vector<Multiplier*>& multipliers) override
+        {
+            multipliers.push_back(new GuildDungeonCombatMultiplier(botAI));
         }
     };
 
@@ -3319,6 +4869,22 @@ void BotDriver::GuardConsumables(Player* bot)
         RetiredActions().emplace_back(reachMelee);
         created["reach melee"] = new GuildReachMeleeAction(ai);
     }
+    if (Action* avoidAoe = context->GetAction("avoid aoe"); avoidAoe && !dynamic_cast<GuildAvoidAoeAction*>(avoidAoe))
+    {
+        RetiredActions().emplace_back(avoidAoe);
+        created["avoid aoe"] = new GuildAvoidAoeAction(ai);
+    }
+    if (Action* setBehind = context->GetAction("set behind"); setBehind && !dynamic_cast<GuildSetBehindAction*>(setBehind))
+    {
+        RetiredActions().emplace_back(setBehind);
+        created["set behind"] = new GuildSetBehindAction(ai);
+    }
+    if (Action* failure = context->GetAction("inventory change failure");
+        failure && !dynamic_cast<GuildInventoryChangeFailureAction*>(failure))
+    {
+        RetiredActions().emplace_back(failure);
+        created["inventory change failure"] = new GuildInventoryChangeFailureAction(ai);
+    }
     auto wrapTrigger = [&]<class Wrapped>(char const* name)
     {
         if (Trigger* trig = context->GetTrigger(name); trig && !dynamic_cast<Wrapped*>(trig))
@@ -3346,6 +4912,25 @@ void BotDriver::GuardConsumables(Player* bot)
     wrapStableTarget.template operator()<GuildStableTargetAction<DpsAssistAction>>("dps assist");
     wrapStableTarget.template operator()<GuildStableTargetAction<TankAssistAction>>("tank assist");
     wrapStableTarget.template operator()<GuildStableTargetAction<AggressiveTargetAction>>("aggressive target");
+    // Phase 4: Route "toggle pet spell" through PetController::SyncAutocast and guard offensive racials + "use trinket".
+    if (Action* togglePet = context->GetAction("toggle pet spell"); togglePet && !dynamic_cast<GuildTogglePetSpellAction*>(togglePet))
+    {
+        RetiredActions().emplace_back(togglePet);
+        created["toggle pet spell"] = new GuildTogglePetSpellAction(ai);
+    }
+    auto wrapGuarded = [&](char const* name, CombatGuardKind kind)
+    {
+        if (Action* act = context->GetAction(name); act && !dynamic_cast<GuildGuardedAction*>(act))
+        {
+            RetiredActions().emplace_back(act);
+            created[name] = new GuildGuardedAction(ai, act, kind);
+        }
+    };
+    wrapGuarded("blood fury", CombatGuardKind::OffensiveRacial);
+    wrapGuarded("berserking", CombatGuardKind::OffensiveRacial);
+    wrapGuarded("arcane torrent", CombatGuardKind::OffensiveRacial);
+    wrapGuarded("war stomp", CombatGuardKind::WarStomp);
+    wrapGuarded("use trinket", CombatGuardKind::UseTrinket);
     if (bot->getClass() == CLASS_MAGE)
     {
         if (Action* blink = context->GetAction("blink back"); blink && !dynamic_cast<GuildBlinkBackAction*>(blink))
@@ -3429,6 +5014,161 @@ void BotDriver::GuardConsumables(Player* bot)
             created["seal of command"] = new GuildSealOfCommandAction(ai);
         }
     }
+    // Wrap qualified "party member to dispel::1..4" values with our dungeon/raid DispelTargetPolicy + soft-claim dedup.
+    {
+        std::unordered_map<std::string, UntypedValue*>& createdValues = ContextAccess::Values(context).created;
+        for (uint32 dt = DISPEL_MAGIC; dt <= DISPEL_POISON; ++dt)
+        {
+            std::string const key = "party member to dispel::" + std::to_string(dt);
+            auto const existing = createdValues.find(key);
+            if (existing == createdValues.end() || !dynamic_cast<GuildPartyMemberToDispelValue*>(existing->second))
+            {
+                if (existing != createdValues.end() && existing->second)
+                    RetiredValues().emplace_back(existing->second);
+                createdValues[key] = new GuildPartyMemberToDispelValue(ai, dt);
+            }
+        }
+    }
+    if (bot->getClass() == CLASS_WARLOCK && !bot->IsInCombat())
+        ApplySoloPet(ai, bot);
+    // Attach the lightweight "ga dungeon" multiplier strategy while inside a dungeon/raid instance, and cleanly detach
+    // it once back in open world so saved open-world strategy lists stay untouched.
+    if (bot->GetMap() && bot->GetMap()->IsDungeon())
+    {
+        std::unordered_map<std::string, Strategy*>& createdStrategies = ContextAccess::Strategies(context).created;
+        auto const it = createdStrategies.find("ga dungeon");
+        if (it == createdStrategies.end() || !dynamic_cast<GuildDungeonStrategy*>(it->second))
+            createdStrategies["ga dungeon"] = new GuildDungeonStrategy(ai);
+        if (!ai->HasStrategy("ga dungeon", BOT_STATE_COMBAT))
+            ai->ChangeStrategy("+ga dungeon", BOT_STATE_COMBAT);
+        if (!ai->HasStrategy("ga dungeon", BOT_STATE_NON_COMBAT))
+            ai->ChangeStrategy("+ga dungeon", BOT_STATE_NON_COMBAT);
+    }
+    else
+    {
+        if (ai->HasStrategy("ga dungeon", BOT_STATE_COMBAT))
+            ai->ChangeStrategy("-ga dungeon", BOT_STATE_COMBAT);
+        if (ai->HasStrategy("ga dungeon", BOT_STATE_NON_COMBAT))
+            ai->ChangeStrategy("-ga dungeon", BOT_STATE_NON_COMBAT);
+        ClearDungeonActionBackoff(bot->GetGUID());
+    }
+}
+
+void BotDriver::SetDungeonCombatHold(Player const* bot, DungeonCombatHold const& hold)
+{
+    if (!bot)
+        return;
+    std::lock_guard<std::mutex> guard(dungeonHoldLock);
+    dungeonHolds[bot->GetGUID()] = hold;
+}
+
+void BotDriver::ClearDungeonCombatHold(Player const* bot)
+{
+    if (!bot)
+        return;
+    std::lock_guard<std::mutex> guard(dungeonHoldLock);
+    dungeonHolds.erase(bot->GetGUID());
+}
+
+bool BotDriver::GetDungeonCombatHold(Player const* bot, DungeonCombatHold& out)
+{
+    if (!bot)
+        return false;
+    std::lock_guard<std::mutex> guard(dungeonHoldLock);
+    auto const it = dungeonHolds.find(bot->GetGUID());
+    if (it == dungeonHolds.end())
+        return false;
+    if (it->second.expiresAt && int32(it->second.expiresAt - getMSTime()) <= 0)
+    {
+        dungeonHolds.erase(it);
+        return false;
+    }
+    out = it->second;
+    return true;
+}
+
+void BotDriver::SetDungeonBuffHold(Player const* bot, bool hold, uint32 ttlMs)
+{
+    if (!bot)
+        return;
+    std::lock_guard<std::mutex> guard(dungeonHoldLock);
+    if (!hold)
+    {
+        dungeonBuffHoldUntil.erase(bot->GetGUID());
+        return;
+    }
+    uint32 const until = getMSTime() + std::max<uint32>(ttlMs, 500u);
+    dungeonBuffHoldUntil[bot->GetGUID()] = until ? until : 1;
+}
+
+void BotDriver::ClearDungeonBuffHold(Player const* bot)
+{
+    if (!bot)
+        return;
+    std::lock_guard<std::mutex> guard(dungeonHoldLock);
+    dungeonBuffHoldUntil.erase(bot->GetGUID());
+}
+
+bool BotDriver::IsDungeonBuffHeld(Player const* bot)
+{
+    if (!bot)
+        return false;
+    std::lock_guard<std::mutex> guard(dungeonHoldLock);
+    auto const it = dungeonBuffHoldUntil.find(bot->GetGUID());
+    if (it == dungeonBuffHoldUntil.end())
+        return false;
+    if (int32(it->second - getMSTime()) <= 0)
+    {
+        dungeonBuffHoldUntil.erase(it);
+        return false;
+    }
+    return true;
+}
+
+void BotDriver::SetPullWalkInActive(Player const* bot, bool active)
+{
+    if (!bot)
+        return;
+    std::lock_guard<std::mutex> guard(dungeonHoldLock);
+    if (active)
+        pullWalkInBrakes.insert(bot->GetGUID());
+    else
+        pullWalkInBrakes.erase(bot->GetGUID());
+}
+
+bool BotDriver::ConsumePullWalkInBrake(Player const* bot)
+{
+    if (!bot)
+        return false;
+    std::lock_guard<std::mutex> guard(dungeonHoldLock);
+    return pullWalkInBrakes.erase(bot->GetGUID()) > 0;
+}
+
+void BotDriver::RecordCoordinationClaim(ObjectGuid targetGuid, uint32 key, ObjectGuid claimerGuid, uint32 durationMs)
+{
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    std::lock_guard<std::mutex> guard(coordClaimLock);
+    if (coordClaims.size() > 256)
+    {
+        for (auto it = coordClaims.begin(); it != coordClaims.end();)
+            it = int32(it->second.expiresAt - now) <= 0 ? coordClaims.erase(it) : std::next(it);
+    }
+    coordClaims[CoordClaimKey{ targetGuid, key }] = CoordClaimEntry{ claimerGuid, now + durationMs };
+}
+
+bool BotDriver::IsClaimedByOther(ObjectGuid targetGuid, uint32 key, ObjectGuid selfGuid)
+{
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    std::lock_guard<std::mutex> guard(coordClaimLock);
+    auto const it = coordClaims.find(CoordClaimKey{ targetGuid, key });
+    if (it == coordClaims.end())
+        return false;
+    if (int32(it->second.expiresAt - now) <= 0)
+    {
+        coordClaims.erase(it);
+        return false;
+    }
+    return it->second.claimer != selfGuid;
 }
 
 void BotDriver::EquipUpgrades(Player* bot)
@@ -3557,9 +5297,68 @@ uint8 BotDriver::SoloRole(Player* bot)
     return (roles & BOT_ROLE_TANK) && !(roles & BOT_ROLE_DPS) ? 1 : 0;
 }
 
+bool BotDriver::IsTank(Player* bot, bool bySpec)
+{
+    return bot && GetAI(bot) && PlayerbotAI::IsTank(bot, bySpec);
+}
+
+bool BotDriver::IsHeal(Player* bot, bool bySpec)
+{
+    return bot && GetAI(bot) && PlayerbotAI::IsHeal(bot, bySpec);
+}
+
+bool BotDriver::RedirectEnemyPetTarget(Player* bot)
+{
+    if (!bot || !bot->IsInWorld() || !bot->IsAlive() || !bot->IsInCombat())
+        return false;
+    // Never interrupt a queued next-swing melee spell (Heroic Strike / Cleave / Maul / Raptor Strike).
+    if (bot->GetCurrentSpell(CURRENT_MELEE_SPELL))
+        if (Unit* victim = bot->GetVictim(); victim && victim->IsAlive() && bot->IsWithinMeleeRange(victim))
+            return false;
+    PlayerbotAI* ai = GetAI(bot);
+    AiObjectContext* ctx = ai ? ai->GetAiObjectContext() : nullptr;
+    if (!ctx)
+        return false;
+    Unit* cur = ctx->GetValue<Unit*>("current target")->Get();
+    if (!cur)
+        cur = bot->GetVictim();
+    Unit* owner = ResolveEnemyPetOwner(bot, cur);
+    if (!owner || owner == cur)
+        return false;
+    ctx->GetValue<Unit*>("current target")->Set(owner);
+    bot->SetTarget(owner->GetGUID());
+    if (bot->GetVictim() == cur)
+        bot->Attack(owner, true);
+    return true;
+}
+
 std::string BotDriver::LastAction(Player* bot)
 {
     PlayerbotAI* ai = GetAI(bot);
     Engine* engine = ai ? ai->GetCurrentEngine() : nullptr;
     return engine ? engine->GetLastAction() : std::string();
+}
+
+std::string BotDriver::CurrentStrategies(Player* bot)
+{
+    PlayerbotAI* ai = GetAI(bot);
+    if (!ai)
+        return {};
+    std::string out;
+    for (std::string const& name : ai->GetStrategies(ai->GetState()))
+        out += (out.empty() ? "" : ",") + name;
+    return out;
+}
+
+char BotDriver::EngineStateChar(Player* bot)
+{
+    PlayerbotAI* ai = GetAI(bot);
+    if (!ai)
+        return (bot && !bot->IsAlive()) ? 'd' : ((bot && bot->IsInCombat()) ? 'c' : 'n');
+    switch (ai->GetState())
+    {
+        case BOT_STATE_COMBAT: return 'c';
+        case BOT_STATE_DEAD:   return 'd';
+        default:               return 'n';
+    }
 }

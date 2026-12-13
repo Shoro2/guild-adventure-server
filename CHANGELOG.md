@@ -2,6 +2,37 @@
 
 All notable changes to Guild Adventure are documented here.
 
+## v0.3.0 (2026-12-13)
+
+### Combat, fight profiles, pets and racials
+- **56 Classic-60 fight templates:** rebuilt all 24 Solo, 4 Tank and 5 Healer templates for authentic level-60 spell sets and added **23 dedicated Group DPS templates** (with threat drops, party-safe AoE and zero solo fears/knockbacks/taunts), plus Death Knight **Dark Command** unlocked at level 57.
+- **Fight profile engine and editor upgrades:** raised the condition limit to 8 per rule across 64 conditions, added **best cluster** targeting for group heals and ground AoEs, added **Interrupt own cast (emergency)** (`forceCast`) for urgent interrupts and saves, added automatic mid-cast overheal and resurrection cancellation, made profile **Tree** editable, expanded the spell catalog to all Cap-60 class/talent spells plus known racials and professions, made out-of-combat healer top-off heals editable in **Between fights**, and fixed Paladin **Exorcism** to cast only on *The Art of War* proc.
+- **Centralized pet control (`Fight.PetControl`) and CC-break racials (`Fight.Racials`):** pet taunts (*Growl*, *Torment*, *Anguish*) stay ON solo and strictly OFF in dungeons and raids; pets use reactive interrupts, dispels, sacrifices and diet-aware feeding; Warlocks automatically swap to dungeon-safe demons with shard-safe Imp fallback; bots break hard CC with racials (*Will of the Forsaken*, *Every Man for Himself*, *Escape Artist*, *Stoneform*) and redirect target off enemy pets onto their owners.
+
+### Dungeons, raids and Run Chronicle UI
+- **Dungeon & Raid Run Chronicle and Loot UI:** switch to **History & Loot** on the **Dungeons** tab (or click **Log** on an active run) to inspect live and past runs — duration, hoverable roster, visual boss-kill timeline with split markers, dropped loot with full WoW item tooltips, Shift-click links, winner/roll vs. Guild Storage/disenchant/sold status and filters (*All*, *Won*, *Storage*, *Green+*), gross looted gold, trash count, and Deaths & Wipes with deadliest mobs and killing abilities.
+- **Post-wipe rebuff hold and combat hazard mastery:** after deaths or a wipe, bots hold out-of-combat party and raid rebuffing until every member is alive and regrouped; fixed mid-fight combat-resurrections on fake-alive states (*Spirit of Redemption*, *Feign Death*, *Divine Intervention*, *Stealth*, *Invisibility*); added multi-hazard AoE avoidance with 2.5 s pulsing-AoE memory and generic tank boss-drag onto clear floor; upgraded multi-healer spacing, priority dispels, group-pull safety intercepts, and **Pull heal below** (`30–100%`).
+- **Raid and dungeon encounters:** fixed Molten Core Majordomo Executus boss credit, Ragnaros event summon, and Baron Geddon; fixed UBRS Rend wait and Dire Maul Tribute; added BWL raid-prep teleport hold so members stop chaining flights/ships once a raid starts; added Blackfathom Deeps 4-brazier wave event, Deadmines Sneed detection, proactive Mage conjured water sharing, smarter group-leader priority, and cleared stale open-world backtrack trails on dungeon/squad entry so healers drink reliably.
+
+### Permanent guild storage, stat weights and authentic bot glyphs
+- **Permanent guild storage and per-bot access:** retired the *Material Haulers* perk (automatically refunding spent guild points or gold on startup) so guild storage is permanently unlocked from the start; added **Access to the guild storage** (`Storage.Access`) per guild or per bot.
+- **Dedicated Set tokens category and expanded Reputation turn-ins:** added a **Set tokens** storage category for Zul'Gurub, Ahn'Qiraj, Naxxramas and Tier 4–10 raid tokens alongside expanded **Reputation turn-ins** (ZG coins and Hakkari bijous, Qiraji insignias/artifacts, Argent Dawn), stored automatically for bots and fresh leader loot alike.
+- **Configurable Gear Stat-Weights UI:** adjust 19 gear stats per class, specialization and leveling/cap-60 phase under **Settings > Stat weights** or per bot under **Bot detail > Behaviour > Stat weights**; changes apply immediately across loot rolls, storage upgrades, vendor buys and equipping, paired with `mod-playerbots` patch `0012` for cloaks and On-Equip-only spell-power gear.
+- **Authentic Classic-60 bot glyphs (`Professions.Glyphs`):** Scribes run 20-hour *Minor Inscription Research*, mill herbs and craft Classic-60 Major and Minor glyphs into the **Glyphs** storage category; bots withdraw glyphs above reserves and socket them with real 5-second casts as slots unlock at levels 15, 30 and 50 (including Dual-Spec dungeon roles). Fixed level-60 Inscription leveling stalls and same-continent cross-region vendor trips (e.g. Kalimdor mainland to Darnassus for parchment).
+
+### Farm orders and professions
+- **Expanded Farm Orders:** open-world farm orders now cover patrolling creatures (such as Devilsaurs), pool-aware spawns, **gathering nodes** (mining veins and herbs with by-products), **fishing schools** and open water (despawning fished-out schools cleanly), and **openable containers** (clams and fished trunks), with explicit source overrides (*Mobs*, *Nodes*, *Fish*, *Vendor*, *Dungeon*), strict profession-skill checks (never auto-teaching professions), and visible worker/status notes.
+- **Hunter ammunition and provisions:** added a **Class specific** settings category with configurable Hunter ammunition mode, and honored the guild leader's food/drink setting over bag caps.
+
+### Questing, navigation, survival and stability
+- **Auto-accept shared quests (`Quests.AutoAcceptShared`):** bots automatically accept shared group quests cleanly without leaving dialogue locks.
+- **Stability and performance (`mod-playerbots` patches `0010`–`0013`):** added packet-action bounds guards preventing malformed-packet crashes, free group buffs without reagents, short item-push packet handling, and an urgency-weighted turn scheduler for smoother server ticks.
+- **Open-world combat, questing and pathing hardening:** calibrated pull risk and mana-cost learning, added indoor cave Z/LOS separation, ranged careful-pull openers and melee cave-slope reach fallback, guarded quest-summon wave fights against instant fleeing, added Resurrection Sickness safe-inn holds, stitched multi-floor spiral-ramp seams (`ga_path_bridge.sql`), fixed river-loop rerouting, closed escort idle-patrol loops and hub-crafting escort interruptions, fixed cave-ledge quest-object oscillation, added active ward-defense peeling and dead-ward detection for defense quests, fixed unreachable elevated-target pull loops, and respected Timbermaw Hold and other reputation-faction standings.
+
+### Installer (`guild-adventure-local`)
+- Updated `installer/release.json` for `v0.3.0` and set `Playerbots.AltMaintenanceGlyphs = 0` so bots use the module's authentic guild-crafted glyphs.
+- Preserves server defaults `InstantFlightPaths = 0`, `AllFlightPaths = 0`, `PreventAFKLogout = 2` and saved rates across updates.
+
 ## v0.2.3 (2026-12-04)
 
 ### Travel and pathing

@@ -32,6 +32,7 @@
 #include "GuildAdventureSettings.h"
 #include "Bag.h"
 #include "BotSettings.h"
+#include "Farming.h"
 #include "GuildAdventureMgr.h"
 #include "GuildBank.h"
 #include "GuildBotHolder.h"
@@ -41,6 +42,9 @@
 #include "SpellMgr.h"
 #include "StringFormat.h"
 #include <map>
+#include <mutex>
+#include <unordered_map>
+#include "ObjectMgr.h"
 #include "LootMgr.h"
 #include "Map.h"
 #include "Log.h"
@@ -95,9 +99,11 @@ namespace
         if (!lock)
             return 0;
         bool const aiPlayed = sGuildBotHolder.IsAIPlayed(player->GetGUID());
-        if (aiPlayed && sBotSettings.IsOn(player, Setting::ProfessionsSkipIndoorNodes) && Professions::IsNodeIndoors(go))
+        uint32 const farmItem = aiPlayed ? Farming::ActiveFarmItemOf(player->GetGUID()) : 0u;
+        bool const forFarm = farmItem && sFarming.NodeYieldOf(go->GetEntry(), farmItem) > 0.0f;
+        if (!forFarm && aiPlayed && sBotSettings.IsOn(player, Setting::ProfessionsSkipIndoorNodes) && Professions::IsNodeIndoors(go))
             return 0;
-        bool const skipGrey = aiPlayed && (Professions::ShouldSkipGreyNodes(player->GetGUID()) ||
+        bool const skipGrey = !forFarm && aiPlayed && (Professions::ShouldSkipGreyNodes(player->GetGUID()) ||
             sBotSettings.IsOn(player, Setting::ProfessionsSkipGreyNodes));
         for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
         {
@@ -208,6 +214,40 @@ namespace
             if (i < loot->items.size() && (item->is_blocked || (item->rollWinnerGUID && item->rollWinnerGUID != player->GetGUID())))
             {
                 allTaken = false;
+                continue;
+            }
+            // An item it cannot carry (a unique piece it has, full bags) stays: StoreLootItem would refuse it with an
+            // SMSG_INVENTORY_CHANGE_FAILURE at every scan, and mod-playerbots answers each one with an action of
+            // relevance 100 that came before the combat engine's "drop target" (a melee bot beside a dead target).
+            ItemPosCountVec dest;
+            if (InventoryResult const can = player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, item->itemid, item->count);
+                can != EQUIP_ERR_OK)
+            {
+                allTaken = false;
+                if (GetSettings().debug)
+                {
+                    // A map's update runs on any of the map threads: one list for all of them, a line per
+                    // character and item in ten minutes.
+                    static std::mutex lineLock;
+                    static std::unordered_map<uint64, uint32> nextLine;
+                    bool tell = false;
+                    {
+                        std::lock_guard<std::mutex> lock(lineLock);
+                        uint32& next = nextLine[(uint64(player->GetGUID().GetCounter()) << 32) | item->itemid];
+                        if (!next || getMSTimeDiff(next, getMSTime()) < 0x80000000u)
+                        {
+                            next = getMSTime() + 10 * MINUTE * IN_MILLISECONDS;
+                            tell = true;
+                        }
+                    }
+                    if (tell)
+                    {
+                        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item->itemid);
+                        LOG_INFO("module.ga.activity", "activity: {} leaves {} ({}) in the loot: it cannot take it (inventory "
+                            "error {}{})", player->GetName(), proto ? proto->Name1 : "?", item->itemid, uint32(can),
+                            player->IsInCombat() ? ", in combat" : "");
+                    }
+                }
                 continue;
             }
             InventoryResult msg = EQUIP_ERR_OK;
@@ -364,7 +404,7 @@ void LootService::OnCharacterUpdate(Player* player, uint32 diff)
     if (gold)
     {
         {
-            GuildBank::IncomeSource source("looted coin (auto loot)");
+            GuildBank::IncomeSource source("looted coin (auto loot)", true);
             player->ModifyMoney(gold);
         }
         player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LOOT_MONEY, gold);
@@ -620,7 +660,7 @@ bool LootService::OpenContainer(Player* player, Item* item, char const* how)
         gold = loot->gold;
         loot->NotifyMoneyRemoved();
         {
-            GuildBank::IncomeSource source("coin from a container it opened");
+            GuildBank::IncomeSource source("coin from a container it opened", true);
             player->ModifyMoney(int32(gold));
         }
         player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LOOT_MONEY, gold);
@@ -768,15 +808,17 @@ void LootService::OpenContainersStep()
             Player* player = sGuildBotHolder.GetPlannedPlayer(guid);
             if (!player)
                 player = sGuildBotHolder.GetAIDrivenPlayer(guid);
-            if (!player || !player->IsInWorld() || player->IsDuringRemoveFromWorld() || !IsAIPlayed(player)
-                || !sBotSettings.IsOn(player, Setting::LootOpenContainers))
+            if (!player || !player->IsInWorld() || player->IsDuringRemoveFromWorld() || !IsAIPlayed(player))
                 continue;
+            bool const openSetting = sBotSettings.IsOn(player, Setting::LootOpenContainers);
 
             // What it carries: containers it looted while it could not open them (a fight, full bags).
+            // Containers holding the item of an active farm order (FA-5) are always opened even if LootOpenContainers is off.
             std::vector<Item*> containers;
             ForBagItems(player, [&](Item* candidate)
             {
-                if (ContainerKindOf(candidate->GetTemplate()) != ContainerKind::None)
+                if (ContainerKindOf(candidate->GetTemplate()) != ContainerKind::None &&
+                    (openSetting || Farming::IsOrderContainer(player->GetGUID(), candidate->GetEntry())))
                     containers.push_back(candidate);
                 return true;
             });
@@ -800,7 +842,8 @@ void LootService::OpenContainersStep()
                 }
             }
 
-            if (!player->IsInCombat() && player->IsAlive() && player->GetFreeInventorySpace() >= StorageOpenerFreeSlots)
+            if (sStorageService.HasAccess(player) && !player->IsInCombat() && player->IsAlive() &&
+                player->GetFreeInventorySpace() >= StorageOpenerFreeSlots)
                 openers.push_back(player);
         }
 

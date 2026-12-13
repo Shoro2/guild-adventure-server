@@ -5,23 +5,30 @@
 Your guild has one storage without a size limit, open from anywhere through the **Storage** tab. It is separate from
 the game's guild bank (which holds the guild's gold, see below).
 
-**What goes in.** With the perk **Material Haulers** ([Progression](progression.md#guild-perks)) everything your bots
+**What goes in.** The guild storage is permanently unlocked from the start (no perk needed). Everything your bots
 loot goes into the storage by itself, except what the loot filter decides otherwise and what a bot keeps:
 
 - quest items and what a quest in its log asks for, what it uses itself (food, potions, ammunition, an upgrade), and
   the tools of its professions stay with the bot;
 - junk is sold at once (see the loot filter);
-- the crafting materials you loot yourself go in too; everything else you loot stays with you.
+- the crafting materials, reputation turn-ins and raid/tier set tokens you loot yourself go in too (while anything you
+  take back out of the storage stays safely in your bags); everything else you loot stays with you;
+- crafted gear, never-worn bind-on-pickup gear, Darkmoon cards, reputation turn-ins (Zul'Gurub coins and Hakkari
+  bijous, Qiraji Lord's Insignia, Argent Dawn Scourgestones and insignias — under **Reputation turn-ins**), raid and
+  tier set tokens (Ahn'Qiraj bindings, scarabs, idols and Qiraji tokens, Zul'Gurub Primal Hakkari armour tokens,
+  Naxxramas T3 tokens and TBC/WotLK Tier 4–10 tokens — under **Set tokens**), collection pages, and the contents of
+  opened containers go in automatically as well.
 
-Without Material Haulers the bots keep their loot in their bags and only empty them into the storage when they visit a
-vendor with full bags. Some things go in whatever the perk: what bots craft, gear they took off for something better
-when it was never worn, Darkmoon cards, reputation turn-ins (the items repeatable reputation quests ask for), and the
-contents of the containers they open.
+**Per-bot storage access.** You can turn off a bot's access to the guild storage under **Bot detail → Behaviour → Loot
+and storage → Access to the guild storage** (`Storage.Access`, or guild-wide under **Settings → Bot behaviour**). When
+turned off for a bot, it neither deposits loot or materials into the storage nor takes supplies, gear, reagents, glyphs
+or recipes from it (your own manual Take/Deposit buttons in the **Storage** tab still work).
 
 **What comes out by itself.** The bots help themselves when they need something, one piece at a time: food or drink for
 a rest, a potion in a fight, a bandage, a scroll; better gear for their level, ammunition for a hunter, pieces for their
-dungeon set; reagents for their spells and recipes. Set a **reserve** on an item (**Res**) to keep that many in the
-storage: the bots only take what lies above it. You can always take all of it yourself.
+dungeon set, enchantments and glyphs (from the **Glyphs** category, sorted by class); reagents for their spells and
+recipes. Set a **reserve** on an item (**Res**) to keep that many in the storage: the bots only take what lies above
+it. You can always take all of it yourself.
 
 ### The Items view
 

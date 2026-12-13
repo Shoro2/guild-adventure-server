@@ -1818,7 +1818,8 @@ in 87 of them the bot had killed its target there and went on to the next spawn.
   index keeps each source's chance (`WorldIndex::GetItemSourceChance`: the loot row's percent; a share of its group
   or reference where the row has none), and `GetItemSources` leaves out a source that has the item less than a
   fifth as often as the best one; the startup log counts the items this thins. With only the objects left the
-  objective is an interaction that opens them.
+  objective is an interaction that opens them. For a character the best source is one it can use: objects whose
+  lock it cannot open (a vein without Mining) are no sources and no measure for the others (2026-12-06, below).
 - *Kills that bring nothing.* An item objective worked at creatures counts its fights since the last piece
   (`BotRuntime::dryKills`); after three times what one piece takes by the source's chance (ten fights at least,
   forty at most) the quest is set aside for half an hour: `sets quest .. aside for 30 min: 12 fights at Drywallow
@@ -1860,8 +1861,8 @@ showed of the planner's:
   reward and could not fill its phial. After a vendor visit that leaves three or fewer slots free (`MakeBagSpace`):
   the bags go through the guild's loot filter as loot does (its rules apply, and what is junk by the junk rule is
   sold: grey items and white ones nobody in the guild would wear, never materials); crafting materials go into the
-  guild storage (a town trip, like a walk to the bank; also without Material Haulers, which is about storing loot
-  from anywhere); then whatever else the bot does not use itself goes into the guild storage too (gear for others,
+  guild storage (a town trip, like a walk to the bank; skipped when `Storage.Access` is off); then whatever else the bot
+  does not use itself goes into the guild storage too (gear for others,
   recipes, green and better items, food and drink it does not keep) until six slots are free. The planner sells
   nothing of its own judgement; a bot whose bags are still full after that leaves the vendor trips for a while.
 - **No free slot at all**: a vendor at any distance (was: within 400 yd only).
@@ -2159,8 +2160,9 @@ that the risk model refuses do not send it away. With `Farm.MaxDistance` set it 
 3. after each fight the bot walks to the corpse of its kill before it takes the next target (`StepFarmLoot`: within 45
    yards, for at most twelve seconds), so that auto loot takes what is in reach;
 4. the loot goes through the guild's loot filter as always; the ordered item itself goes into the guild storage with the
-   note "its farm order" in the loot log (it is never junk, Material Haulers is not needed for it, and the bot does not
-   keep it for itself; a rule of the guild that names the item still decides);
+   note "its farm order" in the loot log (it is never junk and the bot does not
+   keep it for itself; a rule of the guild that names the item still decides, and a bot with `Storage.Access` off keeps
+   it and is not assigned guild farm orders);
 5. a ground with nothing left to fight (the hunt idles for twenty seconds) counts as emptied for three minutes: the
    next look takes the next best ground, or, with none, the bot waits where it is ("waiting for the creatures to come
    back") and looks again every thirty seconds;
@@ -2272,9 +2274,55 @@ Storage → *Farm orders* sub-tab):
   bosses (plus required prerequisite stops) and/or wing trash mobs that drop or skin `farmItem`, loots/skins them into
   guild storage (`Farming::IsOrderItem`), and immediately exits and resets the dungeon for the next run as soon as all
   target mobs in the wing are down.
-- **Admin commands:** `.ga admin gfarm <char> <list|search|add|del> ...` (supports optional `world`/`vendor` source mode),
+- **Admin commands:** `.ga admin gfarm <char> <list|search|add|del> ...` (supports optional `world`/`mobs`/`nodes`/`fish`/`vendor` source mode),
   `.ga admin dungeonfarm <dungeonId> <itemId>` (previews target bosses and wing trash spawns), and
   `.ga admin dungeonrun <dungeonId> <runs> <bots...> [farm=<itemId>]`.
+
+#### Patrols, pools, gathering nodes, fishing & containers (2026-12-12, FA-0..FA-5)
+
+Following a live audit of Devilsaur Leather / guild farm orders (decisions `FQ1–FQ6` in the design log §7; `FA-6` rare
+spawns deferred after this release, `FA-7` pickpocketing out of scope):
+
+- **Patrolling quarries & pool-aware hunting (FA-0):** `Farming::FindGrounds` skips creature spawns that are currently
+  dead or pooled-out (`OrderService::IsSpawnDown`), keeping at least one ground when all are down. For patrolling
+  targets (`WorldIndex::GetPatrolExtent > 0`), `OrderEvents::FindPatrolQuarry` spots living targets outside the static
+  spawn radius and `PatrolSweepPoint` (`WorldIndex::GetPatrolSweepPoints`: 1/4, 1/2, 3/4 waypoints on paths `> 160 yd`)
+  walks out along the patrol loop when the spawn spot is empty. `FightEscape::TaskFights` lets farm-group bots engage
+  their quarry during travel/grind within `task.grindMax` without fleeing from the elite they came to hunt.
+- **Guild order visibility & events (FA-1):** `ga_guild_farm_order` persists display-only `workers`, `elite_group`, and
+  `status_note` columns (`ga_farm.sql` plus seamless startup `ALTER TABLE`). `Farming::UpdateGuildOrders` records
+  throttled `FARM` events in `ga_event_log` when a bot picks up an order (10 min cooldown), gives an order back,
+  completes it, or when an open-world order has no eligible worker (30 min cooldown).
+- **Unified source model, pool-adjusted hourly yields, FQ3/FQ4 & overrides (FA-2):** `Farming::Load` also indexes
+  `gameobject_loot_template` (gathering veins/herbs and `GAMEOBJECT_TYPE_FISHINGHOLE` schools), `fishing_loot_template`,
+  `item_loot_template`, `spell_loot_template`, and `pool_template`/`pool_gameobject`/`pool_pool` occupancy ratios.
+  `EstimateYields` compares open-world normal mobs, elite groups, pool-adjusted gathering nodes, open water, and
+  fishing schools in expected items/hour. Under `FQ3` reading B (`SourceFloor`), creature sources below
+  `Farm.MinDropChance` (default 1 %) are ignored whenever a better source exists, while items whose only sources are
+  rare drops remain selectable and are tagged `low` (*low yield*). Under `FQ4`, Mining, Herbalism, and Fishing are never
+  auto-taught for farm orders: a node or water counts only for bots that already have the profession (`skill > 0`,
+  clamping skill-0 locks such as Copper Vein to skill 1) and enough skill, and `status_note` names the missing
+  profession/skill. `FarmSource` adds explicit `Mobs` (`mobs`), `Nodes` (`nodes`), and `Fish` (`fish`) overrides
+  alongside `Auto`/`World`/`Vendor` (exposed in Storage → *Farm orders* when an item has ≥2 open-world source kinds).
+  `UpdateGuildOrders` ranks eligible workers by `BestSourceForBot` hourly yield and distance (never forming elite squads
+  for node/fish workers); `CraftOrders::ResolveSupply` auto-farms nodes and fish when an active guild bot has the skill.
+  `.ga admin farm <char> <item>` prints every source, pool occupancy (`active of total spawns`), hourly yield estimates,
+  low-yield warnings, and `choice for <bot>`.
+- **Gathering node farm rounds (FA-3):** `OrderService::PlanFarmNode` / `StepFarmNode` sends miners and herbalists on
+  safe node rounds for `task.farmItem` (including by-products like *Arcane Crystal*), bypassing grey-node and indoor
+  skips (`Professions::FindNode(..., farmItem)` and `AutoLoot::GatherSpellFor`), skipping pooled-out nodes
+  (`IsSpawnDown`), separating multiple workers by 150 yd, and crossing continents when needed.
+- **Fishing farm orders & school loot fix (FA-4):** `OrderService::PlanFarmFish` prefers live
+  `GAMEOBJECT_TYPE_FISHINGHOLE` schools (`Fishing::FindLiveSchool` + `FindShoreForSchool`, dry quiet spot 12–18 yd away
+  aimed into the school), falls back to open water (`FishZoneYields`) and cross-continent voyages, and separates
+  workers. `Fishing::StepFishing` reads `player->GetLootGUID()` when looting and releasing a bite (in AzerothCore,
+  `bobber->Use(player)` opens loot on the `fishingHole`'s GUID rather than the bobber's), so `DoLootRelease` properly
+  decrements `MaxOpens` and despawns fished-out schools.
+- **Openable containers (FA-5):** Creature-dropped and fished containers (clams, fished trunks/wreckage) flow through
+  `ContainerYields` into `FarmYields`, `FishZoneYields`, `FarmSchoolYields`, and `InspectItem`. Grind/patrol/escape
+  checks use `FarmYieldOf`; `AutoLoot` always opens `Farming::IsOrderContainer` containers even if
+  `LootFilter.OpenContainers` or the loot filter is off; `OnPlayerLootItem` forwards the exact looted stack count into
+  `Farming::OnFarmLoot` so multi-item loots credit accurately.
 
 ### Dungeon runs (2026-11-13, package K6, stage 1)
 
@@ -2341,7 +2389,7 @@ any loot (what the bot wears stays with it) and playerbots puts it on. The plann
 (`BotDriver::VoteOnRolls`, playerbots' own action): playerbots votes from its own tick only, a resting bot's AI is
 paused, and a roll would wait a minute for it. What everybody passed on is free again: the
 member whose auto loot reaches the corpse takes it and the loot filter sends it on (junk sold, the rest into the guild
-storage with Material Haulers, else it stays in its bags). An item a roll runs for stays in the corpse until it is
+storage when `Storage.Access` is on, else it stays in its bags). An item a roll runs for stays in the corpse until it is
 decided. After a boss the group stays for the rest of the fight and for its loot: while the leader fights, a roll
 runs or a corpse of the group's within 40 yd of the leader still holds something, the leader walks to it and waits,
 at most 20 s (70 s while it fights or when a character its owner plays is in the group: his roll window is open for
@@ -3414,7 +3462,7 @@ mage, rogue, hunter) ran them, and each failing spot was fixed and run again:
 - *What a boss brings belongs to its room*: neutral creatures its script turns on the group (`BossScriptJoiners`: its
   SmartAI "on aggro: set data" on creatures of an entry within a range; Scholomance's Vectus and Marduk Blackpool turn
   the 32 students of the Viewing Room on it, the owner: [quote left out]), and what a
-  C++ script calls for help (Emperor Dagran Thaurissan calls his whole throne room, 100 yd). A boss that is no enemy
+  C++ script calls for help (Emperor Dagran Thaurissan calls his whole throne room, 166 yd since 2026-12-08: below). A boss that is no enemy
   until it is attacked has no reach to keep away from (30 yd for splash). A room's place keeps away from the dungeon's
   other bosses (the place in Vectus's room lay 12 yd from Marduk) and 16 yd from the room's other creatures, counting
   the ones left for a minute (a creature in a fight calls those within 10 yd of it every 3 s,
@@ -3811,7 +3859,14 @@ Blackwing Lair, Zul'Gurub and the Ruins, and puts them on by itself on the raid'
 - *Gurubashi Bat Riders* (Zul'Gurub, the trash round Jeklik): below 30 % one casts Unstable Concoction (3 s, 4375
   fire within 10 yd); a row of the burst list with the spell: from 38 % down to 30 % everybody but its tank keeps 13 yd
   from it, while it casts its tank too, and below 30 % without the cast it has cast it. The owner's raid of 20 fought ten
-  creatures (two bat patrols, a witch doctor, the riders) at its tank and lost 15 members in one second (2026-11-27);
+  creatures (two bat patrols, a witch doctor, the riders) at its tank and lost 15 members in one second (2026-11-27).
+  Each member looks at every rider in its reach, the one that casts first (it looked at the nearest only: of three
+  riders beside a member the nearest at full health hid the one 12 yd away that cast, and four members died to one
+  Unstable Concoction on the hx instance on 2026-12-09 after the rule had begun), its AI is held a second longer than
+  the next look (a melee member whose AI woke in between ran back into the fire), and a spell it casts or channels is
+  broken off first (the core lets no point movement go while a cast runs: a warlock channelling Rain of Fire 8 yd from a
+  rider stayed and died). A melee member farther off whose target is a rider in that window does not go to it (a fury
+  warrior 31 yd from a rider at 26 % came to it with Intercept and died);
 - *High Priestess Jeklik* (Zul'Gurub) is pulled down, not walked up to: the navmesh has no way onto her platform (a
   part of 53 polygons 12 yd above the floor round it, no chain of steps under 9 yd; `tools/navpath` ISLAND), and
   players do not climb it either: pulled, she flies her intro path (`boss_jeklik`, PATH_JEKLIK_INTRO) to (-12274,
@@ -3819,7 +3874,9 @@ Blackwing Lair, Zul'Gurub and the Ruins, and puts them on by itself on the raid'
   walks to her landing (the boss walk, its clock and the hop ask the way to the place, not to her), clears what
   stands within 70 yd of it that it can walk to (not the bats on her platform), and her tank walks to a point under
   her flight 26 yd from her and taunts her. The owner's raid was put up to her by a teleport, "a way players swim or
-  jump" (2026-11-27);
+  jump" (2026-11-27). Until 2026-12-06 only the clock, the hop and the travel task's spot asked for the place; the
+  walk itself still went to her spawn on the platform, so a raid farther than 150 yd from her place never came to the
+  pull (a player's report, "Two player reports after release 0.2.3" below);
 - *Bloodlord Mandokir* (Zul'Gurub): the Vilebranch Speaker's death starts him (he rides down 6 s later and puts the
   whole instance in his fight), so the speaker is a hand-listed boss before him (`ga_dungeon_wing_template`) and the
   raid gathers and gets ready before it; a member he watches with Threatening Gaze stops attacking and casting until
@@ -10167,6 +10224,251 @@ Not done (causes not proven or rulings needed): the Duskwither Spire orbs as loc
 there, a camp of the target's own kinds in Eversong, "Whitebark's Memory" (an ender an item brings), the escorts 6523,
 4245 and 6482.
 
+### Two player reports after release 0.2.3 (2026-12-06)
+
+Two in-game bug reports of players of the public release v0.2.3, sent on by the owner without a text.
+
+*A Zul'Gurub raid that stood before High Priestess Jeklik* (`GA-Bug-20261206-005810-dungeon-pathing`). After
+High Priest Mar'li (4 of 9) the leader's walk went to Jeklik's spawn on her platform, which no way leads up to:
+every step was refused by the ground guard (`incomplete, 2 points, 64 yd through solid ground, 101 yd through the
+air`), the travel ended `stuck` about every 35 s and began again, for seven minutes until the report (and it would
+have ended after the boss's eight minutes as "does not get to Jeklik"). Her pull place (the landing of her intro
+flight, below the platform) was the place of the hop, the stuck clock and the travel task's spot, but the walk that
+moves the group (the generic boss walk at the end of the boss step: `StepDungeonWay` and `DungeonGoTo`) still took
+the boss's coordinates, and the pull from the place starts only within 150 yd of it; the leader stood 157 yd from it.
+Now that walk goes to the pull place of a boss that has one until it is within 12 yd of it, and the pull takes over
+from 150 yd as before. Approach places (Broodlord, Sartura, the Twin Emperors, Ouro, Viscidus) are left as they were:
+their conductors walk on from there.
+
+*Rethban Ore and the veins* (`GA-Bug-20261206-143221-quest-objective`). A level-22 warrior without Mining worked
+"Rethban Ore" (347) at "Copper Vein": the ore comes out of Copper Veins and Tin Veins for certain and from a third of
+the Redridge Drudgers. `QuestSupport::CanOpenGameObjectLock` took a mining lock of skill 0 (the Copper Vein's) as
+openable without the skill (`GetSkillValue` is 0 for a skill the character does not have), and the source index's
+pruning measured the drop chances against the veins' 100 %. Now a lockpicking, mining or herbalism lock needs the
+skill itself, and `WorldIndex::GetItemSources` / `GetItemSourceCreatures` take the player: an object it cannot open
+is no source and does not count as the best one, so the Drudgers stay sources of the ore (the objective's spots, the
+look around a spawn, the pull filter's wanted creatures, the check before a pull, the creature hunt of an item
+objective, the hunting grounds and the city pickup's spots).
+
+*Reports without logs, sent on by the owner from the players' Discord the same day.* Checked one by one in the code and
+on a test instance with copies of a test guild; what had a cause:
+
+- *A hunter that took Survival after Beast Mastery* kept its exotic pet (a Devilsaur of the level-60 upgrade) and
+  had no pet any more after its next login or far teleport: `Pet::LoadPetFromDB` refuses an exotic pet without the
+  Beast Mastery talent ("you cannot control exotic creatures"), and mod-playerbots cast Revive Pet and Call Pet over
+  and over. `ClassAbilities::Grant` now sees such a hunter (no pet out, its current or unslotted pet exotic) and gives
+  it the good pet of its level (the Bloodaxe Worg at 60, else the start zone's beast), the exotic one put into a free
+  stable slot (abandoned when none is free); a line in the activity log. Seen on the test instance: "a new pet
+  (Bloodaxe Worg) in place of its exotic Devilsaur, which it cannot control without the Beast Mastery talent (put into
+  its stable)".
+- *A Gouging Pick that was never sold, quest weapons that stayed, a bag no vendor buys*: docs/storage.md "A
+  profession's tools stay in the bags" and "Quest items no quest needs".
+
+Not a fault: the death knight's "missing" talent points (46 Blood and 5 Frost are the 51 of level 60), the Triage
+quest in the attention inbox (left alone by hand since 0.2.3). The rest went back to the players with questions;
+the owner's answers of 2026-12-08 and what came of them are the next part ("the owner's answers to the open reports"). Food and drink:
+a bot carried 10 to 20 of each because of the bag caps of round F-15 (`StorageSupply::ProvisionsTarget`), whatever
+the leader set. The owner chose on 2026-12-08 that a value the leader set wins (§7 PV1): when the bot setting
+`Provisions.Stack` has a value for the bot or its guild (`BotSettings::IsSet`), `ProvisionsTarget` gives that value
+for food and for drink, and the bag caps hold only without one. The purchase at a vendor, the hub's restock
+thresholds and the vendor hook that caps mod-playerbots' own purchases all ask `ProvisionsTarget`, so they follow.
+
+*Blackrock Depths: creatures that come back at once, and the Emperor's room* (the owner, 2026-12-08: the Emperor was pulled
+early in the run window's mode "bosses"; in "rooms" the group stood clearing a room whose creatures come back by the
+dungeon's design; the respawning ones out of the clear lists, but not the two Shadowforge Flame Keepers of the torches,
+and the Emperor's room always cleared whole before his pull, as Mograine's cathedral). Read in the code and the world
+database (no logs of the runs):
+
+- The Lyceum's 236 Anvilrage Reservists (8901) have `spawntimesecs` 0: the core brings each back the moment its corpse
+  is removed (`Creature::setDeathState`: the respawn time is the corpse's delay plus 0). In the modes "rooms" and "big
+  pulls" the way's band (everything in sight within 35 yd of the way) always found the next one. A creature whose spawn
+  comes back within two minutes (`RespawnsAtOnce`: a spawn id and `GetRespawnDelay()` below 120 s; summoned creatures
+  are not meant) is no longer part of any clear: not of a boss's room (`RoomCreatureCheck`), not of a big pull's
+  cluster, and on the way it counts by the band of the mode "bosses" in every mode (its reach and 3 yd), so it is
+  fought where it stands in the way or attacks. The Shadowforge Flame Keepers (9956) come back after 300 s and stay.
+  Other dungeon and raid creatures under two minutes (world database): the Sacrificed Trolls and Sons of Hakkar of
+  Zul'Gurub, Blackwing Lair's technicians and corrupted whelps, the Temple of Ahn'Qiraj's Vekniss Drones.
+- The Emperor calls his room with `CallForHelp(VISIBLE_RANGE)`, 166 yd; the module took 100 yd, and 14 of the 55
+  creatures of the throne room (Shadowforge Senators, a Doomforge Dragoon, Twilight's Hammer Ambassadors) stand 100 to
+  113 yd from him. His call counts 166 yd now, and a creature on his floor (10 yd of height) counts without his line
+  of sight (the core asks the helper's sight of the boss's foe; the throne room has pillars). Where the room clear
+  begins is unchanged (within 165 yd of him).
+- What stood within its aggro range and 10 yd of the boss was left for the boss fight (about 21 yd at an aggro rate of
+  0.5, 33 yd at 1.0): the Senators and Ambassadors at 18 to 29 yd came with him. For a boss that brings its whole room
+  (`callsRoom`: a call of 60 yd or more, or Mograine's 80-yd room) only what stands within a creature's call for help of
+  it (`CreatureFamilyAssistanceRadius` and 4 yd: Princess Moira at 4 yd) is left; the rest is pulled from the room's
+  place with a ranged opener whose stand lies out of the boss's aggro range and 5 yd, and left after all when the pull
+  is no such pull (the walk into its sight would bring the boss).
+- Such a room's time runs from the last of its creatures that fell: ten minutes at a time, an hour at most (it was
+  twenty minutes for about 55 creatures at half a minute each). A creature left beside the boss is left for that hour.
+
+T1 only (built; no run in Blackrock Depths).
+
+### the owner's answers to the open reports (2026-12-08)
+
+the owner's report of melee bots that stood beside their foes in Lower Blackrock Spire (`GA-Bug-20261208-190038-bot-combat`),
+a farm order that waited for a bot of level 61, and his answers to the open points of the players' list. Each looked at
+on the test instance `hx` with copies of his guild (a Lower Blackrock Spire group, a Sunken Temple group, the guild's
+farm orders and professions).
+
+- *Melee bots that stopped attacking (Vosh'gajin, "after his Hex")*. A debug trace of the melee bots every 2 s showed
+  them standing beside a dead target, not swinging (22 traces of one warrior at one dead Smolderthorn Shadow Priest in
+  ten minutes); the Hex came at the same time but was not the cause. The corpses held an Unadorned Seal of Ascension (12219, a quest item
+  one may carry only once) that the bots had already: the module's auto loot tried to take it at every scan, the core
+  refused each try with `SMSG_INVENTORY_CHANGE_FAILURE`, and mod-playerbots answers every such packet with its action
+  "inventory change failure" (relevance 100, it tells the master), which came before the combat engine's "drop target"
+  (99) as long as the errors came. Now auto loot leaves an item the character cannot store in the corpse
+  (`CanStoreNewItem` before `StoreLootItem`; a debug line once in ten minutes per item), and the module's version of
+  the action (`BotDriver::GuardConsumables`) runs only for a master with a client and never in a fight. T2 on `hx`:
+  after the change one trace per kill at most (the moment between the kill and "drop target").
+- *A corpse that was never looted* (answer 6: [quote left out]). The same cause: such a corpse stays lootable for the bot, and mod-playerbots took it up again after each
+  of its retry delays until the corpse decayed. The loot hold that ends in vain for a game object (round 252) holds for
+  a corpse too: the corpse is left alone for 15 minutes (`rt.lootIgnored`). T1 for the corpse part (the auto loot
+  change above takes the trigger away).
+- *A farm order that waits for a bot of level 61* (Formula: Enchant Weapon - Crusader: the lowest creature that drops it
+  is level 57, and the order wants `Farm.LevelsBelow` 4 levels above it). No bot is ever above the level cap, so at the
+  cap the margin shrinks to what the cap leaves (`NormalFarmLimit` in `Farming.cpp`: creatures up to the cap's own
+  level count there; the risk model still judges every ground), and the status line names the cap ("lvl 60+"). T2 on
+  `hx`.
+- *Inscription far behind every other profession* (answer 3). Every glyph a scribe of 100 and more learns takes Lion's
+  Ink, and that ink's recipe is grey from 105: the ink counted as "nothing the bot can get", so no Golden Pigment was
+  milled, and the owner's scribes stood at Inscription 107 to 145 beside thousands of herbs, "nothing left to craft". A
+  pigment an ink lacks is milled first now out of the guild storage's herbs (`Professions::CraftForSkill`, `millable`),
+  then the ink, then the recipe. T2 on `hx`: "Baumi milled 5 x Wild Steelbloom from the guild storage for its
+  Inscription: 3 x Golden Pigment", then "crafts 1 x Lion's Ink" and the glyphs.
+- *The pages of the Green Hills of Stranglethorn* (answer 4: into the storage, taken out at the hand-in):
+  docs/storage.md "Collection pages". T2 on `hx`.
+- *The Sunken Temple's statues* (answer 7: reproduce it and watch). A group of five of his level-60 bots used the six
+  Atal'ai Statues in their order (20:55 to 21:03) and killed Atal'alarion (21:05). Then the group stood: it gathered
+  before every pack, "Catdudu is not in the group's instance", 80 times. Catdudu had been a member of another dungeon
+  group (Lower Blackrock Spire) and had been in Retadodino's squad before it; that group was stopped at 21:06:08, and
+  `DisbandDungeonGroup` put it back into Retadodino's squad while Retadodino led its Sunken Temple run. The running group
+  counted it as a member from then on, waited for it at every gate, and the core did not let it into a dungeon of five
+  that held five (`InstanceMap::CannotEnter`). Now a member whose squad leader leads or goes with another dungeon group
+  that is running waits outside as a follower of that group that is no part of it (an `in_group` 0 row of that group)
+  and plays its own order; it comes back to the squad when that group is over. T2 on `hx`: two groups started, the
+  first stopped: "Catdudu goes back to the squad of Retadodino when the dungeon run Retadodino is in is over: it plays
+  its own order meanwhile", no squad row for it; the second stopped: Catdudu in Retadodino's squad again ("2 squad
+  links back").
+- *A member that leaves a dungeon run* (answer 1: "guild craft orders, or broken gear?") and *melee that do not close
+  on casters* (answer 2: a creature that runs away, turns and shoots, while the melee bots wait): not reproduced on
+  `hx` (the runs of the Lower Blackrock Spire and Sunken Temple groups showed neither). Wanted for both: a bug report
+  (`/ga bug`) from the moment it happens.
+- *Guild chat on a Linux server* (answer 8): left alone (the owner: probably the player's own setup).
+- *A hunter's ammunition* (answer 5): the owner wants class settings (a tab per class; for hunters a fixed kind of
+  ammunition or "worst first" / "best first" by damage, each for the autopilot, the profession mode, dungeon runs and
+  raids; later the paladin's Consecration rule there too). Not built yet (built since: docs/storage.md section 9, §7 AM1).
+
+### the owner's reports of 2026-12-08, evening: Deathclasp, his Alliance guild, Molten Core
+
+Each cause shown before the change; tested on `hx` with copies of his guilds.
+
+- *Deathclasp* (his bug report `GA-Bug-20261208-215853-bot-order-Retadin`). Retadin, his level-60 paladin on the
+  autopilot, set out for Deathclasp (quest 8283, a level-59 elite worth 66 by its health and damage). The spot verdict
+  had let it go ("about 74% of what it has, limit 120%"), but the look-out for strong roamers kept it away from the very
+  creature 20 yd before it, the objective was set aside for 15 minutes and the bot left Silithus. Now the creature the
+  bot's own objective is about to fight is no roamer to keep away from, and the check before the pull judges it by its
+  level (`TaskFights` in `FightEscape.cpp`; the verdict weighed it before). And on the owner's choice ([quote left out]) the guild leader's own character, while the AI plays it, is a quest partner like a bot: it can be paired as a
+  member for a hard quest a bot of the guild has too (never the pair's leader; `QuestPartners.cpp`, `Squads.cpp`,
+  `OrderSquads.cpp`). T1 (no Deathclasp holder staged).
+- *The Un'Goro pylons* (4285, 4287, 4288; his Alliance guild's attention list). Three hand rows of kind `talk_go` in
+  `ga_quest_event_template` replaced the plan the SmartAI trace makes (option 0 of the pylon's menu 2177, whose script
+  gives the credit) with a greeting of the pylon only, which gives none; and two guild bots that made no
+  progress had made the quests "learned" blocks for the whole guild. The rows are gone (the planner's own plan of the
+  pylon is used again), and the characters SQL `ga_quest_block_cleanup_20261209.sql` deletes the learned blocks of the
+  three quests and 5097 once (the learned verdict is read at startup). T2 on `hx`: the copies of the guilds have 50 / 47
+  / 38 of them rewarded where the live server has 41 / 33 / 22.
+- *All Along the Watchtowers* (5097). The Beacon Torch puts a torch down where the player stands, and each Andorhal tower
+  (a creature that cannot be selected) credits a player that moves in its sight while a torch stands within 10 yd of it
+  (`npc_andorhal_tower`). The planner had made a "help it with spells" plan of the tower (result 12 at every cast) and
+  two bots gave the quest up. Now a quest item whose spell puts an object down (summon object, the torch's door effect)
+  beside the objective's creature that cannot be killed is used next to that creature, with no target, and the bot takes
+  a few steps once the object stands (`InteractionPlan::placesObject`). T2 on `hx`: "used item 12815 (check 255) on
+  Andorhal Tower One (5.8 yd)", "objective done", 17 copies have the quest rewarded (the live server none).
+- *Molten Core: Baron Geddon pulled with Shazzrah.* Baron walks a round from the top of the ramp down onto the lava floor,
+  ten yards past Shazzrah and back; the raid went to Shazzrah first (the order of the way), and Baron came by in the
+  fight. Now Baron comes before Shazzrah (`BossOrder`, a hand list of a boss whose round passes another's room), and he is
+  taken off his round (a `PullPlace` row with `awayFrom` / `awayYards`): the raid waits on the way down from Garr, 48 yd
+  from his round and 120 from Shazzrah; its tank clears what stands within 30 yd of its own place first, waits beside
+  the Firewalkers' place on the floor until Baron passes at least 70 yd from Shazzrah, taunts him and walks him back to
+  its raid (`StepDungeonPullBack`: the others hold at the place, the healers heal it on the way). The owner: [quote left out].
+- *Molten Core: the tank walks to and fro before a pull* ([quote left out]). In his run every pull after the first death of its tank was a careful camp pull (the rule after a tank's
+  death, DP5), the camp 36 to 79 yd back on the way: the tank walked up to the pack, back, up again for its taunt and
+  back, and 37 of 39 such pulls ended early, 24 of them "the creature turned to" another character (the heals of eight
+  healers on the tank are threat on the creature that follows it). In a raid now: a camp only for a hall of eight
+  creatures or more, not for casters and not because a tank died or the raid wiped, at most 35 yd back; and while its
+  tank pulls a creature back, the other tanks and the healers hold still unless somebody is below the emergency health.
+- *Escorts* (A-Me 01, 4245): a debug trace every 5 s of where the bot and the NPC are (`GuildAdventure.Debug`), for the
+  next look at it; no cause shown yet.
+
+### Player reports of 2026-12-09: Rend, the tribute run, Zul'Gurub, raid buffs
+
+Five reports of players of the public release sent on by the owner; each reproduced from its bug report or the code before
+a change.
+
+- *Upper Blackrock Spire: the group leaves before Rend Blackhand comes* (a `GA-Bug` report). Rend despawns on his
+  balcony the moment Gyth is summoned and comes down on Gyth near the end of that fight (the core's
+  `boss_rend_blackhand`, `JustSummoned`); in the lull after the last wave no Rend lived, the run counted him done and
+  walked on to The Beast before Gyth came. Now, after an area trigger's event began, such a boss counts as done only
+  when it is dead: its corpse lies within 150 yd (the owner: the run goes on only once Rend is dead, not when he was merely
+  seen). Until then the group holds the place where the event began ("waiting for Rend Blackhand to come"); a boss that
+  did not come within the event's time is passed over, not counted ("gives Rend Blackhand ... up").
+- *Dire Maul tribute run: Captain Kromcrush attacked the tank in the Gordok Ogre Suit* (a `GA-Bug` report). Read in the
+  report: the members walked on with the leader into Kromcrush's reach while it put the suit on (the spread halt let
+  them catch up, and a paused AI ends no follow it began); he came at the member 8 yd from him. Now, for three seconds
+  after the suit, the members are stopped where they stand and the spread halt does not run (`run.tributeHoldUntil`).
+- *Zul'Gurub: walking to and fro before Arlokk* (a `GA-Bug` report, "Pathing issues in ZG"). Read in its Black Box: for
+  about 90 s the leader's why line took turns every few seconds between "walks up to Gong of Bethekk" and "back to the
+  camp for the pull of Hakkari Shadow Hunter", on the temple's upper floors right above the gong. The gong stands 17 yd
+  below the temple's steps and its way on the navmesh goes round (340 yd for 27 yd straight); the object step took over
+  within 30 yd as the crow flies, its walk led up the temple, and the run's way step walked back to its pull camp. Now
+  the object step takes over only when the navmesh way to the object is not a long way round (at most 1.5 times the
+  straight line plus 10 yd, 55 yd at least; asked every 3 s, `ObjectWayFar`); until then the run's way brings the group
+  there with its pulls. The corner the report also named (Mar'li to Jeklik) is not in its log window. Tried on the hx
+  instance with 15 copies of the guild from Mar'li (2026-12-09): the walk ran through to Jeklik's pull place without a
+  stop or a hop and she died after 90 s, so the corner was not reproduced; a report from that spot is still wanted.
+- *Molten Core: the chest of Majordomo Executus is not opened* (the owner, 2026-12-09). Read in the core: the instance spawns
+  the Cache of the Firelord (179703) when Majordomo is beaten (`instance_molten_core`, `SetBossState`), as Blackrock
+  Depths does the Chest of The Seven (169243); nothing of the run looked at them, and his raid stood beside the cache for
+  four minutes and went on to Ragnaros. Now, out of a fight, the leader of a run walks to such a chest within 80 yd and
+  opens it ("goes to open Cache of the Firelord", "opens Cache of the Firelord: N items taken by it, the rest goes to the
+  group's rolls"): what the chest's loot rules leave to the opener it takes, the rest is rolled for. One try a chest,
+  90 s at most for the way.
+- *In raids only healers heal* (the owner, 2026-12-09: tanks and damage dealers should not cast heal spells). Read in the
+  live log of his Molten Core run: retribution paladins (Retadin, Buffadin) cast Flash of Light by their template's rule
+  for their own health; enhancement shamans and protection paladins heal the same way elsewhere. Now, on a raid map, a
+  member of a raid run that is no healer by its dungeon role (else its talents) casts no healing spell
+  (`GroundGuard::MayCastHeal`, the spell check; a line once in five minutes: "does not cast Flash of Light in Molten
+  Core: in a raid only its healers heal"). Readings: potions, healthstones and other items still heal; triggered heals
+  (Judgement of Light, Seal procs), healing totems (Healing Stream Totem: the spell summons, the totem heals) and heals
+  of its own pet (Mend Pet, Health Funnel) stay; Lay on Hands counts as a heal. Five-player dungeons and the open world
+  are not touched. The mark is renewed by the run's fight step, which runs in fights too: set by the run's own step,
+  it ran out in a fight of more than 20 s (an enhancement shaman healed itself at Majordomo Executus on the hx
+  instance).
+- *Recipes it knows already, bound to it* (a player's report, 2026-12-09). The guild storage takes no soulbound item, so
+  such a recipe stayed in the bags for good. Now it goes like a quest item no quest needs (the owner, the same day): sold at
+  the next vendor, else deleted (`LootService::HandleSpareQuestItems`, bot setting `LootFilter.SpareQuestItems`). An
+  unbound recipe goes into the guild storage, where a member that can learn it takes it.
+- *Raid buffs never used; with the Reagent-Free perk only the big ones* (the owner, 2026-12-09: "bots dont use their
+  greater buffs (that are raid wide and erquire mats without the perk) at all. when the perk for free buffs is bought,
+  they should only use their big buffs and not the small ones anymore (only if there is a raid/big version of the buff
+  ofc)"). Read in mod-playerbots: its group variant needs the reagent in the bags (`HasRequiredReagents`, which ignores
+  the core's no-reagent mask that the perk sets) and three party members missing the buff; the greater blessings need
+  the reagent too. The guild storage's reagents are taken for raid runs only (RA5), so outside raids the bots of a guild
+  without reagents in their bags never used them. Now (mod-playerbots patch `0010`): a group variant the bot casts
+  without its reagent (`Player::CanNoReagentCast`) counts as having its reagent, is used whenever party buffs are on
+  (alone too, not only with three missing), and a paladin alone uses its greater blessing; and a fight profile's buff
+  rule of a spell with a group variant casts that variant under the same condition, and a rule "while the buff is
+  missing" holds under the group variant (`SpellToCast`, `GroupVariantOf` in `FightProfiles.cpp`). Without the perk
+  nothing changes.
+- *Items that do not go into the guild storage* (known recipes, Totem of the Storm, arrows). Totem of the Storm: release 0.2.3 kept
+  it as a tool for every character; fixed since `1b8550d` (a totem-category item is a tool only for a character that
+  uses it), not released yet.
+  Arrows: as designed (DQ9: the storage takes ammunition a guild character made, not bought arrows; a hunter's bought
+  surplus is sold). Recipes: without the perk Material Haulers loot stays in the bags (P4); a recipe the character
+  already knows that is bound to it has no way out (the storage takes nothing soulbound, the junk rule never sells
+  recipes, the spare quest item rule is for quest items): open, a question to the owner.
+
 ## Playerbots settings
 
 Written by `tools\configure-server.ps1`; the module warns at startup when they differ:
@@ -10311,3 +10613,5 @@ The `admin` commands are administrator-only and run from the console / SOAP.
 | 2026-11-29 | **Mid-dungeon fishing-pole equip & durability fixes** (branch `claude/fix-swim-exit-70d27334`, PR #66, `patches/mod-playerbots/0005-never-equip-fishing-pole.patch`, `BotDriver.cpp`, `OrderDungeons.cpp`, `tools/configure-server.ps1`, `tools/public/local/installer/common.ps1`, `docs/core-patches.md`): (1) add `mod-playerbots` patch `0005-never-equip-fishing-pole.patch` returning `ITEM_USAGE_NONE` for `ITEM_SUBCLASS_WEAPON_FISHING_POLE` in `ItemUsageValue::QueryItemUsageForEquip` so `mod-playerbots` never equips a fishing pole as a broken-weapon replacement (`oldItemIsBroken`) or raw-DPS upgrade during long dungeon room clears (e.g. Wailing Caverns `ModeRooms`); (2) strip `-master fishing,-use bobber` in all `BotDriver` strategy profiles (and enforce in `BotDriver::HasProfile`) plus set `Playerbots.EnableFishingWithMaster = 0` in server/installer templates so bots never autonomously fish at dungeon water pools; (3) enable `DungeonUpkeep` field repair after 5-man dungeon wipes too (not only raids) and add out-of-combat mid-run field repair in `OrderService::RunDungeon` whenever any equipped item drops to `<= 20%` durability (5-min retry backoff if out of copper). | T1 (MSVC 2022 `RelWithDebInfo` into `_work\build`, `0.5 min`, 0 errors, 0 warnings; `apply-playerbots-patches.ps1 -Check` clean across `0001`–`0005`). Live server verification (T2) owed (awaiting restart) |
 | 2026-11-29 | **Water-objective routing: transport-node fix, safe pier/ledge water jumps & closest-shore entry** (branch `claude/fix-swim-exit-70d27334`, PR #66, `RoadMap.cpp`, `OrderService.h/.cpp`, `OrderRoutes.cpp`): (1) extend `RoadMap::Load` `node.transport` detection beyond `Ship (` / `Zeppelin (` to also match `Ship, ` (e.g. `Ship, Night Elf (Elunes Blessing)`, `Ship, Night Elf (Moonspray)`, `Feathermoon Ferry`, `Ship, Icebreaker (...)`), `Zeppelin, ` and `Zeppelin`, and clamp underwater endpoint `refZ` up to `GetWaterLevel` in `RoadMap::FindRoute`'s vertical-grade filter so underwater objectives (e.g. *Buzzbox 411* `Darkshore Thresher`) never route 1,456 yd out onto Auberdine ship piers; (2) unify `OrderService::StepSwim`'s water-entry planner to evaluate BOTH safe direct pier/dock/low-ledge water jumps (24 rays up to 32 yd, `<= 15 yd` drop into `>= 2.5 yd` deep open water with no deck below splash and clear waist+head LOS over the edge, dismounting and executing a 4-point edge-clearing spline arc in `BuildSurfaceSwimSpline`) AND closest walkable dry-shoreline entries (32 rays from `landing` + 32 rays from the bot, 24-yd coastal cluster deduplication, actual dry-navmesh walk distance via `ProbePath` / `sDungeonNav.FindDryWay` chunked into 65-yd waypoints, hostile-town/danger check), choosing the minimum effective travel-time route (`walkLen + swimDist * swimWeight`) whose water A* reaches `landing`; (3) move `EnsureNavmesh` ahead of `StepSwim` in `WalkTo`, proactively arm `StepSwim` within `280 yd` for submerged targets (`z < surface - 0.25`, lowering `MinYards` to `8 yd` in `StepSwim` and `SetAsideOtherLevel`), keep `TaskKind::Objective` `task.approach` active until in the water (`doneDist = 15 yd`, never cutting off an active `task.swim`), and track `BotTask::SwimTryDue` (re-armable after moving `>= 80 yd`, up to 3 tries per task) so an early canal exit never blocks a later coastal swim. | T1 (MSVC 2022 `RelWithDebInfo` into `_work\build`, all 29 `OrderService.h`/`BotTelemetry.h` dependent `.cpp` files + `RoadMap.cpp` rebuilt cleanly, `worldserver.exe` linked in `0.8 min`, 0 errors, 0 warnings). Live server verification (T2) owed (awaiting restart) |
 | 2026-11-29 | **Preserve group/party buffs & Paladin blessing planner under FightProfiles** (branch `claude/fix-swim-exit-70d27334`, PR #66, `FightProfiles.cpp`): add `IsPartyBuffRow` so `OwnsRow` (`BOT_STATE_NON_COMBAT` / `ga buffs`) leaves all `mod-playerbots` party/tank buff actions (`BuffOnPartyAction`, `GroupBuffOnPartyAction`, `BuffOnMainTankAction`, `cast blessing`, `focus magic on party`, `vigilance`, and `* on party` / `* on main tank` actions — covering Priest Fortitude/Spirit/Shadow Protection, Mage Arcane Intellect/Brilliance/Focus Magic, Druid Mark/Gift of the Wild/Thorns, Paladin coordinated blessings, Warrior Vigilance, Warlock Unending Breath, Shaman Water Breathing/Walking) intact instead of dropping them when a fight profile or default template is active; track `BotProfile::inGroup` so `Compile` suppresses Paladin `TargetKind::Self` blessing rules in groups/dungeons (giving `PaladinBlessingPlanner` conflict-free control over self + party single/Greater blessings) while keeping solo self-blessing rules when alone. | T1 (MSVC 2022 `RelWithDebInfo` into `_work\build`, `FightProfiles.cpp` rebuilt and `worldserver.exe` linked in `0.5 min`, 0 errors, 0 warnings). Live server verification (T2) owed (awaiting restart) |
+| 2026-12-12 | **Farm orders expansion FA-0..FA-5 & FQ1–FQ6** (branch `claude/project-thread-4cglek`, worktree `_work\wt-4cglek`; `Farming.h/.cpp`, `OrderFarm.cpp`, `OrderService.h/.cpp`, `OrderEvents.cpp`, `FightEscape.cpp`, `WorldIndex.h/.cpp`, `Professions.h/.cpp`, `Fishing.h/.cpp`, `CraftOrders.cpp`, `Protocol/GadvFarm.cpp`, `Storage/AutoLoot.cpp`, `Storage/LootService.h/.cpp`, `Storage/GuildAdventureStorageScripts.cpp`, `ga_farm.sql`, addon `Protocol.lua`/`MockServer.lua`/`UI/BotDetail.lua`/`UI/Storage.lua`, `addon/tests/run_tests.lua`, `tools/ga-probe/scenarios.py`): patrolling quarries & 3-waypoint sweep (`GetPatrolSweepPoints`) + pool-down skip (`IsSpawnDown`) + `TaskFights` `grindMax` guard (FA-0); persisted `workers`/`elite_group`/`status_note` + `FARM` events on pick/give-back/nothing-to-farm (FA-1); full source model (`gameobject_loot_template`, `fishing_loot_template`, `item_loot_template`, `spell_loot_template`, `pool_template`/`pool_gameobject`/`pool_pool` occupancy, `EstimateYields` items/hr, FQ3 `SourceFloor` + `lowYield`, FQ4 never-auto-teach + skill-1 clamp, `mobs`/`nodes`/`fish` overrides, worker selection by hourly yield, Bedarfsbaum `ResolveSupply`, `.ga admin farm` yield output, addon UI) (FA-2); gathering node rounds with grey/indoor bypass & 150 yd separation (FA-3); fishing school (`GAMEOBJECT_TYPE_FISHINGHOLE` `GetLootGUID()` fix + shore aiming) & open-water farm orders (FA-4); creature-dropped & fished containers auto-opened & exact-count credited (FA-5). | **T1:** MSVC 2022 `RelWithDebInfo` on `fa` dev instance (`_work\build-fa`, 0 errors, 0 warnings); `addon\tests\run.ps1` **1034/1034 PASS** (0 failed, 0 Lua errors); `tools\test-gadv-codec.ps1` **82/82 PASS** (14 vectors); `tools/ga-probe/tests` **83/83 PASS**. **T2 (`server-fa` dev instance via SOAP + MySQL, synthetic guild `Leadobba` bots `Fawar`/`Fapriest`/`Famage`):** startup indexed `92813 creature, 1940 skinning, 24089 ref, 17960 object, 250 fishing, 3271 item, 163 spell rows, 16357 searchable items, 114 node kinds, 39 school kinds, 39 obtainable containers (135 ms)`; `.ga admin farm` verified on 10+ items (incl. Copper Ore `2770` `Mining skill 1`, Golden Pearl `13926` `Big-mouth Clam` + `low yield`); **FQ4 PASS** (`#11 Black Lotus`: 0 workers, `"Waiting for a free bot with Herbalism 300+ (not taught for farm orders)"` + `FARM` event; Copper Ore `Fapriest` lacks skill `0` -> `none`); **FA-3 PASS** (`#12 Thorium Ore`: `Fawar` mined 2 grey `Small Thorium Vein` + 1 `Rich Thorium Vein` in 62 s, completed 8/5, stored 11); **FA-4 PASS** (`#13 Stonescale Eel`: `Famage` fished out 2 `Stonescale Eel Swarm`s, detected school despawn, auto-opened 2 fished `Mithril Bound Trunk`s, completed 3/3, re-equipped staff); **FA-5 PASS** (`#15 Zesty Clam Meat`: `Fapriest` hunted Swamp of Sorrows mobs, auto-opened `Big-mouth Clam` yielding `1 x Zesty Clam Meat` + `1 x Golden Pearl`, credited progress); **FA-0 + FA-1 PASS** (`#16 Devilsaur Leather`: 3-bot elite group `Fawar, Fapriest, Famage` in Un'Goro Crater killed & skinned `Ironhide Devilsaur` lv 56 deathless -> 1/2 stored, then swept 391 yd patrol paths; `ga_guild_farm_order` & `ga_event_log` verified); fixed `OrderService.cpp` flight-master travel why-line to preserve `"Farming <item>:"` / `"Guild farm <item>:"` prefix (`task.farmItem`); **`ga-probe` T2 PASS** on `server-fa` (`connect` **5/5**, `farm-order` **39/39**, **44/44 PASS**, 0 Lua errors, 0 new lines in `Errors.log`, report `_work\ga-probe\reports\20261212_162131\report.md`) |
+| 2026-12-13 | **Molten Core Majordomo→Ragnaros, raid teleport prep, sea-crossing/errand dock routing & reputation-faction check** (branch `fix/mc-raid-prep-voyage-errands`, `OrderDungeons.cpp`, `OrderSquads.cpp`, `OrderService.h/.cpp`, `OrderErrands.cpp`, `WorldIndex.cpp`): (1) `StepDungeonEvent` ignores event NPCs `> 60 yd` from `(boss.x, boss.y, boss.z)` before `!run.eventSince` and waits up to `NpcGoneMs` (`45 s`, `eventNpcWaitSince`) at the event spot before giving up so Molten Core raids walk to Ragnaros's lair instead of failing gossip against Majordomo during his 37 s defeat outro; submitting hostile bosses (`!WorldIndex::IsFriendlyFaction(template->faction, player)`) now credit `bossesDown` (counting Majordomo Executus as a boss while keeping template-friendly Uldaman dwarves skipped); (2) `UpdateSquad` evaluates `leaderTakesItIn` before `meeting`/`rejoining` and sets `squad.dungeonTeleportHold` so `Dungeons.Teleport` prep members drop `rejoinFar` travels/voyages immediately, join the raid group via `KeepSquadGroup`, hold ground via `StrategyProfile::Hold`, and clear stale rejoin/errand/vendor state in `StartDungeonGroup` (`BotDriver::LeaveTransport` before dungeon `TeleportTo`); (3) `FindErrand` checks real `WalkLength` for docks and `>= 400 yd` enders, `CrossingTowards` prefers departure docks reachable by short walk or known flight (e.g. Theramore when Auberdine FP is unknown), and `QuestLevel == -1` quests without unlearned class spells judge greyness by `MinLevel`; (4) `WorldIndex::IsFriendlyFaction` checks `fe->CanHaveReputation()` (`GetRank(fe) >= REP_NEUTRAL`) before `faction->IsHostileTo(*own)`, matching AzerothCore's `Unit::GetFactionReactionTo` so Neutral/Friendly reputation factions with static `hostileMask = 0x1` (Timbermaw Hold `ft=414`, Bloodsail, Syndicate, Gelkis/Magram) are usable for quest hand-ins, vendors, and route safety while opposite-team cities stay hostile via `BaseRepValue = -42000`. | **T1:** MSVC 2022 `RelWithDebInfo` `worldserver.exe` built and linked cleanly in `_work\build\bin\RelWithDebInfo\worldserver.exe` (`build-server.ps1 -SkipInstall`, 0 errors, 0 warnings); `tools/ga-probe/tests` **83/83 PASS**; `tools/tests` **38/38 PASS**; `git diff --check` clean. T2 owed after server restart + install (`build-server.ps1 -SkipBuild`). |

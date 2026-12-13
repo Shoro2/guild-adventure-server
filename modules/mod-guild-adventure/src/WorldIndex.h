@@ -26,6 +26,7 @@
 
 #include "ObjectGuid.h"
 #include "SharedDefines.h"
+#include <array>
 #include <functional>
 #include <optional>
 #include <string>
@@ -91,6 +92,7 @@ namespace GuildAdventure
     // A teleporter inside a map: an area trigger and where it puts whoever steps into it.
     struct LocalPortal
     {
+        uint32 triggerId = 0;
         float x = 0.0f, y = 0.0f, z = 0.0f, radius = 0.0f;
         float targetX = 0.0f, targetY = 0.0f, targetZ = 0.0f, targetO = 0.0f;
     };
@@ -208,12 +210,13 @@ public:
     [[nodiscard]] std::vector<GuildAdventure::SpawnPoint> GetQuestEnders(uint32 questId) const;
     // Spawn points that can drop an item quests ask for: creature and game object loot, directly or through one
     // reference table; rows flagged for the quest (QuestRequired) at any chance, ordinary loot from 10 % on.
-    [[nodiscard]] std::vector<GuildAdventure::SpawnPoint> GetItemSources(uint32 itemId) const;
+    [[nodiscard]] std::vector<GuildAdventure::SpawnPoint> GetItemSources(uint32 itemId, Player* forPlayer = nullptr) const;
     // The chance, in percent, that a source hands the item over (its loot row's; 0: not known). GetItemSources leaves
-    // out a source that has the item less than a fifth as often as the best one.
+    // out a source that has the item less than a fifth as often as the best one. With a player, objects whose lock it
+    // cannot open are no sources and do not count as the best one (a vein for a character without Mining).
     [[nodiscard]] float GetItemSourceChance(uint32 itemId, uint32 entry, bool gameObject) const;
     // The creature entries GetItemSources keeps for an item (no spawns: cheap).
-    [[nodiscard]] std::vector<uint32> GetItemSourceCreatures(uint32 itemId) const;
+    [[nodiscard]] std::vector<uint32> GetItemSourceCreatures(uint32 itemId, Player* forPlayer = nullptr) const;
     // Whether creatures drop the item often enough to hunt for it (quest items and the materials of profession
     // recipes are indexed). Cheap, unlike GetItemSources.
     [[nodiscard]] bool HasCreatureSources(uint32 itemId) const;
@@ -288,6 +291,14 @@ public:
     // Where the creatures of both lists walk when they patrol: a point every few yards of each one's path
     // (MobSpawn::patrol; spawn.spawnId says whose). A spot can be far from every spawn and on a patrol's way.
     [[nodiscard]] std::vector<GuildAdventure::MobSpawn> const& GetPatrolPoints(uint32 mapId) const;
+    // How far a creature on patrol walks from where it spawns: the farthest node of its waypoint path from the spawn
+    // point, in yards (0: it does not patrol). A hunting ground at the spawn point sees such a creature only now and then
+    // (the Devilsaurs of Un'Goro walk 300 to 1000 yards); the farm order follows it (OrderService::FindPatrolTarget).
+    [[nodiscard]] float GetPatrolExtent(ObjectGuid::LowType spawnId) const;
+    // The node of its patrol path farthest from its spawn (false: the spawn walks no path).
+    bool GetPatrolFarthest(ObjectGuid::LowType spawnId, float& x, float& y, float& z) const;
+    // Up to 3 spaced waypoints along its patrol path (1/4, 1/2, 3/4) so a hunting bot sweeps a long loop (FA-0).
+    void GetPatrolSweepPoints(ObjectGuid::LowType spawnId, std::vector<std::array<float, 3>>& out) const;
 
     // Whether the bot could go on from a crossing's arrival to the place it crosses for (OrderService::ArrivalCheckFor).
     using ArrivalCheck = std::function<bool(GuildAdventure::TravelLink const&)>;
@@ -387,6 +398,15 @@ private:
     std::unordered_map<uint32, std::vector<GuildAdventure::MobSpawn>> _mobSpawns;          // by map
     std::unordered_map<uint32, std::vector<GuildAdventure::MobSpawn>> _strongSpawns;       // by map
     std::unordered_map<uint32, std::vector<GuildAdventure::MobSpawn>> _patrolPoints;       // by map
+    struct PatrolReach
+    {
+        float extent = 0.0f;
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+        std::vector<std::array<float, 3>> sweep;
+    };
+    std::unordered_map<ObjectGuid::LowType, PatrolReach> _patrolExtents; // spawn -> farthest path node from it
     mutable std::vector<GuildAdventure::TravelLink> _links;
     mutable std::unordered_map<uint64, std::pair<uint32, uint32>> _spawnZones;             // (spawnId << 1) | GO -> zone, area
     void LookupSpawn(GuildAdventure::SpawnPoint const& spawn, uint32& zone, uint32& area) const;

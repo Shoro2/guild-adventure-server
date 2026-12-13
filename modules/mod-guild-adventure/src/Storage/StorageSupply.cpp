@@ -22,6 +22,7 @@
 #include "SpellAuras.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "StatWeights.h"
 #include "StorageService.h"
 #include "StringFormat.h"
 #include "Timer.h"
@@ -159,7 +160,7 @@ namespace
     // Whether the bot's settings let it take that kind out of the storage.
     bool MayTake(Settings const& settings, Kind kind)
     {
-        if (!settings.storageEnable)
+        if (!settings.storageEnable || !settings.storageAccess)
             return false;
         switch (kind)
         {
@@ -271,14 +272,17 @@ namespace
 
     // Ammunition out of the storage, for a hunter (the owner, 2026-11-13: [quote left out]): the best kind for the ranged weapon it holds that is no worse than what it
     // carries, up to its stock, when it carries less than half of it. The ammo slot follows. Other classes with a
-    // bow buy their one stack.
+    // bow buy their one stack. A hunter set to shoot the worst kind first takes the worst kind there, one set to a
+    // fixed kind that kind, counted by what it carries of it (Ammo::PreferenceOf, the owner 2026-12-08).
     std::string TakeAmmo(Player* bot)
     {
         std::string taken;
         uint32 amount = 0;
         if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(Ammo::BestInStorage(bot, &amount)))
         {
-            uint32 const have = Ammo::Count(bot);
+            uint32 fixed = 0;
+            uint32 const have = Ammo::PreferenceOf(bot, &fixed) == Ammo::Preference::Fixed && proto->ItemId == fixed ?
+                bot->GetItemCount(fixed) : Ammo::Count(bot);
             uint32 const wanted = Ammo::Stock(bot, proto);
             std::string error;
             if (have < wanted / 2)
@@ -314,6 +318,7 @@ namespace
         std::unordered_map<uint64, float> scores;
         uint8 scoreTab = 255;
         uint32 scoredAt = 0;
+        uint64 statWeightVersion = 0;
     };
     constexpr uint32 GearRetryMs = 10 * MINUTE * IN_MILLISECONDS;
 
@@ -462,6 +467,14 @@ namespace
             memory.scores.clear();
         }
         uint32 const now = std::max<uint32>(getMSTime(), 1);
+        uint64 const swVersion = sStatWeights.Version();
+        if (memory.statWeightVersion != swVersion)
+        {
+            memory.scores.clear();
+            memory.failed.clear();
+            memory.seen = 0;
+            memory.statWeightVersion = swVersion;
+        }
         if (uint8 const tab = BotDriver::SpecTab(bot);
             tab != memory.scoreTab || !memory.scoredAt || getMSTimeDiff(memory.scoredAt, now) >= ScoreKeepMs)
         {
@@ -675,7 +688,7 @@ bool StorageSupply::Conjures(Player const* bot, Kind kind)
 
 bool StorageSupply::Has(Player* bot, Kind kind)
 {
-    if (!bot || Conjures(bot, kind))
+    if (!bot || Conjures(bot, kind) || !MayTake(sBotSettings.For(bot), kind))
         return false;
     uint64 const key = (uint64(bot->GetGUID().GetCounter()) << 8) | uint64(kind);
     uint32 const now = std::max<uint32>(getMSTime(), 1);
@@ -741,7 +754,7 @@ std::string StorageSupply::UseBuffs(Player* bot)
     if (!bot || !bot->IsAlive() || bot->IsInCombat() || bot->IsMounted() || !bot->FindMap() || bot->GetMap()->IsDungeon())
         return "";
     Settings const settings = sBotSettings.For(bot);
-    if (!settings.storageEnable || (!settings.storageSupplyScrolls && !settings.storageSupplyElixirs))
+    if (!settings.storageEnable || !settings.storageAccess || (!settings.storageSupplyScrolls && !settings.storageSupplyElixirs))
         return "";
     uint32 const owner = sStorageService.GetOwnerOf(bot);
     if (!owner)
@@ -821,7 +834,7 @@ std::string StorageSupply::UseBuffs(Player* bot)
 std::string StorageSupply::Step(Player* bot)
 {
     Settings const settings = sBotSettings.For(bot);
-    if (!bot || !settings.storageEnable || (!settings.storageSupplyProvisions && !settings.storageSupplyGear))
+    if (!bot || !settings.storageEnable || !settings.storageAccess || (!settings.storageSupplyProvisions && !settings.storageSupplyGear))
         return "";
     if (!bot->IsAlive())
         return "";
@@ -863,6 +876,10 @@ uint32 StorageSupply::ProvisionsTarget(Player const* bot, bool drink)
     Settings const settings = sBotSettings.For(bot);
     if (drink && bot->getPowerType() != POWER_MANA)
         return 0;
+    // A value the guild leader set for "Food and drink it carries" wins over the caps below, for food and for drink
+    // (the owner, 2026-12-08, after players' reports that their bots carried 10 to 15 whatever they set).
+    if (sBotSettings.IsSet(bot->GetGUID(), Setting::ProvisionsStack))
+        return settings.provisionsStack;
     uint32 target = drink ? settings.provisionsDrinkStack : settings.provisionsStack;
 
     uint32 regularBagSlots = INVENTORY_SLOT_ITEM_END - INVENTORY_SLOT_ITEM_START; // 16-slot backpack

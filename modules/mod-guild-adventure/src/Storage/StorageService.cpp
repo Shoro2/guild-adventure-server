@@ -3,6 +3,7 @@
  */
 
 #include "StorageService.h"
+#include "DBCStores.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "Spell.h"
@@ -69,8 +70,12 @@ char const* GuildAdventure::StorageCategory(uint8 itemClass, uint8 subClass, uin
 {
     if (entry && StorageService::IsDarkmoonCard(entry))
         return "darkmoon";
+    if (entry && StorageService::IsSetToken(entry))
+        return "tokens";
     if (entry && StorageService::IsReputationTurnIn(entry))
         return "reputation";
+    if (entry && StorageService::IsCollectionPage(entry))
+        return "collection";
     switch (itemClass)
     {
         case ITEM_CLASS_TRADE_GOODS:
@@ -88,6 +93,7 @@ char const* GuildAdventure::StorageCategory(uint8 itemClass, uint8 subClass, uin
             }
         case ITEM_CLASS_GEM:        return "gems";
         case ITEM_CLASS_RECIPE:     return "recipes";
+        case ITEM_CLASS_GLYPH:      return "glyphs";
         case ITEM_CLASS_CONSUMABLE: return "consumables";
         case ITEM_CLASS_WEAPON:     return "weapons";
         case ITEM_CLASS_ARMOR:      return "armor";
@@ -343,47 +349,221 @@ bool StorageService::IsDarkmoonCard(uint32 entry)
 
 namespace
 {
-    // The reputation turn-ins (IsReputationTurnIn), found once from the quest data.
+    // Reputation turn-ins ("reputation") and raid/tier set tokens ("tokens"), derived once from quest, spell and
+    // ItemExtendedCost data into two disjoint sets:
+    // - TurnInItems (category "reputation"):
+    //   1. Items of repeatable/daily/weekly non-gear reputation quests (ZG coins, Scourgestones, Twilight Texts,
+    //      Abyssal crests/signets/scepters, Qiraji Lord's Insignia, Ancient Qiraji Artifact, Primal Hakkari Idol,
+    //      Punctured Voodoo Dolls, Argent Dawn insignias, etc.).
+    //   2. Quest/misc items whose On-Use spell has SPELL_EFFECT_REPUTATION (ZG Hakkari Bijous, Zandalar Honor Token,
+    //      Argent Dawn Valor Token, Commendation Badges).
+    // - SetTokenItems (category "tokens", the owner 2026-12-13):
+    //   1. Items required by reputation set-exchange quests rewarding rare/epic ItemSet pieces (AQ20/AQ40 bindings,
+    //      carapace/husk/diadem/circlet/hide/skin, rings/drapes/hilts, scarabs & idols; ZG Primal Hakkari armour
+    //      tokens; Naxx40 Desecrated T3 tokens & Wartorn scraps) or epic tokens of repeatable epic-weapon exchange
+    //      quests (AQ40 Imperial Qiraji Armaments & Regalia), unless also used by pure reputation quests.
+    //   2. Epic BoP vendor set tokens in ItemExtendedCost.dbc (TBC & WotLK Tier 4-10 set tokens).
     std::once_flag TurnInOnce;
     std::unordered_set<uint32> TurnInItems;
+    std::unordered_set<uint32> SetTokenItems;
 
-    void FindTurnIns()
+    bool IsSafeTurnInMisc(ItemTemplate const* proto)
     {
+        return proto->Class == ITEM_CLASS_MISC && proto->SubClass == ITEM_SUBCLASS_JUNK &&
+            !proto->HasFlag(ITEM_FLAG_HAS_LOOT) && !proto->LockID && !proto->Duration &&
+            proto->MaxCount == 0 && proto->Quality < ITEM_QUALITY_LEGENDARY;
+    }
+
+    template <typename Pred>
+    bool AnyQuestReward(Quest const* quest, Pred pred)
+    {
+        for (uint8 i = 0; i < QUEST_REWARDS_COUNT; ++i)
+            if (ItemTemplate const* r = quest->RewardItemId[i] ? sObjectMgr->GetItemTemplate(quest->RewardItemId[i]) : nullptr)
+                if (pred(r))
+                    return true;
+        for (uint8 i = 0; i < QUEST_REWARD_CHOICES_COUNT; ++i)
+            if (ItemTemplate const* r = quest->RewardChoiceItemId[i] ? sObjectMgr->GetItemTemplate(quest->RewardChoiceItemId[i]) : nullptr)
+                if (pred(r))
+                    return true;
+        return false;
+    }
+
+    bool RewardsSetPiece(Quest const* quest)
+    {
+        return AnyQuestReward(quest, [](ItemTemplate const* r)
+        {
+            return (r->Class == ITEM_CLASS_WEAPON || r->Class == ITEM_CLASS_ARMOR) &&
+                r->Quality >= ITEM_QUALITY_RARE && r->ItemSet != 0;
+        });
+    }
+
+    bool RewardsEpicWeapon(Quest const* quest)
+    {
+        return AnyQuestReward(quest, [](ItemTemplate const* r)
+        {
+            return r->Class == ITEM_CLASS_WEAPON && r->Quality == ITEM_QUALITY_EPIC;
+        });
+    }
+
+    void FindTurnInsAndTokens()
+    {
+        std::unordered_set<uint32> gearTokens;
         for (auto const& [id, quest] : sObjectMgr->GetQuestTemplates())
         {
-            if (!quest->IsRepeatable() && !quest->IsDailyOrWeekly())
-                continue;
             bool reputation = false;
             for (uint8 i = 0; i < QUEST_REPUTATIONS_COUNT; ++i)
                 if (quest->RewardFactionId[i] && (quest->RewardFactionValueId[i] || quest->RewardFactionValueIdOverride[i]))
                     reputation = true;
             if (!reputation)
                 continue;
+
+            bool const repeatable = quest->IsRepeatable() || quest->IsDailyOrWeekly();
+            bool const rewardsSet = RewardsSetPiece(quest);
+            bool const rewardsEpicWep = repeatable && !rewardsSet && RewardsEpicWeapon(quest);
+            if (!repeatable && !rewardsSet)
+                continue;
+
             for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
-                if (ItemTemplate const* proto = quest->RequiredItemId[i] ? sObjectMgr->GetItemTemplate(quest->RequiredItemId[i]) : nullptr)
-                    // Quest items only (what the storage refused, S3): Runecloth, which the Alliance's and the Horde's
-                    // cloth quartermasters take, is a trade good and stays one.
-                    if (proto->Class == ITEM_CLASS_QUEST || proto->Bonding == BIND_QUEST_ITEM || proto->Bonding == BIND_QUEST_ITEM1)
+            {
+                ItemTemplate const* proto = quest->RequiredItemId[i] ? sObjectMgr->GetItemTemplate(quest->RequiredItemId[i]) : nullptr;
+                if (!proto || proto->HasFlag(ITEM_FLAG_HAS_LOOT) || proto->LockID || proto->Duration)
+                    continue;
+                bool const questOrMisc = proto->Class == ITEM_CLASS_QUEST || IsSafeTurnInMisc(proto);
+                bool const isEpicWeaponToken = rewardsEpicWep && questOrMisc &&
+                    proto->Bonding != BIND_QUEST_ITEM && proto->Bonding != BIND_QUEST_ITEM1 &&
+                    !proto->StartQuest && proto->Quality == ITEM_QUALITY_EPIC;
+                if (rewardsSet || isEpicWeaponToken)
+                {
+                    if (questOrMisc && proto->Bonding != BIND_QUEST_ITEM && proto->Bonding != BIND_QUEST_ITEM1 &&
+                        !proto->StartQuest && proto->Quality >= ITEM_QUALITY_UNCOMMON && proto->Quality < ITEM_QUALITY_LEGENDARY)
+                        gearTokens.insert(proto->ItemId);
+                }
+                else if (repeatable)
+                {
+                    // Repeatable reputation quests (non-set, incl. Argent Dawn Insignia of the Dawn/Crusade):
+                    // quest items and non-unique BoP misc tokens. Trade goods (Runecloth) stay trade goods.
+                    if (proto->Class == ITEM_CLASS_QUEST || proto->Bonding == BIND_QUEST_ITEM || proto->Bonding == BIND_QUEST_ITEM1 ||
+                        (IsSafeTurnInMisc(proto) && proto->Bonding == BIND_WHEN_PICKED_UP))
                         TurnInItems.insert(proto->ItemId);
+                }
+            }
         }
-        LOG_INFO("module", "mod-guild-adventure: {} kinds of reputation turn-ins go into the guild storage (category Reputation turn-ins)",
-            TurnInItems.size());
+
+        // Items whose On-Use spell grants reputation directly (ZG Hakkari Bijous, Zandalar Honor Token, Argent Dawn
+        // Valor Token, Commendation Badges).
+        for (auto const& [entry, proto] : *sObjectMgr->GetItemTemplateStore())
+        {
+            if (proto.StartQuest || proto.Duration || proto.LockID || proto.HasFlag(ITEM_FLAG_HAS_LOOT))
+                continue;
+            if (proto.Class != ITEM_CLASS_QUEST && !IsSafeTurnInMisc(&proto))
+                continue;
+            for (auto const& use : proto.Spells)
+            {
+                if (use.SpellId <= 0 || use.SpellTrigger != ITEM_SPELLTRIGGER_ON_USE)
+                    continue;
+                SpellInfo const* spell = sSpellMgr->GetSpellInfo(uint32(use.SpellId));
+                if (!spell)
+                    continue;
+                for (SpellEffectInfo const& effect : spell->Effects)
+                    if (effect.Effect == SPELL_EFFECT_REPUTATION)
+                    {
+                        TurnInItems.insert(entry);
+                        break;
+                    }
+            }
+        }
+
+        // Quest-based gear tokens that do not also serve a pure repeatable non-gear reputation quest (keeps Abyssal
+        // Scepter and Insignias of the Dawn/Crusade in Reputation turn-ins while AQ/ZG/Naxx set tokens go to Set tokens).
+        for (uint32 entry : gearTokens)
+            if (!TurnInItems.count(entry))
+                SetTokenItems.insert(entry);
+
+        // Vendor ItemExtendedCost.dbc Tier 4-10 raid set tokens (epic BoP non-unique misc/quest tokens).
+        for (uint32 i = 0; i < sItemExtendedCostStore.GetNumRows(); ++i)
+        {
+            ItemExtendedCostEntry const* cost = sItemExtendedCostStore.LookupEntry(i);
+            if (!cost)
+                continue;
+            for (uint32 req : cost->reqitem)
+            {
+                if (!req || TurnInItems.count(req))
+                    continue;
+                ItemTemplate const* proto = sObjectMgr->GetItemTemplate(req);
+                if (!proto || proto->StartQuest || proto->Bonding != BIND_WHEN_PICKED_UP ||
+                    proto->Quality != ITEM_QUALITY_EPIC || proto->HasFlag(ITEM_FLAG_HAS_LOOT) ||
+                    proto->LockID || proto->Duration || proto->MaxCount != 0)
+                    continue;
+                if (proto->Class == ITEM_CLASS_QUEST || IsSafeTurnInMisc(proto))
+                    SetTokenItems.insert(req);
+            }
+        }
+
+        LOG_INFO("module", "mod-guild-adventure: {} kinds of reputation turn-ins (category Reputation turn-ins) and {} kinds of set tokens (category Set tokens) go into the guild storage",
+            TurnInItems.size(), SetTokenItems.size());
     }
 }
 
 bool StorageService::IsReputationTurnIn(uint32 entry)
 {
-    std::call_once(TurnInOnce, FindTurnIns);
+    std::call_once(TurnInOnce, FindTurnInsAndTokens);
     return TurnInItems.count(entry) != 0;
+}
+
+bool StorageService::IsSetToken(uint32 entry)
+{
+    std::call_once(TurnInOnce, FindTurnInsAndTokens);
+    return SetTokenItems.count(entry) != 0;
+}
+
+namespace
+{
+    // The pages of collections (IsCollectionPage), found once from the quest data.
+    std::once_flag PagesOnce;
+    std::unordered_set<uint32> PageItems;
+
+    void FindPages()
+    {
+        for (auto const& [id, quest] : sObjectMgr->GetQuestTemplates())
+        {
+            if (quest->IsRepeatable() || quest->IsDailyOrWeekly())
+                continue;
+            std::vector<uint32> pages;
+            bool set = true;
+            for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT && set; ++i)
+            {
+                uint32 const itemId = quest->RequiredItemId[i];
+                if (!itemId)
+                    continue;
+                ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+                set = proto && quest->RequiredItemCount[i] == 1 && proto->Class == ITEM_CLASS_QUEST && proto->Bonding == NO_BIND &&
+                    proto->GetMaxStackSize() > 1 && !proto->StartQuest &&
+                    std::find(pages.begin(), pages.end(), itemId) == pages.end();
+                if (set)
+                    pages.push_back(itemId);
+            }
+            if (set && pages.size() >= 3)
+                PageItems.insert(pages.begin(), pages.end());
+        }
+        LOG_INFO("module", "mod-guild-adventure: {} kinds of collection pages go into the guild storage (category Collection pages)",
+            PageItems.size());
+    }
+}
+
+bool StorageService::IsCollectionPage(uint32 entry)
+{
+    std::call_once(PagesOnce, FindPages);
+    return PageItems.count(entry) != 0;
 }
 
 char const* StorageService::RefuseReason(ItemTemplate const* proto)
 {
     if (!proto)
         return "unknown item";
-    // The Darkmoon Faire cards and decks are quest items to the game; they go in all the same (the owner, 2026-11-25).
+    // The Darkmoon Faire cards and decks, set tokens, reputation turn-ins and collection pages go in all the same.
     if ((proto->Class == ITEM_CLASS_QUEST || proto->Bonding == BIND_QUEST_ITEM || proto->Bonding == BIND_QUEST_ITEM1
-        || proto->StartQuest != 0) && !IsDarkmoonCard(proto->ItemId) && !IsReputationTurnIn(proto->ItemId))
+        || proto->StartQuest != 0) && !IsDarkmoonCard(proto->ItemId) && !IsSetToken(proto->ItemId) &&
+        !IsReputationTurnIn(proto->ItemId) && !IsCollectionPage(proto->ItemId))
         return "quest item";
     if (proto->HasFlag(ITEM_FLAG_CONJURED))
         return "conjured";
@@ -400,9 +580,10 @@ char const* StorageService::RefuseReason(Item const* item)
         return "no item";
     if (char const* reason = RefuseReason(item->GetTemplate()))
         return reason;
-    // (A soulbound reputation turn-in, the Scourgestones, goes in all the same: it comes out bound to the one who takes
-    // it, as a never-worn piece does. The owner, 2026-11-25, RT1.)
-    if (item->IsBoundAccountWide() || (item->IsSoulBound() && !sStorageService.TakesUnworn(item) && !IsReputationTurnIn(item->GetEntry())))
+    // (Soulbound reputation turn-ins and raid set tokens go in all the same: they come out bound to the one who takes
+    // them, as a never-worn piece does. The owner, 2026-11-25 RT1 & 2026-12-13.)
+    if (item->IsBoundAccountWide() || (item->IsSoulBound() && !sStorageService.TakesUnworn(item) &&
+        !IsReputationTurnIn(item->GetEntry()) && !IsSetToken(item->GetEntry())))
         return "soulbound";
     if (item->IsWrapped())
         return "wrapped";
@@ -449,6 +630,16 @@ uint32 StorageService::GetOwnerOf(Player const* player) const
     std::lock_guard<std::mutex> lock(_lock);
     auto itr = _ownerByGuild.find(guildId);
     return itr == _ownerByGuild.end() ? 0 : itr->second;
+}
+
+bool StorageService::HasAccess(Player const* player) const
+{
+    return player && IsModuleEnabled() && GetSettings().storageEnable && sBotSettings.IsOn(player, Setting::StorageAccess);
+}
+
+uint32 StorageService::GetStorageOwnerOf(Player const* player) const
+{
+    return HasAccess(player) ? GetOwnerOf(player) : 0;
 }
 
 void StorageService::Touch(Player const* player)
@@ -753,7 +944,7 @@ bool StorageService::TakesUnworn(Item const* item) const
         owner = itr->second;
     }
     Player* holder = item->GetOwner();
-    return holder && GetOwnerOf(holder) == owner && sBotSettings.IsOn(holder, Setting::StorageUnwornBound);
+    return holder && GetOwnerOf(holder) == owner && HasAccess(holder) && sBotSettings.IsOn(holder, Setting::StorageUnwornBound);
 }
 
 void StorageService::MarkFromStorage(Player* holder, Item* item)
@@ -794,6 +985,11 @@ uint32 StorageService::DepositItem(Player* player, Item* item, std::string& erro
     if (!owner)
     {
         error = "not a guild character";
+        return 0;
+    }
+    if (!IsOwnerOrder() && !HasAccess(player))
+    {
+        error = "storage access is off";
         return 0;
     }
     if (!item || item->GetOwnerGUID() != player->GetGUID() || !IsInBags(player, item))
@@ -918,6 +1114,11 @@ uint32 StorageService::Withdraw(Player* player, uint32 entry, int32 randomProper
     if (!owner)
     {
         error = "not a guild character";
+        return 0;
+    }
+    if (!IsOwnerOrder() && !HasAccess(player))
+    {
+        error = "storage access is off";
         return 0;
     }
     ItemTemplate const* proto = sObjectMgr->GetItemTemplate(entry);
@@ -1054,7 +1255,7 @@ void StorageService::OnCheckReagent(Player* player, uint32 itemId, uint32 count,
 {
     if (enough || !GetSettings().storageReagents)
         return;
-    uint32 const owner = GetOwnerOf(player);
+    uint32 const owner = IsOwnerOrder() ? GetOwnerOf(player) : GetStorageOwnerOf(player);
     if (!owner)
         return;
     uint32 const inBags = player->GetItemCount(itemId);
@@ -1073,7 +1274,7 @@ void StorageService::OnTakeReagent(Player* player, uint32 itemId, uint32& count)
 {
     if (!GetSettings().storageReagents)
         return;
-    uint32 const owner = GetOwnerOf(player);
+    uint32 const owner = IsOwnerOrder() ? GetOwnerOf(player) : GetStorageOwnerOf(player);
     if (!owner)
         return;
     uint32 const inBags = player->GetItemCount(itemId);

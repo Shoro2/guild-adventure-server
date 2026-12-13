@@ -37,11 +37,11 @@ namespace GuildAdventure::FightProfiles
 {
     // Limits (FC7).
     constexpr uint32 MaxProfilesPerClass = 20;
-    // The role a template is made for (ga_fight_template.role): a solo or damage template, or one for a group's tank
-    // or healer (FightProfiles::DefaultFor).
-    enum TemplateRole : uint8 { TemplateSolo = 0, TemplateTank = 1, TemplateHeal = 2 };
+    // The role a template is made for (ga_fight_template.role): a solo template, a group tank, a group healer, or a
+    // dedicated group-DPS template (FightProfiles::DefaultFor).
+    enum TemplateRole : uint8 { TemplateSolo = 0, TemplateTank = 1, TemplateHeal = 2, TemplateGroupDps = 3 };
     constexpr uint32 MaxRulesPerProfile = 60;
-    constexpr uint32 MaxConditionsPerRule = 6;
+    constexpr uint32 MaxConditionsPerRule = 8;
     constexpr uint32 MaxOptionsPerProfile = 12;
     constexpr std::size_t MaxProfileName = 48;
     constexpr std::size_t MaxProfileNote = 200;
@@ -93,15 +93,17 @@ namespace GuildAdventure::FightProfiles
         Current = 0,   // the bot's current target (mod-playerbots' "current target")
         Self = 1,
         Pet = 2,
-        Lowest = 3,    // the member of its group (itself included) with the least health in percent
+        Lowest = 3,    // the member of its group (itself included) with the least effective health that meets conditions
         Tank = 4,      // the tank of its group
-        Enemy = 5      // a creature of the fight that meets the rule's target conditions
+        Enemy = 5,     // a creature of the fight that meets the rule's target conditions
+        Cluster = 6    // the ally (for positive/heal spells) or enemy (for hostile spells) with the largest cluster in AoE radius
     };
 
     enum RuleFlags : uint8
     {
         RuleOncePerTarget = 0x01,  // not again on the same target until it changes
-        RuleNotTwiceInARow = 0x02  // not again right after itself
+        RuleNotTwiceInARow = 0x02, // not again right after itself
+        RuleForceCast = 0x04       // emergency rule: may interrupt an ongoing cast of the bot itself
     };
 
     enum class CompareOp : uint8
