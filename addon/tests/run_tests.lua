@@ -3046,6 +3046,86 @@ Test("configurable stat weights UI & protocol", function()
     Pump(0.2)
 end)
 
+Test("settings and bug report edit boxes keep focus across live refreshes", function()
+    -- Regression test for v0.3.0 player report: RefreshSettings hid all subviews before showing the active one,
+    -- which in 3.3.5a clears keyboard focus from any focused EditBox inside the panel on every background UI refresh
+    -- and immediately reverts typed numbers back to the server value.
+    GA.UI.ShowSettingsView("behaviour")
+    Pump(0.4)
+    local numBox, searchBox
+    for _, o in ipairs(Stub.Objects()) do
+        if rawget(o, "__type") == "EditBox" and o:IsVisible() then
+            if o:GetWidth() == 70 and not numBox then
+                numBox = o
+            elseif o:GetWidth() == 150 and not searchBox then
+                searchBox = o
+            end
+        end
+    end
+    Check(numBox ~= nil, "Settings > Bot behaviour has a visible numeric EditBox")
+    if numBox then
+        numBox:SetFocus()
+        Check(Stub.focus == numBox and numBox.gaFocused == true, "behaviour numeric EditBox gained focus")
+        numBox:SetText("77")
+        GA.UI.RefreshNow()
+        Pump(0.4)
+        Check(Stub.focus == numBox and numBox.gaFocused == true, "behaviour numeric EditBox keeps focus across UI refresh")
+        Equal(numBox:GetText(), "77", "behaviour numeric EditBox preserves typed digits across UI refresh")
+        numBox:ClearFocus()
+    end
+    Check(searchBox ~= nil, "Settings > Bot behaviour has a visible search EditBox")
+    if searchBox then
+        searchBox:SetFocus()
+        searchBox:SetText("rest")
+        GA.UI.RefreshNow()
+        Pump(0.4)
+        Check(Stub.focus == searchBox and searchBox.gaFocused == true, "behaviour search EditBox keeps focus across UI refresh")
+        Equal(searchBox:GetText(), "rest", "behaviour search EditBox preserves typed query across UI refresh")
+        searchBox:SetText("")
+        searchBox:ClearFocus()
+        GA.UI.RefreshNow()
+        Pump(0.2)
+    end
+
+    GA.UI.ShowSettingsView("statweights")
+    Pump(0.5)
+    local swBox
+    for _, o in ipairs(Stub.Objects()) do
+        if rawget(o, "__type") == "EditBox" and o:IsVisible() and o:GetWidth() == 64 then
+            swBox = o
+            break
+        end
+    end
+    Check(swBox ~= nil, "Settings > Stat weights has a visible numeric EditBox")
+    if swBox then
+        swBox:SetFocus()
+        Check(Stub.focus == swBox and swBox.gaFocused == true, "stat weight EditBox gained focus")
+        swBox:SetText("4.25")
+        GA.UI.RefreshNow()
+        Pump(0.4)
+        Check(Stub.focus == swBox and swBox.gaFocused == true, "stat weight EditBox keeps focus across UI refresh")
+        Equal(swBox:GetText(), "4.25", "stat weight EditBox preserves typed value across UI refresh")
+        swBox:ClearFocus()
+    end
+
+    GA.db.ui.bugAutoScreenshot = false
+    GA.UI.OpenBugReport()
+    local dlg = _G.GuildAdventureBugReportFrame
+    dlg.catButtons[3]:Click() -- Quest
+    Pump(0.2)
+    dlg.questEdit:SetFocus()
+    dlg.questEdit:SetText("109")
+    GA.UI.RefreshNow()
+    Pump(0.2)
+    Check(Stub.focus == dlg.questEdit and dlg.questEdit.gaFocused == true, "bug report quest EditBox keeps focus across refresh")
+    Equal(dlg.questEdit:GetText(), "109", "bug report quest EditBox preserves typed ID across refresh")
+    dlg.questEdit:ClearFocus()
+    GA.UI.CloseBugReport()
+    GA.db.ui.bugAutoScreenshot = true
+    GA.UI.ShowSettingsView("behaviour")
+    Pump(0.2)
+end)
+
 Test("textures used", function()
     local list = {}
     for path in pairs(Stub.textures) do

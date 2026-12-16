@@ -2,6 +2,27 @@
 
 All notable changes to Guild Adventure are documented here.
 
+## v0.3.1 (2026-12-16)
+
+### Addon UI hotfix
+- **Fixed Settings screen number and search inputs:** background UI refreshes in `v0.3.0` hid the active Settings subview before re-showing it, which immediately cleared keyboard focus in 3.3.5a and reverted typed numbers back to the server value. Settings (**Bot behaviour**, **Stat weights**) and **Report a Bug** context inputs now keep focus cleanly while typing across live updates, backed by new focus-preservation regression tests.
+
+### Dungeons and raids
+- **Encounter and room-clear fixes:** cleared post-wipe event-object deadlocks (such as Razorfen Downs *Tuten'kash* gong waves); triggered neutral-until-approached bosses (Zul'Farrak *Witch Doctor Zum'rah*); added LoS/doorway escape for Scarlet Monastery Library *Arcanist Doan* Detonation and improved ranged caster uptime in *Herod*'s arena; added Sunken Temple *Shade of Eranikus* room clear and Blackrock Depths *Emperor Dagran Thaurissan* throne-room clear; added Dire Maul West *Tendris Warpwood* formation room clear (7× *Ironbark Protector*); extended UBRS *Pyroguard Emberseer* altar wake-up grace while the group fights Incarcerators or the boss animates.
+- **Safer group pulls, healers and pets:** prevented tank rescues and melee DPS switches from charging through unpulled trash packs (e.g. Scholomance *Chamber of Summoning*) and added doorway step-back for approaching patrols; fixed healer AoE spell parameter handling and tightened dungeon pet leash recovery.
+
+### Questing, escorts and events
+- **Escort and follower reliability:** tracked transforming escort NPCs by live GUID across template swaps (*Rescue From Jaedenar*); disabled oscillation breaks, out-of-combat roamer detours/pauses and away-walking rests during active escorts (*Chasing A-Me 01*, *Bodyguard for Hire*) with direct catch-up movement when follow stalls; fixed *A Little Help From My Friends* follower recovery after combat flees.
+- **Scripted events, container quests and timed quests:** fixed same-tick event tracking on direct quest accepts (*Gerenzo's Orders*) and brawl event reset retries (*The Missing Diplomat*); added self-serve chest opening for spell-reagent combine quests (*Pamela's Doll*); added an authentic event plan for *Freedom for All Creatures* (Sprite Darter Cage Door) and Priest *Garments of the Light* heals; skipped cross-zone timed quests during passing pickups and capital sweeps (*A Meal Served Cold*); unlocked container-object camp quests (*The Forgotten Heirloom*); preserved same-continent completed grey quests while quest-log slots allow; fixed Cooking fire stand-off errors and unique-item loot loops.
+
+### Navigation, flights and open-world stability
+- **Hostile town avoidance and bypass roads:** scaled faction-guard reach and outer-gate detection (Camp Mojache, Hammerfall) and added curated navmesh bypass links in Feralas and Arathi Highlands, plus Searing Gorge broken-node cleanup and Slag Pit cave-overhang filtering.
+- **Goblin Inns, cities, caves and islands:** added and deepened verified navmesh bridges (`ga_path_bridge.sql`) for Mudsprocket, Gadgetzan and Everlook Goblin Inns alongside endpoint reach checks; eliminated Stormwind Trade District/Canal bridge oscillation; fixed Booty Bay multi-level decks, underwater wreck-mob freezes, mining catch-up stuck counters, and squad level-gap follow stalls; added full-navmesh underground cave walkouts (e.g. Silithus Hive'Regal) before falling back to rescues; improved starter-zone capital flight reach and offshore-island cross-continent flights (Feathermoon Stronghold).
+- **Storage log clarity:** BoP reputation turn-ins and raid set tokens deposited into Guild Storage now log clearly as reputation turn-ins / raid set tokens.
+
+### Installer (`guild-adventure-local`)
+- Updated `installer/release.json` for `v0.3.1`; preserves server defaults (`InstantFlightPaths = 0`, `AllFlightPaths = 0`, `PreventAFKLogout = 2`, `Playerbots.AltMaintenanceGlyphs = 0`), accounts, characters, databases and saved rates across updates.
+
 ## v0.3.0 (2026-12-13)
 
 ### Combat, fight profiles, pets and racials

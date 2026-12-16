@@ -70,10 +70,13 @@ namespace
     // neighbourhood covers it.
     constexpr float CellSize = 64.0f;
     // Towns of the other side (RoadMap::InHostileTown).
-    constexpr float TownCellYards = 24.0f;   // the grid the closed ground is kept in
-    constexpr float TownFolkYards = 70.0f;   // its people stand this near to one another
-    constexpr uint32 TownMinFolk = 3;        // and are at least this many
-    constexpr float TownYards = 60.0f;       // the ground this far around each of them is closed
+    constexpr float TownCellYards = 24.0f;     // the grid the closed ground is kept in
+    constexpr float TownFolkYards = 70.0f;     // its people stand this near to one another
+    constexpr uint32 TownMinFolk = 3;          // and are at least this many
+    constexpr float TownGateGuardYards = 50.0f; // 2+ enemy faction guards standing at a town gatepost (e.g. Camp Mojache east gate; NAV-13)
+    constexpr float TownOutpostYards = 140.0f;  // outer gate guards belonging to a nearby hostile town cluster
+    constexpr float TownYards = 60.0f;         // the ground this far around each of them is closed
+    constexpr float TownDangerFactor = 1000.0f; // overwhelming Dijkstra deterrent so routes detour around hostile towns (NAV-13)
     // Creatures this close to one point of a way stand "on" it and come together; from CrowdMin of them a link costs
     // more for anyone they would still attack (not more than CrowdLevelsBelow under the walker).
     // (18 yd, was 14: the three Defias at the Alexston farm that killed a level-20 mage stand 8 yd apart, and the way
@@ -94,7 +97,11 @@ namespace
     // one place of its round at a time, and the roamer rules meet it where it is (keep away, walk around, wait for it to
     // pass). On the map its whole round was a wall: Somnus, a lone elite whose round rings the Pool of Tears, closed the
     // south shore of the Swamp of Sorrows to every travel of a level-46 bot (L24, 2026-12-03).
+    // Zone-spanning formation road patrols (>= FormationPatrolRound, e.g. Haren Swifthoof's 2200-yd Horde patrol along
+    // Loch Modan's main road; QR-20b) also cover only one spot at a time and are handled live by the roamer/lookout
+    // rules rather than stamping a permanent 2 km elite wall across the whole zone's highway.
     constexpr float LonePatrolRound = 400.0f;
+    constexpr float FormationPatrolRound = 900.0f;
     // Elites count this many levels higher, bosses more. Nine (four until 2026-11-21, three until 2026-11-14): every
     // elite down to five levels below the walker reaches the four levels from which a way is walked around or refused
     // (the owner: [quote left out]; with
@@ -239,6 +246,7 @@ void RoadMap::IndexHostiles()
     {
         uint32 mapId;
         float x, y;
+        bool guardLike = false;
     };
     std::vector<Folk> folk[2]; // by the team they are hostile to: the other side's people
     // Who only stands there during a holiday is nobody's town: the fire keeper, revelers and scorchling of a Midsummer
@@ -264,7 +272,12 @@ void RoadMap::IndexHostiles()
             {
                 bool const toAlliance = side->IsHostileTo(*alliance), toHorde = side->IsHostileTo(*horde);
                 if (toAlliance != toHorde)
-                    folk[toAlliance ? 0 : 1].push_back({ data.mapid, data.posX, data.posY });
+                {
+                    bool const guardLike = (cinfo->flags_extra & CREATURE_FLAG_EXTRA_GUARD) != 0 ||
+                        (cinfo->maxlevel >= 40 && !(cinfo->flags_extra & CREATURE_FLAG_EXTRA_CIVILIAN) &&
+                         !(cinfo->unit_flags & (UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_IMMUNE_TO_PC)));
+                    folk[toAlliance ? 0 : 1].push_back({ data.mapid, data.posX, data.posY, guardLike });
+                }
             }
         // Who only stands there during a holiday is no danger the rest of the year (the Flame Eaters of the Midsummer fires,
         // level 42-60): WorldIndex leaves such spawns out of everything else already. (The look-out still sees what stands
@@ -304,6 +317,12 @@ void RoadMap::IndexHostiles()
         hostile.z = data.posZ;
         hostile.wander = data.movementType == RANDOM_MOTION_TYPE ? std::clamp(data.wander_distance, 0.0f, MaxWander) * WanderShare : 0.0f;
         hostile.reach = aggro + ReachSlack + hostile.wander;
+        // High-level faction town guards (e.g. Camp Mojache Braves, level 65) aggro lower-level opposite-faction
+        // travelers up to the core's 45 yd cap (Unit::GetAttackDistance adds +1 yd per level difference); give them
+        // full guard reach so adjacent roads cannot pass 35-45 yd beside a gatehouse unnoticed (NAV-13).
+        if ((hostile.teams == 1 || hostile.teams == 2) &&
+            ((cinfo->flags_extra & CREATURE_FLAG_EXTRA_GUARD) || cinfo->maxlevel >= 45))
+            hostile.reach = std::max(hostile.reach, 45.0f);
         hostile.faction = cinfo->faction;
 
         // A creature on patrol is a danger wherever it walks, not only where it spawns (Emogg the Crusher walks from
@@ -314,8 +333,9 @@ void RoadMap::IndexHostiles()
         if (path)
             for (std::size_t i = 1; i < path->Nodes.size(); ++i)
                 round += Dist2d(path->Nodes[i - 1].X, path->Nodes[i - 1].Y, path->Nodes[i].X, path->Nodes[i].Y);
-        bool const lone = path && !hostile.water && round >= LonePatrolRound &&
-            !sFormationMgr->CreatureGroupMap.count(spawnId) && !sFormationMgr->CreatureGroupMembers.count(spawnId);
+        bool const inFormation = sFormationMgr->CreatureGroupMap.count(spawnId) || sFormationMgr->CreatureGroupMembers.count(spawnId);
+        bool const lone = path && !hostile.water &&
+            ((!inFormation && round >= LonePatrolRound) || round >= FormationPatrolRound);
         if (!lone)
             _hostiles[CellKey(data.mapid, data.posX, data.posY)].push_back(hostile);
         if (!path)
@@ -386,12 +406,16 @@ void RoadMap::IndexHostiles()
         for (std::size_t i = 0; i < folk[side].size(); ++i)
             byCell[CellKey(folk[side][i].mapId, folk[side][i].x, folk[side][i].y)].push_back(i);
         int const cells = int(std::ceil(TownFolkYards / CellSize));
+        int const outpostCells = int(std::ceil(TownOutpostYards / CellSize));
         int const reach = int(std::ceil(TownYards / TownCellYards)) + 1;
-        for (Folk const& one : folk[side])
+        std::vector<bool> inTown(folk[side].size(), false);
+        for (std::size_t i = 0; i < folk[side].size(); ++i)
         {
+            Folk const& one = folk[side][i];
             uint32 together = 0;
-            for (int dx = -cells; dx <= cells && together < TownMinFolk; ++dx)
-                for (int dy = -cells; dy <= cells && together < TownMinFolk; ++dy)
+            uint32 gateGuards = 0;
+            for (int dx = -cells; dx <= cells && together < TownMinFolk && gateGuards < 2; ++dx)
+                for (int dy = -cells; dy <= cells && together < TownMinFolk && gateGuards < 2; ++dy)
                 {
                     auto const cell = byCell.find(CellKey(one.mapId, one.x + float(dx) * CellSize, one.y + float(dy) * CellSize));
                     if (cell == byCell.end())
@@ -399,12 +423,48 @@ void RoadMap::IndexHostiles()
                     for (std::size_t other : cell->second)
                     {
                         float const ex = folk[side][other].x - one.x, ey = folk[side][other].y - one.y;
-                        if (ex * ex + ey * ey <= TownFolkYards * TownFolkYards)
+                        float const d2 = ex * ex + ey * ey;
+                        if (d2 <= TownFolkYards * TownFolkYards)
                             ++together; // itself included
+                        if (one.guardLike && folk[side][other].guardLike && d2 <= TownGateGuardYards * TownGateGuardYards)
+                            ++gateGuards;
                     }
                 }
-            if (together < TownMinFolk)
+            if (together >= TownMinFolk || gateGuards >= 2)
+                inTown[i] = true;
+        }
+        // Also fold outer faction gate guards standing within TownOutpostYards of a confirmed town cluster into the
+        // town's closed ground so outlying entrances (e.g. Camp Mojache's east gate) are never left open (NAV-13).
+        std::vector<bool> finalTown = inTown;
+        for (std::size_t i = 0; i < folk[side].size(); ++i)
+        {
+            if (finalTown[i] || !folk[side][i].guardLike)
                 continue;
+            Folk const& one = folk[side][i];
+            for (int dx = -outpostCells; dx <= outpostCells && !finalTown[i]; ++dx)
+                for (int dy = -outpostCells; dy <= outpostCells && !finalTown[i]; ++dy)
+                {
+                    auto const cell = byCell.find(CellKey(one.mapId, one.x + float(dx) * CellSize, one.y + float(dy) * CellSize));
+                    if (cell == byCell.end())
+                        continue;
+                    for (std::size_t other : cell->second)
+                    {
+                        if (!inTown[other])
+                            continue;
+                        float const ex = folk[side][other].x - one.x, ey = folk[side][other].y - one.y;
+                        if (ex * ex + ey * ey <= TownOutpostYards * TownOutpostYards)
+                        {
+                            finalTown[i] = true;
+                            break;
+                        }
+                    }
+                }
+        }
+        for (std::size_t i = 0; i < folk[side].size(); ++i)
+        {
+            if (!finalTown[i])
+                continue;
+            Folk const& one = folk[side][i];
             ++townFolk[side];
             int32 const cx = int32(std::floor(one.x / TownCellYards)), cy = int32(std::floor(one.y / TownCellYards));
             for (int dx = -reach; dx <= reach; ++dx)
@@ -483,10 +543,13 @@ uint8 RoadMap::CrowdAt(uint32 mapId, float x, float y, float z, TeamId team, uin
     uint32 count = 0;
     int8 deep = -1;
     level = 0;
-    // The group comes when one of it does: someone at the point has to be within the reach of one of them. (With the
-    // server's aggro rate at 0.5 a standing creature reaches 14 yd with the slack; the group around it, CrowdRange,
-    // joins through the core's assistance.)
-    bool touched = false;
+    // The group comes when one of it does: someone at the point has to be within the reach of one of them, and only
+    // creatures within assistance distance of a touched creature (or also touching the road) actually come together
+    // instead of summing scattered spawns 30-50 yd apart across both sides of a wide road (QR-20b).
+    constexpr float RoadAssistYards = 16.0f;
+    constexpr float RoadAssistHeight = 10.0f;
+    std::vector<Hostile const*> touchedList;
+    std::vector<Hostile const*> candidates;
     std::vector<Hostile const*> members; // those hostile to one side only, for the chain below
     for (int dx = -1; dx <= 1; ++dx)
         for (int dy = -1; dy <= 1; ++dy)
@@ -501,23 +564,45 @@ uint8 RoadMap::CrowdAt(uint32 mapId, float x, float y, float z, TeamId team, uin
                 float const ex = hostile.x - x, ey = hostile.y - y;
                 float const ez = z > NoHeight ? hostile.z - z : 0.0f;
                 float const d2 = ex * ex + ey * ey + ez * ez;
-                // (A creature that walks about meets the others that far from its spawn: the Scorpid Terrors of the
-                // Shimmering Flats stand 22 to 40 yd apart and wander 30 yd, so they come two at a time; no group was
-                // counted on the way through them, and a level-31 druid died to two of level 34 there, 2026-11-25.)
                 float const range = CrowdRange + hostile.wander;
                 if (d2 > range * range || (hostile.water && !SwimmerCounts(mapId, hostile.z, x, y, z, deep)))
                     continue;
-                ++count;
-                level = std::max(level, hostile.level);
-                touched = touched || d2 <= hostile.reach * hostile.reach;
-                if (hostile.teams == bit)
-                    members.push_back(&hostile);
+                if (d2 <= hostile.reach * hostile.reach)
+                    touchedList.push_back(&hostile);
+                else
+                    candidates.push_back(&hostile);
             }
         }
-    if (!touched)
+    if (touchedList.empty())
     {
         level = 0;
         return 0;
+    }
+    for (Hostile const* t : touchedList)
+    {
+        ++count;
+        level = std::max(level, t->level);
+        if (t->teams == bit)
+            members.push_back(t);
+    }
+    for (Hostile const* c : candidates)
+    {
+        bool linked = false;
+        for (Hostile const* t : touchedList)
+        {
+            float const dx = c->x - t->x, dy = c->y - t->y;
+            if (dx * dx + dy * dy <= RoadAssistYards * RoadAssistYards && std::fabs(c->z - t->z) <= RoadAssistHeight)
+            {
+                linked = true;
+                break;
+            }
+        }
+        if (!linked)
+            continue;
+        ++count;
+        level = std::max(level, c->level);
+        if (c->teams == bit)
+            members.push_back(c);
     }
     // The soldiers of one side call one another: a creature in a fight calls those of its kind within 10 yd, and again
     // every few seconds from wherever it is (Creature::CallAssistance, CreatureFamilyAssistancePeriod), so one of a post
@@ -712,6 +797,11 @@ uint8 RoadMap::DangerAt(uint32 mapId, float x, float y, TeamId team, float z, fl
                 if (!(hostile.teams & bit) || level <= int32(danger))
                     continue;
                 float const ex = hostile.x - x, ey = hostile.y - y;
+                // When only an estimated line height (`waterZ`) is available (off-graph road legs), still reject
+                // creatures separated by sheer mountain cliffs (> 65 yd vertical, e.g. Badlands Uldaman 190 yd below
+                // Loch Modan Stonesplinter Valley; QR-20b) while preserving normal hillside detection.
+                if (z <= NoHeight && waterZ > NoHeight && !hostile.water && std::fabs(hostile.z - waterZ) > 65.0f)
+                    continue;
                 float const ez = z > NoHeight ? hostile.z - z : 0.0f;
                 float const d2 = ex * ex + ey * ey + ez * ez;
                 float const range = hostile.reach + DangerFalloff * DangerFalloffLevels;
@@ -1954,10 +2044,11 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         return campRefuses(link.campWalker[team], link.campLevel[team]) && !campExempt(link.campX[team], link.campY[team]);
     };
     // (The walks off the graph, to the first node and from the last one.)
-    auto legCamp = [&](float x1, float y1, float x2, float y2, float skipStart, float stopBefore, std::pair<uint8, uint8>& found)
+    auto legCamp = [&](float x1, float y1, float z1, float x2, float y2, float z2, float skipStart, float stopBefore,
+        std::pair<uint8, uint8>& found)
     {
         Risk::CampAt camp;
-        if (!canTake || !Risk::LegEntersCamp(mapId, x1, y1, x2, y2, team, level, &camp, nullptr, skipStart, stopBefore) ||
+        if (!canTake || !Risk::LegEntersCamp(mapId, x1, y1, x2, y2, team, level, &camp, nullptr, skipStart, stopBefore, z1, z2) ||
             !campRefuses(camp.walkerLevel, camp.level))
             return false;
         found = { uint8(std::min<uint16>(camp.count, 255)), camp.level };
@@ -2101,7 +2192,8 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         // destination when there is one.
         float const distance = Dist2d(x1, y1, x2, y2);
         float const weighted = std::min(distance, OffRoadNear) * OffRoadFactor + std::max(0.0f, distance - OffRoadNear) * OffRoadFarFactor;
-        return weighted * DangerFactor(int32(danger) - int32(level)) * (lineAvoided(x1, y1, x2, y2) ? AvoidedFactor : 1.0f);
+        float const dangerMult = danger >= TownDanger ? TownDangerFactor : DangerFactor(int32(danger) - int32(level));
+        return weighted * dangerMult * (lineAvoided(x1, y1, x2, y2) ? AvoidedFactor : 1.0f);
     };
 
     // Dijkstra from the start over the nodes; the destination is reached from any of the end nodes.
@@ -2136,11 +2228,11 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         uint8 danger = 0, crowdLevel = 0;
         float initCost = legCost(fromX, fromY, fromZ, _nodes[node].x, _nodes[node].y, _nodes[node].z, danger,
             _nodes[node].transport && (fromZ > WaterSlack || distance <= DeckNear));
-        uint8 const crowd = CrowdAlong(mapId, fromX, fromY, _nodes[node].x, _nodes[node].y, team, crowdLevel, NoHeight, NoHeight,
+        uint8 const crowd = CrowdAlong(mapId, fromX, fromY, _nodes[node].x, _nodes[node].y, team, crowdLevel, fromZ, _nodes[node].z,
             startStretch);
         std::pair<uint8, uint8> camp;
-        bool const camped = legCamp(fromX, fromY, _nodes[node].x, _nodes[node].y, ownCamp ? startStretch : 0.0f, 0.0f, camp) ||
-            nodeInCamp(_nodes[node]);
+        bool const camped = legCamp(fromX, fromY, fromZ, _nodes[node].x, _nodes[node].y, _nodes[node].z, ownCamp ? startStretch : 0.0f,
+            0.0f, camp) || nodeInCamp(_nodes[node]);
         if (camped)
             startCamp[node] = camp.first ? camp : std::pair<uint8, uint8>{ 3, uint8(level) };
         bool const penalized = camped || refuses(crowd, crowdLevel);
@@ -2180,10 +2272,10 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         // end legs (> 160 yd) so Dijkstra stays on streets/roads instead of cutting across cliffs or canals.
         if (allowClosePenalty && hasCloseEnd && distance > 160.0f)
             endCost[node] *= 5.0f;
-        uint8 const crowd = CrowdAlong(mapId, toX, toY, _nodes[node].x, _nodes[node].y, team, crowdLevel, NoHeight, NoHeight, EndStretch);
+        uint8 const crowd = CrowdAlong(mapId, toX, toY, _nodes[node].x, _nodes[node].y, team, crowdLevel, toZ, _nodes[node].z, EndStretch);
         std::pair<uint8, uint8> camp;
-        bool const camped = legCamp(_nodes[node].x, _nodes[node].y, toX, toY, 0.0f, destCamp ? EndStretch : 0.0f, camp) ||
-            nodeInCamp(_nodes[node]);
+        bool const camped = legCamp(_nodes[node].x, _nodes[node].y, _nodes[node].z, toX, toY, toZ, 0.0f,
+            destCamp ? EndStretch : 0.0f, camp) || nodeInCamp(_nodes[node]);
         if (camped)
             endCamp[node] = camp.first ? camp : std::pair<uint8, uint8>{ 3, uint8(level) };
         bool const penalized = camped || refuses(crowd, crowdLevel);
@@ -2328,8 +2420,10 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
                     : ((link.swim > SwimMediumYards) ? SwimMediumFactor : SwimFactor);
                 // Fixed deterrent for any deep-water river crossing (> 2 yd) so paved bridge detours win over river swims.
                 float const riverPenalty = link.swim > 2.0f ? 220.0f : 0.0f;
+                float const linkDangerMult = link.danger[team] >= TownDanger
+                    ? TownDangerFactor : DangerFactor(int32(link.danger[team]) - int32(level));
                 float const next = nodeCost + (link.distance * roadMult * offRoadHostileMult + link.swim * (effSwimFactor - 1.0f) + riverPenalty) *
-                    DangerFactor(int32(link.danger[team]) - int32(level)) * crowded * (linkAvoided(link) ? AvoidedFactor : 1.0f);
+                    linkDangerMult * crowded * (linkAvoided(link) ? AvoidedFactor : 1.0f);
                 if (next < cost[link.to])
                 {
                     cost[link.to] = next;

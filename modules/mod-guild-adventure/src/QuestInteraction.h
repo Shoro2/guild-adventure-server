@@ -98,6 +98,7 @@ namespace GuildAdventure
         float leadRange = 0.0f;                  // ... within this distance of that place
         std::vector<uint32> castSpells;          // CastSpells: these spells (the credit comes when one hits the creature, a
                                                  // SmartAI spell hit: Arcane Torrent on a Mana Wyrm); empty: helpful spells
+        bool requireAllSpells = false;           // CastSpells: require every spell in castSpells (e.g. npc_garments_of_quests)
         std::string describe;                    // for the activity log ("use Inoculating Crystal on Nestlewood Owlkin")
         // Other items that do the same (another phial, the cover instead of the page); Usable() picks the first the bot has.
         std::vector<InteractionPlan> alternatives;

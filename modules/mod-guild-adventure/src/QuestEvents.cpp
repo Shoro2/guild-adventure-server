@@ -512,13 +512,38 @@ void QuestEvents::Load()
             if (!script)
                 continue;
             bool reacts = false;
+            uint32 foeEntry = 0;
             for (std::size_t index : *script)
             {
                 ScriptRow const& row = trace.rows[index];
                 if (row.event == SMART_EVENT_ACCEPTED_QUEST && (row.eventParam[0] == questId || !row.eventParam[0]))
                 {
                     reacts = true;
-                    break;
+                    // Check if the giver delegates the event via SMART_ACTION_SET_DATA to another creature that flips
+                    // hostile (e.g. Mikhail 4963 -> Tapoke "Slim" Jahn 4962 for Q1249 "The Missing Diplomat").
+                    if (!foeEntry && row.action == SMART_ACTION_SET_DATA)
+                    {
+                        uint32 targetEntry = 0;
+                        if (row.targetType == SMART_TARGET_CREATURE_GUID)
+                        {
+                            targetEntry = row.targetParam[1];
+                            if (!targetEntry)
+                                if (CreatureData const* data = sObjectMgr->GetCreatureData(row.targetParam[0]))
+                                    targetEntry = data->id;
+                        }
+                        else if ((row.targetType == SMART_TARGET_CLOSEST_CREATURE ||
+                            row.targetType == SMART_TARGET_CREATURE_DISTANCE ||
+                            row.targetType == SMART_TARGET_CREATURE_RANGE) && row.targetParam[0])
+                            targetEntry = row.targetParam[0];
+                        if (targetEntry && targetEntry != giver)
+                            if (std::vector<std::size_t> const* foeScript = trace.Script(targetEntry, SMART_SCRIPT_TYPE_CREATURE))
+                                for (std::size_t fi : *foeScript)
+                                    if (trace.rows[fi].action == SMART_ACTION_SET_FACTION)
+                                    {
+                                        foeEntry = targetEntry;
+                                        break;
+                                    }
+                    }
                 }
             }
             if (!reacts)
@@ -526,6 +551,7 @@ void QuestEvents::Load()
             QuestEventPlan plan;
             plan.kind = QuestEventKind::Stay;
             plan.entry = giver;
+            plan.foeEntry = foeEntry;
             _plans[questId].push_back(plan);
         }
     }

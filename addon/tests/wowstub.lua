@@ -207,8 +207,16 @@ local function FireVisibilityChanges(before)
     for _, entry in ipairs(before) do
         local o, was = entry[1], entry[2]
         local now = IsVisible(o)
-        if now ~= was and SCRIPTS[TypeOf(o)] then
-            Fire(o, now and "OnShow" or "OnHide")
+        if now ~= was then
+            -- Match the 3.3.5a client: hiding an EditBox or any of its ancestors immediately clears keyboard focus
+            -- and fires OnEditFocusLost (even if the ancestor is re-shown later in the same frame).
+            if not now and Stub.focus == o then
+                Stub.focus = nil
+                Fire(o, "OnEditFocusLost")
+            end
+            if SCRIPTS[TypeOf(o)] then
+                Fire(o, now and "OnShow" or "OnHide")
+            end
         end
     end
 end

@@ -484,8 +484,9 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
         {
             return sWorldIndex.QuestTeachesUnlearnedSpell(player, errand.questId);
         });
-        // Completed quests within 2 levels of going grey (same continent, reachable within ErrandBatchMaxCost) also
-        // bypass batching so completed hand-ins are turned in for XP/gold/renown instead of expiring grey >1000 yd away (QR-23).
+        // Completed quests already grey or within 2 levels of going grey (same continent, reachable via walk or Shared
+        // Maps flight within ErrandBatchMaxCost) bypass batching so completed hand-ins are turned in for XP/gold/renown
+        // instead of being abandoned grey >1000 yd away (QR-23).
         uint32 const soonGreyLevel = Acore::XP::GetGrayLevel(std::min<uint8>(uint8(player->GetLevel() + 2), 80));
         Region const playerRegion = GetRegion(player);
         auto isExpiringCompleted = [&](ErrandOption const& errand) -> bool

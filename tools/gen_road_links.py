@@ -56,6 +56,19 @@ STATIC_UNLINKS = [
     (78, 3464, 'Stormwind Trade District to Mirror Lake cuts across Stormwind gate canal instead of Valley of Heroes bridge'),
     (3464, 382, 'Mirror Lake to Stormwind Trade District cuts across Stormwind gate canal instead of Valley of Heroes bridge'),
     (2557, 2465, 'Valley of Heroes to Stormwind Harbor cuts across Stormwind gate canal'),
+    (1915, 2443, 'Searing Gorge Scaffold Cars mid-shaft to disconnected The Cauldron balcony island 2443 (NAV-15)'),
+    (2443, 1915, 'Searing Gorge disconnected The Cauldron balcony island 2443 to Scaffold Cars mid-shaft (NAV-15)'),
+    (2295, 3311, 'Feralas Grimtotem Compound to Lariss Pavilion stock link loops past Camp Mojache guards (replaced by ga_road_link #49; NAV-16)'),
+    (3311, 2295, 'Feralas Lariss Pavilion to Grimtotem Compound stock link loops past Camp Mojache guards (replaced by ga_road_link #49; NAV-16)'),
+    (3311, 3684, 'Feralas Lariss Pavilion to Lower Wilds stock link loops past Camp Mojache south-gate guards (replaced by ga_road_link #46; NAV-16)'),
+    (3684, 3311, 'Feralas Lower Wilds to Lariss Pavilion stock link loops past Camp Mojache south-gate guards (replaced by ga_road_link #46; NAV-16)'),
+    (3311, 367, 'Feralas Lariss Pavilion to spirithealer stock link cuts straight through Camp Mojache (NAV-16)'),
+    (2611, 1932, 'Searing Gorge to Scaffold Cars node 1932 (-6900.4, -1339.3, 239.7) has no navmesh at endpoint (NAV-15)'),
+    (1932, 2611, 'Searing Gorge Scaffold Cars node 1932 to Searing Gorge has no navmesh at start (NAV-15)'),
+    (2854, 1932, 'Searing Gorge Dustfire Valley to Scaffold Cars node 1932 has no navmesh at endpoint (NAV-15)'),
+    (1932, 2854, 'Searing Gorge Scaffold Cars node 1932 to Dustfire Valley has no navmesh at start (NAV-15)'),
+    (1916, 1932, 'Searing Gorge Scaffold Cars 1916 to node 1932 has no navmesh at endpoint (NAV-15)'),
+    (1932, 1916, 'Searing Gorge Scaffold Cars node 1932 to 1916 has no navmesh at start (NAV-15)'),
 ]
 # Travel nodes whose walking links are left out of the road map (ga_road_unlink): dead-end or indoor nodes that caused
 # pass-through routes to walk into rooms or up onto ledges beside canals.
@@ -63,10 +76,33 @@ STATIC_UNLINKS = [
 #   2890: Stormwind City (Jelinek Sharpshear inside the Barber Shop, z=105.2 beside the canal wall)
 SKIP_NODES = {128, 2890}
 # Walking links added from the navmesh even when both ends are already connected (ga_road_link):
-#   (0, 78, 2465): Stormwind City innkeeper (Trade District plaza) <-> Stormwind Harbor (~903 yd along open streets
-#                  and the harbor ramp, replacing the unlinked Barber Shop 2890 links).
+#   (0, 78, 2465):   Stormwind City innkeeper (Trade District plaza) <-> Stormwind Harbor (~903 yd along open streets
+#                    and the harbor ramp, replacing the unlinked Barber Shop 2890 links).
+#   (0, 2930, 3440): Arathi Highlands GoShek Farm <-> Drywhisker Gorge (~1042 yd south-west hillside bypass 120+ yd
+#                    clear of Hammerfall; stock travelnode_link only has 3440->2930 one-way, forcing Alliance bots
+#                    through Hammerfall on Q642 "The Princess Trapped"; NAV-13).
+#   (1, 3684, 3311): Feralas Lower Wilds <-> Lariss Pavilion (~685 yd eastern bypass 180+ yd east of Camp Mojache;
+#                    stock travelnode_link only has 3311->3684 one-way, forcing northbound Alliance bots past Camp
+#                    Mojache's level-65 east-gate guards; NAV-13).
+#   (0, 467, 2611):  Searing Gorge The Cauldron spirithealer <-> Searing Gorge east rim (~986 yd, avoids 3,051-3,776 yd
+#                    zone-perimeter detours around The Cauldron; NAV-15).
+#   (0, 467, 1913):  Searing Gorge The Cauldron spirithealer <-> Scaffold Cars pit floor (~1004 yd down western Cauldron
+#                    ramp without riding the mid-shaft elevator; NAV-15).
+#   (1, 2295, 3311): Feralas Grimtotem Compound <-> Lariss Pavilion (~700 yd eastern bypass >=154 yd clear of Camp
+#                    Mojache, replacing stock 2295<->3311 west loop; NAV-16).
+#   (1, 367, 2295):  Feralas spirithealer <-> Grimtotem Compound (~390 yd clean north-east exit >=69 yd clear of Camp
+#                    Mojache; NAV-16).
+#   (1, 3194, 3684): Feralas Gordunni Outpost <-> Lower Wilds (~758 yd eastern bypass >=192 yd clear of Camp Mojache;
+#                    NAV-16).
 CURATED_LINKS = [
     (0, 78, 2465),
+    (0, 2930, 3440),
+    (1, 3684, 3311),
+    (0, 467, 2611),
+    (0, 467, 1913),
+    (1, 2295, 3311),
+    (1, 367, 2295),
+    (1, 3194, 3684),
 ]
 # Ways along which steep ground is walkable (ga_nav_steep_way): (map, from node, to node, radius in yards). The 50-degree
 # tagging of the server's navmesh (mod-playerbots' mmaps generator) marks stretches of a few ramps and tunnels steep

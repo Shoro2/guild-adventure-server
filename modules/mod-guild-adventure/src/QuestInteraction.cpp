@@ -1037,7 +1037,16 @@ namespace
         plan.target = InteractionTarget::Creature;
         plan.targetEntries = { entry };
         plan.range = DefaultSpellRange;
-        plan.describe = Acore::StringFormat("help {} with spells", info->Name);
+        // AzerothCore's C++ script npc_garments_of_quests (all 5 starter Priest quests 5621/5624/5625/5648/5650)
+        // specifically requires Lesser Heal (Rank 2) [2052] followed by Power Word: Fortitude (Rank 1) [1243].
+        if (info->ScriptID && info->ScriptID == sObjectMgr->GetScriptId("npc_garments_of_quests"))
+        {
+            plan.castSpells = { 2052, 1243 };
+            plan.requireAllSpells = true;
+            plan.describe = Acore::StringFormat("heal and buff {}", info->Name);
+        }
+        else
+            plan.describe = Acore::StringFormat("help {} with spells", info->Name);
         return plan;
     }
 
@@ -1418,10 +1427,11 @@ bool QuestInteraction::HasMeans(Player* player, InteractionPlan const& plan)
         }
         case InteractionKind::CastSpells:
             if (!plan.castSpells.empty())
-                return std::any_of(plan.castSpells.begin(), plan.castSpells.end(), [player](uint32 spellId)
-                {
-                    return player->HasSpell(spellId);
-                });
+            {
+                auto knows = [player](uint32 spellId) { return player->HasSpell(spellId); };
+                return plan.requireAllSpells ? std::all_of(plan.castSpells.begin(), plan.castSpells.end(), knows) :
+                    std::any_of(plan.castSpells.begin(), plan.castSpells.end(), knows);
+            }
             return !HelpfulSpells(player).empty();
         case InteractionKind::UseObject:
             return !plan.itemId || player->HasItemCount(plan.itemId, 1);

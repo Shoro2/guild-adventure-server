@@ -1022,9 +1022,11 @@ uint32 StorageService::DepositItem(Player* player, Item* item, std::string& erro
             "by being put on, not worn", player->GetName(), item->GetTemplate()->Name1);
     else if (item->IsSoulBound())
     {
-        // Only never-worn bind-on-pickup loot gets this far (RefuseReason): the mark ends with the instance.
-        LOG_INFO("module.ga.activity", "activity: {} put a never-worn bind-on-pickup {} into the guild storage", player->GetName(),
-            item->GetTemplate()->Name1);
+        // Only never-worn bind-on-pickup gear, reputation turn-ins, or raid set tokens get this far (RefuseReason).
+        char const* kindLabel = IsReputationTurnIn(item->GetEntry()) ? "a reputation turn-in"
+            : (IsSetToken(item->GetEntry()) ? "a raid set token" : "a never-worn bind-on-pickup");
+        LOG_INFO("module.ga.activity", "activity: {} put {} {} into the guild storage", player->GetName(),
+            kindLabel, item->GetTemplate()->Name1);
         ForgetUnworn(item, "stored");
     }
     player->DestroyItem(item->GetBagSlot(), item->GetSlot(), true);

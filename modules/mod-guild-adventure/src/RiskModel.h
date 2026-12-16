@@ -165,7 +165,8 @@ namespace GuildAdventure
         // start to `stopBefore` yards before its end. `atYards`: how far along the leg. For callers without a
         // character (the road map's links and nodes; a node itself: CampAtPoint).
         bool LegEntersCamp(uint32 mapId, float fromX, float fromY, float toX, float toY, TeamId team, uint8 walkerLevel = 0,
-            CampAt* camp = nullptr, float* atYards = nullptr, float skipStart = 0.0f, float stopBefore = 0.0f, float z = NoHeight);
+            CampAt* camp = nullptr, float* atYards = nullptr, float skipStart = 0.0f, float stopBefore = 0.0f, float z = NoHeight,
+            float toZ = NoHeight);
         // The same for a character, and THE question for a leg of a walk: does this straight leg lead into the
         // middle of a camp that the character (with the squad that stands with it) cannot take? "Cannot take": the
         // fight model's verdict on three of the camp's creatures at once (Risk::CanFight), with what the character

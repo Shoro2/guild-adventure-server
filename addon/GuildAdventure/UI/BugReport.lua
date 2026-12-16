@@ -864,10 +864,10 @@ local function RefreshDialog()
     -- 4. Context row (Character + category-specific target/quest/item/dungeon)
     dialog.botDD:SetSelected(form.botGuid, CharacterLabel(form.botGuid))
 
-    dialog.npcCtx:Hide()
-    dialog.questCtx:Hide()
-    dialog.itemCtx:Hide()
-    dialog.dungeonCtx:Hide()
+    if form.cat ~= "npc" then dialog.npcCtx:Hide() end
+    if form.cat ~= "quest" then dialog.questCtx:Hide() end
+    if form.cat ~= "item" then dialog.itemCtx:Hide() end
+    if form.cat ~= "dungeon" then dialog.dungeonCtx:Hide() end
 
     if form.cat == "npc" then
         dialog.npcCtx:Show()

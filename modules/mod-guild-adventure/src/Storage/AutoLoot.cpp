@@ -475,6 +475,32 @@ namespace
             text += Acore::StringFormat("{}{}c", text.empty() ? "" : " ", rest);
         return text;
     }
+
+    // True when a container has no gold left, is not empty, and every remaining item fails CanStoreNewItem solely
+    // because the character already carries the unique maximum (e.g. Pirate's Footlocker holding Captain's Key).
+    // Skipping such containers in CannotOpen stops the 15-second infinite re-open loop while still letting the bot
+    // open the container automatically once the carried unique item is consumed.
+    bool IsOnlyUniqueBlocked(Player* player, Loot* loot)
+    {
+        if (!player || !loot || loot->gold > 0 || loot->isLooted())
+            return false;
+        uint32 const maxSlot = loot->GetMaxSlotInLootFor(player);
+        bool anyRemaining = false;
+        for (uint32 i = 0; i < maxSlot; ++i)
+        {
+            LootItem* lootItem = loot->LootItemInSlot(i, player);
+            if (!lootItem)
+                continue;
+            anyRemaining = true;
+            ItemPosCountVec dest;
+            InventoryResult const can = player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, lootItem->itemid, lootItem->count);
+            if (can != EQUIP_ERR_CANT_CARRY_MORE_OF_THIS &&
+                can != EQUIP_ERR_ITEM_UNIQUE_EQUIPABLE &&
+                can != EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED)
+                return false;
+        }
+        return anyRemaining;
+    }
 }
 
 LootService::ContainerKind LootService::ContainerKindOf(ItemTemplate const* proto)
@@ -572,6 +598,8 @@ char const* LootService::CannotOpen(Player* player, Item* item) const
         return "not in the bags";
     if (player->GetFreeInventorySpace() < OpenMinFreeSlots)
         return "no room";
+    if (kind != ContainerKind::Spell && item->m_lootGenerated && IsOnlyUniqueBlocked(player, &item->loot))
+        return "already carried";
     return nullptr;
 }
 
@@ -642,6 +670,7 @@ bool LootService::OpenContainer(Player* player, Item* item, char const* how)
             if (loot->gold > 0 || loot->unlootedCount > 0)
                 sLootItemStorage->AddNewStoredLoot(loot, player);
         }
+        item->m_lootGenerated = true;
         player->SetLootGUID(item->GetGUID());
     }
 
@@ -696,7 +725,7 @@ bool LootService::OpenContainer(Player* player, Item* item, char const* how)
     if (what.empty())
         what = "nothing";
     if (!allTaken)
-        what += " (some of it stays in it: no room)";
+        what += IsOnlyUniqueBlocked(player, loot) ? " (some of it stays in it: already carried)" : " (some of it stays in it: no room)";
     LOG_INFO("module.ga.activity", "activity: {} opened {} ({}): {}{}", player->GetName(), proto->Name1, how, picked, what);
     if (owner)
         AddStorageLog(owner, player->GetGUID(), entry, randomProperty, 1, LogOpened, gold, picked + what);

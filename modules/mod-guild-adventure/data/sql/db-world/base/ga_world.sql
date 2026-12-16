@@ -274,6 +274,7 @@ INSERT INTO `ga_quest_event_template` (`quest_id`, `kind`, `npc_entry`, `end_ent
 (452,   'stay', 2058, 0,    'Pyrewood Ambush: Deathstalker Faerleia, waves of Pyrewood villagers'),
 (1560,  'lead', 5955, 6015, 'Tooga''s Quest: Tooga follows to Torta'),
 (2845,  'lead', 7774, 7765, 'Wandering Shay: Shay follows to Rockbiter and wanders off (Shay''s Bell, quest interactions)'),
+(2969,  'talk_go', 143979, 0, 'Freedom for All Creatures: unlock Sprite Darter Cage Door (143979) with Bamboo Cage Key and defend darters'),
 (4740,  'clear', 10323, 0,  'WANTED: Murkdeep!: no Greymist Warrior or Hunter alive near his spot, three waves, then he comes'),
 (4491,  'lead', 9999, 9997, 'A Little Help From My Friends: Ringo follows to Spraggle Frock and faints (Spraggle''s Canteen)'),
 (5321,  'lead', 11218, 11219, 'The Sleeper Has Awakened: Kerlonian follows to Liladris and falls asleep (Horn of Awakening)'),

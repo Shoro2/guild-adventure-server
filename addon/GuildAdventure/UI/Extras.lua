@@ -2010,16 +2010,19 @@ local function RefreshSettings(page)
             button:UnlockHighlight()
         end
     end
-    page.behaviour:Hide()
-    page.statweights:Hide()
-    page.addon:Hide()
     if view == "addon" then
+        page.behaviour:Hide()
+        page.statweights:Hide()
         page.addon:Show()
         RefreshAddonOptions(page.addon)
     elseif view == "statweights" then
+        page.behaviour:Hide()
+        page.addon:Hide()
         page.statweights:Show()
         UI.RefreshStatWeightsPanel(page.statweights)
     else
+        page.statweights:Hide()
+        page.addon:Hide()
         page.behaviour:Show()
         UI.RefreshBehaviourPanel(page.behaviour)
     end

@@ -131,6 +131,7 @@ namespace GuildAdventure
         bool seenTarget = false;       // NPC task: the NPC was in sight at least once (else it was not there)
         bool reachedTarget = false;    // NPC task: the bot actually reached interaction distance on the NPC's floor
         bool chasingPatrol = false;    // NPC task: live target is a moving patrol (wider timeout, skip side detours)
+        int32 patrolSearchIdx = -1;    // NPC task: waypoint index while walking a missing patrol NPC's route in reverse
         uint32 directSince = 0;        // NPC task: getMSTime() since the planner walks the bot to the NPC itself
         bool anyDock = false;          // Voyage: the bot was found on board without a voyage; it goes ashore at the next dock
         bool shoreLeave = false;       // Voyage: ... and that is what this voyage is (it stays so when the stop is known)
@@ -434,6 +435,7 @@ namespace GuildAdventure
         uint32 leadWaitSince = 0;      // Lead: getMSTime() since the bot waits for the follower to catch up
         // Escort
         uint32 escortEntry = 0;        // the NPC to stay with
+        ObjectGuid escortGuid;         // live GUID of that NPC (survives SMART_ACTION_UPDATE_TEMPLATE entry changes, e.g. Q5203)
         bool escortMoved = false;      // the NPC has left its spot (the escort runs)
         uint32 escortWalkUntil = 0;    // (L20) getMSTime() until which the bot walks after the NPC by its own walks
         uint32 escortSeenAt = 0;       // getMSTime() the NPC was last in sight
@@ -601,6 +603,7 @@ namespace GuildAdventure
                                        // caught on, a strong creature near): the fight teaches nothing (Escape::OnFightEnd)
         float lastRescueX = 0.0f, lastRescueY = 0.0f;
         uint32 roomExitAt = 0;         // getMSTime() when it last left a room through its teleporter (LeaveLocalRoom)
+        uint32 navOutAt = 0;           // getMSTime() when CutOffWayOut last started a navmesh walk out to the road
         // First nodes of routes the bot did not get to for a pack or a creature that stood between it and the node
         // (a road map node inside a camp): the second time within the time the node is no start of its routes.
         struct RefusedStart
@@ -774,6 +777,7 @@ namespace GuildAdventure
             uint32 lastGainAt = 0;  // ... and when that was
             bool idle = false;      // the last look found nothing to gather
             uint32 idleSince = 0;   // getMSTime() since that is so
+            uint8 stuckNodes = 0;   // unreachable nodes hit consecutively during this catch-up (NAV-9)
         } catchUp;
         uint32 nextCatchUpLook = 0;    // getMSTime(): when the zone's nodes are next held against its gathering skills
         uint32 nextSmeltLook = 0;      // getMSTime(): when a miner catching up next looks at the ore it could smelt
@@ -1546,6 +1550,7 @@ namespace GuildAdventure
             float roomX = 0.0f, roomY = 0.0f, roomZ = 0.0f;
             bool roomDone = false;
             std::unordered_map<ObjectGuid, uint32> roomSkip;
+            std::unordered_map<ObjectGuid, uint8> roomSkipCount;
             uint32 roomLeft = 0;       // a room the boss calls whole (callsRoom): its creatures at the last look, and
             uint32 roomProgressAt = 0; // when the last of them fell (its time runs from there)
             // Into the leader's instance (OrderService::StepDungeonEnter): the members still to go in, when the next
@@ -2698,7 +2703,7 @@ private:
     // camp 25 yd back on the cleared way. True: the step is handled (a pull, a gate, an attack).
     bool StepDungeonWay(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, Player* leader,
         GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan, std::vector<Player*> const& group, Player* guest,
-        float toX, float toY, float toZ, float& goX, float& goY, float& goZ);
+        float toX, float toY, float toZ, float& goX, float& goY, float& goZ, uint32 avoidEntry = 0);
     // The gate before a boss or a big pull (package P1): the whole group at the tank (12 yd), nobody in a fight, health
     // and mana up to the owner's thresholds by role; members short of them are asked to rest, members that do not come are
     // walked to the tank and at last put beside it. True: it is open. False: the group gathers (the tank stands).

@@ -2311,6 +2311,11 @@ namespace
                     condition.value = optionValue(condition.option);
                     condition.option.clear();
                 }
+                if (!condition.param.empty() && condition.param[0] == '$')
+                {
+                    long const resolved = std::clamp(std::lround(optionValue(condition.param.substr(1))), 0l, 100l);
+                    condition.param = std::to_string(uint32(resolved));
+                }
                 if (condition.key == "opt")
                     condition.value = optionValue(condition.param);
             }

@@ -295,30 +295,45 @@ bool FP::ParseConditions(std::string const& text, StoredProfile const* profile, 
         if (type->param == ParamKind::Spell || type->param == ParamKind::Item || type->param == ParamKind::Yards ||
             type->param == ParamKind::Number)
         {
-            uint32 ref = 0;
-            try
+            // Allow profile option references ("$aoeHealHp", "$chainHealHp", "$wildGrowthHp") in numeric/yard
+            // parameter slots (e.g. "membershurtnear:$chainHealHp>=3"; DUN-11b).
+            if ((type->param == ParamKind::Yards || type->param == ParamKind::Number) &&
+                !condition.param.empty() && condition.param[0] == '$')
             {
-                ref = uint32(std::stoul(condition.param));
+                std::string const optKey = condition.param.substr(1);
+                if (optKey.empty() || !profile || !profile->FindOption(optKey))
+                {
+                    why = Acore::StringFormat("\"{}\": the profile has no option \"{}\"", part, optKey);
+                    return false;
+                }
             }
-            catch (...)
+            else
             {
-                why = Acore::StringFormat("\"{}\": the parameter is a number", part);
-                return false;
-            }
-            if (type->param == ParamKind::Spell && !sSpellMgr->GetSpellInfo(ref))
-            {
-                why = Acore::StringFormat("\"{}\": no spell {}", part, ref);
-                return false;
-            }
-            if (type->param == ParamKind::Item && !sObjectMgr->GetItemTemplate(ref))
-            {
-                why = Acore::StringFormat("\"{}\": no item {}", part, ref);
-                return false;
-            }
-            if ((type->param == ParamKind::Yards || type->param == ParamKind::Number) && ref > 100)
-            {
-                why = Acore::StringFormat("\"{}\": the parameter is 0 to 100", part);
-                return false;
+                uint32 ref = 0;
+                try
+                {
+                    ref = uint32(std::stoul(condition.param));
+                }
+                catch (...)
+                {
+                    why = Acore::StringFormat("\"{}\": the parameter is a number", part);
+                    return false;
+                }
+                if (type->param == ParamKind::Spell && !sSpellMgr->GetSpellInfo(ref))
+                {
+                    why = Acore::StringFormat("\"{}\": no spell {}", part, ref);
+                    return false;
+                }
+                if (type->param == ParamKind::Item && !sObjectMgr->GetItemTemplate(ref))
+                {
+                    why = Acore::StringFormat("\"{}\": no item {}", part, ref);
+                    return false;
+                }
+                if ((type->param == ParamKind::Yards || type->param == ParamKind::Number) && ref > 100)
+                {
+                    why = Acore::StringFormat("\"{}\": the parameter is 0 to 100", part);
+                    return false;
+                }
             }
         }
         if (type->param == ParamKind::Option && (!profile || !profile->FindOption(condition.param)))

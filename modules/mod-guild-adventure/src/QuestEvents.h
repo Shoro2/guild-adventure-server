@@ -65,6 +65,7 @@ namespace GuildAdventure
         uint32 menuId = 0;         // Talk: the gossip menu ...
         uint32 optionId = 0;       // ... and the option on it that gives the credit
         uint32 endEntry = 0;       // Lead: the creature to bring it to
+        uint32 foeEntry = 0;       // Stay: an adversary triggered by quest accept (e.g. Tapoke "Slim" Jahn for Q1249)
     };
 
     enum class TalkResult : uint8

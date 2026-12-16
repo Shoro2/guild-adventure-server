@@ -559,7 +559,8 @@ bool GuildAdventure::PathEndsAt(WorldObject const* source, float destX, float de
     float const dx = destX - source->GetPositionX();
     float const dy = destY - source->GetPositionY();
     float const dz = destZ - source->GetPositionZ();
-    if (dx * dx + dy * dy + dz * dz <= NearYards * NearYards)
+    if (dx * dx + dy * dy + dz * dz <= NearYards * NearYards && std::fabs(dz) <= 2.5f &&
+        source->IsWithinLOS(destX, destY, destZ + 1.0f))
         return true;
     EnsureNavmesh(source, source->GetPositionX(), source->GetPositionY(), destX, destY);
     PathGenerator path(source);
@@ -736,7 +737,7 @@ bool ComputeWalkReaches(WorldObject const* source, float x, float y, float z, fl
     for (int hop = 0; hop < MaxHops; ++hop)
     {
         float const left = std::sqrt((destX - x) * (destX - x) + (destY - y) * (destY - y) + (destZ - z) * (destZ - z));
-        if (left <= Arrived)
+        if (left <= Arrived && std::fabs(destZ - z) <= 3.5f)
         {
             if (length)
                 *length = walked;
@@ -778,7 +779,7 @@ bool ComputeWalkReaches(WorldObject const* source, float x, float y, float z, fl
             return false;
         G3D::Vector3 const& end = points.back();
         float const leftThen = std::sqrt((destX - end.x) * (destX - end.x) + (destY - end.y) * (destY - end.y) + (destZ - end.z) * (destZ - end.z));
-        if (leftThen <= Arrived)
+        if (leftThen <= Arrived && std::fabs(destZ - end.z) <= 3.5f)
         {
             // An incomplete path can end at the target itself whatever lies between it and where the navmesh part
             // ends (14 yd of rock: the path over the hill above Booty Bay's tunnel "reached" a node inside the

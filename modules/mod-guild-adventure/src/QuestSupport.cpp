@@ -274,10 +274,11 @@ void QuestSupport::Load()
     {
         if (!quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT) || explored.count(questId) || entries.count(questId))
             continue;
-        if (HasQuestItemToUse(quest))
-            continue;
         // A kill, object or item objective beside the event: the bots try those (for some of them the script event is
-        // the kill itself); what really cannot be done ends up learned.
+        // the kill itself); what really cannot be done ends up learned. Note: zero-objective EXPLORATION_OR_EVENT
+        // quests that only carry a StartItem (such as a cage key with no RequiredNpcOrGo/RequiredItemId, e.g. Q2969)
+        // cannot be resolved by QuestInteraction unless given an explicit QuestEvents plan, so do not blindly exempt
+        // them via HasQuestItemToUse before checking hasObjective and QuestEvents.
         bool hasObjective = false;
         for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT && !hasObjective; ++i)
             hasObjective = quest->RequiredNpcOrGo[i] != 0;

@@ -247,9 +247,13 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
     constexpr uint8 BridgesMax = 3;          // per task
     if (sPathBridges.empty() || task.bridges >= BridgesMax)
         return false;
-    auto whole = [](PathGenerator const& path)
+    auto whole = [](PathGenerator const& path, float tx, float ty, float tz) -> bool
     {
-        return !(path.GetPathType() & (PATHFIND_INCOMPLETE | PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_SHORTCUT));
+        if ((path.GetPathType() & (PATHFIND_INCOMPLETE | PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_SHORTCUT)) ||
+            path.GetPath().size() < 2)
+            return false;
+        G3D::Vector3 const& end = path.GetPath().back();
+        return std::hypot(end.x - tx, end.y - ty) <= 6.0f && std::fabs(end.z - tz) <= 3.5f;
     };
     auto canReach = [&](float fx, float fy, float fz, float tx, float ty, float tz, float maxNavLen, float& outDist) -> bool
     {
@@ -261,7 +265,7 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
         PathGenerator path(player);
         ApplyDryBias(player, path);
         path.CalculatePath(fx, fy, fz, tx, ty, tz, false);
-        if (whole(path))
+        if (whole(path, tx, ty, tz))
         {
             outDist = path.getPathLength();
             return true;
@@ -283,28 +287,69 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
         return false;
     };
 
+    // Per-bot cooldown after crossing a ga_path_bridge so a nearby shop/porch bridge cannot hijack or ping-pong a bot (NAV-8).
+    struct BridgeCooldownEntry
+    {
+        std::size_t index = 0;
+        bool forward = true;
+        uint32 until = 0;
+        uint32 reverseUntil = 0;
+    };
+    static std::unordered_map<ObjectGuid, BridgeCooldownEntry> sBridgeCooldown;
+
+    uint32 const nowMs = std::max<uint32>(getMSTime(), 1);
     if (!task.bridgeFound)
     {
         if (task.bridgeSearched)
             return false;
-        task.bridgeSearched = true;
+        bool anyInRange = false;
         bool picked = false;
         float bestTotal = 1.0e9f;
+        std::size_t bestIndex = 0;
+        bool bestForward = true;
         RoutePoint bestEdge{}, bestBeyond{};
         std::string bestComment;
         float const px = player->GetPositionX(), py = player->GetPositionY(), pz = player->GetPositionZ();
-        for (PathBridge const& bridge : sPathBridges)
+        // Check once whether a drop-free direct navmesh path already connects player -> target (NAV-8).
+        // When already connected, only accept a bridge that genuinely shortens the walk by >= 15 yd,
+        // preventing disconnected shop porches (e.g. Trias' Cheese in Stormwind) from hijacking street travel
+        // and avoiding redundant FindWay calls per tick.
+        float directDist = 0.0f;
+        bool directChecked = false;
+        bool directOk = false;
+        auto const cdItr = sBridgeCooldown.find(player->GetGUID());
+        for (std::size_t idx = 0; idx < sPathBridges.size(); ++idx)
         {
+            PathBridge const& bridge = sPathBridges[idx];
             if (bridge.mapId != player->GetMapId())
                 continue;
             float const dPlayer = player->GetExactDist2d(bridge.a.x, bridge.a.y);
             float const dDest = std::hypot(bridge.a.x - x, bridge.a.y - y);
             if (std::min(dPlayer, dDest) > BridgeReach || std::max(dPlayer, dDest) > BridgeBotReach)
                 continue;
+            anyInRange = true;
+            if (!directChecked)
+            {
+                directChecked = true;
+                directOk = canReach(px, py, pz, x, y, z, 950.0f, directDist);
+            }
             for (bool forward : { true, false })
             {
+                if (cdItr != sBridgeCooldown.end() && cdItr->second.index == idx)
+                {
+                    if (cdItr->second.forward == forward && int32(cdItr->second.until - nowMs) > 0)
+                        continue;
+                    if (cdItr->second.forward != forward && int32(cdItr->second.reverseUntil - nowMs) > 0)
+                        continue;
+                }
                 RoutePoint const& edge = forward ? bridge.a : bridge.b;
                 RoutePoint const& beyond = forward ? bridge.b : bridge.a;
+                if (directOk)
+                {
+                    float const lowerBound = std::hypot(px - edge.x, py - edge.y) + std::hypot(beyond.x - x, beyond.y - y);
+                    if (lowerBound + 15.0f >= directDist)
+                        continue;
+                }
                 float distToEdge = 0.0f;
                 float distBeyond = 0.0f;
                 // The bot's ground reaches the one point ...
@@ -314,21 +359,29 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
                 if (!canReach(beyond.x, beyond.y, beyond.z, x, y, z, 950.0f, distBeyond))
                     continue;
                 float const total = distToEdge + distBeyond;
+                if (directOk && total + 15.0f >= directDist)
+                    continue;
                 if (!picked || total < bestTotal)
                 {
                     picked = true;
                     bestTotal = total;
+                    bestIndex = idx;
+                    bestForward = forward;
                     bestEdge = edge;
                     bestBeyond = beyond;
                     bestComment = bridge.comment;
                 }
             }
         }
+        if (anyInRange)
+            task.bridgeSearched = true;
         if (!picked)
             return false;
         task.bridgeFound = true;
         task.bridgeEdge = bestEdge;
         task.bridgeBeyond = bestBeyond;
+        sBridgeCooldown[player->GetGUID()] = BridgeCooldownEntry{ bestIndex, bestForward, nowMs + 30 * IN_MILLISECONDS,
+            nowMs + 10 * IN_MILLISECONDS };
         // Clear any stale detour route (e.g. Stormwind City innkeeper) so the bot walks straight to the archway.
         task.route = RoadRoute();
         task.routePlanned = true;
@@ -356,7 +409,7 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
             PathGenerator toEdge(player);
             ApplyDryBias(player, toEdge);
             toEdge.CalculatePath(edge.x, edge.y, edge.z, false);
-            if (!whole(toEdge) && !player->GetMap()->Instanceable())
+            if (!whole(toEdge, edge.x, edge.y, edge.z) && !player->GetMap()->Instanceable())
             {
                 for (float const stepAhead : { 45.0f, 20.0f })
                 {
@@ -369,7 +422,7 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
                     PathGenerator toStep(player);
                     ApplyDryBias(player, toStep);
                     toStep.CalculatePath(step.x, step.y, step.z, false);
-                    if (whole(toStep) && toStep.GetPath().size() >= 2)
+                    if (whole(toStep, step.x, step.y, step.z))
                     {
                         sx = step.x;
                         sy = step.y;
@@ -2969,7 +3022,9 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
         // either the next walk target or the task destination is blocked by the gap, instead of letting NewRpg get
         // refused or loop back to a RoadMap hub behind the bot (F-61, F-78).
         if (!task.ownSteps && !sPathBridges.empty() && mapId == player->GetMapId() && !player->GetMap()->IsDungeon() &&
-            !IsSwimming(player) && !player->GetTransport() && player->GetExactDist2d(px, py) > 6.0f)
+            !IsSwimming(player) && !player->GetTransport() &&
+            (player->GetExactDist2d(px, py) > 6.0f || std::fabs(player->GetPositionZ() - pz) > 3.0f ||
+             std::fabs(player->GetPositionZ() - z) > 3.0f))
         {
             constexpr float BridgeApproachYards = 80.0f;
             bool nearBridge = false;
@@ -2997,7 +3052,14 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                     ApplyDryBias(player, bridgePath);
                     bridgePath.CalculatePath(px, py, pz, false);
                     constexpr uint32 GapFlags = PATHFIND_INCOMPLETE | PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_SHORTCUT;
-                    if (bridgePath.GetPathType() & GapFlags)
+                    auto pathMissed = [](PathGenerator const& p, float tx, float ty, float tz) -> bool
+                    {
+                        if ((p.GetPathType() & GapFlags) || p.GetPath().size() < 2)
+                            return true;
+                        G3D::Vector3 const& end = p.GetPath().back();
+                        return std::hypot(end.x - tx, end.y - ty) > 6.0f || std::fabs(end.z - tz) > 3.5f;
+                    };
+                    if (pathMissed(bridgePath, px, py, pz))
                     {
                         lastProbe = now;
                         task.bridgeSearched = false;
@@ -3007,12 +3069,12 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                             return;
                         }
                     }
-                    else if (destNearBridge && (std::fabs(px - x) > 5.0f || std::fabs(py - y) > 5.0f))
+                    else if (destNearBridge && (std::fabs(px - x) > 5.0f || std::fabs(py - y) > 5.0f || std::fabs(pz - z) > 2.5f))
                     {
                         PathGenerator destPath(player);
                         ApplyDryBias(player, destPath);
                         destPath.CalculatePath(x, y, z, false);
-                        if (destPath.GetPathType() & GapFlags)
+                        if (pathMissed(destPath, x, y, z))
                         {
                             lastProbe = now;
                             task.bridgeSearched = false;
@@ -3147,6 +3209,26 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                         goY = dryPts[pick].y;
                         goZ = dryPts[pick].z;
                     }
+                }
+            }
+            else if (player->GetExactDist2d(px, py) <= 150.0f &&
+                (rawPath.GetPathType() & (PATHFIND_NOPATH | PATHFIND_SHORTCUT | PATHFIND_INCOMPLETE | PATHFIND_NOT_USING_PATH)))
+            {
+                // Core PathGenerator hit a WMO corridor/doorway shortcut or 74-poly cap (e.g. Darkshire Town Hall);
+                // let Detour's full navmesh (OwnStep) steer around the corridor instead of handing NewRpg a
+                // guaranteed GroundGuard refusal.
+                float navLen = 0.0f;
+                if (sDungeonNav.FindWay(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+                        px, py, pz, nullptr, &navLen, player->GetMap()) &&
+                    navLen <= std::max(player->GetExactDist(px, py, pz) * 4.5f, 180.0f))
+                {
+                    task.ownSteps = true;
+                    if (OwnStep(player, task, mapId, px, py, pz))
+                    {
+                        sDryBridgeWaypoints.erase(player->GetGUID());
+                        return;
+                    }
+                    task.ownSteps = false;
                 }
             }
         }
@@ -3543,7 +3625,11 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
                 // blindly straight). (A warlock in the Searing Gorge "found no route for 2264 yd" to a vendor in the
                 // Burning Steppes, walked straight, came onto a scaffold of the Cauldron and stood there.)
                 float chain = 0.0f;
-                if (!ChainReaches(player, x, y, z, chain))
+                TeamId const noRouteTeam = player->GetTeamId();
+                bool const noRouteInTown = sRoadMap.InHostileTown(mapId, player->GetPositionX(), player->GetPositionY(), noRouteTeam);
+                bool const straightCrossesTown = !noRouteInTown &&
+                    sRoadMap.DangerAlong(mapId, player->GetPositionX(), player->GetPositionY(), x, y, noRouteTeam) >= RoadMap::TownDanger;
+                if (straightCrossesTown || !ChainReaches(player, x, y, z, chain))
                 {
                     // Check hand-listed navmesh crossings before declaring noWay (e.g. disconnected district; F-78).
                     if (!sPathBridges.empty() && BridgeGap(player, task, x, y, z))
@@ -3601,7 +3687,7 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
     // the basin passed elite Stegodons, until its hearthstone, round 158.) Without a whole way of the path finder hop by
     // hop the walk has none, and the task's stuck rule ends it.
     if (task.routeBlocked && !task.noWay && !task.retreat && mapId == player->GetMapId() && !player->GetTransport() &&
-        direct > settings.roadsMinDistance &&
+        (direct > 20.0f || std::fabs(player->GetPositionZ() - z) > 3.5f) &&
         (!task.blockedProbed || std::fabs(task.blockedX - x) + std::fabs(task.blockedY - y) > 30.0f))
     {
         task.blockedProbed = true;
@@ -3610,6 +3696,15 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
         float chain = 0.0f;
         if (!ChainReaches(player, x, y, z, chain))
         {
+            if (!sPathBridges.empty())
+            {
+                task.bridgeSearched = false;
+                if (BridgeGap(player, task, x, y, z))
+                {
+                    BotDriver::PauseAI(player, 1500);
+                    return;
+                }
+            }
             // The whole navmesh first, once per task (L13b): the path finder sees 148 polygons of the loaded grids. Thanegrim
             // (45) left its route out of Booty Bay twice for a straight step through the cliff, and both tasks ended at once
             // ("no route, and it has not moved since") while the cut lines named navmesh ways of 740 and 509 yd.
@@ -3627,15 +3722,15 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
     }
     // Not through a town of the other side (RoadMap::InHostileTown), whatever the task and the bot's level. The tasks
     // with a walk gate of their own (pickups, hand-ins, vendors, trainers, objectives, interactions, travels and the
-    // walk to a dock) refuse such a way there, with their reasons; this is for the rest: a grind spot behind
-    // Hammerfall was walked to over the node in the town's middle. The walk counts as one without a way, and the
-    // task's own rule for that ends it. A bot inside such a town may walk out.
+    // walk to a dock) refuse such a way there on initial start, with their reasons; this catches the rest AND any gated
+    // task whose route is replanned mid-walk through an enemy town (task.dangerChecked; NAV-13). A bot inside such a
+    // town may walk out.
     // (The travels to an anvil or forge and to a waiting squad member have no gate of their own: a level-35 Horde miner
     // walked to the forge of Goldshire on one, round 244.)
     bool const gated = task.kind == TaskKind::Pickup || task.kind == TaskKind::TurnIn || task.kind == TaskKind::Vendor ||
         task.kind == TaskKind::Train || task.kind == TaskKind::Objective || task.kind == TaskKind::Interact ||
         task.kind == TaskKind::Voyage || (task.kind == TaskKind::Travel && !task.retreat && !task.hubFocus && !task.fetchSquad);
-    if (!gated && mapId == player->GetMapId() && !task.noWay && !player->GetTransport() &&
+    if ((!gated || task.dangerChecked) && mapId == player->GetMapId() && !task.noWay && !player->GetTransport() &&
         (!task.townChecked || task.townRoute != task.route.found || std::fabs(task.townX - x) + std::fabs(task.townY - y) > 30.0f))
     {
         task.townChecked = true;
@@ -3665,6 +3760,11 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
         else if (!inTown && (task.route.found ? task.route.danger :
                 sRoadMap.DangerAlong(mapId, player->GetPositionX(), player->GetPositionY(), x, y, team)) >= RoadMap::TownDanger)
         {
+            if (OpenWayAfterRefusal(player, rt))
+            {
+                task.townRoute = false;
+                return;
+            }
             LOG_INFO(ActivityLog, "activity: {} does not walk to ({:.0f}, {:.0f}) ({}): the way{} leads through a town of the other "
                 "side", player->GetName(), x, y, ToString(task.kind), task.route.found ? " (" + task.route.via + ")" : "");
             task.route = RoadRoute();
@@ -3780,10 +3880,39 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
             float const aheadDist = player->IsMounted() ? 105.0f : AheadDistance;
             float const retargetDist = player->IsMounted() ? 55.0f : RetargetDistance;
             float const bridgeDist = player->IsMounted() ? 32.0f : 18.0f;
-            // (Not past the boarding stop of the next lift: the bot walks to the stop and waits there.)
+            // (Not past the boarding stop of the next lift: the bot walks to the stop and waits there.
+            // Also stop before a hand-listed ga_path_bridge endpoint or a sharp hairpin/switchback — e.g. Booty Bay's
+            // 150-degree U-turn into the Cape tunnel past bridge #7 — so mounted lookahead never cuts through rock.)
+            RoutePoint const& routeStart = points[task.routeIndex];
             for (float along = 0.0f; onRoute && target < liftStop && along < aheadDist; ++target)
-                along += std::sqrt((points[target + 1].x - points[target].x) * (points[target + 1].x - points[target].x) +
+            {
+                if (target > task.routeIndex)
+                {
+                    bool atBridge = false;
+                    for (PathBridge const& b : sPathBridges)
+                    {
+                        if (b.mapId != mapId)
+                            continue;
+                        if ((Dist2d(points[target].x, points[target].y, b.a.x, b.a.y) <= 10.0f &&
+                                std::fabs(points[target].z - b.a.z) <= 6.0f) ||
+                            (Dist2d(points[target].x, points[target].y, b.b.x, b.b.y) <= 10.0f &&
+                                std::fabs(points[target].z - b.b.z) <= 6.0f))
+                        {
+                            atBridge = true;
+                            break;
+                        }
+                    }
+                    if (atBridge)
+                        break;
+                }
+                float const seg = std::sqrt((points[target + 1].x - points[target].x) * (points[target + 1].x - points[target].x) +
                     (points[target + 1].y - points[target].y) * (points[target + 1].y - points[target].y));
+                float const nextAlong = along + seg;
+                if (target > task.routeIndex && nextAlong >= 24.0f &&
+                    nextAlong > Dist2d(routeStart.x, routeStart.y, points[target + 1].x, points[target + 1].y) * 1.35f + 10.0f)
+                    break;
+                along = nextAlong;
+            }
             bool moveOn = task.routeTarget < 0 || std::size_t(task.routeTarget) > last;
             if (!moveOn && target > std::size_t(task.routeTarget))
             {
@@ -4051,14 +4180,33 @@ void OrderService::StepCaveWay(Player* player, BotRuntime& rt, float& x, float& 
             {
                 if (std::optional<CaveRoute> const cave = FindCaveNavRoute(player, x, y, z); cave && cave->waypoints.size() >= 2)
                 {
-                    task.caveWay.clear();
-                    task.caveWay.reserve(cave->waypoints.size());
-                    for (CavePoint const& wp : cave->waypoints)
-                        task.caveWay.push_back(RoutePoint{ wp.x, wp.y, wp.z });
-                    task.caveActive = true;
-                    task.caveIndex = 0;
-                    LOG_INFO(ActivityLog, "activity: {} routes to underground target ({:.0f}, {:.0f}, {:.0f}) via cave entrance ({:.0f}, {:.0f}, {:.0f}) ({} waypoints)",
-                        player->GetName(), x, y, z, cave->entrance.x, cave->entrance.y, cave->entrance.z, task.caveWay.size());
+                    // Verify the chosen cave entrance is actually reachable from the bot without crossing a solid
+                    // rock roof/floor or looping > 500 yd around a multi-level cavern (e.g. Searing Gorge Slag Pit:
+                    // bot on lower ramp z=198 directly underneath upper entrance z=209, 1,187 yd around; NAV-15).
+                    float const entD2 = Dist2d(player, cave->entrance.x, cave->entrance.y);
+                    float const entDz = std::fabs(player->GetPositionZ() - cave->entrance.z);
+                    bool entranceUsable = true;
+                    if (!WalkReaches(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+                            cave->entrance.x, cave->entrance.y, cave->entrance.z))
+                    {
+                        float entNavLen = 0.0f;
+                        if ((entD2 <= 30.0f && entDz > 6.0f) ||
+                            !sDungeonNav.FindWay(map->GetId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+                                cave->entrance.x, cave->entrance.y, cave->entrance.z, nullptr, &entNavLen, map) ||
+                            entNavLen > std::max(entD2 * 4.0f + 150.0f, 500.0f))
+                            entranceUsable = false;
+                    }
+                    if (entranceUsable)
+                    {
+                        task.caveWay.clear();
+                        task.caveWay.reserve(cave->waypoints.size());
+                        for (CavePoint const& wp : cave->waypoints)
+                            task.caveWay.push_back(RoutePoint{ wp.x, wp.y, wp.z });
+                        task.caveActive = true;
+                        task.caveIndex = 0;
+                        LOG_INFO(ActivityLog, "activity: {} routes to underground target ({:.0f}, {:.0f}, {:.0f}) via cave entrance ({:.0f}, {:.0f}, {:.0f}) ({} waypoints)",
+                            player->GetName(), x, y, z, cave->entrance.x, cave->entrance.y, cave->entrance.z, task.caveWay.size());
+                    }
                 }
             }
         }
@@ -4093,6 +4241,34 @@ void OrderService::StepCaveWay(Player* player, BotRuntime& rt, float& x, float& 
     {
         task.caveActive = false;
         return;
+    }
+
+    // If the bot walked underneath or above the entrance waypoint across a solid ceiling/floor (e.g. Searing Gorge
+    // Slag Pit lower ramp z=198 directly under upper entrance z=209; NAV-15), snap to a deeper waypoint on the
+    // bot's floor or drop cave guidance instead of retrying 12 yd vertically into the roof.
+    if (task.caveIndex == 0)
+    {
+        RoutePoint const& ent = task.caveWay[0];
+        if (Dist2d(player, ent.x, ent.y) <= 18.0f && std::fabs(player->GetPositionZ() - ent.z) > 6.0f &&
+            !WalkReaches(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), ent.x, ent.y, ent.z))
+        {
+            bool snapped = false;
+            for (std::size_t i = 1; i < task.caveWay.size(); ++i)
+                if (Dist2d(player, task.caveWay[i].x, task.caveWay[i].y) <= 30.0f &&
+                    std::fabs(player->GetPositionZ() - task.caveWay[i].z) <= 6.0f)
+                {
+                    task.caveIndex = i;
+                    snapped = true;
+                    break;
+                }
+            if (!snapped)
+            {
+                task.caveActive = false;
+                LOG_INFO(ActivityLog, "activity: {} drops cave guidance to ({:.0f}, {:.0f}, {:.0f}): cave entrance ({:.0f}, {:.0f}, {:.0f}) lies {:.0f} yd vertically across a ceiling/floor",
+                    player->GetName(), x, y, z, ent.x, ent.y, ent.z, std::fabs(player->GetPositionZ() - ent.z));
+                return;
+            }
+        }
     }
 
     // Look ahead up to 35 yd along the cave chain once past the entrance so OwnStep walks smoothly instead of stopping every 12 yd.
@@ -4192,7 +4368,7 @@ bool OrderService::StepCampApproach(Player* player, BotRuntime& rt, float fx, fl
             float const sx = fx + std::cos(ang) * 40.0f;
             float const sy = fy + std::sin(ang) * 40.0f;
             float const sz = map->GetHeight(phaseMask, sx, sy, fz + 12.0f, true, 35.0f);
-            if (sz <= INVALID_HEIGHT || std::fabs(sz - fz) > 20.0f)
+            if (sz <= INVALID_HEIGHT || std::fabs(sz - fz) > 10.0f)
                 continue;
             if (map->IsInWater(phaseMask, sx, sy, sz, player->GetCollisionHeight()) || Escape::WaterDepth(player, sx, sy, sz) > 0.5f)
                 continue;
@@ -4351,7 +4527,9 @@ bool OrderService::StepCampApproach(Player* player, BotRuntime& rt, float fx, fl
         float const tx = fx + std::cos(stepAng) * orbitR;
         float const ty = fy + std::sin(stepAng) * orbitR;
         float const tz = map->GetHeight(player->GetPhaseMask(), tx, ty, player->GetPositionZ() + 12.0f, true, 35.0f);
-        if (tz > INVALID_HEIGHT && !map->IsInWater(player->GetPhaseMask(), tx, ty, tz, player->GetCollisionHeight()))
+        if (tz > INVALID_HEIGHT && std::fabs(tz - fz) <= 10.0f && std::fabs(tz - player->GetPositionZ()) <= 10.0f &&
+            !map->IsInWater(player->GetPhaseMask(), tx, ty, tz, player->GetCollisionHeight()) &&
+            PathEndsAt(player, tx, ty, tz))
         {
             wx = tx;
             wy = ty;

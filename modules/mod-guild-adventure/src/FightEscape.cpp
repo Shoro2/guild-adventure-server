@@ -640,8 +640,16 @@ namespace
         // summoned ward of a quest interaction, such as the Infused Crystal of "Powering our Defenses".)
         uint32 ward = 0;
         bool requireFriendly = false;
+        Creature* creature = nullptr;
         if (rt.task.kind == TaskKind::Escort)
+        {
+            if (!rt.task.escortGuid.IsEmpty())
+                if (Creature* byGuid = ObjectAccessor::GetCreature(*player, rt.task.escortGuid);
+                    byGuid && byGuid->IsInWorld() && byGuid->IsAlive() && byGuid->GetMapId() == player->GetMapId() &&
+                    player->GetExactDist(byGuid) <= WardBesideYards)
+                    creature = byGuid;
             ward = rt.task.escortEntry;
+        }
         else if (rt.task.kind == TaskKind::Event &&
             (rt.task.event.kind == QuestEventKind::Stay || rt.task.event.kind == QuestEventKind::Lead))
             ward = rt.task.event.entry;
@@ -650,9 +658,10 @@ namespace
             ward = rt.task.plan.brought;
             requireFriendly = true;
         }
-        if (!ward)
+        if (!creature && !ward)
             return nullptr;
-        Creature* creature = player->FindNearestCreature(ward, WardBesideYards, true);
+        if (!creature)
+            creature = player->FindNearestCreature(ward, WardBesideYards, true);
         if (creature && requireFriendly && (player->IsValidAttackTarget(creature) || creature->IsHostileTo(player)))
             return nullptr;
         return creature;
@@ -6923,10 +6932,15 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
     // (A squad member beside its leader looks out for a strong roamer itself: its leader may be 30 yards ahead and
     // past it. Stitches killed two members of one squad "during no task" within three seconds while their leader
     // waited for them. The packs on the way stay the leader's matter, and a character that follows its owner's.)
+    // Never step aside / detour away from an active escort NPC out of combat: leaving the escort to dodge a roamer
+    // or pack crosses the escort's 50-60 yd despawn leash (e.g. Dornak Q5821, Caelum Q4245).
+    bool const onActiveEscort = rt.task.kind == TaskKind::Escort &&
+        (rt.task.escortMoved || !rt.task.escortGuid.IsEmpty());
     bool const memberLooksOut = followsMaster && rt.squad.following;
-    bool const stepAside = settings.escapeEnable && settings.escapeStepAside;
+    bool const stepAside = settings.escapeEnable && settings.escapeStepAside && !onActiveEscort;
     bool const rides = player->IsMounted();
-    bool const avoidMobs = (rides ? settings.travelAvoidMobsMounted : settings.travelAvoidMobsOnFoot) && !memberLooksOut;
+    bool const avoidMobs = (rides ? settings.travelAvoidMobsMounted : settings.travelAvoidMobsOnFoot) &&
+        !memberLooksOut && !onActiveEscort;
     if ((stepAside || avoidMobs) && (!followsMaster || memberLooksOut) && player->IsAlive() &&
         now >= rt.nextThreatWatch && CanRun(player, true))
     {

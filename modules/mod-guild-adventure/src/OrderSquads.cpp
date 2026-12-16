@@ -320,10 +320,13 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     uint32 const capLevel = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
     bool leaderCapIdle = false;
     bool leaderCatchUp = false;
+    bool leaderZoneTooHigh = false;
     if (following && !sSquadService.GetPartnerQuest(bot.guid) && !sSquadService.GetFarmOrder(bot.guid) &&
         !IsOnDungeonRun(guild, bot))
         if (auto lead = _runtime.find(leader->GetGUID()); lead != _runtime.end())
         {
+            uint32 const leadZone = lead->second.targetZone ? lead->second.targetZone : leader->GetZoneId();
+            ZoneTemplate const* leadZoneTpl = leadZone ? sGuildAdventureMgr.GetZone(leadZone) : nullptr;
             if (player->GetLevel() < capLevel && leader->GetLevel() >= capLevel && lead->second.capIdleUntil)
             {
                 leaderCapIdle = true;
@@ -335,6 +338,15 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
             else if (lead->second.catchUp.skill)
             {
                 leaderCatchUp = true;
+                following = false;
+            }
+            // Nor does a lower-level squad member sit at 0 XP/h behind a leader working a zone above the follower's
+            // safe minimum level (e.g. Lv 35 follower behind Lv 38 leader in a Lv 37+ zone): play its own order to
+            // catch up in level instead of looping route-too-dangerous / CatchUpFallback.
+            else if (player->GetLevel() + 1 < leader->GetLevel() && leadZoneTpl &&
+                leadZoneTpl->minLevel > player->GetLevel() + 1)
+            {
+                leaderZoneTooHigh = true;
                 following = false;
             }
         }
@@ -488,7 +500,8 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     if (!meeting && rt.task.partnerMeet)
         ClearTask(rt, 0, leaderTakesItIn ? "the dungeon run takes it in" :
             following ? (squad.rejoined ? "back beside its squad leader" : "met its quest partner") :
-            leaderCatchUp ? "its squad leader catches up a profession" : "the quest partners parted");
+            leaderCatchUp ? "its squad leader catches up a profession" :
+            leaderZoneTooHigh ? "its squad leader works a higher-level zone" : "the quest partners parted");
     if (leaderTakesItIn && (rt.task.kind == TaskKind::Travel || rt.task.kind == TaskKind::Voyage))
         ClearTask(rt, 0, "the dungeon run takes it in");
     squad.rejoined = rejoining;
@@ -532,6 +545,9 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
                     leader->GetName(), uint32(player->GetLevel())) :
                 leaderCatchUp ?
                 Acore::StringFormat("its leader {} catches up a gathering profession", leader->GetName()) :
+                leaderZoneTooHigh ?
+                Acore::StringFormat("its leader {} (level {}) quests in a higher-level zone than it (level {})",
+                    leader->GetName(), uint32(leader->GetLevel()), uint32(player->GetLevel())) :
                 std::string(GuildAdventure::Describe(state)));
             BotDriver::Rest(player);
             rt.zoneChosenAt = 0;

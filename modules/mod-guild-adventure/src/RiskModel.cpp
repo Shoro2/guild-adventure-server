@@ -1659,14 +1659,40 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
         // The verdict every planner path uses (JudgeSpot): the level cap, what stands around, the fight's cost.
         if (!JudgeSpot(player, rt, spawn).usable)
             return false;
-        // An object to use in the middle of a camp the bot cannot take: it stands there for the seconds of the use, among
-        // the camp, and no careful pull draws the creatures off one by one first. Wartank (48) opened the Stolen Cargo
-        // in the middle of the Southsea camp of Tanaris and died with four on it: it had never fought a Southsea
-        // Swashbuckler, so the fight's verdict took its average cost of 15 % for the five of them (24 %, learned on its
-        // way in). The camp's verdict does not hang on the costs of single kinds. A partner or a squad makes it workable
-        // (CanFight counts them).
-        if (spawn.gameObject && spawn.spawnId && InCampItCannotTake(player, rt, spawn.mapId, spawn.x, spawn.y, spawn.z))
-            return false;
+        // For a GameObject spawn (e.g. Furlbrow's Wardrobe, Stolen Cargo), StepCampApproach + FindCampGuardToPeel
+        // peel outer guards before interacting. Still reject when the camp's median level sits above the bot (+1) or
+        // when the immediate 15-yd guard pack around the object exceeds what the bot can fight (QR-4).
+        if (spawn.gameObject && spawn.spawnId)
+        {
+            CampAt objCamp;
+            if (InCampItCannotTake(player, rt, spawn.mapId, spawn.x, spawn.y, spawn.z, &objCamp))
+            {
+                if (int32(objCamp.level) > int32(level) + 1)
+                    return false;
+                constexpr float ImmediateGuardYards = 15.0f;
+                std::vector<uint8> nearLevels;
+                ForEachMobNear(spawn.mapId, spawn.x, spawn.y, ImmediateGuardYards, [&](MobSpawn const& mob)
+                {
+                    if (mob.patrol || mob.rare || std::fabs(mob.spawn.z - spawn.z) > 10.0f)
+                        return;
+                    if (std::hypot(mob.spawn.x - spawn.x, mob.spawn.y - spawn.y) > ImmediateGuardYards)
+                        return;
+                    CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(mob.spawn.entry);
+                    if (info && (info->type == CREATURE_TYPE_CRITTER || (info->unit_flags & UNIT_FLAG_NON_ATTACKABLE)))
+                        return;
+                    if (!WorldIndex::IsFriendlyFaction(mob.factionTemplate, player->GetTeamId()))
+                        nearLevels.push_back(mob.maxLevel);
+                });
+                if (!nearLevels.empty())
+                {
+                    std::sort(nearLevels.begin(), nearLevels.end());
+                    uint8 const nearMedian = nearLevels[nearLevels.size() / 2];
+                    uint8 const nearMax = nearLevels.back();
+                    if (int32(nearMax) > int32(level) + 2 || !CanFight(player, rt, nearMedian, uint32(nearLevels.size())))
+                        return false;
+                }
+            }
+        }
         uint8 strongest = 0;
         danger = SpotDangerAndPack(player, spawn, strongest);
 #ifdef GA_RISK_ROAD_MAP
@@ -1710,8 +1736,8 @@ std::optional<SpawnPoint> Risk::SaferSpot(std::vector<SpawnPoint> const& spawns,
             // A spawn in the middle of such a camp, at any distance: within 35 yards of the bot it was taken, and a
             // paladin of level 52 worked the Jaedenar Cultists of "Forces of Jaedenar" one spawn after the other into
             // the middle of their camp (each next one less than 35 yards on), where every way out had creatures on
-            // it, and died against four of them.
-            else if (InCampItCannotTake(player, rt, spawn.mapId, spawn.x, spawn.y, spawn.z, &camp))
+            // it, and died against four of them. (GameObjects with a spawnId were already checked by immediate guards above.)
+            else if (!(spawn.gameObject && spawn.spawnId) && InCampItCannotTake(player, rt, spawn.mapId, spawn.x, spawn.y, spawn.z, &camp))
             {
                 LOG_DEBUG("module.ga.activity", "activity: {} leaves the spawn at ({:.0f}, {:.0f}) alone: it lies in the middle of a camp "
                     "it cannot take ({} spawns of level {}-{})", player->GetName(), spawn.x, spawn.y, uint32(camp.count),
@@ -2084,17 +2110,19 @@ Risk::CampAt Risk::CampAtPoint(uint32 mapId, float x, float y, TeamId team, floa
 }
 
 bool Risk::LegEntersCamp(uint32 mapId, float fromX, float fromY, float toX, float toY, TeamId team, uint8 walkerLevel, CampAt* camp,
-    float* atYards, float skipStart, float stopBefore, float z)
+    float* atYards, float skipStart, float stopBefore, float z, float toZ)
 {
     constexpr float StepYards = 10.0f;
     float const dx = toX - fromX;
     float const dy = toY - fromY;
     float const length = std::sqrt(dx * dx + dy * dy);
     float const end = length - stopBefore;
+    bool const interpZ = z != NoHeight && toZ != NoHeight;
     for (float along = skipStart; along <= end + 0.01f; along += StepYards)
     {
         float const share = length > 0.1f ? along / length : 0.0f;
-        CampAt const here = CampAtPoint(mapId, fromX + dx * share, fromY + dy * share, team, z);
+        float const sampleZ = interpZ ? (z + (toZ - z) * share) : z;
+        CampAt const here = CampAtPoint(mapId, fromX + dx * share, fromY + dy * share, team, sampleZ);
         if (!here.inside || (walkerLevel && walkerLevel > here.walkerLevel))
             continue;
         if (camp)

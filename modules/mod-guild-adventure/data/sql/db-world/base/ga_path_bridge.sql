@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS `ga_path_bridge` (
     PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Guild Adventure: crossings of gaps in the path finder''s ground';
 
-DELETE FROM `ga_path_bridge` WHERE `id` IN (1, 2, 3, 4, 5, 6, 7, 8, 9);
+DELETE FROM `ga_path_bridge` WHERE `id` IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
 INSERT INTO `ga_path_bridge` (`id`, `map`, `x1`, `y1`, `z1`, `x2`, `y2`, `z2`, `comment`) VALUES
 -- Stormwind Keep: where the corridor to the Royal Library leaves the entrance ramp. The hall's ground ends at the
 -- first point, the library wing's begins at the second (probed with .ga admin path); a guard's patrol walks across
@@ -68,4 +68,24 @@ INSERT INTO `ga_path_bridge` (`id`, `map`, `x1`, `y1`, `z1`, `x2`, `y2`, `z2`, `
 -- Darkshore, Auberdine Sentinel Lodge 2nd floor (Sentinel Elissa Starbreeze): same Night Elf spiral ramp mmap split
 -- of 1.3 yd halfway up (probed both ways with navpath: lower leg 40.2 yd to 6451.9, 371.1, 19.0; upper leg 25.6 yd
 -- from 6451.2, 371.7, 19.9 to the 2nd floor).
-(9, 1, 6451.9, 371.1, 19.0, 6451.2, 371.7, 19.9, 'Darkshore, Auberdine: Sentinel Lodge 2nd-floor spiral ramp seam');
+(9, 1, 6451.9, 371.1, 19.0, 6451.2, 371.7, 19.9, 'Darkshore, Auberdine: Sentinel Lodge 2nd-floor spiral ramp seam'),
+-- Dustwallow Marsh, Mudsprocket Goblin Inn (Brogg Q11158 "Bloodfen Feathers", Innkeeper Axle): stock AC mmaps keep
+-- the entire Goblin Inn interior as a 14-polygon disconnected island (x -4632.0..-4612.8, y -3178.7..-3165.6,
+-- z 34.9..41.9) separated from Mudsprocket's exterior navmesh across the east front doorway under the porch canopy
+-- (probed both ways with navpath at z=34.9 clear of the z=37.9 awning: exterior side reaches Drazzit Dripvalve in
+-- 43.9 yd and southwest inn wall in 38.8 yd; interior side at x=-4616.0 sits >3 yd clear of PathGenerator's exterior
+-- nearest-poly search box and reaches Brogg in 6.6 yd and Axle in 11.9 yd flat across z=34.9; NAV-11).
+(10, 1, -4609.2, -3169.4, 34.9, -4616.0, -3169.4, 34.9, 'Dustwallow Marsh, Mudsprocket: Goblin Inn front doorway'),
+-- Tanaris, Gadgetzan Goblin Inn (Innkeeper Fizzgrimble 22681, Dirge Quikcleave 23413): stock AC mmaps split the
+-- entire Goblin Inn interior into a 52-polygon disconnected island (x -7176..-7148, y -3859.7..-3829.3, z 8.7..10.5)
+-- across the north front doorway beside the mailbox (probed both ways with navpath: exterior side reaches the mailbox
+-- in 4.8 yd and Tran'rek in 75.5 yd; interior side at y=-3833.5 sits clear of PathGenerator's exterior nearest-poly
+-- box and reaches Fizzgrimble in 8.6 yd and Dirge Quikcleave in 19.2 yd).
+(11, 1, -7159.0, -3828.0, 8.9, -7159.0, -3833.5, 9.5, 'Tanaris, Gadgetzan: Goblin Inn front doorway'),
+-- Winterspring, Everlook Goblin Inn (Innkeeper Vizzie / Gregor Greystone 42300, Jessica Redpath 42180, Storm
+-- Shadowhoof 10431): stock AC mmaps split the entire Goblin Inn interior into a 58-polygon disconnected island
+-- (x 6674.7..6703.7, y -4683.5..-4657.1, z 721.8..723.7) across the east front doorway beside the mailbox (probed
+-- both ways with navpath: exterior side reaches the mailbox in 2.6 yd and east street in 19.5 yd; interior side at
+-- x=6700.5 sits >3 yd clear of PathGenerator's exterior nearest-poly search box and reaches Storm Shadowhoof in
+-- 15.1 yd, Gregor in 16.7 yd, and Jessica in 18.8 yd).
+(12, 1, 6705.5, -4670.0, 721.8, 6700.5, -4670.0, 722.2, 'Winterspring, Everlook: Goblin Inn front doorway');

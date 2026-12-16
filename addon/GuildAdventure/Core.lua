@@ -6,7 +6,7 @@ GuildAdventure = GuildAdventure or {}
 local GA = GuildAdventure
 
 GA.ADDON_NAME = "GuildAdventure"
-GA.VERSION = "0.3.0"
+GA.VERSION = "0.3.1"
 GA.PREFIX = "GADV"
 GA.PROTOCOL_VERSION = 1
 

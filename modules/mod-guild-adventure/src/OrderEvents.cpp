@@ -842,7 +842,15 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
         {
             if (now < task.eventWaitUntil)
             {
-                if (!Defend(player, target->ToCreature()))
+                bool defended = Defend(player, target->ToCreature());
+                if (!defended && plan.gameObject)
+                {
+                    Unit* foe = PickFightNearby(player);
+                    if (!foe)
+                        foe = PickWaitingEventFoe(player, nullptr);
+                    defended = foe && BotDriver::Attack(player, foe);
+                }
+                if (!defended)
                     StandStill(player);
                 rt.why = Acore::StringFormat("Talked to {} for \"{}\": waiting for it to count", task.targetName, title);
                 return true;
@@ -877,7 +885,9 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
         }
 
         // NewRpg stops where it can interact, which may be a step farther than TalkReach: having stood at the NPC counts.
+        GameObject const* targetGo = target->ToGameObject();
         if (!player->IsWithinDistInMap(target, TalkReach) &&
+            !(targetGo && targetGo->IsAtInteractDistance(player)) &&
             !(BotDriver::HasReachedVisitTarget(player, target->GetGUID()) && player->IsWithinDistInMap(target, INTERACTION_DISTANCE)))
         {
             if (!task.nearSince)
@@ -1136,11 +1146,24 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
         bool const noCombatYet = !player->IsInCombat() &&
             (!rt.lastFightEndAt || int32(rt.lastFightEndAt - task.startedAt) < 0);
         // Also detect a completed/reset defense event where the ward respawned or restored UNIT_NPC_FLAG_QUESTGIVER
-        // after combat already happened without granting credit.
-        if (npc && !noCombatYet && !npc->IsInCombat() && !player->IsInCombat() &&
+        // after combat already happened without granting credit. Never trigger while the NPC itself is still hostile
+        // (brawl events like Dashel Stonefist Q1447 keep UNIT_NPC_FLAG_QUESTGIVER on the creature); if it evaded and
+        // lost its script invoker, retake the quest fresh once before logging a failure.
+        if (npc && !noCombatYet && !npc->IsInCombat() && !player->IsInCombat() && !npc->IsHostileTo(player) &&
             npc->HasNpcFlag(UNIT_NPC_FLAG_QUESTGIVER) &&
             rt.lastFightEndAt && getMSTimeDiff(rt.lastFightEndAt, now) > 20 * IN_MILLISECONDS)
         {
+            uint8& retakes = rt.eventRetakes[questId];
+            if (retakes < 1)
+            {
+                ++retakes;
+                LOG_INFO(ActivityLog, "activity: {} event of quest {} \"{}\" at {} reset without credit: giving quest back to try afresh",
+                    bot.name, questId, title, task.targetName);
+                BotDriver::AbandonQuest(player, questId);
+                BotDriver::ForgetAIGivenUp(player, questId);
+                ClearTask(rt, 0, "event reset: retrying fresh");
+                return false;
+            }
             LOG_INFO(ActivityLog, "activity: {} event of quest {} \"{}\" at {} reset without credit (questgiver flag restored)",
                 bot.name, questId, title, task.targetName);
             FailQuest(guild, bot, player, questId, "no_progress");
@@ -1156,6 +1179,43 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
             FailQuest(guild, bot, player, questId, "no_progress");
             ClearTask(rt, 5 * IN_MILLISECONDS, "event took too long");
             return false;
+        }
+        if (plan.foeEntry)
+        {
+            if (Creature* foe = player->FindNearestCreature(plan.foeEntry, 120.0f, true))
+            {
+                if (player->IsValidAttackTarget(foe))
+                {
+                    if (player->GetDistance(foe) <= 22.0f && player->IsWithinLOSInMap(foe))
+                    {
+                        if (!BotDriver::Attack(player, foe))
+                            player->Attack(foe, true);
+                        rt.why = Acore::StringFormat("Fighting {} for \"{}\"", foe->GetName(), title);
+                        return true;
+                    }
+                    if (now - task.lastAssert >= AssertGapMs)
+                    {
+                        BotDriver::GoTo(player, foe->GetMapId(), foe->GetPositionX(), foe->GetPositionY(), foe->GetPositionZ(), false);
+                        task.lastAssert = now;
+                    }
+                    rt.why = Acore::StringFormat("Chasing {} for \"{}\"", foe->GetName(), title);
+                    return true;
+                }
+                if (player->GetDistance2d(foe) > 8.0f)
+                {
+                    if (now - task.lastAssert >= AssertGapMs)
+                    {
+                        BotDriver::GoTo(player, foe->GetMapId(), foe->GetPositionX(), foe->GetPositionY(), foe->GetPositionZ(), false);
+                        task.lastAssert = now;
+                    }
+                    rt.why = Acore::StringFormat("Following {} for \"{}\"", foe->GetName(), title);
+                    return true;
+                }
+                if (BotDriver::GetRpgState(player) != RpgState::Rest)
+                    BotDriver::Rest(player);
+                rt.why = Acore::StringFormat("Watching {} for \"{}\"", foe->GetName(), title);
+                return true;
+            }
         }
         if (DefendWard(player, npc))
         {
@@ -1190,12 +1250,22 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
     {
         if (!task.eventSeenAt)
             task.eventSeenAt = now;
-        if (now - task.eventSeenAt > LeadLostMs)
+        float const distToLast = Dist2d(player, task.spot);
+        uint32 const lostLimit = distToLast > NearDistance ? 90 * IN_MILLISECONDS : LeadLostMs;
+        if (now - task.eventSeenAt > lostLimit)
         {
             LOG_INFO(ActivityLog, "activity: {} lost {} of quest {} \"{}\"", bot.name, task.targetName, questId, title);
             FailQuest(guild, bot, player, questId, "follower_lost");
             ClearTask(rt, 5 * IN_MILLISECONDS, "follower lost");
             return false;
+        }
+        // If a combat flee or knockback pulled the bot outside EventSight of its follower, walk back to the follower's
+        // last known position instead of standing still until LeadLostMs expires (Q4491 Ringo).
+        if (distToLast > NearDistance)
+        {
+            WalkTo(player, rt, task.spot.mapId, task.spot.x, task.spot.y, task.spot.z);
+            rt.why = Acore::StringFormat("Returning to {} (\"{}\")", task.targetName, title);
+            return true;
         }
         StandStill(player);
         PauseStuck(rt);
@@ -1203,8 +1273,13 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
         return true;
     }
     task.eventSeenAt = now;
+    task.spot.mapId = uint16(npc->GetMapId());
+    task.spot.x = npc->GetPositionX();
+    task.spot.y = npc->GetPositionY();
+    task.spot.z = npc->GetPositionZ();
     if (DefendWard(player, npc))
     {
+        rt.stuckSince = 0;
         rt.why = Acore::StringFormat("Fighting for {} (\"{}\")", task.targetName, title);
         return true;
     }
@@ -1219,7 +1294,10 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
             return false;
     };
     if (aidFollower(this))
+    {
+        rt.stuckSince = 0;
         return true;
+    }
     if (player->GetDistance2d(npc) > LeadGap)
     {
         if (!task.leadWaitSince)

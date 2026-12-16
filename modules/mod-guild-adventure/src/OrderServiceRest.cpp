@@ -1387,26 +1387,44 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                     return false;
                 }
     // Likewise no rest while an active quest ward (escort, Stay/Lead event, or friendly summoned quest ward such as the
-    // Infused Crystal of "Powering our Defenses") is under attack within reach and the bot has health to defend it.
+    // Infused Crystal of "Powering our Defenses") is under attack within reach and the bot has health to defend it,
+    // or while an active escort NPC is moving or pulling ahead beyond close range (ScriptedEscortAI fails at 50 yd).
     if (!player->IsInCombat() && HealthPercent(player) >= 30)
     {
         uint32 wardEntry = 0;
+        Creature* ward = nullptr;
         if (rt.task.kind == TaskKind::Escort)
+        {
+            if (!rt.task.escortGuid.IsEmpty())
+                if (Creature* byGuid = ObjectAccessor::GetCreature(*player, rt.task.escortGuid);
+                    byGuid && byGuid->IsInWorld() && byGuid->IsAlive() && byGuid->GetMapId() == player->GetMapId() &&
+                    player->GetExactDist(byGuid) <= 45.0f)
+                    ward = byGuid;
             wardEntry = rt.task.escortEntry;
+        }
         else if (rt.task.kind == TaskKind::Event &&
             (rt.task.event.kind == QuestEventKind::Stay || rt.task.event.kind == QuestEventKind::Lead))
             wardEntry = rt.task.event.entry;
         else if (rt.task.kind == TaskKind::Interact && rt.task.plan.bringsCreature && rt.task.actedAt)
             wardEntry = rt.task.plan.brought;
-        if (wardEntry)
-            if (Creature* ward = player->FindNearestCreature(wardEntry, 45.0f, true);
-                ward && !player->IsValidAttackTarget(ward) && !ward->IsHostileTo(player) &&
-                (!ward->getAttackers().empty() || (ward->GetVictim() && player->IsValidAttackTarget(ward->GetVictim()))))
+        if (!ward && wardEntry)
+            ward = player->FindNearestCreature(wardEntry, 45.0f, true);
+        if (ward && !player->IsValidAttackTarget(ward) && !ward->IsHostileTo(player))
+        {
+            if (!ward->getAttackers().empty() || (ward->GetVictim() && player->IsValidAttackTarget(ward->GetVictim())))
             {
                 if (rt.rest.active)
                     EndRest(player, rt, "its ward is under attack");
                 return false;
             }
+            if (rt.task.kind == TaskKind::Escort && HealthPercent(player) >= 35 &&
+                (ward->isMoving() || player->GetExactDist(ward) > 12.0f))
+            {
+                if (rt.rest.active)
+                    EndRest(player, rt, "its escort moves on");
+                return false;
+            }
+        }
     }
     BotRuntime::Rest& rest = rt.rest;
     // A following bot keeps up with whoever it follows.
@@ -1702,8 +1720,29 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
         constexpr uint32 NoPlaceHoldMs = 8 * IN_MILLISECONDS;
         if (wet)
         {
+            // When submerged and low on breath with no dry shore in reach (e.g. shipwreck diving on Q289 "The Cursed
+            // Crew"), swim straight up to the water surface to refill breath instead of freezing underwater behind
+            // restNoPlaceUntil until the stuck rescue fires (NAV-10).
+            auto trySurfaceForAir = [&]() -> bool
+            {
+                if (!needsAir)
+                    return false;
+                float const waterZ = player->GetMap()->GetWaterLevel(player->GetPositionX(), player->GetPositionY());
+                if (waterZ <= INVALID_HEIGHT || waterZ <= player->GetPositionZ() + 1.0f)
+                    return false;
+                float const surfaceZ = waterZ - 0.5f;
+                BotDriver::PauseAI(player, 1500);
+                PauseStuck(rt);
+                player->GetMotionMaster()->MovePoint(0, player->GetPositionX(), player->GetPositionY(), surfaceZ,
+                    FORCED_MOVEMENT_NONE, 0.0f, 0.0f, false);
+                rt.restNoPlaceUntil = now + 2 * IN_MILLISECONDS;
+                rt.why = "Swimming to the surface for air";
+                return true;
+            };
             if (now < rt.nextDryLook)
             {
+                if (trySurfaceForAir())
+                    return true;
                 rt.restNoPlaceUntil = now + NoPlaceHoldMs;
                 return false;
             }
@@ -1711,8 +1750,10 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                 Escape::FindRestSpot(player, rt, ShoreSearchYards / 1.5f, x, y, z, here, there, false, &shoreWay);
             if (!dryLand)
             {
-                rt.restNoPlaceUntil = now + NoPlaceHoldMs;
                 rt.nextDryLook = now + ShoreLookMs;
+                if (trySurfaceForAir())
+                    return true;
+                rt.restNoPlaceUntil = now + NoPlaceHoldMs;
                 if (now >= rt.nextDryNote)
                 {
                     rt.nextDryNote = now + ShoreNoteMs;
@@ -1787,6 +1828,9 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
     }
 
     // Not in a camp or where something hostile walks about: a few steps away first, once per rest.
+    // Never walk away from an active escort NPC to look for a quieter rest spot (risks crossing its 50-yd leash).
+    if (!rest.placeChecked && rt.task.kind == TaskKind::Escort)
+        rest.placeChecked = true;
     if (!rest.placeChecked)
     {
         rest.placeChecked = true;
