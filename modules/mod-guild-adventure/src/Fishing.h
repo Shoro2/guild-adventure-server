@@ -33,9 +33,9 @@ namespace GuildAdventure
         bool IsHandGear(ItemTemplate const* proto);
         // The fishing spell the character knows (its highest rank), 0 for none.
         uint32 SpellOf(Player const* player);
-        // The fishing pole the character has (in its hand or in its bags), nullptr for none.
+        // The usable pole with the highest Fishing bonus, preferring the one in hand on a tie.
         Item* FindPole(Player const* player);
-        // Whether the character can fish: it knows the spell (a pole is handed out when a fishing trip begins).
+        // Whether the character knows the spell. A basic pole can be supplied at the water.
         bool CanFish(Player const* player);
         // Whether a place at the water is one to stand at for minutes: at most one hostile creature of any level
         // spawns within 45 yd of it (a murloc coast is none).

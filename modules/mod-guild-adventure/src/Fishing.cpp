@@ -9,6 +9,7 @@
 #include "BotDriver.h"
 #include "BotSettings.h"
 #include "CellImpl.h"
+#include "DBCStores.h"
 #include "Farming.h"
 #include "GameObject.h"
 #include "GridNotifiers.h"
@@ -29,6 +30,8 @@
 #include "QuestDef.h"
 #include "RiskModel.h"
 #include "Spell.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "StorageService.h"
 #include "StringFormat.h"
 #include "Timer.h"
@@ -67,6 +70,63 @@ namespace
     constexpr float HubShoreReach = 120.0f;
     constexpr uint32 NearShoreLookMs = 3 * MINUTE * IN_MILLISECONDS;
     constexpr std::size_t PlaceChecks = 12;
+
+    int32 FishingSkillBonus(uint32 spellId)
+    {
+        int32 bonus = 0;
+        if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId))
+            for (SpellEffectInfo const& effect : spell->GetEffects())
+                if (effect.MiscValue == SKILL_FISHING &&
+                    (effect.IsAura(SPELL_AURA_MOD_SKILL) || effect.IsAura(SPELL_AURA_MOD_SKILL_TALENT)))
+                    bonus += effect.CalcValue();
+        return bonus;
+    }
+
+    int32 PoleBonus(Item const* pole)
+    {
+        int32 bonus = 0;
+        for (auto const& spell : pole->GetTemplate()->Spells)
+            if (spell.SpellId > 0 && spell.SpellTrigger == ITEM_SPELLTRIGGER_ON_EQUIP)
+                bonus += FishingSkillBonus(spell.SpellId);
+
+        // A lure is a temporary enchant on this particular pole.
+        for (EnchantmentSlot slot : { PERM_ENCHANTMENT_SLOT, TEMP_ENCHANTMENT_SLOT })
+            if (auto const* enchant = sSpellItemEnchantmentStore.LookupEntry(pole->GetEnchantmentId(slot)))
+                for (uint8 i = 0; i < MAX_SPELL_ITEM_ENCHANTMENT_EFFECTS; ++i)
+                    if (enchant->type[i] == ITEM_ENCHANTMENT_TYPE_EQUIP_SPELL)
+                        bonus += FishingSkillBonus(enchant->spellid[i]);
+        return bonus;
+    }
+
+    template <class F>
+    void ForEachBagItem(Player const* player, F&& visit)
+    {
+        for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+            visit(player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
+        for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END; ++bagSlot)
+            if (Bag* bag = player->GetBagByPos(bagSlot))
+                for (uint32 i = 0; i < bag->GetBagSize(); ++i)
+                    visit(bag->GetItemByPos(uint8(i)));
+    }
+
+    bool EquipPole(Player* player, BotRuntime& rt, Item* pole)
+    {
+        Item* hand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+        if (hand && player->CanUnequipItem(hand->GetPos(), true) != EQUIP_ERR_OK)
+            return false;
+
+        // Upgrading from another pole must not replace the saved combat weapon.
+        if (hand && !Fishing::IsPole(hand) && !rt.fishWeapon)
+            rt.fishWeapon = hand->GetGUID();
+        if (Item* off = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND); off && !rt.fishOffHand)
+            rt.fishOffHand = off->GetGUID();
+        player->SwapItem(pole->GetPos(), uint16(INVENTORY_SLOT_BAG_0) << 8 | EQUIPMENT_SLOT_MAINHAND);
+        if (player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND) != pole)
+            return false;
+        LOG_INFO(ActivityLog, "activity: {} equipped fishing pole {} (Fishing +{})",
+            player->GetName(), pole->GetEntry(), PoleBonus(pole));
+        return true;
+    }
 
     float Dist2d(Player const* player, SpawnPoint const& spot)
     {
@@ -178,17 +238,26 @@ uint32 Fishing::SpellOf(Player const* player)
 
 Item* Fishing::FindPole(Player const* player)
 {
-    if (Item* hand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND); Fishing::IsPole(hand))
-        return hand;
-    for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
-        if (Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot); Fishing::IsPole(item))
-            return item;
-    for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END; ++bagSlot)
-        if (Bag* bag = player->GetBagByPos(bagSlot))
-            for (uint32 i = 0; i < bag->GetBagSize(); ++i)
-                if (Item* item = bag->GetItemByPos(uint8(i)); Fishing::IsPole(item))
-                    return item;
-    return nullptr;
+    // Keep the pole in hand on a tie. A better pole may become usable between casts.
+    Item* best = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+    if (!IsPole(best) || best->IsBroken() || player->CanUseItem(best) != EQUIP_ERR_OK)
+        best = nullptr;
+    int32 bestBonus = best ? PoleBonus(best) : 0;
+    ForEachBagItem(player, [&](Item* item)
+    {
+        if (!IsPole(item) || item->IsBroken())
+            return;
+        uint16 dest = 0;
+        if (player->CanEquipItem(EQUIPMENT_SLOT_MAINHAND, dest, item, true) != EQUIP_ERR_OK)
+            return;
+        int32 const bonus = PoleBonus(item);
+        if (!best || bonus > bestBonus)
+        {
+            best = item;
+            bestBonus = bonus;
+        }
+    });
+    return best;
 }
 
 bool Fishing::CanFish(Player const* player)
@@ -613,15 +682,6 @@ void OrderService::RestoreWeapon(Player* player, BotRuntime& rt)
             float const s = BotDriver::ItemScore(player, item->GetEntry(), item->GetItemRandomPropertyId());
             return s > 0.0f ? s : float(item->GetTemplate()->ItemLevel) * 0.01f;
         };
-        auto forEachBagItem = [&](auto&& fn)
-        {
-            for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
-                fn(player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
-            for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END; ++bagSlot)
-                if (Bag* bag = player->GetBagByPos(bagSlot))
-                    for (uint32 i = 0; i < bag->GetBagSize(); ++i)
-                        fn(bag->GetItemByPos(uint8(i)));
-        };
 
         Item* bestTwo = nullptr;
         float bestTwoScore = -1.0f;
@@ -637,7 +697,7 @@ void OrderService::RestoreWeapon(Player* player, BotRuntime& rt)
                 (proto->InventoryType == INVTYPE_WEAPON && player->CanDualWield());
         };
 
-        forEachBagItem([&](Item* item)
+        ForEachBagItem(player, [&](Item* item)
         {
             if (!item || item->IsEquipped() || Fishing::IsPole(item))
                 return;
@@ -678,7 +738,7 @@ void OrderService::RestoreWeapon(Player* player, BotRuntime& rt)
         {
             bestOff = nullptr;
             bestOffScore = -1.0f;
-            forEachBagItem([&](Item* item)
+            ForEachBagItem(player, [&](Item* item)
             {
                 if (!item || item == bestOne || item->IsEquipped() || Fishing::IsPole(item))
                     return;
@@ -1091,19 +1151,9 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
     BotTask& task = rt.task;
     uint32 const now = std::max<uint32>(getMSTime(), 1);
     uint32 const spell = Fishing::SpellOf(player);
-    Item* pole = spell ? Fishing::FindPole(player) : nullptr;
-    // Its pole comes with the trip, not with the profession: mod-playerbots sells a pole at the next vendor (a weapon
-    // the bot does not fight with), and a bot that got one with its profession got a new one after every vendor visit.
-    if (spell && !pole)
+    if (!spell)
     {
-        constexpr uint32 FishingPole = 6256;
-        if (player->AddItem(FishingPole, 1))
-            LOG_INFO(ActivityLog, "activity: {} got a fishing pole for its trip", bot.name);
-        pole = Fishing::FindPole(player);
-    }
-    if (!spell || !pole)
-    {
-        ClearTask(rt, 0, "no fishing pole");
+        ClearTask(rt, 0, "no fishing spell");
         RestoreWeapon(player, rt);
         return false;
     }
@@ -1310,16 +1360,6 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
     PauseStuck(rt);
     if (BotDriver::GetRpgState(player) != RpgState::Rest)
         BotDriver::Rest(player);
-    Item* hand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
-    if (!Fishing::IsPole(hand))
-    {
-        if (hand && !rt.fishWeapon)
-            rt.fishWeapon = hand->GetGUID();
-        if (Item* off = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND); off && !rt.fishOffHand)
-            rt.fishOffHand = off->GetGUID();
-        player->SwapItem(pole->GetPos(), uint16(INVENTORY_SLOT_BAG_0) << 8 | EQUIPMENT_SLOT_MAINHAND);
-        return true;
-    }
     if (player->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
     {
         GameObject* bobber = player->GetGameObject(spell);
@@ -1339,7 +1379,8 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
         }
         return true;
     }
-    if (now - task.fishCastAt < CastGapMs)
+    if (now - task.fishCastAt < CastGapMs || player->IsNonMeleeSpellCast(false) ||
+        player->HasUnitState(UNIT_STATE_CONFUSED | UNIT_STATE_STUNNED | UNIT_STATE_FLEEING))
         return true;
     if (player->isMoving())
     {
@@ -1356,6 +1397,28 @@ bool OrderService::StepFishing(GuildAdventure::AdventureGuild& /*guild*/, GuildB
     }
     if (player->GetShapeshiftForm() != FORM_NONE && (player->getClass() == CLASS_DRUID || player->GetShapeshiftForm() == FORM_GHOSTWOLF))
         player->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
+    // Choose only between casts. CanEquipItem rejects swaps while channeling, even for a usable pole.
+    Item* pole = Fishing::FindPole(player);
+    if (!pole)
+    {
+        // A bot may own only poles above its skill. Check the basic pole before granting one, too.
+        constexpr uint32 BasicPole = 6256;
+        uint16 dest = 0;
+        if (player->CanEquipNewItem(EQUIPMENT_SLOT_MAINHAND, dest, BasicPole, true) == EQUIP_ERR_OK &&
+            player->AddItem(BasicPole, 1))
+        {
+            LOG_INFO(ActivityLog, "activity: {} got a fishing pole for its trip", bot.name);
+            pole = Fishing::FindPole(player);
+        }
+    }
+    if (!pole || !pole->IsEquipped())
+    {
+        if (pole && EquipPole(player, rt, pole))
+            return true;
+        ClearTask(rt, 5 * IN_MILLISECONDS, "cannot equip a fishing pole");
+        RestoreWeapon(player, rt);
+        return false;
+    }
     player->SetFacingTo(task.fishOrientation);
     task.fishCastAt = now;
     if (SpellCastResult const result = player->CastSpell(player, spell, false); result != SPELL_CAST_OK)
