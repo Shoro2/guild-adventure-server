@@ -16,6 +16,7 @@
 #define MOD_GUILD_ADVENTURE_BOT_DRIVER_H
 
 #include "ObjectGuid.h"
+#include <array>
 #include <list>
 #include <source_location>
 #include <string>
@@ -402,6 +403,12 @@ namespace GuildAdventure
             float bossSafeRadius = 0.0f;
             float emergencyHealPct = 50.0f;
             uint32 expiresAt = 0;            // getMSTime()
+            bool suppressOffensiveAoe = false;
+            ObjectGuid damageFocus;
+            std::array<ObjectGuid, 3> protectedTargets{};
+
+            bool Protects(ObjectGuid guid) const;
+            bool BlocksSpell(SpellInfo const* info, Unit const* target, bool offFocus = false) const;
         };
 
         void SetDungeonCombatHold(Player const* bot, DungeonCombatHold const& hold);

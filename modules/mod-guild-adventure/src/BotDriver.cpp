@@ -3,6 +3,7 @@
  */
 
 #include "BotDriver.h"
+#include "AreaDefines.h"
 #include "Ammunition.h"
 #include "AiFactory.h"
 #include "AttackAction.h"
@@ -837,6 +838,14 @@ bool BotDriver::Attack(Player* bot, Unit* target, bool requireSight)
     if (!ai || !target || !target->IsInWorld() || !target->IsAlive() || !bot->IsAlive() || !bot->IsValidAttackTarget(target) ||
         (requireSight && !bot->IsWithinLOSInMap(target)))
         return false;
+
+    // The raid's rescue and add-tanking orders bypass the action multiplier.
+    if (bot->GetMapId() == MAP_ZUL_GURUB)
+    {
+        DungeonCombatHold hold;
+        if (GetDungeonCombatHold(bot, hold) && hold.Protects(target->GetGUID()))
+            return false;
+    }
 
     // What AttackAction::Attack does once its checks passed.
     AiObjectContext* context = ai->GetAiObjectContext();
@@ -3192,6 +3201,12 @@ namespace
         return false;
     }
 
+    bool IsControlSpell(SpellInfo const* info)
+    {
+        return info && (info->HasEffect(SPELL_EFFECT_ATTACK_ME) || info->HasEffect(SPELL_EFFECT_INTERRUPT_CAST) ||
+            info->HasAura(SPELL_AURA_MOD_TAUNT));
+    }
+
     bool IsOffensiveAoeSpellInfo(SpellInfo const* info)
     {
         if (!info || info->IsPositive())
@@ -4711,6 +4726,27 @@ namespace
             if (!BotDriver::GetDungeonCombatHold(bot, hold))
                 return 1.0f;
 
+            if (hold.suppressOffensiveAoe || !hold.damageFocus.IsEmpty())
+            {
+                bool const offensive = (!spellInfo || !spellInfo->IsPositive()) &&
+                    (dynamic_cast<AttackAction*>(action) != nullptr || spellAct || fpBasicAttack || fpItem ||
+                        IsOffensiveHoldActionName(name));
+                if (offensive && name != "taunt" && !IsControlSpell(spellInfo))
+                {
+                    if (hold.suppressOffensiveAoe &&
+                        ((spellAct && spellAct->getThreatType() == Action::ActionThreatType::Aoe) || name == "dps aoe"))
+                        return veto();
+
+                    Unit const* target = action->GetTarget();
+                    if (!target)
+                        target = AI_VALUE(Unit*, "current target");
+                    bool const offFocus = !hold.damageFocus.IsEmpty() && target && bot->IsHostileTo(target) &&
+                        target->GetGUID() != hold.damageFocus;
+                    if (hold.BlocksSpell(spellInfo, target, offFocus))
+                        return veto();
+                }
+            }
+
             // 3. Active pull: do not drop target solely because a mob went temporarily out of LOS behind a corner.
             if (hold.suppressDropTarget && name == "drop target")
             {
@@ -5052,6 +5088,28 @@ void BotDriver::GuardConsumables(Player* bot)
             ai->ChangeStrategy("-ga dungeon", BOT_STATE_NON_COMBAT);
         ClearDungeonActionBackoff(bot->GetGUID());
     }
+}
+
+bool BotDriver::DungeonCombatHold::Protects(ObjectGuid guid) const
+{
+    return !guid.IsEmpty() &&
+        std::find(protectedTargets.begin(), protectedTargets.end(), guid) != protectedTargets.end();
+}
+
+bool BotDriver::DungeonCombatHold::BlocksSpell(SpellInfo const* info, Unit const* target, bool offFocus) const
+{
+    if ((info && info->IsPositive()) || IsControlSpell(info))
+        return false;
+    if (offFocus || (target && Protects(target->GetGUID())))
+        return true;
+    if (!suppressOffensiveAoe)
+        return false;
+    if (IsOffensiveAoeSpellInfo(info))
+        return true;
+    // DoTs cannot be recalled after the raid switches away from a weakened target.
+    return info && !info->IsChanneled() && target && target->GetHealthPct() <= ThekalTactics::TrimHealthPct &&
+        (info->HasAura(SPELL_AURA_PERIODIC_DAMAGE) || info->HasAura(SPELL_AURA_PERIODIC_LEECH) ||
+            info->HasAura(SPELL_AURA_PERIODIC_DAMAGE_PERCENT));
 }
 
 void BotDriver::SetDungeonCombatHold(Player const* bot, DungeonCombatHold const& hold)

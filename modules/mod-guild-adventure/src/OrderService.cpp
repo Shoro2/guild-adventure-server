@@ -5095,6 +5095,7 @@ void OrderService::StepFast(ObjectGuid guid, BotRuntime& rt)
         {
             StepDungeonConductor(lead, rt);
             StepRaidCthunFast(lead, rt);
+            StepRaidThekal(lead, rt);
             StepDungeonHealer(lead, rt);
             StepDungeonMetricsTick(lead, rt);
         }

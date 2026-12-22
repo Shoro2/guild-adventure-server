@@ -28,6 +28,7 @@
 #include "QuestInteraction.h"
 #include "QuestEvents.h"
 #include "RoadMap.h"
+#include "ThekalTactics.h"
 #include "Timer.h"
 #include "WorldIndex.h"
 #include <array>
@@ -1572,6 +1573,9 @@ namespace GuildAdventure
             std::set<uint32> burstLogged;
             // The adds of a raid boss over its tanks (StepRaidAddTanks): when each tank may taunt again.
             std::unordered_map<ObjectGuid, uint32> addTauntAt;
+            // Thekal's first phase balances the three targets before committing to the resurrection window.
+            bool thekalActive = false;
+            ThekalTactics thekal;
             // The Twin Emperors on two sides (StepTwinsPull, StepRaidTwins): each member's side (0: Vek'nilash's throne,
             // 1: Vek'lor's) and kind (0 tank, 1 healer, 2 physical damage, 3 magic damage, 4 warlock that tanks
             // Vek'lor), the place of each side, when the raid began to take its places and when it pulled; the side
@@ -2984,6 +2988,7 @@ private:
     void StepGroundEffect(Player* player, GuildAdventure::BotRuntime& rt);
     // C'Thun's step four times a second for the bot that leads a raid in his chamber (StepRaidCthun).
     void StepRaidCthunFast(Player* lead, GuildAdventure::BotRuntime& rt);
+    void StepRaidThekal(Player* lead, GuildAdventure::BotRuntime& rt);
     // Out of a fight: a hostile ground effect its movement would lead through is walked around while it lasts; with no
     // way around it the bot waits at its edge (an effect that ends soon, or one its movement ends in) or goes through.
     void StepGroundEffectAhead(Player* player, GuildAdventure::BotRuntime& rt, uint32 now);

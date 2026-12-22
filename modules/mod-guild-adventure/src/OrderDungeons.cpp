@@ -17,6 +17,7 @@
  */
 
 #include "OrderService.h"
+#include "AreaDefines.h"
 #include <unordered_map>
 #include <unordered_set>
 #include "Bag.h"
@@ -46,6 +47,7 @@
 #include "Dungeons.h"
 #include "DungeonNav.h"
 #include "DynamicObject.h"
+#include "Spell.h"
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
 #include "Group.h"
@@ -4050,6 +4052,130 @@ namespace
     bool CastFirstOf(Player* caster, Unit* target, std::initializer_list<char const*> names);
 }
 
+void OrderService::StepRaidThekal(Player* lead, BotRuntime& rt)
+{
+    // Object keys from ZulGurub/zulgurub.h, also used by boss_thekal to revive each zealot.
+    constexpr uint32 DataThekal = 4, DataLorkhan = 10, DataZath = 11;
+    constexpr uint32 TigerForm = 24169, GreatHeal = 24208, FeignDeath = 5384;
+    constexpr float EncounterRange = 80.0f;
+    BotRuntime::DungeonRun& run = rt.dungeon;
+    bool const inside = run.phase == PhaseInside && lead->GetMapId() == MAP_ZUL_GURUB && !lead->IsBeingTeleported();
+    if (!inside && !run.thekalActive)
+        return;
+    InstanceScript* instance = inside ? lead->GetInstanceScript() : nullptr;
+    bool const engaged = instance && instance->GetBossState(DataThekal) == IN_PROGRESS;
+    Creature* thekal = engaged ? instance->GetCreature(DataThekal) : nullptr;
+    Creature* lorkhan = thekal ? instance->GetCreature(DataLorkhan) : nullptr;
+    Creature* zath = thekal ? instance->GetCreature(DataZath) : nullptr;
+    bool const active = thekal && thekal->IsAlive() && !thekal->HasAura(TigerForm) && lorkhan && zath;
+    if (!active && !run.thekalActive)
+        return;
+
+    AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(lead->GetGUID());
+    if (!active || !guild)
+    {
+        run.thekalActive = false;
+        run.thekal = {};
+        if (Group* party = lead->GetGroup(); party && !run.skull.IsEmpty() &&
+            party->GetTargetIcon(SkullIcon) == run.skull)
+            party->SetTargetIcon(SkullIcon, lead->GetGUID(), ObjectGuid::Empty);
+        run.skull.Clear();
+        if (!guild)
+            return;
+        for (Player* member : DungeonGroup(*guild, lead->GetGUID()))
+        {
+            BotDriver::DungeonCombatHold hold;
+            if (!BotDriver::GetDungeonCombatHold(member, hold))
+                continue;
+            hold.suppressOffensiveAoe = false;
+            hold.damageFocus.Clear();
+            hold.protectedTargets = {};
+            BotDriver::SetDungeonCombatHold(member, hold);
+        }
+        return;
+    }
+
+    run.thekalActive = true;
+    std::array<Creature*, ThekalTactics::Count> const council = { thekal, lorkhan, zath };
+    ThekalTactics::Council status{};
+    for (std::size_t i = 0; i < council.size(); ++i)
+        status[i] = { council[i]->GetHealthPct(), !council[i]->IsAlive() ||
+            (council[i] == thekal && thekal->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE)), council[i]->GetHealth() };
+    bool const wasFinishing = run.thekal.finishing;
+    unsigned const previousDown = run.thekal.downMask;
+    run.thekal.Update(status);
+    Creature* focus = run.thekal.focus != ThekalTactics::NoTarget ? council[run.thekal.focus] : nullptr;
+    ObjectGuid const focusGuid = focus ? focus->GetGUID() : ObjectGuid::Empty;
+    if (focusGuid != run.skull || wasFinishing != run.thekal.finishing || previousDown != run.thekal.downMask)
+        LOG_INFO(ActivityLog, "activity: Thekal raid {}: {} (Thekal {:.0f}%, Lor'Khan {:.0f}%, Zath {:.0f}%)",
+            run.thekal.downMask ? "in resurrection window" : run.thekal.finishing ? "finishing" : "balancing",
+            focus ? focus->GetName() : "waiting for tiger form",
+            status[0].healthPct, status[1].healthPct, status[2].healthPct);
+    if (Group* party = lead->GetGroup(); party && party->GetTargetIcon(SkullIcon) != focusGuid)
+        party->SetTargetIcon(SkullIcon, lead->GetGUID(), focusGuid);
+    run.skull = focusGuid;
+
+    std::array<ObjectGuid, ThekalTactics::Count> protectedTargets{};
+    for (std::size_t i = 0; i < council.size(); ++i)
+        if (run.thekal.Protect(status, i))
+            protectedTargets[i] = council[i]->GetGUID();
+
+    Spell const* heal = lorkhan->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    bool interruptHeal = heal && heal->GetSpellInfo()->Id == GreatHeal;
+    for (Player* member : DungeonGroup(*guild, lead->GetGUID()))
+    {
+        GuildBot const* bot = guild->FindMember(member->GetGUID());
+        if (!bot || !member->IsAlive() || member->IsBeingTeleported() ||
+            !sGuildBotHolder.IsAIPlayed(member->GetGUID()) || !member->IsWithinDistInMap(thekal, EncounterRange))
+            continue;
+
+        DungeonRole const role = sRoleService.EffectiveRole(*bot);
+        BotDriver::DungeonCombatHold hold;
+        BotDriver::GetDungeonCombatHold(member, hold);
+        if (!hold.expiresAt)
+            hold.expiresAt = getMSTime() + 1500;
+        hold.suppressOffensiveAoe = run.thekal.downMask == 0;
+        hold.damageFocus = role == DungeonRole::None ? focusGuid : ObjectGuid::Empty;
+        hold.protectedTargets = protectedTargets;
+        BotDriver::SetDungeonCombatHold(member, hold);
+
+        bool const canAct = !member->HasUnitState(UNIT_STATE_CONTROLLED) && !member->HasAura(FeignDeath);
+        bool const assist = canAct && focus && role == DungeonRole::None && !hold.holdDps && !run.gather.active &&
+            !rt.pull.active && run.fightSince;
+        auto offFocus = [&](Unit const* target)
+        {
+            return assist && target && target != focus &&
+                std::find(council.begin(), council.end(), target) != council.end();
+        };
+        auto stopAttack = [&](Unit const* target)
+        {
+            return target && (hold.Protects(target->GetGUID()) || offFocus(target));
+        };
+        if (stopAttack(member->GetVictim()))
+            member->AttackStop();
+        for (CurrentSpellTypes type : { CURRENT_MELEE_SPELL, CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL,
+            CURRENT_AUTOREPEAT_SPELL })
+            if (Spell const* spell = member->GetCurrentSpell(type))
+            {
+                Unit const* target = spell->m_targets.GetUnitTarget();
+                if (hold.BlocksSpell(spell->GetSpellInfo(), target, offFocus(target)))
+                    member->InterruptSpell(type, false);
+            }
+        if (Guardian* pet = member->GetGuardianPet(); pet && pet->IsAlive() && stopAttack(pet->GetVictim()))
+        {
+            pet->AttackStop();
+            pet->InterruptNonMeleeSpells(false);
+            if (assist && pet->IsValidAttackTarget(focus) && pet->AI())
+                pet->AI()->AttackStart(focus);
+        }
+        if (canAct && interruptHeal && role != DungeonRole::Healer && CastFirstOf(member, lorkhan,
+            { "kick", "pummel", "shield bash", "wind shear", "counterspell", "mind freeze" }))
+            interruptHeal = false;
+        if (assist)
+            BotDriver::Attack(member, focus);
+    }
+}
+
 // The adds of a raid boss over the raid's tanks (Garr's eight Firesworn came with him onto the raid: they killed a
 // healer in three seconds, and on the second pull all eight stood on the main tank, which died in five seconds,
 // 2026-11-27). In a boss fight an add on a member who is not a tank, or the first add on the boss's tank, or the third
@@ -5010,6 +5136,12 @@ namespace
             SpellInfo const* info = spell ? sSpellMgr->GetSpellInfo(spell) : nullptr;
             if (!info || caster->HasSpellCooldown(spell))
                 continue;
+            if (caster->GetMapId() == MAP_ZUL_GURUB)
+            {
+                BotDriver::DungeonCombatHold hold;
+                if (BotDriver::GetDungeonCombatHold(caster, hold) && hold.BlocksSpell(info, target))
+                    continue;
+            }
             if (target != caster && (!caster->IsWithinDistInMap(target, info->GetMaxRange(false)) || !caster->IsWithinLOSInMap(target)))
                 continue;
             if (caster->CastSpell(target, spell, false) == SPELL_CAST_OK)
@@ -5357,7 +5489,7 @@ void OrderService::StepDungeonRescue(AdventureGuild& guild, GuildBot const& bot,
 
     // The damage dealers: to the creatures on the healer (the owner's DP6); the rest of the time they follow the skull, the
     // group's one target (package P5).
-    if (!held && healerAttacked)
+    if (!held && healerAttacked && !run.thekalActive)
         for (Player* member : group)
         {
             GuildBot const* memberBot = guild.FindMember(member->GetGUID());
@@ -8629,7 +8761,12 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
     if (!held && run.metrics.inFight && !run.metrics.releasedAt)
         run.metrics.releasedAt = now;
 
+    // The per-member holds above replace the fast tick's snapshot. Restore the council's rules before rescue.
+    if (run.thekalActive || player->GetMapId() == MAP_ZUL_GURUB)
+        StepRaidThekal(player, rt);
     StepDungeonRescue(guild, bot, player, run, group, tank, pulling, held, now);
+    if (run.thekalActive)
+        return;
     StepDungeonSkull(guild, run, group, tank ? tank : player, fight);
 
     // A creature that runs away (the owner, 2026-11-13): everybody in reach turns to it, so that it brings nobody back.
