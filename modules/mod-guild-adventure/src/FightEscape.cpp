@@ -14,6 +14,7 @@
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "GridTerrainData.h"
+#include "GroundGuard.h"
 #include "Group.h"
 #include "GuildAdventureSettings.h"
 #include "GuildAdventureUtil.h"
@@ -3705,6 +3706,30 @@ namespace
         float const dist = player->GetExactDist2d(target);
         float const aggro = target->GetAggroRange(player);
         float const angle = side ? *side : target->GetAngle(player); // from the creature towards the bot
+        // The lab doorway can hide a technician even inside bow range. Follow the actual path up to
+        // the first visible firing position. A body pull must use the doorway on the way back too.
+        auto aroundCorner = [&](float nearLimit, float farLimit, float& x, float& y, float& z)
+        {
+            if (side || player->GetMapId() != 469 || target->GetEntry() != 13996)
+                return false;
+            Movement::PointsArray path;
+            float tx = target->GetPositionX(), ty = target->GetPositionY(), tz = target->GetPositionZ();
+            if (!CanWalkTo(player, tx, ty, tz, dist, nullptr, nullptr, &path))
+                return false;
+            for (auto const& p : path)
+            {
+                float const gap = target->GetExactDist2d(p.x, p.y);
+                if (gap < nearLimit)
+                    break;
+                if (gap > farLimit || !SightFrom(player, target, p.x, p.y, p.z))
+                    continue;
+                x = p.x;
+                y = p.y;
+                z = p.z;
+                return true;
+            }
+            return false;
+        };
         auto pointAt = [&](float yards, float& x, float& y, float& z)
         {
             x = target->GetPositionX() + std::cos(angle) * yards;
@@ -3726,10 +3751,17 @@ namespace
             // of it while a Lightning Bolt was cast from 28 yd, and the bolt failed at its end without a fight; 15 of 97
             // shamans' Lightning Bolt pulls in two days became a walk into the pack's sight that way.)
             bool const castTime = info->CalcCastTime(player) > 0 && !weaponRange;
-            float const stand = std::max(std::max(std::min(range - (castTime ? 7.0f : 2.0f), PullMaxRange), least),
-                castTime ? std::min(aggro + 3.0f, range - 2.0f) : 0.0f);
+            // Account for vertical elevation (stairs/ramps) and target movement so a 2D pull spot is never outside
+            // Spell::CheckRange's 3D combat range by the time the puller arrives.
+            float const reach3d = range + player->GetCombatReach() + target->GetCombatReach();
+            float const dz = target->GetPositionZ() - player->GetPositionZ();
+            float const maxFlat = reach3d * reach3d > dz * dz ? std::sqrt(reach3d * reach3d - dz * dz) : 0.0f;
+            float const effRange = std::min(range, maxFlat);
+            float const margin = castTime ? 7.0f : (target->isMoving() ? 4.5f : 2.5f);
+            float const stand = std::max(std::max(std::min(effRange - margin, PullMaxRange), least),
+                castTime ? std::min(aggro + 3.0f, effRange - 2.0f) : 0.0f);
             // (Not from inside the creature's own sight: it would be on the bot before the cast is out.)
-            if (stand <= range - 1.0f && dist >= std::max(least, aggro + 3.0f))
+            if (stand <= effRange - 1.0f && dist >= std::max(least, aggro + 3.0f))
             {
                 float x = player->GetPositionX(), y = player->GetPositionY(), z = player->GetPositionZ();
                 bool reachable = true;
@@ -3741,12 +3773,13 @@ namespace
                     reachable = (!side || SegmentDistance(target, player->GetPositionX(), player->GetPositionY(), x, y) >= aggro + 3.0f) &&
                         CanWalkTo(player, x, y, z, std::max(side ? player->GetExactDist2d(x, y) : dist - stand, 8.0f));
                 }
-                if (reachable && SightFrom(player, target, x, y, z))
+                if ((reachable && SightFrom(player, target, x, y, z)) ||
+                    aroundCorner(std::max(least, aggro + 3.0f), stand, x, y, z))
                 {
                     plan.ranged = true;
                     plan.side = side != nullptr;
                     plan.spell = spell;
-                    plan.fromYards = side ? stand : std::min(dist, stand);
+                    plan.fromYards = side ? stand : target->GetExactDist2d(x, y);
                     plan.pullX = plan.fightX = x;
                     plan.pullY = plan.fightY = y;
                     plan.pullZ = plan.fightZ = z;
@@ -3764,7 +3797,9 @@ namespace
             return false;
         float x = 0.0f, y = 0.0f, z = 0.0f;
         pointAt(std::max(aggro - 1.5f, 2.0f), x, y, z);
-        if (!CanWalkTo(player, x, y, z, std::max(dist - std::max(aggro - 1.5f, 2.0f), 8.0f)))
+        bool const corner = !CanWalkTo(player, x, y, z, std::max(dist - std::max(aggro - 1.5f, 2.0f), 8.0f)) ||
+            (player->GetMapId() == 469 && target->GetEntry() == 13996 && !SightFrom(player, target, x, y, z));
+        if (corner && !aroundCorner(0.0f, std::max(aggro - 1.5f, 2.0f), x, y, z))
             return false;
         plan.fromYards = aggro;
         plan.pullX = x;
@@ -3778,6 +3813,8 @@ namespace
         plan.fightX = player->GetPositionX();
         plan.fightY = player->GetPositionY();
         plan.fightZ = player->GetPositionZ();
+        if (corner)
+            return true;
         if (dist >= aggro + PullStepBackYards)
         {
             plan.fightX = bx;
@@ -4459,6 +4496,8 @@ namespace
     // left to stop it.
     Spell* InterruptibleCast(Unit* unit)
     {
+        if (Creature const* foe = unit->ToCreature(); foe && foe->HasMechanicTemplateImmunity(1ULL << MECHANIC_INTERRUPT))
+            return nullptr;
         constexpr int32 LeastLeftMs = 300;
         for (uint32 i = CURRENT_FIRST_NON_MELEE_SPELL; i < CURRENT_AUTOREPEAT_SPELL; ++i)
         {
@@ -4806,6 +4845,44 @@ bool Escape::StepKnockbackSide(Player* player, BotRuntime& rt)
     uint32 const now = std::max<uint32>(getMSTime(), 1);
     if (rt.knockSideAt && getMSTimeDiff(rt.knockSideAt, now) < AgainMs)
         return false;
+    Map* map = player->GetMap();
+    uint32 const phase = player->GetPhaseMask();
+    bool const inDungeon = map->IsDungeon();
+    // Inside dungeons/raids, a smooth walkable tunnel ramp (e.g. AQ40 Vekniss Guardian corridor) drops 6 yd over
+    // 12 yd without any ledge/cliff. Require a genuine steep vertical drop (>= 4.5 yd within one 3-yd step) or void
+    // behind the bot before stepping around a knockback mob.
+    auto hazardousDropBehind = [&](float x, float y, float z, float fromX, float fromY) -> bool
+    {
+        if (!inDungeon)
+            return DropBehind(player, x, y, z, fromX, fromY);
+        float dx = x - fromX;
+        float dy = y - fromY;
+        float const length = std::sqrt(dx * dx + dy * dy);
+        if (length < 0.5f)
+        {
+            float const o = player->GetOrientation() + float(M_PI);
+            dx = std::cos(o);
+            dy = std::sin(o);
+        }
+        else
+        {
+            dx /= length;
+            dy /= length;
+        }
+        float prevZ = z;
+        for (float const d : { 3.0f, 6.0f, 9.0f, 12.0f })
+        {
+            float const px = x + dx * d;
+            float const py = y + dy * d;
+            if (map->IsInWater(phase, px, py, prevZ - 1.0f, player->GetCollisionHeight()))
+                continue;
+            float const floor = map->GetHeight(phase, px, py, prevZ + 2.0f, true, 50.0f);
+            if (floor <= INVALID_HEIGHT || prevZ - floor >= 4.5f)
+                return true;
+            prevZ = floor;
+        }
+        return false;
+    };
     Creature* knocker = nullptr;
     for (Unit* attacker : player->getAttackers())
         if (Creature* creature = attacker ? attacker->ToCreature() : nullptr)
@@ -4815,16 +4892,21 @@ bool Escape::StepKnockbackSide(Player* player, BotRuntime& rt)
                 knocker = creature;
                 break;
             }
-    if (!knocker || !DropBehind(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), knocker->GetPositionX(),
-            knocker->GetPositionY()))
+    if (!knocker || !hazardousDropBehind(player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+            knocker->GetPositionX(), knocker->GetPositionY()))
         return false;
     rt.knockSideAt = now;
     // Its other side, from the bot through the creature, and then a quarter and a half round either way.
-    Map* map = player->GetMap();
-    uint32 const phase = player->GetPhaseMask();
     float const kx = knocker->GetPositionX();
     float const ky = knocker->GetPositionY();
     float const kz = knocker->GetPositionZ();
+    // Never step around a knockback mob onto a side within 35 yd of unpulled dungeon/raid packs (prevents chain-pulling
+    // corridor formations such as AQ40 Vekniss Guardians).
+    std::vector<Creature*> unpulled;
+    if (inDungeon)
+        for (Creature* other : LiveHostiles(player, 60.0f, PackLevelsBelow))
+            if (other != knocker && !other->IsInCombat() && std::fabs(other->GetPositionZ() - kz) <= 10.0f)
+                unpulled.push_back(other);
     float const toward = std::atan2(ky - player->GetPositionY(), kx - player->GetPositionX());
     float const reach = (knocker->GetCombatReach() + player->GetCombatReach()) * 0.8f;
     for (float const turn : { 0.0f, 0.785f, -0.785f, 1.571f, -1.571f })
@@ -4833,8 +4915,25 @@ bool Escape::StepKnockbackSide(Player* player, BotRuntime& rt)
         float const x = kx + std::cos(angle) * reach;
         float const y = ky + std::sin(angle) * reach;
         float const z = map->GetHeight(phase, x, y, kz + 2.0f, true, MaxHeight + 2.0f);
-        if (z <= INVALID_HEIGHT || std::fabs(z - kz) > MaxHeight || DropBehind(player, x, y, z, kx, ky))
+        if (z <= INVALID_HEIGHT || std::fabs(z - kz) > MaxHeight || hazardousDropBehind(x, y, z, kx, ky))
             continue;
+        if (inDungeon)
+        {
+            if (sGroundGuard.WouldCancel(player, x, y, z))
+                continue;
+            bool nearUnpulled = false;
+            for (Creature const* other : unpulled)
+            {
+                float const minDist = other->IsDungeonBoss() ? 50.0f : 35.0f;
+                if (other->GetExactDist2d(x, y) <= minDist)
+                {
+                    nearUnpulled = true;
+                    break;
+                }
+            }
+            if (nearUnpulled)
+                continue;
+        }
         PathGenerator path(player);
         path.CalculatePath(x, y, z, false);
         if (!(path.GetPathType() & PATHFIND_NORMAL) || path.getPathLength() > MaxWalk)
@@ -5300,24 +5399,75 @@ bool Escape::LastRefusedMatchesTask(Player const* player)
     return itr != sLastRefusedMatchesTask.end() ? itr->second : true;
 }
 
-bool Escape::BeginPull(Player* player, BotRuntime& rt, Creature* target, float const* fightAt)
+bool Escape::BeginPull(Player* player, BotRuntime& rt, Creature* target, float const* fightAt, uint32 stagingMs)
 {
     if (!player || !target || rt.pull.active || rt.escape.active || !player->IsAlive() || player->IsInCombat() || !target->IsAlive() ||
         target->IsInCombat() || !player->IsValidAttackTarget(target))
         return false;
+    // Respect the 45 s per-target pull-failure cooldown (matching solo BestVerdict) so dungeon/raid room-clear
+    // never loops 12 s PullToPlace -> EndPull -> BeginPull infinitely on the same unreachable mob.
+    if (target->GetGUID() == rt.pullFailedTarget && getMSTime() < rt.pullFailedUntil)
+        return false;
     PullPlan plan;
     if (!PlanPull(player, target, plan))
         return false;
+    // The Speaker's death starts Mandokir. The shortest shot at the southern
+    // priest pack crosses the Speaker's aggro circle on both legs.
+    if (player->GetMapId() == 309 && target->GetEntry() != 11391 && plan.ranged)
+        if (Creature* speaker = player->FindNearestCreature(11391, 100.0f, true);
+            speaker && !speaker->IsInCombat() && speaker->GetExactDist2d(target) < 60.0f)
+        {
+            std::vector<Creature*> guard{speaker};
+            auto clear = [&](PullPlan const& p)
+            {
+                float x = p.pullX, y = p.pullY, z = p.pullZ;
+                if (!CanWalkTo(player, x, y, z, std::max(player->GetExactDist2d(x, y), 8.0f), &guard))
+                    return false;
+                if (!fightAt)
+                    return true;
+                float from[] = { x, y, z };
+                x = fightAt[0];
+                y = fightAt[1];
+                z = fightAt[2];
+                return CanWalkTo(player, x, y, z, std::max(std::hypot(x - from[0], y - from[1]), 8.0f), &guard, from);
+            };
+            if (!clear(plan))
+            {
+                float const initial = target->GetAngle(player);
+                for (int step = 1; step <= 10; ++step)
+                {
+                    float const angle = initial + (step & 1 ? 1.0f : -1.0f) * float((step + 1) / 2) * 0.2617994f;
+                    PullPlan side;
+                    if (PlanPull(player, target, side, &angle) && side.ranged && clear(side))
+                    {
+                        plan = side;
+                        break;
+                    }
+                }
+            }
+        }
     if (fightAt)
     {
         plan.fightX = fightAt[0];
         plan.fightY = fightAt[1];
         plan.fightZ = fightAt[2];
     }
+    if (stagingMs)
+    {
+        if (!plan.ranged || !fightAt)
+            return false;
+        float const from[] = { plan.pullX, plan.pullY, plan.pullZ };
+        float x = plan.fightX, y = plan.fightY, z = plan.fightZ;
+        float const back = std::hypot(plan.pullX - x, plan.pullY - y);
+        if (back > 40.0f || !CanWalkTo(player, x, y, z, std::max(back, 8.0f), nullptr, from))
+            return false;
+        player->StopMoving();
+    }
     PullVerdict const here = JudgePull(player, rt, target, plan.pullX, plan.pullY);
     rt.pullOkX = target->GetPositionX();
     rt.pullOkY = target->GetPositionY();
     StartPull(player, rt, target, plan, here, true);
+    rt.pull.stagingMs = stagingMs;
     return true;
 }
 
@@ -5413,10 +5563,27 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
         EndPull(player, rt, target, "the creature is gone", false, false);
         return false;
     }
+    auto pullPhaseName = [](uint8 p) -> char const*
+    {
+        switch (p)
+        {
+            case PullToPlace: return "PullToPlace";
+            case PullWalkIn:  return "PullWalkIn";
+            case PullCast:    return "PullCast";
+            case PullBack:    return "PullBack";
+            case PullWait:    return "PullWait";
+            case PullLure:    return "PullLure";
+            default:          return "PullNone";
+        }
+    };
     bool const onIt = target->IsInCombat() && (target->GetVictim() == player || target->IsInCombatWith(player));
     if (target->IsInCombat() && !onIt)
     {
-        EndPull(player, rt, target, "called off (it fights someone else)", false, true);
+        Unit const* otherVictim = target->GetVictim();
+        std::string const why = Acore::StringFormat("called off [{}]: it fights {} ({:.0f} yd from puller)",
+            pullPhaseName(pull.phase), otherVictim ? otherVictim->GetName() : "someone else",
+            otherVictim ? player->GetExactDist(otherVictim) : player->GetExactDist(target));
+        EndPull(player, rt, target, why.c_str(), false, true);
         return false;
     }
     // On its way back or while it waits the creature has turned to somebody else (a caster that stands and casts at
@@ -5468,10 +5635,55 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
         }
     }
     // Something else is on the bot: the fight is here and now, mod-playerbots has it.
+    // Exception: when a raid tank is actively pulling a linked trash pack BACK to a safe raid camp/PullPlace
+    // (pull.phase == PullBack), the linked non-boss packmates are expected to aggro onto the pulling tank; keep
+    // walking the whole pack back to the raid unless a dungeon boss engages, a teammate is attacked (handled above),
+    // or the tank drops below 50% HP.
+    bool const raidGroupPull = pull.forGroup && player->GetMap() && player->GetMap()->IsRaid();
+    // Formation members can attack in the same update as the opener. Let
+    // the existing onIt transition start the retreat even on that first tick.
+    bool const openingPack = onIt && target->GetVictim() == player &&
+        (pull.phase == PullCast || pull.phase == PullWalkIn || pull.phase == PullToPlace);
+    // Stop short on the bat road and the following patrol reaches the raid
+    // during the first pair of blasts. Stay on the cleared approach instead.
+    bool const batPull = raidGroupPull && player->GetMapId() == 309 &&
+        (target->GetEntry() == 11368 || target->GetEntry() == 14750);
+    // AQ20 Meteor lands ten seconds into the pull. A tank stopping
+    // fifteen yards short is still outside the melee group's split.
+    bool const guardianPull = raidGroupPull && player->GetMapId() == 509 && target->GetEntry() == 15355;
+    // At the lab, the first linked warlock attacked eight yards before the door.
+    // Releasing the raid there carried the fight onto Firemaw's patrol.
+    bool const labPull = raidGroupPull && player->GetMapId() == 469 &&
+        (target->GetEntry() == 13996 || target->GetEntry() == 12459 || target->GetEntry() == 12457);
+    float const campRadius = labPull ? PullArriveYards : guardianPull ? 3.0f : batPull ? 5.0f : 0.0f;
+    bool const keepRaidPullBack = raidGroupPull && (pull.phase == PullBack || openingPack) &&
+        player->GetExactDist2d(pull.fightX, pull.fightY) > (campRadius ? campRadius : 12.0f) &&
+        player->GetHealthPct() >= 50.0f;
     for (Unit const* attacker : player->getAttackers())
         if (attacker != target && attacker->IsAlive())
         {
-            EndPull(player, rt, target, "called off (something else attacked it)", onIt, true);
+            Creature const* extraCreature = attacker->ToCreature();
+            // Executus and his eight guards always join together. Keep
+            // bringing that pull into healing range even if a healer or
+            // Executus reaches the puller before the selected elite.
+            if (raidGroupPull && player->GetMapId() == 409 && extraCreature &&
+                (target->GetEntry() == 11663 || target->GetEntry() == 11664) &&
+                (extraCreature->GetEntry() == 11663 || extraCreature->GetEntry() == 11664 ||
+                    extraCreature->GetEntry() == 12018) &&
+                (pull.phase == PullWalkIn || pull.phase == PullToPlace || pull.phase == PullCast || pull.phase == PullBack) &&
+                player->GetExactDist2d(pull.fightX, pull.fightY) > 12.0f && player->GetHealthPct() >= 50.0f)
+                continue;
+            // A linked bat and its rider engage together. Continue to the
+            // raid while both are on the puller, even with different entries.
+            if (keepRaidPullBack && (!extraCreature || !extraCreature->IsDungeonBoss()) &&
+                (!openingPack || (extraCreature && (extraCreature->GetEntry() == target->GetEntry() ||
+                    (target->GetFormation() && extraCreature->GetFormation() == target->GetFormation() &&
+                     extraCreature->GetVictim() == player)))))
+                continue;
+            std::string const why = Acore::StringFormat("called off [{}]: {} (entry {}, {:.0f} yd) attacked puller",
+                pullPhaseName(pull.phase), attacker->GetName(), extraCreature ? extraCreature->GetEntry() : 0u,
+                player->GetExactDist(attacker));
+            EndPull(player, rt, target, why.c_str(), onIt, true);
             return false;
         }
 
@@ -5495,10 +5707,32 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
     else
         pull.ccSince = 0;
 
-    // Patrol chase leash: never chase a roaming creature > 15 yd past its initial position before combat starts.
+    // A Lava Surger can turn up the bank into the linked imp packs during
+    // the approach. Wait for its return instead of body-pulling the bank.
+    if (!onIt && raidGroupPull && player->GetMapId() == 409 && target->GetEntry() == 12101 &&
+        (pull.phase == PullToPlace || pull.phase == PullWalkIn || pull.phase == PullCast) &&
+        target->GetPositionX() > 1008.0f && target->GetPositionY() < -865.0f &&
+        target->GetPositionY() > -930.0f && player->GetPositionX() < 1050.0f &&
+        target->FindNearestCreature(11669, 24.0f, true))
+    {
+        player->StopMoving();
+        player->GetMotionMaster()->Clear();
+        EndPull(player, rt, target, "the patrol moved into the imp packs", false, true);
+        return false;
+    }
+
+    // Patrol chase leash: never chase a roaming creature > 15 yd past its initial position before combat starts
+    // (extended to 45 yd when heavily slowed, e.g. BWL Suppression Aura 22247, or pulling a raid waypoint patrol so
+    // the pull tank does not abort mid-approach while the patrol walks along its route).
+    bool const heavilySlowed = player->HasAura(22247) || player->GetSpeed(MOVE_RUN) < 4.5f;
+    bool const raidWaypointPatrol = player->GetMap() && player->GetMap()->IsRaid() &&
+        target->GetMotionMaster()->GetCurrentMovementGeneratorType() == WAYPOINT_MOTION_TYPE;
+    // Formation followers use a different movement generator from their
+    // leader. Let the opener fire when a bat has moved toward the puller.
+    float const chaseLeash = (heavilySlowed || raidWaypointPatrol || batPull) ? 45.0f : 15.0f;
     if (!onIt && (pull.phase == PullToPlace || pull.phase == PullWalkIn) &&
         (pull.originX != 0.0f || pull.originY != 0.0f) &&
-        target->GetExactDist2d(pull.originX, pull.originY) > 15.0f)
+        target->GetExactDist2d(pull.originX, pull.originY) > chaseLeash)
     {
         EndPull(player, rt, target, "the creature moved too far from its spot", false, false);
         return false;
@@ -5516,6 +5750,14 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
         player->GetMotionMaster()->Clear();
         player->GetMotionMaster()->MovePoint(0, px, py, pz, FORCED_MOVEMENT_RUN);
     };
+    bool const tankPuller = pull.forGroup || BotDriver::IsTank(player);
+    auto moveBackTo = [&](float px, float py, float pz)
+    {
+        if (tankPuller)
+            BotDriver::MoveTankFacing(player, target, px, py, pz);
+        else
+            moveTo(px, py, pz);
+    };
     auto toFight = [&]()
     {
         // Shift a Druid tank back into Bear/Dire Bear right after a ranged Moonfire/Wrath opener.
@@ -5524,7 +5766,7 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
         if (player->GetExactDist2d(pull.fightX, pull.fightY) > PullArriveYards)
         {
             player->InterruptNonMeleeSpells(false);
-            moveTo(pull.fightX, pull.fightY, pull.fightZ);
+            moveBackTo(pull.fightX, pull.fightY, pull.fightZ);
             phase(PullBack);
         }
         else
@@ -5548,6 +5790,8 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
             LOG_INFO(ActivityLog, "activity: {} gets off its mount for its pull of {}", rt.name, target->GetName());
     }
 
+    uint32 const toPlaceLimit = (heavilySlowed || raidGroupPull) ? 25 * IN_MILLISECONDS : PullToPlaceMs;
+    uint32 const walkInLimit = (heavilySlowed || raidGroupPull) ? 25 * IN_MILLISECONDS : PullWalkInMs;
     switch (pull.phase)
     {
         case PullToPlace:
@@ -5558,13 +5802,65 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
             }
             if (player->GetExactDist2d(pull.pullX, pull.pullY) <= PullArriveYards)
             {
+                // If a patrolling target walked out of 3D opener range while we walked to pullX/pullY, re-aim
+                // pullX/pullY toward its updated position instead of stopping out of range and failing with 97.
+                if (pull.ranged && pull.spell && pull.steps < 4)
+                    if (SpellInfo const* info = sSpellMgr->GetSpellInfo(pull.spell))
+                    {
+                        float const maxRange = player->GetSpellMaxRangeForTarget(target, info);
+                        if (!player->IsWithinCombatRange(target, std::max(maxRange - 1.5f, 1.0f)))
+                        {
+                            bool const castTime = info->CalcCastTime(player) > 0 && !(info->RangeEntry && (info->RangeEntry->Flags & SPELL_RANGE_RANGED));
+                            float const want = maxRange + player->GetCombatReach() + target->GetCombatReach() -
+                                (castTime ? 7.0f : (target->isMoving() ? 5.0f : 3.0f));
+                            float const dz = target->GetPositionZ() - player->GetPositionZ();
+                            float const flat = want * want > dz * dz ? std::sqrt(want * want - dz * dz) - 0.5f : 0.0f;
+                            float const minSafe = target->GetAggroRange(player) + 1.0f;
+                            float const goalFlat = std::max(flat, minSafe);
+                            if (goalFlat < player->GetExactDist2d(target) - 1.0f)
+                            {
+                                float const ang = target->GetAngle(player);
+                                float nx = target->GetPositionX() + std::cos(ang) * goalFlat;
+                                float ny = target->GetPositionY() + std::sin(ang) * goalFlat;
+                                float nz = player->GetPositionZ();
+                                player->UpdateAllowedPositionZ(nx, ny, nz);
+                                pull.pullX = nx;
+                                pull.pullY = ny;
+                                pull.pullZ = nz;
+                                ++pull.steps;
+                                moveTo(nx, ny, nz);
+                                pull.nextAct = now + IN_MILLISECONDS;
+                                break;
+                            }
+                        }
+                    }
                 player->StopMoving();
                 phase(PullCast);
                 break;
             }
-            if (inPhase > PullToPlaceMs)
+            // If MovePoint stopped slightly short on a stair/ledge edge (or target moved closer) while the puller
+            // already stands inside valid ranged-opener range with clear LoS, transition straight to PullCast instead
+            // of timing out 12 s waiting for exact pullX/pullY arrival.
+            if (pull.ranged && pull.spell)
             {
-                EndPull(player, rt, target, "called off (it did not get to its place)", false, true);
+                if (SpellInfo const* info = sSpellMgr->GetSpellInfo(pull.spell))
+                {
+                    float const minR = info->GetMinRange(false);
+                    float const maxR = player->GetSpellMaxRangeForTarget(target, info) + player->GetCombatReach() + target->GetCombatReach();
+                    if (dist >= minR + 1.0f && dist <= maxR - 1.5f &&
+                        SightFrom(player, target, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ()))
+                    {
+                        player->StopMoving();
+                        phase(PullCast);
+                        break;
+                    }
+                }
+            }
+            if (inPhase > toPlaceLimit)
+            {
+                std::string const why = Acore::StringFormat("called off [PullToPlace]: did not reach pull spot ({:.0f} yd to spot, {:.0f} yd to target)",
+                    player->GetExactDist2d(pull.pullX, pull.pullY), dist);
+                EndPull(player, rt, target, why.c_str(), false, true);
                 return false;
             }
             if (!player->isMoving() && now >= pull.nextAct)
@@ -5575,6 +5871,13 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
             break;
 
         case PullCast:
+            // Count the walk into range towards staging. Aggro always wins over waiting.
+            if (!onIt && pull.stagingMs && getMSTimeDiff(pull.startedAt, now) < pull.stagingMs)
+            {
+                player->StopMoving();
+                pull.phaseAt = now;
+                break;
+            }
             if (onIt)
             {
                 player->InterruptSpell(CURRENT_AUTOREPEAT_SPELL);
@@ -5685,31 +5988,44 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
                 // A few yards nearer, twice at most, while that stays outside the creature's sight.
                 // (A spell with a cast time steps 7 yd inside its range, as its place was chosen: a creature that
                 // walks on is still in reach when the cast ends.)
-                if (pull.castResult == SPELL_FAILED_OUT_OF_RANGE && pull.steps < 2)
+                uint8 const maxOutOfRangeSteps = target->isMoving() ? 4u : 2u;
+                if (pull.castResult == SPELL_FAILED_OUT_OF_RANGE && pull.steps < maxOutOfRangeSteps)
                     if (SpellInfo const* info = sSpellMgr->GetSpellInfo(pull.spell))
                     {
                         bool const castTime = info->CalcCastTime(player) > 0 && !(info->RangeEntry && (info->RangeEntry->Flags & SPELL_RANGE_RANGED));
+                        float const margin = castTime ? 7.0f : (target->isMoving() ? 5.0f : 3.0f);
                         float const want = player->GetSpellMaxRangeForTarget(target, info) + player->GetCombatReach() +
-                            target->GetCombatReach() - (castTime ? 7.0f : 3.0f);
+                            target->GetCombatReach() - margin;
                         float const dz = target->GetPositionZ() - player->GetPositionZ();
                         float const flat = want * want > dz * dz ? std::sqrt(want * want - dz * dz) - 0.5f : 0.0f;
-                        if (flat >= target->GetAggroRange(player) + 3.0f && flat < player->GetExactDist2d(target))
+                        float const goalFlat = std::max(flat, target->GetAggroRange(player) + 0.5f);
+                        if (goalFlat < player->GetExactDist2d(target) - 0.5f)
                         {
                             float const angle = target->GetAngle(player);
-                            float nx = target->GetPositionX() + std::cos(angle) * flat;
-                            float ny = target->GetPositionY() + std::sin(angle) * flat;
+                            float nx = target->GetPositionX() + std::cos(angle) * goalFlat;
+                            float ny = target->GetPositionY() + std::sin(angle) * goalFlat;
                             float nz = player->GetPositionZ();
                             player->UpdateAllowedPositionZ(nx, ny, nz);
-                            pull.pullX = pull.fightX = nx;
-                            pull.pullY = pull.fightY = ny;
-                            pull.pullZ = pull.fightZ = nz;
+                            // Preserve an explicit safe pull-back camp (fightAt != pullX/Y) so stepping closer for
+                            // a moving patrol still pulls the mob back onto clear ground instead of fighting forward.
+                            bool const sameFightSpot = std::fabs(pull.fightX - pull.pullX) < 0.5f &&
+                                std::fabs(pull.fightY - pull.pullY) < 0.5f;
+                            pull.pullX = nx;
+                            pull.pullY = ny;
+                            pull.pullZ = nz;
+                            if (sameFightSpot)
+                            {
+                                pull.fightX = nx;
+                                pull.fightY = ny;
+                                pull.fightZ = nz;
+                            }
                             ++pull.steps;
                             pull.phaseAt = now; // the opener's time starts anew at the new place
                             pull.nextAct = now + 1200;
                             moveTo(nx, ny, nz);
                             if (GetSettings().debug)
                                 LOG_INFO(ActivityLog, "activity: {} steps nearer for its opener on {}: out of range at {:.0f} yd ({:.0f} yd "
-                                    "up or down), to {:.0f} yd", rt.name, target->GetName(), dist, std::fabs(dz), flat);
+                                    "up or down), to {:.0f} yd", rt.name, target->GetName(), dist, std::fabs(dz), goalFlat);
                         }
                     }
                 // No line of sight from where it stands (the creature walked on behind a rock, or the place was chosen
@@ -5756,11 +6072,30 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
                 toFight();
                 break;
             }
+            // The projected opener spot may have no sight over a rise.
+            // Check again from the actual walk before body-pulling a raid
+            // pack, but never loop back to an already failed opener.
+            if (raidGroupPull && !pull.spell && dist <= 36.0f && dist > target->GetAggroRange(player) + 2.0f &&
+                player->IsWithinLOSInMap(target))
+            {
+                float range = 0.0f;
+                uint32 const spell = PullOpener(player, target, range);
+                SpellInfo const* info = spell ? sSpellMgr->GetSpellInfo(spell) : nullptr;
+                if (info && dist <= range - 1.0f &&
+                    dist > player->GetSpellMinRangeForTarget(target, info) + player->GetMeleeRange(target) + 1.0f)
+                {
+                    player->StopMoving();
+                    pull.spell = spell;
+                    pull.ranged = true;
+                    phase(PullCast);
+                    break;
+                }
+            }
             // It does not attack on sight after all (three seconds well inside its sight): the fight is at its place.
             bool const inSight = dist <= std::max(target->GetAggroRange(player) - 1.0f, 3.0f);
             if (inSight && !pull.inSightSince)
                 pull.inSightSince = now;
-            if (inPhase > PullWalkInMs || dist <= 4.0f || (inSight && pull.inSightSince && getMSTimeDiff(pull.inSightSince, now) > 3 * IN_MILLISECONDS))
+            if (inPhase > walkInLimit || dist <= 4.0f || (inSight && pull.inSightSince && getMSTimeDiff(pull.inSightSince, now) > 3 * IN_MILLISECONDS))
             {
                 EndPull(player, rt, target, "the creature did not come for it", true, true);
                 return false;
@@ -5781,10 +6116,15 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
         }
 
         case PullBack:
+        {
             // Turn-and-Plant: once separated from idle bystanders, if every live attacker is already in melee range
             // (<= 6 yd) and we are not actively breaking LOS on a caster, stop backing up and engage immediately.
-            if (!pull.lures && onIt && dist <= 6.0f &&
-                (inPhase >= 1500 || player->GetExactDist2d(pull.fightX, pull.fightY) <= 10.0f))
+            // In raids pulling a pack back to a distant staging/PullPlace spot, never plant 50 yd away inside the
+            // room while the raid waits at (fightX, fightY); wait until within 15 yd of the raid's spot.
+            float const distToCamp = player->GetExactDist2d(pull.fightX, pull.fightY);
+            bool const plantAllowed = raidGroupPull ? (distToCamp <= (campRadius ? campRadius : 15.0f)) :
+                (inPhase >= 1500 || distToCamp <= 10.0f);
+            if (!pull.lures && onIt && dist <= 6.0f && plantAllowed)
             {
                 bool allInMelee = true;
                 for (Unit const* attacker : player->getAttackers())
@@ -5811,19 +6151,31 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
                     }
                 }
             }
-            if (player->GetExactDist2d(pull.fightX, pull.fightY) <= PullArriveYards || inPhase > PullBackMs)
+            // Raid tanks backpedaling at MOVE_RUN_BACK (4.5 yd/s) across a wide cavern (e.g. AQ40 Bug Trio 65-75 yd
+            // pack pull-backs) need enough PullBack budget to reach the staged raid, unless HP drops below 45%.
+            uint32 const pullBackLimit = raidGroupPull
+                ? 18 * IN_MILLISECONDS
+                : ((player->GetMap() && player->GetMap()->IsRaid()) ? 9 * IN_MILLISECONDS : PullBackMs);
+            if (distToCamp <= PullArriveYards || inPhase > pullBackLimit || (raidGroupPull && player->GetHealthPct() < 45.0f))
             {
                 player->StopMoving();
+                player->SetFacingToObject(target);
                 pull.waitFrom = dist;
                 phase(PullWait);
                 break;
             }
-            if (!player->isMoving() && now >= pull.nextAct)
+            // Never expose the pulling tank's back once the target (or any attacker) closes into melee threat range:
+            // if the tank started PullBack running forward while the boss was far and the boss caught up, immediately
+            // flip into authentic backpedal / facing-locked strafe before the first melee swing lands.
+            Unit const* meleeThreat = tankPuller ? BotDriver::ActiveMeleeThreat(player, target) : nullptr;
+            bool const backExposed = meleeThreat && !player->HasInArc(float(M_PI) * 0.85f, meleeThreat);
+            if ((!player->isMoving() || backExposed) && now >= pull.nextAct)
             {
-                moveTo(pull.fightX, pull.fightY, pull.fightZ);
-                pull.nextAct = now + 700;
+                moveBackTo(pull.fightX, pull.fightY, pull.fightZ);
+                pull.nextAct = now + (backExposed ? 500 : 700);
             }
             break;
+        }
 
         case PullWait:
         {
@@ -5880,7 +6232,7 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
                         pull.fightY = ly;
                         pull.fightZ = lz;
                         player->InterruptNonMeleeSpells(false);
-                        moveTo(lx, ly, lz);
+                        moveBackTo(lx, ly, lz);
                         phase(PullLure);
                         LOG_INFO(ActivityLog, "activity: {} pull of {}: it stands and casts among {} more; the bot steps {} ({:.0f} yd) "
                             "to make it come", rt.name, target->GetName(), there.foes.size() > 1 ? there.foes.size() - 1 : 0,
@@ -5901,6 +6253,7 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
         }
 
         case PullLure:
+        {
             if (player->IsWithinMeleeRange(target) || dist <= 6.0f)
             {
                 EndPull(player, rt, target, "the creature came to it", true, false);
@@ -5909,16 +6262,20 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
             if (player->GetExactDist2d(pull.fightX, pull.fightY) <= PullArriveYards || inPhase > PullLureMs)
             {
                 player->StopMoving();
+                player->SetFacingToObject(target);
                 pull.waitFrom = dist;
                 phase(PullWait);
                 break;
             }
-            if (!player->isMoving() && now >= pull.nextAct)
+            Unit const* meleeThreat = tankPuller ? BotDriver::ActiveMeleeThreat(player, target) : nullptr;
+            bool const backExposed = meleeThreat && !player->HasInArc(float(M_PI) * 0.85f, meleeThreat);
+            if ((!player->isMoving() || backExposed) && now >= pull.nextAct)
             {
-                moveTo(pull.fightX, pull.fightY, pull.fightZ);
-                pull.nextAct = now + 700;
+                moveBackTo(pull.fightX, pull.fightY, pull.fightZ);
+                pull.nextAct = now + (backExposed ? 500 : 700);
             }
             break;
+        }
 
         default:
             EndPull(player, rt, target, "called off", false, false);
@@ -6933,7 +7290,7 @@ Escape::Result Escape::Step(Player* player, BotRuntime& rt, bool followsMaster)
     // past it. Stitches killed two members of one squad "during no task" within three seconds while their leader
     // waited for them. The packs on the way stay the leader's matter, and a character that follows its owner's.)
     // Never step aside / detour away from an active escort NPC out of combat: leaving the escort to dodge a roamer
-    // or pack crosses the escort's 50-60 yd despawn leash (e.g. Dornak Q5821, Caelum Q4245).
+    // or pack crosses the escort's 50-60 yd despawn leash (e.g. Q5821 and Q4245).
     bool const onActiveEscort = rt.task.kind == TaskKind::Escort &&
         (rt.task.escortMoved || !rt.task.escortGuid.IsEmpty());
     bool const memberLooksOut = followsMaster && rt.squad.following;
@@ -7885,10 +8242,21 @@ bool Escape::StepWakes(Player* player, float x, float y, Creature** nearest)
     if (nearest)
         *nearest = nullptr;
     float closest = 0.0f;
+    bool const inDungeon = player->GetMap() && player->GetMap()->IsDungeon();
+    float const playerZ = player->GetPositionZ();
     for (Creature* creature : LiveHostiles(player, LookYards, PackLevelsBelow))
     {
         if (creature->IsInCombat())
             continue;
+        if (inDungeon)
+        {
+            // Multi-floor WMO dungeons/raids (e.g. BWL Vaelastrasz at Z=407 vs Death Talon Overseers above at Z=440+):
+            // never block combat spacing for mobs on another floor or behind closed doors/walls.
+            if (std::fabs(creature->GetPositionZ() - playerZ) > 10.0f)
+                continue;
+            if (!creature->IsWithinLOS(x, y, playerZ + 1.5f) && !player->IsWithinLOSInMap(creature))
+                continue;
+        }
         float const reach = std::max(MinReachYards, creature->GetAggroRange(player) + MarginYards);
         float const there = creature->GetExactDist2d(x, y);
         if (there > reach || there >= creature->GetExactDist2d(player->GetPositionX(), player->GetPositionY()))
@@ -7905,6 +8273,8 @@ bool Escape::StepWakes(Player* player, float x, float y, Creature** nearest)
     // spell's reach of it lets the next nova or cone hit it, and it fights then (Twilight Marauder Morna, round 192).
     if (Creature* bystander = StrongBystanderWithin(player, x, y, MinReachYards);
         bystander && bystander->IsCivilian() &&
+        (!inDungeon || (std::fabs(bystander->GetPositionZ() - playerZ) <= 10.0f &&
+            (bystander->IsWithinLOS(x, y, playerZ + 1.5f) || player->IsWithinLOSInMap(bystander)))) &&
         bystander->GetExactDist2d(x, y) < bystander->GetExactDist2d(player->GetPositionX(), player->GetPositionY()))
     {
         if (!nearest)

@@ -23,6 +23,8 @@
  *     5 PLAYER_RECORD      uint32 guidLow, uint32 guidHigh, uint32 race | class << 8 | gender << 16 | level << 24,
  *                          uint32 name[12] (UTF-8, little endian, padded with 0, at most 47 bytes)
  *
+ *     6 VIEW_TARGET        uint32 viewerLow, uint32 targetLow, uint32 targetHigh (zero clears)
+ *
  * Contract with the DLL:
  *   - The server speaks first: it sends ANNOUNCE with every character list (right before SMSG_CHAR_ENUM) and when
  *     a GM types ".ga client" without a recorded DLL. A client without the DLL drops the unknown opcode quietly
@@ -77,7 +79,8 @@ namespace GuildAdventure
         HelloAck     = 2,
         Ping         = 3,
         Switch       = 4,
-        PlayerRecord = 5
+        PlayerRecord = 5,
+        ViewTarget   = 6
     };
 
     // Capability bits, the same for both sides: a feature is usable when both announce its bit.
@@ -85,13 +88,14 @@ namespace GuildAdventure
     {
         CLIENT_CHANNEL_CAP_PING            = 0x00000001, // PING / PONG
         CLIENT_CHANNEL_CAP_IN_WORLD_SWITCH = 0x00000002, // Path S: switch the active player in the world
+        CLIENT_CHANNEL_CAP_VIEW_TARGET     = 0x00000008, // target of the bot currently viewed
         CLIENT_CHANNEL_CAP_PLAYER_RECORD   = 0x00000004  // PLAYER_RECORD: the DLL rewrites the character record
     };
 
     constexpr uint32 ClientChannelProtocolVersion = 1;
     // What this module build offers.
     constexpr uint32 ClientChannelServerCapabilities = CLIENT_CHANNEL_CAP_PING | CLIENT_CHANNEL_CAP_IN_WORLD_SWITCH
-        | CLIENT_CHANNEL_CAP_PLAYER_RECORD;
+        | CLIENT_CHANNEL_CAP_PLAYER_RECORD | CLIENT_CHANNEL_CAP_VIEW_TARGET;
 
     // PLAYER_RECORD: 3 fields and the name in 12 words.
     constexpr std::size_t ClientChannelPlayerRecordNameBytes = 48;
@@ -173,6 +177,7 @@ public:
     [[nodiscard]] bool HasCapability(WorldSession* session, uint32 capability) const;
 
     // Sends a PING; the answer is reported to 'requesterAccountId' (a GM's account, 0 = log only) when it arrives.
+    void SendViewTarget(WorldSession* session, uint32 viewerLow, uint64 target);
     GuildAdventure::PingResult SendPing(WorldSession* session, uint32 requesterAccountId);
 
     // Sends PLAYER_RECORD (Path W, before the world reload): the DLL writes 'record' into the client's record of the

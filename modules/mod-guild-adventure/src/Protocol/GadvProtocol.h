@@ -104,6 +104,13 @@ private:
 
     struct Link
     {
+        ObjectGuid observed;
+        ObjectGuid savedSelection;
+        bool camera = false;
+        bool resumeCamera = false;
+        uint32 viewDue = 0;
+        uint32 combatSince = 0;
+        uint32 lastFight = 0;
         bool connected = false;
         ObjectGuid player;                          // the character that sent HELLO
         uint32 nextOutId = 0;
@@ -142,6 +149,8 @@ private:
     void OnRecruit(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnControl(uint32 accountId, Player* player, GuildAdventure::AdventureGuild& guild, Message const& message, bool take);
     // CONTROL_WATCH^on: watch mode of the owner's current character (docs/take-control.md §5.12)
+    void StopObserving(uint32 accountId, Link& link, Player* viewer, bool notify = true);
+    void UpdateObserver(uint32 accountId, Link& link, uint32 now);
     void OnControlWatch(uint32 accountId, Player* player, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnUnlockBuy(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     // Guild storage, loot filter, crafting (GadvStorage.cpp)
@@ -205,6 +214,7 @@ private:
     void SendStatWeightsSummary(uint32 accountId, GuildAdventure::AdventureGuild const& guild);
     void SendStatWeights(uint32 accountId, GuildAdventure::AdventureGuild const& guild, ObjectGuid botGuid, uint8 cls,
         uint8 tab, uint8 variant, uint8 phase);
+    void OnGearPlan(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnStatWeightSet(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     // The item picker and guild-wide farm orders (GadvFarm.cpp)
     void OnFarmSearch(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);

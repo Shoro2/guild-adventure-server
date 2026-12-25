@@ -2992,6 +2992,71 @@ Test("bug reporter button, screenshot setting, acute and past reports", function
     GA.db.ui.bugAutoScreenshot = true
 end)
 
+Test("gear plans, two simultaneous sets, profiles and template copies", function()
+    local bot = Bots()[1]
+    GA.UI.ShowBot(bot.g)
+    GA.UI.ShowBotSubtab("character")
+    local f = GA.UI.OpenGearPlan(bot.g, 1)
+    Pump(0.6)
+    Check(f.loaded and f.valid, "gear plan loaded")
+    local function click(button) button:Click(); Pump(0.6) end
+    click(f.add)
+    Equal(#f.hits,2,"set results")
+    click(f.results[1])
+    Check(f.required:GetText():find("3/5/8", 1, true), "set bonus thresholds visible")
+    click(f.more)
+    click(f.checks[2])
+    click(f.add)
+    click(f.results[2])
+    click(f.mode)
+    Check(f.checks[2].label:GetText():find("!",1,true),"slot already required by another set marked before saving")
+    click(f.checks[2])
+    Check(not f.valid and not f.save:IsEnabled(),"conflicting shoulders rejected")
+    click(f.checks[2])
+    Check(f.valid,"conflict cleared")
+    click(f.rows[0])
+    click(f.keep)
+    Equal(f.pins[0],16866,"keep equipped")
+    f.search:SetText("16963")
+    click(f.find)
+    click(f.results[1])
+    Equal(f.pins[0],16963,"set item by ID")
+    click(f.save)
+    click(f.tabs.templates)
+    f.name:SetText("Tank mix")
+    click(f.create)
+    Equal(#f.templates,1,"saved a template")
+    click(f.main)
+    Equal(#f.goals,0,"main profile independent")
+    Equal(#f.templates,0,"templates scoped to profile")
+    click(f.run)
+    Equal(#f.goals,2,"both goals persisted")
+    Equal(f.goals[1].count,2,"minimum pieces persisted")
+    Equal(f.goals[2].exact,1,"exact count persisted")
+    Equal(f.goals[1].mask,4,"shoulders persisted")
+    click(f.remove)
+    click(f.tabs.templates)
+    f.templatesDD.onSelect(1)
+    click(f.load)
+    Equal(#f.goals,2,"template loaded as a copy")
+    click(f.tabs.templates)
+    f.templatesDD.onSelect(1)
+    click(f.delete)
+    click(f.delete)
+    Equal(#f.templates,0,"template deleted")
+    Equal(f.pins[0],16963,"template deletion keeps assigned plan")
+    click(f.rows[0])
+    click(f.release)
+    Check(not f.pins[0],"automatic clears only the selected pin")
+    Equal(#f.goals,2,"clearing a pin preserves the two sets")
+    click(f.close)
+    Check(f:IsShown(),"unsaved draft protected on close")
+    click(f.revert)
+    Equal(f.pins[0],16963,"revert restores the saved plan")
+    click(f.close)
+    Check(not f:IsShown(),"clean plan closes")
+end)
+
 Test("configurable stat weights UI & protocol", function()
     GA.UI.ShowSettingsView("statweights")
     Pump(0.5)
@@ -3124,6 +3189,115 @@ Test("settings and bug report edit boxes keep focus across live refreshes", func
     GA.db.ui.bugAutoScreenshot = true
     GA.UI.ShowSettingsView("behaviour")
     Pump(0.2)
+end)
+
+Test("spectator HUD", function()
+    local state = GA.State.control.g
+    local observed
+    GA.On("OBS_VIEW", function(view) observed = view end)
+    GA.UI.ShowPage("roster")
+    for _, bot in ipairs(Bots()) do
+        if bot.s ~= "benched" and bot.s ~= "offline" and bot.g ~= state then
+            GA.UI.Observe(bot.g)
+            Pump(0.5)
+            Equal(observed and observed.g, bot.g, "observe an active bot")
+            break
+        end
+    end
+    local bars = {}
+    for i = 1, 40 do
+        bars[i] = i .. ",Member" .. i .. ",3," .. (i == 40 and 0 or 95) .. "," .. (i == 1 and -1 or 50) .. ",0;"
+    end
+    GA.Fire("OBS_VIEW", { g = 1, run = 3, name = "Tank", zone = "Temple", total = 9, down = 6, count = 40,
+        alive = 39, seconds = 123, target = "Boss", thp = 50, bars = table.concat(bars), loot1 = "Epic", who1 = "Member" })
+    local frame
+    for _, o in ipairs(Stub.Objects()) do if o.rows and o.fold and o.drops then frame = o end end
+    Check(frame and frame:IsShown() and frame.rows[40]:IsShown(), "all 40 members visible")
+    if frame then
+        Check(not frame.rows[1].mana:IsShown() and frame.rows[2].mana:IsShown(), "only mana users have a mana strip")
+        Check(not frame.rows[40].hp:IsShown(), "a dead member has no health")
+        Equal(frame.drops[1].owner:GetText(), "Member", "loot winner")
+        frame.fold:Click()
+        Check(not frame.rows[1]:IsShown() and not frame.loot:IsShown(), "collapse grid and loot")
+        frame.fold:Click()
+        GA.Fire("OBS_VIEW", { g = 2, name = "Solo", count = 1, bars = "2,Solo,1,100,-1,0;" })
+        Check(not frame.rows[2]:IsShown() and not frame.loot:IsShown(), "no stale raid or loot when switching")
+        frame.close:Click()
+        Pump(0.5)
+        Check(not frame:IsShown() and observed.g == 0, "stop closes view")
+    end
+    Equal(GA.State.control.g, state, "no character control change")
+end)
+
+Test("raid tank view keeps the tank on Watch", function()
+    local tank
+    for _, b in ipairs(Bots()) do
+        if b.s == "active" and not b.dead and not b.combat then tank = b break end
+    end
+    assert(tank, "an active bot is required")
+    local leader, oldRuns = GA.State.control.g, GA.State.dungeonRuns
+    local run = { g = tank.g, d = 99887, dn = "Raid", rid = 71, ph = 2, m = { 1, 2, 3, 4, 5 } }
+    local seen, updates = nil, 0
+    GA.On("OBS_VIEW", function(view) seen = view updates = updates + 1 end)
+    Check(GA.State.IsRaidRun(run), "raid fallback while catalogue is loading")
+    Check(not GA.State.IsRaidRun({ m = { 1, 2, 3, 4 } }), "ordinary party has no tank button")
+    GA.State.SetDungeonRuns({ run })
+    MockState().bots[tank.g].combat = true
+    GA.UI.WatchRunTank(run)
+    Pump(0.7)
+    Check(GA.UI.PendingSwap() and GA.UI.PendingSwap().kind == "tank", "wait for combat to end")
+    Equal(GA.State.control.g, leader, "no swap in combat")
+    GA.State.SetDungeonRuns({})
+    MockState().bots[tank.g].combat = false
+    Pump(3)
+    Check(not GA.UI.PendingSwap() and GA.State.control.g == leader, "an ended run cancels a queued view")
+    GA.State.SetDungeonRuns({ run })
+    GA.UI.WatchRunTank(run)
+    Pump(2)
+    Equal(GA.State.control.g, tank.g, "client now plays the run leader")
+    Check(GA.State.IsWatching(), "tank AI is on after the swap")
+    -- A relog can deliver the fresh run list after the control state.
+    GA.State.SetDungeonRuns({ run })
+    Pump(1)
+    Check(seen and seen.self and seen.g == tank.g, "subscribed to the active tank's own HUD")
+    -- Instance entry can miss the server's stop message while loading.
+    local prior = updates
+    GA.Protocol.OnMessage("WELCOME^v=1^min=1^srv=raid^now=" .. time())
+    GA.State.SetDungeonRuns({ run })
+    GA.State.SetDungeonRuns({ run })
+    Pump(1)
+    Check(seen and seen.self and seen.g == tank.g, "same tank after the instance handshake")
+    Equal(updates, prior + 1, "resubscribe exactly once per handshake")
+    GA.Fire("OBS_VIEW", { g = 0 })
+    GA.State.SetDungeonRuns({ run })
+    Pump(1)
+    Check(seen and seen.self and seen.g == tank.g, "resume tank panel after a near teleport without HELLO")
+    local hud
+    for _, o in ipairs(Stub.Objects()) do if o.rows and o.fold and o.drops then hud = o end end
+    Check(hud and hud:IsShown() and hud.title:GetText():find("TANK"), "tank perspective label")
+    if hud then hud.close:Click() end
+    Pump(0.5)
+    GA.Fire("OBS_VIEW", { g = 0 })
+    GA.State.SetDungeonRuns({ run })
+    Pump(1)
+    Check(seen and seen.self and not hud:IsShown(), "resume a hidden tank subscription quietly")
+    GA.Fire("OBS_VIEW", { g = tank.g, self = true, name = tank.n, target = "New target" })
+    local before = updates
+    GA.State.SetDungeonRuns({ run })
+    Pump(0.5)
+    Equal(updates, before, "progress updates leave a closed panel closed")
+    Check(GA.State.IsWatching() and not hud:IsShown(), "closing the panel leaves Watch active")
+    GA.UI.WatchRunTank(run)
+    Pump(0.5)
+    Check(hud:IsShown() and GA.State.control.g == tank.g, "reopen without switching")
+    Check(hud.target:GetText():find("New target"), "uses the latest target after reopening")
+    GA.UI.SetWatch(false)
+    Pump(1)
+    Check(not GA.State.IsWatching() and not hud:IsShown(), "take over removes the panel")
+    GA.UI.ReturnControl()
+    Pump(2)
+    Equal(GA.State.control.g, leader, "return to guild leader")
+    GA.State.SetDungeonRuns(oldRuns)
 end)
 
 Test("textures used", function()

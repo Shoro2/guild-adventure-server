@@ -26,7 +26,7 @@ local COLUMNS = {
     { key = "state", label = "State", sort = "state" },
     { key = "xp", label = "XP", sort = "XP" },
 }
-local WIDTH = { icon = 18, name = 92, lvl = 22, ilvl = 26, role = 30, prof = 74, order = 96, state = 82, xp = 52, play = 54 }
+local WIDTH = { icon = 18, name = 92, lvl = 22, ilvl = 26, role = 30, prof = 74, order = 96, state = 82, xp = 46, view = 41, play = 52 }
 -- Columns that sort the highest first on the first click.
 local SORT_DESC = { lvl = true, xp = true, ilvl = true, prof = true }
 
@@ -46,7 +46,8 @@ end
 -- Lays out the cells of a row or the header with the same anchors.
 local function LayoutCells(parent, cells)
     cells.play:SetPoint("RIGHT", parent, "RIGHT", -2, 0)
-    cells.xp:SetPoint("RIGHT", cells.play, "LEFT", -6, 0)
+    cells.view:SetPoint("RIGHT", cells.play, "LEFT", -2, 0)
+    cells.xp:SetPoint("RIGHT", cells.view, "LEFT", -4, 0)
     cells.state:SetPoint("RIGHT", cells.xp, "LEFT", -6, 0)
     cells.order:SetPoint("RIGHT", cells.state, "LEFT", -6, 0)
     cells.name:SetPoint("LEFT", parent, "LEFT", WIDTH.icon + 8, 0)
@@ -60,7 +61,7 @@ local function LayoutCells(parent, cells)
     for _, key in ipairs({ "name", "lvl", "ilvl", "role", "prof", "zone", "order", "state" }) do
         cells[key]:SetHeight(14)
     end
-    for _, key in ipairs({ "name", "lvl", "ilvl", "role", "prof", "order", "state", "xp", "play" }) do
+    for _, key in ipairs({ "name", "lvl", "ilvl", "role", "prof", "order", "state", "xp", "view", "play" }) do
         cells[key]:SetWidth(WIDTH[key])
     end
 end
@@ -219,6 +220,16 @@ local function CreateRow(list, index)
         order = W.Label(row, "", "GameFontHighlightSmall"),
         state = W.Label(row, "", "GameFontHighlightSmall"),
         xp = W.Bar(row, WIDTH.xp, 12, 0.58, 0, 0.55),
+        view = W.Button(row, "View", WIDTH.view, 18, function(self)
+            local bot = self:GetParent().bot
+            if not bot then return end
+            local run = State.BotDungeonRun(bot.g)
+            if State.IsRaidRun(run) and run.g == bot.g then
+                UI.WatchRunTank(run)
+            else
+                UI.Observe(bot.g)
+            end
+        end),
         play = W.Button(row, "Play", WIDTH.play, 18, OnPlayClick),
     }
     LayoutCells(row, cells)
@@ -322,6 +333,13 @@ local function UpdateRow(row, item)
         cells.xp:SetProgress(1, 1, "max")
     end
     local text, enabled, tip = PlayButtonState(bot)
+    local run = State.BotDungeonRun(bot.g)
+    local tank = State.IsRaidRun(run) and run.g == bot.g
+    W.SetEnabled(cells.view, State.IsConnected() and not bot.ldr and (tank or bot.s ~= "controlled")
+        and bot.s ~= "benched" and bot.s ~= "offline" and not State.control.busy)
+    W.SetTooltip(cells.view, tank and "Watch the raid tank" or "Spectate",
+        tank and "Switch to the tank with the AI playing. Your guild window stays available." or
+        "Follow this bot's target and raid. Stand still outside combat in the same instance for the camera.")
     cells.play:SetText(text)
     W.SetEnabled(cells.play, enabled and State.IsConnected())
     W.SetTooltip(cells.play, text == "Return" and "Return to leader" or "Take control", tip)
@@ -412,6 +430,8 @@ local function CreateHeader(parent)
         W.SetTooltip(b, "Sort by " .. col.sort, tip)
         cells[col.key] = b
     end
+    cells.view = CreateFrame("Frame", nil, header)
+    cells.view:SetHeight(18)
     cells.play = CreateFrame("Frame", nil, header)
     cells.play:SetHeight(18)
     LayoutCells(header, cells)

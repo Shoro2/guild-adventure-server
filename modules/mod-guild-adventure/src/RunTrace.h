@@ -30,6 +30,7 @@
 #include <vector>
 
 class Player;
+class Unit;
 
 namespace GuildAdventure
 {
@@ -48,6 +49,13 @@ namespace GuildAdventure
         static RunTrace& Instance();
 
         // Single atomic check usable from both the world thread and map threads.
+        // Opt-in raid extension. Notifications are synchronous and never retain Unit pointers.
+        [[nodiscard]] bool RaidEnabled() const noexcept { return _raid.load(std::memory_order_acquire); }
+        void RaidEvent(char const* kind, Unit* actor, Unit* target, uint32 spell = 0, uint32 value = 0,
+            uint32 extra = 0, uint32 flags = 0, uint32 detail = 0, ObjectGuid actorGuid = {}, ObjectGuid targetGuid = {});
+        void RaidNote(ObjectGuid guid, char const* kind, char const* reason, uint32 priority = 0,
+            float x = 0, float y = 0, float z = 0, ObjectGuid entryLeader = {});
+
         [[nodiscard]] bool IsActive() const noexcept
         {
             return _active.load(std::memory_order_acquire);
@@ -194,6 +202,12 @@ namespace GuildAdventure
             int64 v, bool hasV, std::string_view s, std::string_view s2);
 
         std::atomic<bool> _active{ false };
+        std::atomic<bool> _raid{ false };
+        std::unordered_set<uint32> _raidInstances; // protected by _actionMutex
+        uint64 _raidEvents = 0;
+        uint64 _maxSampleUs = 0;
+        uint64 _totalSampleUs = 0;
+        uint64 _overTwoMs = 0;
         std::atomic<bool> _writerSizeCapHit{ false };
         std::atomic<bool> _writerIoFailed{ false };
 
@@ -266,6 +280,7 @@ namespace GuildAdventure
         std::deque<std::string> _queue;
         std::size_t _queuedBytes = 0;
         bool _stopWriter = false;
+        bool _writing = false;
         std::ofstream _file;
         std::thread _writer;
 

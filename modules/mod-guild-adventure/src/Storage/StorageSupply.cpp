@@ -7,6 +7,7 @@
 #include "Ammunition.h"
 #include "Bag.h"
 #include "BotDriver.h"
+#include "GearPlans.h"
 #include "DungeonRoles.h"
 #include "DungeonSupplies.h"
 #include "Fishing.h"
@@ -62,7 +63,7 @@ namespace
     // What a consumable is worth as a piece of a kind for this character (0: it is not of that kind, or above the
     // character's level). Food and drink by the level they are made for, a potion by what it restores, a bandage by
     // the First Aid it asks for.
-    uint32 WorthAs(Player const* bot, ItemTemplate const* proto, Kind kind)
+    uint32 WorthAs(Player* bot, ItemTemplate const* proto, Kind kind)
     {
         if (!proto || proto->Class != ITEM_CLASS_CONSUMABLE || !proto->Spells[0].SpellId || proto->RequiredLevel > bot->GetLevel() ||
             proto->Area || proto->Map)
@@ -80,9 +81,14 @@ namespace
                 if (proto->SubClass != ITEM_SUBCLASS_POTION)
                     return 0;
                 SpellInfo const* info = sSpellMgr->GetSpellInfo(proto->Spells[0].SpellId);
-                // (Not a potion of one place: a battleground's or a dungeon's own. And none while potions cool down:
-                // the piece would only lie in the bags.)
-                if (!info || info->AreaGroupId > 0 || bot->HasSpellCooldown(info->Id))
+                // The spell_area table also limits items without an AreaGroupId.
+                // Match Spell::CheckCast before ranking either bags or storage.
+                // Otherwise Nethergon Energy wins every retry outside Tempest Keep.
+                if (!info || bot->HasSpellCooldown(info->Id) || !bot->IsInWorld())
+                    return 0;
+                uint32 zone, area;
+                bot->GetZoneAndAreaId(zone, area);
+                if (info->CheckLocation(bot->GetMapId(), zone, area, bot) != SPELL_CAST_OK)
                     return 0;
                 for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
                     if (kind == Kind::HealingPotion ? info->Effects[i].Effect == SPELL_EFFECT_HEAL :
@@ -128,7 +134,7 @@ namespace
     // Spring Water for a level-28 priest) are skipped so bots neither sip 9+ obsolete bottles nor suppress vendor
     // restock trips while leftover low-level stock sits in guild storage for lower-level alts (F-94a).
     constexpr uint32 MaxStorageProvisionLagLevels = 20;
-    StorageItem const* BestInStorage(Player const* bot, std::vector<StorageItem> const& stock, Kind kind, uint32& worth)
+    StorageItem const* BestInStorage(Player* bot, std::vector<StorageItem> const& stock, Kind kind, uint32& worth)
     {
         StorageItem const* best = nullptr;
         worth = 0;
@@ -506,6 +512,10 @@ namespace
             ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item.entry);
             if (!proto || proto->RequiredLevel > bot->GetLevel() || bot->CanUseItem(proto) != EQUIP_ERR_OK)
                 continue;
+            if (bot->GetMapId() == 469 && proto->InventoryType == INVTYPE_CLOAK)
+                if (Item const* back = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_BACK);
+                    back && back->GetEntry() == 15138)
+                    continue;
             if (uint32 const skill = proto->GetSkill(); skill && !bot->HasSkill(skill))
                 continue;
             // A hunter's bow or gun is no use without what it shoots: only when the bot carries that ammunition or
@@ -590,6 +600,11 @@ namespace
         {
             if (!BotDriver::IsUpgrade(bot, candidate.item->entry, candidate.item->randomProperty))
                 continue;
+            if (GearPlan::HeldForOther(bot, owner, candidate.item->entry))
+            {
+                memory.seen = 0; // A plan can change without changing storage totals.
+                continue;
+            }
             float const score = candidate.score;
             auto [it, isNew] = best.try_emplace(candidate.group, score, &candidate);
             if (!isNew && score > it->second.first)
@@ -856,7 +871,10 @@ std::string StorageSupply::Step(Player* bot)
     // it, TakeOne.)
     if (settings.storageSupplyGear)
     {
-        add(TakeGear(bot, owner, stock));
+        if (GearPlan::Supply(bot, owner))
+            add(TakeGear(bot, owner, sStorageService.List(owner)));
+        else
+            add(TakeGear(bot, owner, stock));
         // A tank or healer by its dungeon role: pieces for its dungeon set that nobody would wear for levelling
         // (DungeonRoles.h). The storage as it is after TakeGear.
         if (std::string const forRole = sRoleService.TakeFromStorage(bot, owner, sStorageService.List(owner)); !forRole.empty())

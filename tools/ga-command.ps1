@@ -6,7 +6,7 @@
 #   .\tools\ga-command.ps1 "account create NAME PASS"
 #
 # Credentials: a GM level 3 account. Defaults to the first gm=3 entry in
-# _work\test-accounts.local.txt (written by tools\create-account.ps1 -Generate);
+# _work\generated-accounts.local.txt (written by tools\create-account.ps1 -Generate);
 # override with -Username / -Password.
 
 param(
@@ -19,7 +19,7 @@ param(
 
 if (-not $Username)
 {
-    $file = Join-Path $GA.Work 'test-accounts.local.txt'
+    $file = Join-Path $GA.Work 'generated-accounts.local.txt'
     if (-not (Test-Path $file)) { throw "No credentials: pass -Username/-Password or create $file with tools\create-account.ps1 -Generate -GmLevel 3" }
     $entry = Get-Content $file | Where-Object { $_ -match "`tgm=3`t" } | Select-Object -First 1
     if (-not $entry) { throw "No gm=3 account in $file" }

@@ -144,6 +144,30 @@ split S 17
 chunk S17,1,2:NOTICE^msg=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~
 chunk S17,2,2:czzzzz
 
+vector gear plan two sets
+op GEAR_PLAN
+field a=save
+field g=101
+field goals=209:5:0:20,218:3:1:1
+field p=1
+field pins=0:16963,12:19431
+field r=31
+encoded GEAR_PLAN^a=save^g=101^goals=209:5:0:20,218:3:1:1^p=1^pins=0:16963,12:19431^r=31
+split C 41
+chunk C41,1,1:GEAR_PLAN^a=save^g=101^goals=209:5:0:20,218:3:1:1^p=1^pins=0:16963,12:19431^r=31
+
+vector gear plan empty
+op GPLAN_BEGIN
+field a=read
+field g=101
+field goals=
+field p=0
+field pins=
+field r=32
+encoded GPLAN_BEGIN^a=read^g=101^goals=^p=0^pins=^r=32
+split S 42
+chunk S42,1,1:GPLAN_BEGIN^a=read^g=101^goals=^p=0^pins=^r=32
+
 vector three chunks
 op NOTICE
 field msg=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
@@ -152,3 +176,47 @@ split S 18
 chunk S18,1,3:NOTICE^msg=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 chunk S18,2,3:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 chunk S18,3,3:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+vector observe a bot
+op OBSERVE
+field g=101
+field r=19
+encoded OBSERVE^g=101^r=19
+split C 19
+chunk C19,1,1:OBSERVE^g=101^r=19
+
+vector spectator raid view
+op OBS_VIEW
+field alive=2
+field bars=101,Aldric,1,92,-1,1;102,Elena,5,80,54,1;103,Thorin,4,0,-1,0;
+field boss1=The Watcher
+field cam=1
+field combat=1
+field count=3
+field deaths=1
+field down=5
+field g=101
+field hp1=32
+field item1=123
+field loot1=Band of Light
+field name=Aldric
+field q1=4
+field run=7
+field seconds=130
+field target=The Watcher
+field thp=32
+field total=8
+field who1=Elena
+field wipes=0
+field zone=The Hall
+encoded OBS_VIEW^alive=2^bars=101,Aldric,1,92,-1,1;102,Elena,5,80,54,1;103,Thorin,4,0,-1,0;^boss1=The Watcher^cam=1^combat=1^count=3^deaths=1^down=5^g=101^hp1=32^item1=123^loot1=Band of Light^name=Aldric^q1=4^run=7^seconds=130^target=The Watcher^thp=32^total=8^who1=Elena^wipes=0^zone=The Hall
+split S 20
+chunk S20,1,2:OBS_VIEW^alive=2^bars=101,Aldric,1,92,-1,1;102,Elena,5,80,54,1;103,Thorin,4,0,-1,0;^boss1=The Watcher^cam=1^combat=1^count=3^deaths=1^down=5^g=101^hp1=32^item1=123^loot1=Band of Light^name=Aldric^q1=4^run=7^seconds=130^target=Th
+chunk S20,2,2:e Watcher^thp=32^total=8^who1=Elena^wipes=0^zone=The Hall
+
+vector stop spectator view
+op OBS_VIEW
+field g=0
+encoded OBS_VIEW^g=0
+split S 21
+chunk S21,1,1:OBS_VIEW^g=0

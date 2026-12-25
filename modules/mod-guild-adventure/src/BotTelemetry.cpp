@@ -618,14 +618,12 @@ std::string BotTelemetry::BuildBlackboxJson(Player* player, BotRuntime const* rt
     w.FieldUInt("hearthstoneCdMs", player->GetSpellCooldownDelay(8690));
     w.Key("auras");
     w.BeginArray();
+    // Emit active (non-passive) buffs/debuffs/stances first so gear enchants & passive talents never push real buffs
+    // (such as Greater Blessing of Might or raid debuffs) past the snapshot cap.
+    constexpr int MaxBlackBoxAuras = 48;
     int auraCount = 0;
-    for (auto const& [spId, aurApp] : player->GetAppliedAuras())
+    auto writeAura = [&](uint32 spId, AuraApplication const* aurApp, Aura const* aura)
     {
-        if (!aurApp || auraCount >= 32)
-            break;
-        Aura const* aura = aurApp->GetBase();
-        if (!aura)
-            continue;
         SpellInfo const* si = aura->GetSpellInfo();
         w.BeginObject();
         w.FieldUInt("id", spId);
@@ -634,6 +632,23 @@ std::string BotTelemetry::BuildBlackboxJson(Player* player, BotRuntime const* rt
         w.FieldBool("debuff", !aurApp->IsPositive());
         w.EndObject();
         ++auraCount;
+    };
+    for (int pass = 0; pass < 2 && auraCount < MaxBlackBoxAuras; ++pass)
+    {
+        for (auto const& [spId, aurApp] : player->GetAppliedAuras())
+        {
+            if (auraCount >= MaxBlackBoxAuras)
+                break;
+            if (!aurApp)
+                continue;
+            Aura const* aura = aurApp->GetBase();
+            if (!aura || aura->IsExpired())
+                continue;
+            bool const isPassive = aura->IsPassive();
+            if ((pass == 0 && isPassive) || (pass == 1 && !isPassive))
+                continue;
+            writeAura(spId, aurApp, aura);
+        }
     }
     w.EndArray();
     w.EndObject();

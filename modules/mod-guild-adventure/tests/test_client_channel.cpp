@@ -397,6 +397,25 @@ namespace
         return ClientMessage({ guidLow, applied }, uint8(ClientToServerMessage::PlayerRecordAck));
     }
 
+    void ViewTargetLayout()
+    {
+        ClientChannel channel;
+        WorldSession session(5);
+        channel.OnClientMessage(&session, Hello(1, CLIENT_CHANNEL_CAP_PING));
+        session.sent.clear();
+        channel.SendViewTarget(&session, 5, 0xF130000111223344ull);
+        Check(session.sent.empty(), "target sent to an old client");
+        channel.OnClientMessage(&session, Hello(1, CLIENT_CHANNEL_CAP_VIEW_TARGET));
+        session.sent.clear();
+        channel.SendViewTarget(&session, 5, 0xF130000111223344ull);
+        Check(session.sent.size() == 1, "expected one target packet");
+        WorldPacket const& packet = session.sent[0];
+        Check(packet.GetOpcode() == SMSG_GA_SERVER_MESSAGE && packet.size() == 13, "VIEW_TARGET size");
+        Check(packet.read<uint8>(0) == uint8(ServerToClientMessage::ViewTarget), "VIEW_TARGET type");
+        Check(packet.read<uint32>(1) == 5 && packet.read<uint32>(5) == 0x11223344 &&
+            packet.read<uint32>(9) == 0xF1300001, "VIEW_TARGET fields");
+    }
+
     void PlayerRecordLayout()
     {
         ClientChannel channel;
@@ -531,6 +550,7 @@ int main()
         { "a new connection of the same account starts over", ANewConnectionStartsOver },
         { "home sessions are ignored", HomeSessionsAreIgnored },
         { "rate limit per account", RateLimitPerAccount },
+        { "VIEW_TARGET layout and compatibility", ViewTargetLayout },
         { "PLAYER_RECORD layout: guid, identity, the name in 12 words", PlayerRecordLayout },
         { "PLAYER_RECORD only to a DLL that announced the capability", PlayerRecordNeedsTheCapability },
         { "SWITCH only to a DLL that announced the in-world switch", SwitchNeedsTheCapability },

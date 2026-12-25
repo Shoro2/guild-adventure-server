@@ -128,7 +128,9 @@ namespace GuildAdventure::CombatData
                     "Hammer of Justice", "Polymorph", "Crystalline Slumber", "Wavering Will", "Chains of Ice",
                     "Enveloping Winds", "Mind Tremor", "Petrify", "Mark of Shadow", "Hex", "Psychic Scream",
                     "Sleep", "Pacify", "Amplify Damage", "Slow", "Cripple", "Freeze Solid",
-                    "Ignite Mana", "Living Bomb", "Immolate", "Arcane Bomb", "Shazzrah's Curse", "Lucifron's Curse"
+                    "Ignite Mana", "Impending Doom", "Panic", "Magma Shackles", "Dominate Mind",
+                    "Brood Affliction: Blue",
+                    "Living Bomb", "Immolate", "Arcane Bomb", "Shazzrah's Curse", "Lucifron's Curse"
                 };
                 return magic.count(name) != 0;
             }
@@ -139,7 +141,8 @@ namespace GuildAdventure::CombatData
                     "Dark Energy", "Curse of Blood", "Shrink", "Curse of the Firebrand", "Curse of Weakness",
                     "Cursed Blood", "Aural Shock", "Curse of Impotence", "Call of the Grave",
                     "Curse of the Darkmaster", "Piercing Shadow", "Gehennas' Curse", "Lucifron's Curse",
-                    "Shazzrah's Curse", "Curse of Recklessness"
+                    "Shazzrah's Curse", "Curse of Recklessness", "Brood Affliction: Black",
+                    "Curse of the Plaguebringer", "Life Drain"
                 };
                 return curse.count(name) != 0;
             }
@@ -147,8 +150,7 @@ namespace GuildAdventure::CombatData
             {
                 static std::unordered_set<std::string_view> const disease = {
                     "Diseased Shot", "Plague Cloud", "Ghoul Rot", "Noxious Catalyst", "Wandering Plague",
-                    "Brood Affliction: Red", "Brood Affliction: Green", "Brood Affliction: Blue",
-                    "Brood Affliction: Black", "Brood Affliction: Bronze", "Decrepit Fever", "Mortal Wound"
+                    "Brood Affliction: Red", "Decrepit Fever", "Mortal Wound"
                 };
                 return disease.count(name) != 0;
             }
@@ -156,8 +158,8 @@ namespace GuildAdventure::CombatData
             {
                 static std::unordered_set<std::string_view> const poison = {
                     "Venom Sting", "Leech Poison", "Slowing Poison", "Deadly Poison", "Poison Bolt",
-                    "Poison", "Wyvern Sting", "Brood Affliction: Green", "Noxious Poison", "Viper Sting",
-                    "Venom Spit", "Corrosive Poison"
+                    "Poison", "Poison Bolt Volley", "Brood Affliction: Green", "Noxious Poison", "Viper Sting",
+                    "Venom Spit", "Corrosive Poison", "Hive'Zara Catalyst", "Necrotic Poison"
                 };
                 return poison.count(name) != 0;
             }

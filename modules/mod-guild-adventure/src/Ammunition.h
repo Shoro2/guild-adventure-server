@@ -79,6 +79,9 @@ namespace GuildAdventure::Ammo
     // Ammunition the character's ranged weapon shoots and the character can use now.
     bool Fits(Player const* player, ItemTemplate const* proto);
 
+    // Keep a working bow or gun during a raid until the other ammunition is in the bags.
+    bool CanSwitchWeapon(Player const* player, ItemTemplate const* weapon);
+
     // The rounds the character carries at most. `proto` (ammunition) gives the stack size for the classes that carry
     // stacks; without it a stack is 1000.
     uint32 Stock(Player const* player, ItemTemplate const* proto = nullptr);

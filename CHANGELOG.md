@@ -2,6 +2,39 @@
 
 All notable changes to Guild Adventure are documented here.
 
+## v0.3.2
+
+### Watching and managing a raid
+
+- Use **Watch tank** on an active raid to follow the lead tank in your own game client while the AI keeps playing. The addon shows the current target, boss progress, health, mana, deaths, wipes and recent epic drops. Closing the panel keeps Watch active.
+- Use **View** in the roster to inspect another bot. You can follow a nearby bot with the camera when conditions allow.
+- Stopping a raid now reports the final boss count. A wipe can regroup the raid at its last safe approach.
+
+### Gear and loot
+
+- Set separate gear plans for normal play and group roles. Pin individual slots, choose sets and reuse a plan across bots.
+- Bots compare the wearable rewards of raid tokens before rolling. A matching gear plan takes priority, then the bot compares the upgrade for its current specialization. A winning bot exchanges one token immediately.
+- Tanks evaluate defensive trinkets for their role and use them under pressure.
+
+### Raids and combat
+
+- Level 60 servers get 40-player versions of Onyxia's Lair and Naxxramas. Review the raid guide before entering with an existing group.
+- Tanks face large packs during short retreats. Damage dealers wait for threat on each enemy. Bots avoid returning to dangerous ground while the effect lasts.
+- Improved encounter handling in Molten Core, Zul'Gurub, both Ahn'Qiraj raids and Blackwing Lair. In Blackwing Lair the raid waits for Razorgore's gate, sends rogues to disarm devices and coordinates tank changes.
+- Added optional server-side raid recordings and a local review tool. Recordings can include character names and positions. Keep them private.
+
+### Travel, orders and dungeons
+
+- Groups stay mounted when waiting for stragglers and catch up on foot during combat.
+- Improved pulls around linked enemies, patrols and doorways. Fixed several dungeon stalls, including encounters in Dire Maul and Upper Blackrock Spire.
+- Fixed competing stance and aura changes, crafting during travel, escort pacing, quest item limits and several routes through towers, tunnels and coastal terrain.
+
+### Updating
+
+The installer now loads the Windows PowerShell ZIP module explicitly so that a PowerShell 7 installation cannot interfere with extraction.
+
+Update the server and addon together. Restart the game client to load the new addon files. Source builds require the updated core patch and the full set of playerbots patches. Back up your databases before updating.
+
 ## v0.3.1 (2026-12-16)
 
 ### Addon UI hotfix

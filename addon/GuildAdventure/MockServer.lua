@@ -13,7 +13,7 @@ local Codec, Transport, Data = GA.Codec, GA.Transport, GA.Data
 Mock.TICK = 4            -- seconds between simulation steps
 Mock.LATENCY = 0.1       -- simulated round trip
 Mock.ZONE_VERSION = 1
-Mock.SERVER_VERSION = "mock-0.3.1"
+Mock.SERVER_VERSION = "mock-0.3.2"
 Mock.LEADER_GUID = 1
 Mock.MAX_SLOTS = 39
 Mock.MAX_LEVEL = 80
@@ -2732,8 +2732,8 @@ end
 local SWAP_DELAY = 0.6
 
 -- docs/protocol.md §9: busy CONTROL_STATE and ACK when the swap starts, the result later.
-local function FinishSwap(target)
-    S.watching = false
+local function FinishSwap(target, watch)
+    S.watching = target ~= nil and watch == true
     local previous = S.bots[S.controlled]
     if previous then
         previous.s = "active"
@@ -2783,7 +2783,7 @@ INTENTS.CONTROL_TAKE = function(f)
     Ack(r)
     GA.After(SWAP_DELAY, function()
         S.swapping = false
-        FinishSwap(bot)
+        FinishSwap(bot, Codec.Bool(f.watch))
     end)
 end
 
@@ -2805,6 +2805,20 @@ INTENTS.CONTROL_RETURN = function(f)
 end
 
 -- Watch mode (docs/protocol.md §9 "Watch mode"): CONTROL_STATE^watch and the bot's BOT record, then the ACK.
+INTENTS.OBSERVE = function(f)
+    local r, g = Codec.Int(f.r), Codec.Int(f.g)
+    local bot = S.bots[g]
+    if g == 0 then
+        Reply("OBS_VIEW", { g = 0 })
+    elseif not bot or bot.s == "offline" or bot.s == "benched" or (S.controlled == g and not S.watching) then
+        return ReplyError(r, "OBSERVE_REFUSED", "Choose one of your active AI bots.")
+    else
+        Reply("OBS_VIEW", { g = g, name = bot.n, cam = false, self = S.controlled == g, count = 1, alive = 1,
+            bars = g .. "," .. bot.n .. ",1,100,-1,0;" })
+    end
+    Ack(r)
+end
+
 INTENTS.CONTROL_WATCH = function(f)
     local r = Codec.Int(f.r)
     local on = Codec.Bool(f.on)
@@ -3003,6 +3017,60 @@ SendStatWeights = function(g, cls, tab, var, ph)
         Reply("SW", rec)
     end
     Reply("SWVALS_END", {})
+end
+
+-- The mock exercises the same editor and server blocks without touching inventory.
+INTENTS.GEAR_PLAN = function(f)
+    local g, p, r = Codec.Int(f.g), Codec.Int(f.p), Codec.Int(f.r)
+    local bot = S.bots[g]
+    if not bot or (p~=0 and p~=1) then return ReplyError(r,"GEAR_INVALID","Invalid bot or profile.") end
+    S.gearPlans, S.gearTemplates = S.gearPlans or {}, S.gearTemplates or {}
+    local key, cls = g .. "/" .. p, bot.class .. "/" .. p
+    S.gearTemplates[cls] = S.gearTemplates[cls] or {}
+    local library = S.gearTemplates[cls]
+    local plan = S.gearPlans[key] or {pins="",goals=""}
+    if f.a=="save" or f.a=="preview" or f.a=="template" then
+        plan = {pins=f.pins or "",goals=f.goals or ""}
+        local used = {}
+        for _, v in ipairs(Codec.Tuples(plan.goals)) do
+            for slot=0,17 do
+                if math.floor(v[4]/2^slot)%2==1 then
+                    if used[slot] then return ReplyError(r,"GEAR_INVALID","A slot is required twice.") end
+                    used[slot]=true
+                end
+            end
+        end
+    end
+    if f.a=="template" then
+        if not f.name or f.name=="" or library[f.name] then return ReplyError(r,"GEAR_INVALID","Choose a unique name.") end
+        library[f.name]=plan
+    elseif f.a=="delete" then library[f.name]=nil
+    elseif f.a=="save" then S.gearPlans[key]=plan end
+    Reply("GPLAN_BEGIN",{r=r,g=g,p=p,a=f.a,slot=f.slot,pins=plan.pins,goals=plan.goals})
+    local sets = { {id=209,n="T1 Battlegear of Might",mask=1013,bonus="3/5/8"},
+        {id=218,n="T2 Battlegear of Wrath",mask=1013,bonus="3/5/8"} }
+    if f.a=="search" then
+        if Codec.Int(f.slot)==-1 then
+            for _, item in ipairs(sets) do Reply("GPHIT",item) end
+        else
+            Reply("GPHIT",{id=16963,n="Helm of Wrath",lv=60,set=218})
+        end
+    else
+        for name,v in pairs(library) do Reply("GPTPL",{n=name,pins=v.pins,goals=v.goals}) end
+        for _, item in ipairs(sets) do Reply("GPSET",item) end
+        local pins = {}
+        for _, v in ipairs(Codec.Tuples(plan.pins)) do pins[v[1]]=v[2] end
+        for slot=0,17 do
+            if slot~=3 then
+                local entry = pins[slot]
+                Reply("GPSLOT",{slot=slot,w=slot==0 and 16866 or 0,wn=slot==0 and "Helm of Might" or "",
+                    id=entry,n=entry and (entry==16866 and "Helm of Might" or "Helm of Wrath"),
+                    status=entry and (entry==16866 and "Equipped" or "Missing")})
+            end
+        end
+    end
+    Reply("GPLAN_END")
+    Ack(r)
 end
 
 INTENTS.SW_SET = function(f)

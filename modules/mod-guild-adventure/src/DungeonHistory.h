@@ -33,7 +33,8 @@ namespace GuildAdventure
             Completed = 1,
             Wiped     = 2,
             Stopped   = 3,
-            Failed    = 4
+            Failed    = 4,
+            Partial   = 5
         };
 
         enum class LootDisposition : uint8
@@ -147,8 +148,10 @@ namespace GuildAdventure
         void RefreshRun(uint32 runId, uint32 mapId, uint32 instanceId, uint16 bossesTotal,
             std::vector<DungeonHistory::RosterMember> const& roster);
         void RecordBossKill(uint32 runId, uint32 bossEntry, std::string const& bossName, uint8 wipesBefore);
+        bool HasBossKill(uint32 runId, uint32 instanceId, uint32 bossEntry);
         void RecordWipe(uint32 runId, std::string const& fallbackKiller);
-        void EndRun(uint32 runId, DungeonHistory::Outcome outcome, std::string const& outcomeText);
+        // Return the final boss count, including zero, or no value if the run was not active.
+        std::optional<uint16> EndRun(uint32 runId, DungeonHistory::Outcome outcome, std::string const& outcomeText);
 
         // Runtime event hooks (safe from map threads and world thread)
         void OnCreatureKilled(Player* killer, Creature* killed);
@@ -157,6 +160,14 @@ namespace GuildAdventure
         void OnItemLooted(Player* player, Item* item, uint32 count, ObjectGuid lootGuid);
         void OnGroupRollWon(Player* player, Item* item, uint32 count, uint8 voteType);
         void OnLootAction(Player* player, ObjectGuid itemGuid, ItemTemplate const* proto, uint32 count, uint8 action);
+
+        // A bounded in-memory snapshot for the spectator panel. No database access in the refresh loop.
+        struct LiveView
+        {
+            DungeonHistory::RunSummary summary;
+            std::vector<DungeonHistory::LootRow> epics;
+        };
+        std::optional<LiveView> ReadLiveView(uint32 ownerAccount, Player const* member);
 
         // Queries for GADV protocol (world thread)
         std::vector<DungeonHistory::RunSummary> ListRuns(uint32 ownerAccount, uint32 dungeonFilter = 0, uint32 limit = 50);

@@ -7,6 +7,12 @@ spellbook, talents, quest log and pet. This document describes the server side a
 The section numbers follow the internal design document the other documents refer to; sections that only described
 client-side work are summarised in §5.3.
 
+## Watching a raid
+
+**Watch tank** uses the guild leader's existing session. The AI continues to control the tank.
+The addon subscribes to the current target, health, mana, boss progress and recent loot.
+See the [player guide](../guide/taking-control.md#watching-a-raid-from-the-tank) for controls.
+
 ## 1. Summary
 
 - **The core already knows the hard part.** Its reconnect-after-disconnect feature attaches a new client session to a

@@ -87,7 +87,7 @@ namespace
         { Setting::FightPotionBelowMana, "Fight.PotionBelowMana", "combat", SettingType::Int, 0, 90, 5, 1, "%", true, false, "",
             GA_INT(potionBelowMana),
             "Mana potion in a fight below mana",
-            "For mana users: in a fight below this mana, while its target still has more than a quarter of its health, a bot drinks the best mana potion it carries or the guild storage has. 0 = never." },
+            "Use the best mana potion available in a continuing fight. Twin Emperors healers check between casts at 40% or your higher threshold and can use a rune when safe. Set to 0 to disable both." },
         { Setting::FightInterrupt, "Fight.Interrupt", "combat", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",
             GA_BOOL(fightInterrupt),
             "Interrupt enemy spellcasts",

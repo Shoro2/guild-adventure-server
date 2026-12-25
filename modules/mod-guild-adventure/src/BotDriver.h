@@ -17,6 +17,7 @@
 
 #include "ObjectGuid.h"
 #include <list>
+#include <memory>
 #include <source_location>
 #include <string>
 #include <unordered_set>
@@ -25,6 +26,7 @@
 class Creature;
 class DynamicObject;
 class Item;
+class PathGenerator;
 class Player;
 class SpellInfo;
 class PlayerbotAI;
@@ -156,6 +158,8 @@ namespace GuildAdventure
         // playerbots mounts a bot for long walks. A bot that leads a follower on foot must not ride ahead of it: the
         // "mount" strategy is taken out while it does, and the bot gets off its mount.
         void SetMountAllowed(Player* bot, bool allowed);
+        // Keep the formation from cancelling a real mount cast while following a mounted raid leader.
+        bool FollowRaidMount(Player* bot, bool retry);
         // Proactively summons the bot's best ground mount before/during an outdoor walk (>= 45 yd) instead of waiting
         // for mod-playerbots' low-priority timer. Checks the next 20 yd along the route first and skips mounting if
         // the bot would enter an indoor/cave area, deep water, or a hostile creature's aggro radius within 20 yd.
@@ -227,6 +231,12 @@ namespace GuildAdventure
         // state changes).
         // (The caller's place is kept for a pause of 3 s or more, so AIState can name who holds the AI.)
         void PauseAI(Player* bot, uint32 ms, std::source_location where = std::source_location::current());
+        // True while the module itself holds this bot's AI paused (PauseAI).
+        bool IsAIPaused(Player const* bot);
+        // True while Bloodlord Mandokir (11382, Zul'Gurub) is actively watching this bot with Threatening Gaze (24314),
+        // including the 2.0 s SPELL_WATCH cast windup before the aura lands (AzerothCore boss_mandokir tracks threat
+        // starting at cast begin, not aura apply).
+        bool IsMandokirWatched(Player const* bot);
         // Clamp mod-playerbots' GetReactDelay() idle sleep (2-20 s in cities/inns where PLAYER_FLAGS_RESTING is set,
         // 1-3 s outdoors) while the planner is actively moving a character on a task, without interrupting casts,
         // drinking/sitting, loot, or module-requested PauseAI holds.
@@ -244,6 +254,8 @@ namespace GuildAdventure
         uint32 GroundEffectSpellId(Player* bot);
         // Steps out of it now with mod-playerbots' own action, also while the module holds the AI (a rest, a hold).
         bool StepOutOfGroundEffect(Player* bot);
+        void MoveClearOfHazard(Player* player, float x, float y, float z, bool insideHazard);
+        void FaceHeldPack(Player* tank);
 
         // Unified combat ground-hazard descriptor (hostile DynamicObjects, damage Traps, pulsing trigger NPCs like
         // Viscidus's Toxic Slime, active channeled self-AoEs, plus short-term 2.5 s memory across repulse gaps).
@@ -254,8 +266,11 @@ namespace GuildAdventure
             float z = 0.0f;
             float radius = 0.0f;
             bool persistent = false; // persistent ground AoE / trap / pulsing slime (tank should drag boss away)
+            bool fromPlayer = false; // cast by a player / MC'd raid member (step out personally, never drag a boss for it)
         };
+        bool CrossesLiveHazard(Player* bot, PathGenerator const& path, bool usesPath, float x, float y, float z);
         std::vector<CombatHazard> CollectCombatHazards(Player* bot, float range = 35.0f);
+        bool CrossesCombatHazard(Player const* bot, float x, float y, std::vector<CombatHazard> const& hazards);
         bool IsPointInCombatHazard(float x, float y, float z, std::vector<CombatHazard> const& hazards, float margin = 1.5f);
         bool FindSafeSpotFromHazards(Player* bot, std::vector<CombatHazard> const& hazards,
             float& outX, float& outY, float& outZ, float margin = 2.0f, bool tankDrag = false, Unit const* dragTarget = nullptr);
@@ -264,6 +279,14 @@ namespace GuildAdventure
         void SetTankHazardDrag(ObjectGuid botGuid, uint32 durationMs);
         bool IsTankHazardDragging(ObjectGuid botGuid);
         void ClearCombatHazardState(ObjectGuid botGuid);
+        // Closest live hostile attacker currently within melee threat reach (meleeRange + 7.5 yd) of `tank`, preferring
+        // `preferredThreat` when it is in reach. Used to ensure tanks never turn their backs while being struck.
+        Unit const* ActiveMeleeThreat(Player const* tank, Unit const* preferredThreat = nullptr);
+        // Moves `tank` toward (x, y, z) without ever exposing its back to an attacker within melee reach: runs forward
+        // when no attacker is in melee range or the destination keeps the boss in the front arc; backpedals via
+        // MovePointBackwards (OrientationInversed) when retreating away from the boss; strafes via MoveSplineInit with
+        // OrientationFixed when moving laterally. Returns true when a facing-protected move (backpedal/strafe) ran.
+        bool MoveTankFacing(Player* tank, Unit const* preferredThreat, float x, float y, float z, bool generatePath = true);
 
         // Talents changed (SpecService): mod-playerbots chooses its strategies (damage, tank, healer) from the talent
         // tree with the most points again. The planner puts its strategy profile back on its next tick.
@@ -274,9 +297,10 @@ namespace GuildAdventure
         // level-37 shaman that led a squad spent 20 to 48 % of its mana per creature and rested after every second
         // one). 0: nothing changed, 1: the one totem is set, 2: the full set is back.
         uint8 KeepTotems(Player* bot);
-        // A shaman's water and air totems for a fight that wants them (the Temple of Ahn'Qiraj's poison: Cleansing Totem
-        // and Nature Resistance Totem); the other totems of those two elements go. True when it changed something.
-        bool SetTotems(Player* bot, char const* water, char const* air);
+        // A shaman's water, air, and/or earth totems for a fight that wants them (AQ40 poison: Cleansing + Nature
+        // Resistance; Magmadar/Onyxia/Nefarian/Gluth fear: Tremor). Null or empty slots leave that element unchanged.
+        // True when it changed something.
+        bool SetTotems(Player* bot, char const* water, char const* air, char const* earth = nullptr);
         // A healer's focus heal targets (mod-playerbots heals only them while the list is set; empty: everybody again).
         void SetFocusHeal(Player* bot, std::list<ObjectGuid> const& targets);
 
@@ -381,6 +405,7 @@ namespace GuildAdventure
         // is nearby, switch target straight to the owner. Returns true if redirected.
         bool RedirectEnemyPetTarget(Player* bot);
         // The last action of the engine that runs now (combat or non-combat), for diagnostics.
+        uint32 TraceCheatMask(Player* bot);
         std::string LastAction(Player* bot);
         // Comma-joined strategy list of the bot's active engine, for RunTrace diff frames.
         std::string CurrentStrategies(Player* bot);
@@ -392,9 +417,33 @@ namespace GuildAdventure
         // returning to player control is never left held.
         struct DungeonCombatHold
         {
+            bool holdBreathPosition = false;
+            bool holdLabDoor = false;
+            bool holdLabRamp = false;
+            bool holdRaidFlank = false;
+            bool leadSuppression = false;
+            bool holdBroodlordGate = false;
+            bool holdThroneRoom = false;
+            bool holdDeepFreeze = false;
+            bool avoidWarStomp = false;
+            bool separateWyrmguards = false;
+            bool holdOnyxiaDamage = false;
+            bool holdBossAdds = false;
+            bool avoidFriendlyFire = false;
+            bool avoidOhgan = false;
+            bool holdPackAoe = false;
+            // Immutable across the world planner and the map AI. A new
+            // attacker can require a hold even after the initial pull.
+            bool waitForPack = false;
+            std::shared_ptr<std::unordered_set<ObjectGuid> const> unsafeTargets;
+            bool WaitForThreat(ObjectGuid target) const
+            {
+                return waitForPack || (unsafeTargets && unsafeTargets->count(target));
+            }
             bool holdDps = false;            // suppress offensive DPS actions during tank-lead / careful pull
             bool holdHeals = false;          // suppress non-emergency heals during raid careful-pull drags
             bool suppressDropTarget = false; // suppress "drop target" while pulling around LOS corners
+            bool suppressTaunts = false;     // suppress AI-driven taunts/grips for non-tanks while group has an alive tank
             bool avoidBossSphere = false;    // clearingRoom: block melee/charge paths into sleeping boss aggro sphere
             float bossX = 0.0f;
             float bossY = 0.0f;
@@ -404,6 +453,8 @@ namespace GuildAdventure
             uint32 expiresAt = 0;            // getMSTime()
         };
 
+        void StopUnsafeDamage(Player* bot, DungeonCombatHold const& hold);
+        void CheckRaidChannel(Player* bot);
         void SetDungeonCombatHold(Player const* bot, DungeonCombatHold const& hold);
         void ClearDungeonCombatHold(Player const* bot);
         bool GetDungeonCombatHold(Player const* bot, DungeonCombatHold& out);
@@ -424,6 +475,12 @@ namespace GuildAdventure
         // on the same target in the same window.
         void RecordCoordinationClaim(ObjectGuid targetGuid, uint32 key, ObjectGuid claimerGuid, uint32 durationMs = 4000);
         bool IsClaimedByOther(ObjectGuid targetGuid, uint32 key, ObjectGuid selfGuid);
+
+        // Active AQ40 Viscidus (15299) encounter phase per instance (1 = Frost build-up, 2 = Frozen 15 s Shatter,
+        // 3 = Globs, 0 = none) with auto-expiry so combat multipliers enforce Rank-1 Frostbolt cadence in Phase 1
+        // and pure white DIRECT_DAMAGE swings (vetoing ON_NEXT_MELEE yellow swings) during the 15 s Shatter window.
+        void SetViscidusPhase(uint32 instanceId, uint8 phase, uint32 ttlMs = 3000);
+        uint8 GetViscidusPhase(uint32 instanceId);
     }
 }
 

@@ -1511,8 +1511,13 @@ local function CreateCharacter(parent)
     local top = -14 - half * 22 - 16
     f.readyTitle = W.Label(f, "Dungeon readiness", "GameFontNormal")
     f.readyTitle:SetPoint("TOPLEFT", f, "TOPLEFT", 12, top)
+    f.gearPlan = W.Button(f, "Gear plan...", 106, 20, function()
+        UI.OpenGearPlan(UI.SelectedBot(), 0)
+    end)
+    f.gearPlan:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, top + 5)
     f.readyNote = W.Label(f, "", "GameFontDisableSmall")
     f.readyNote:SetPoint("LEFT", f.readyTitle, "RIGHT", 12, 0)
+    f.readyNote:SetPoint("RIGHT", f.gearPlan, "LEFT", -6, 0)
     f.ready = {}
     for i = 1, READINESS_ROWS do
         local column = (i - 1) % 2

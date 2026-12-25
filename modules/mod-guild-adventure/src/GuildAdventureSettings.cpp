@@ -304,6 +304,8 @@ void GuildAdventure::LoadSettings()
         settings.runTraceDir = "traces";
     settings.runTraceIntervalMs = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.RunTrace.IntervalMs", 500), 250, 10000);
     settings.runTraceMaxFileMb = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.RunTrace.MaxFileMb", 64), 1, 1024);
+    settings.classicOnyxiaEnable = sConfigMgr->GetOption<bool>("GuildAdventure.ClassicOnyxia.Enable", true);
+    settings.classicNaxx40Enable = sConfigMgr->GetOption<bool>("GuildAdventure.ClassicNaxx40.Enable", true);
 
     // Account names: prefix + 5-digit owner id + 2-digit pool index must fit MAX_ACCOUNT_STR (16).
     if (settings.botAccountPrefix.empty() || settings.botAccountPrefix.size() > 9)

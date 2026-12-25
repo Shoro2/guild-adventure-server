@@ -64,11 +64,42 @@ Switch to **History & Loot** in the top right of the **Dungeons** tab (or click 
 - **Loot:** dropped items (hover for full WoW item tooltips, Shift-click to link in chat), showing which bot won each item (Need/Greed) or whether it went to **Guild Storage**, was disenchanted, or sold — filterable by *All*, *Won*, *Storage*, and *Green+*.
 - **Deaths & Wipes:** deadliest-mob ranking plus chronological deaths and wipes with killer mob and killing ability.
 
+### How bots roll on raid tokens
+
+A bot checks what a token would give its class and current specialization. It rolls **Need**
+if the best wearable choice improves its gear or fills a slot requested by its active gear plan.
+It checks the plan first, then compares the improvement for its current role. If no eligible
+reward fits, it passes. If a token can buy boots
+or shoulders, for example, the bot compares each option against the piece it would replace.
+
+The winning bot gets the selected item immediately. One token is consumed. The exchange uses
+no reputation, extra materials or quest credit. The run log shows the resulting item and winner.
+A player controlling a character manually can keep the token for a normal turn-in. Tokens already
+in storage stay there. Scarabs, idols and scraps are collected as usual.
+
 ## How a dungeon group plays
 
 - The tank leads along the way through the dungeon, the others follow close behind it.
-- At a pull the others hold back until the tank has the creatures; the healer waits too, unless somebody is in danger.
-  Once the fight is on, it heals as needed and spends no mana on damage.
+- While anyone in the group or a pet is fighting, the group can only catch up on foot.
+  A knockback or a long fight never triggers a catch-up teleport. The same rule applies outdoors.
+- On long, clear routes the raid tries to mount together. A mounted tank waits for a member who falls behind.
+- A bot that falls behind can finish a cast, drink or loot before catching up. At tight bends
+  the raid follows the tank's path in single file to avoid getting stuck on ledges.
+- Once the raid moves on, bots can leave distant trash loot behind to stay with the tank.
+  They can still loot nearby enemies, collect boss loot and roll on items.
+- When the tank pulls, the healer can break the wait for an emergency and starts healing normally at contact.
+- For ordinary raid packs of two or more, the damage dealers check that a tank has built threat on each enemy.
+  Off-tanks can pick up adds immediately. While a linked enemy has almost no threat on a tank,
+  healers defer topping off a healthy group. Once the opening wait ends, a damage dealer can hit a safe target while
+  still holding back area damage. If a target is unsafe, a damage dealer prefers a safe one within reach.
+  With the default four-second lead and no safe target, single attacks can resume after eight seconds per enemy.
+  For a distant wave, up to eight seconds of running into range can come first.
+  While several enemies remain, area damage still needs enough tank threat on all of them.
+  The check also applies to the guards of Lucifron, Gehennas and Majordomo. Setting the lead to zero
+  disables the pack check. At Golemagg the damage dealers focus him and keep area attacks off the Core Ragers.
+- At Garr, the off-tanks try to keep their backs to a nearby wall when the Firesworn explode.
+  The main tank brings Garr close enough to keep the adds from enraging. The raid only uses a wall
+  when the route is clear and healers can reach it.
 - The tank pulls carefully after a wipe and for big groups at its level; a member under attack gets help first.
 - The group rests together, buffs all party members (Fortitude, Arcane Intellect, Mark of the Wild, Thorns, Paladin
   blessings, Focus Magic, Vigilance and totems), and waits until everybody is ready before a boss or a big pull. A
@@ -80,7 +111,13 @@ Switch to **History & Loot** in the top right of the **Dungeons** tab (or click 
   and tanks drag bosses out of ground AoE onto clear floor so melee can fight safely.
 - The dead are brought back only after the fight has truly ended (never mid-fight on a priest's Spirit of Redemption or
   a feigned/vanished survivor). After deaths or a wipe, bots hold out-of-combat group and raid rebuffing until every
-  member is alive and regrouped so buffs are not cast multiple times. Two wipes end a run (five in a raid).
+  member is alive and regrouped so buffs are not cast multiple times. After a full raid wipe and boss reset,
+  the raid revives together on the last safe stretch it walked before the boss. If needed, the group can
+  also use the boss's gathering point after checking the route and nearby enemies. A wipe on guards
+  can return the raid to a safe stretch it already crossed before the fight. If no safe place is available,
+  it revives at the entrance. Two wipes end a dungeon run and five end a raid.
+- On long, clear stretches the group follows the tank's trail in tighter rows. The tank gives moving stragglers
+  a little more room. Near enemies and at pull points it waits for the group as usual.
 - **Loot:** bots roll on what is an upgrade for them; everything else goes into the guild storage through the loot
   filter.
 
@@ -104,16 +141,45 @@ of the storage, otherwise one guard's key is taken from him.
 
 ## Raids
 
-The raids of level 60: **Molten Core**, **Blackwing Lair** (through Upper Blackrock Spire), **Zul'Gurub**, the **Ruins
-of Ahn'Qiraj** and the **Temple of Ahn'Qiraj**.
+Press **Watch tank** in the list of active runs to watch from the raid leader's
+perspective. The tank plays on automatically. You can use the guild window while
+watching. See [Watching a raid from the tank](taking-control.md#watching-a-raid-from-the-tank).
 
-- A raid group holds up to 40 characters. It wants several tanks (the first leads) and a healer for every four or five
-  others, by their dungeon roles, and the mode *Clear*.
-- A raid saves its progress for the week: a raid run goes into the saved instance and counts what fell this week. One run
-  per order.
+The raids of level 60 (in progression order): **Molten Core**, **Onyxia's Lair** (restored to Level 60 / 40 players on
+Cap-60 servers), **Zul'Gurub**, the **Ruins of Ahn'Qiraj**, **Blackwing Lair** (through Upper Blackrock Spire), the
+**Temple of Ahn'Qiraj**, and **Naxxramas** (restored to Level 60 / 40 players via Eastern Plaguelands on Cap-60 servers).
+
+- A raid group holds up to 40 characters (20 for Zul'Gurub and the Ruins of Ahn'Qiraj). It wants several tanks (the
+  first leads) and a healer for every four or five others, by their dungeon roles, and the mode *Clear*.
+- **Onyxia's Lair before Blackwing Lair:** Level-60 Onyxia drops Tier 2 helms, Classic weapons and jewellery, Onyxia
+  Hide Backpacks, Level-60 Head of Onyxia, and **Scales of Onyxia**. Your guild's Leatherworkers can learn the
+  **Onyxia Scale Cloak** pattern (at Leatherworking 300 or via the Onyxia Head quest chain) and craft real cloaks that
+  raid members automatically equip for Blackwing Lair's Shadow Flame dragons.
+- **Classic Naxxramas (40 players, Eastern Plaguelands):** On Cap-60 servers, Naxxramas is restored to its authentic
+  Level-60 40-player tuning with its entrance portal at the Plaguewood Ziggurat clearing in Eastern Plaguelands (no
+  Northrend needed). All 15 bosses and the Four Horsemen Chest drop authentic Classic Tier 3 Desecrated tokens, Wartorn
+  Scraps, Frozen Runes, Splinters of Atiesh, Sapphiron shoulder enchants, Corrupted Ashbringer, Kel'Thuzad's Phylactery,
+  and Naxx40 weapons/armor, with all 72 Tier 3 armor turn-ins restored at Light's Hope Chapel.
+- A raid saves its progress for the week (5 days for Onyxia's Lair): a raid run goes into the saved instance and counts
+  what fell this lockout. One run per order.
 - The raid buffs need reagents (Sacred Candles, Symbols of Kings, Wild Thornroot, Arcane Powder); keep them in the
   storage, for example with the shopping list.
 - The raids want epic gear; in rare gear early bosses wipe the raid.
 
 State of the raids: Molten Core, Zul'Gurub, the Ruins and every boss of Blackwing Lair have been done by a raid of 40
-bots in tests. In the Temple of Ahn'Qiraj seven of nine bosses have fallen; Viscidus and C'Thun are not beaten yet.
+bots in tests, and Level-60 Onyxia's Lair (40-player), Level-60 Naxxramas (40-player, all 4 wings + Frostwyrm Lair),
+and dedicated Classic raid mechanics (Rogue Disarm Trap in BWL, Tranquilizing Shot, Living Bomb/Inferno, Chromaggus
+Breaths, Buru Eggs, Mandokir Gaze, Onyxia Deep Breath, Heigan Safety Dance, Loatheb Necrotic Aura, Thaddius Polarity
+Shift, Sapphiron Ice Block LoS, Kel'Thuzad Shadow Fissures & Interrupts) are built in.
+The Twin Emperors count as two bosses in the Temple progress display.
+
+### Preparing for the Twin Emperors
+
+Bring a Mana Tide shaman for each side if you have them. The raid puts each one with nearby healers
+before the pull. Druids use Innervate on a low-mana healer on their side when the tank is stable.
+Stock the guild storage with mana potions and Dark Runes. Keep a reserve for later runs if needed.
+
+Healers check for a potion between spells below 40% mana during this fight. With no potion available,
+a healthy healer can use a Demonic Rune from its own bags or a Dark Rune. Both runes cost health
+and share a 15-minute cooldown here. Set **Mana potion in a fight below mana** to zero to disable
+both uses. The storage access and potion supply settings control automatic withdrawals.

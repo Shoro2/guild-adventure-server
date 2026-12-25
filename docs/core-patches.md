@@ -219,6 +219,35 @@ for a logout during its loading screen.
 | Module use | None directly; affects every server running self-extracted mmaps |
 | Upstream | Worth reporting upstream to `mod-playerbots/azerothcore-wotlk` |
 
+## CP-16
+
+**Optional combat observations for [raid traces](raid-telemetry.md)** (2026-12-19, local T1).
+
+| | |
+|---|---|
+| Change | A synchronous atomic callback in `GuildAdventureCombatLog.h`. The module registers the sink only for raid traces. No pointer is retained and no result is returned to the simulation. |
+| Files under `src/server/game` | `Entities/Unit/GuildAdventureCombatLog.h`, `Entities/Unit/Unit.cpp`, `Entities/Player/Player.cpp`, `Spells/Spell.cpp`, `Spells/SpellEffects.cpp`, `Spells/Auras/SpellAuraEffects.cpp` |
+| Why | The generic damage and healing notifications omit part of the spell, amount and mitigation context. A cast request cannot prove an interrupt, dispel or consumed shield. |
+| Module use | `RunTrace.cpp` detects the header at build time. The static server build shares one sink. Without it, `cp16` is absent and the reviewer reports incomplete channels. |
+| Source and upstream | Included in the [core patch](../patches/azerothcore/0001-guild-adventure-core.patch). |
+
+## CP-17
+
+**Headless knockback and ceilings** (2026-12-23, local build).
+
+In `Movement/MotionMaster.cpp`, the server computes a headless player's
+knockback landing using the ordinary horizontal collision check. Before
+launching the spline it now also measures vertical headroom at 8 to 96
+subdivisions of that segment. Static map geometry above the player limits
+the parabola's apex by the clearance divided by `4t(1-t)` at each sample.
+The spell, damage, horizontal speed, destination and travel time are unchanged.
+An unobstructed trajectory keeps the original arc. Transport passengers,
+creatures and clients with their own physics are outside the change.
+
+This change also ships in the [core patch](../patches/azerothcore/0001-guild-adventure-core.patch). Check a charge underneath a solid floor, a knockback
+in the open and a normal client's movement. This is a sampled approximation.
+It does not model sliding collisions or dynamic geometry.
+
 ## mod-playerbots patches
 
 Kept as patch files in this repository (`patches/mod-playerbots/*.patch`, against the pinned commit of

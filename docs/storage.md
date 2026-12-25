@@ -289,7 +289,23 @@ turn-ins** (`reputation`).
   tuple's tenth field, docs/protocol.md section 7.10).
 - Bot setting `Storage.ReputationTurnIns` (1017, guild-wide, category Loot and storage, on; `GuildAdventure.Storage.ReputationTurnIns`).
   Off: both stay in the bags.
-- **Not built:** bots that hand them in for the reputation or set gear (a quest the planner would take for it).
+- **Raid token rolls (2026-12-20).** The bot's two loot-roll actions first check the equipment
+  available for a primary token. A single bind-on-pickup token in a Classic set quest, Imperial
+  Qiraji Armaments or Regalia and single-token tier vendor offers are candidates. Quest class
+  and race masks, item usability and the active gear profile determine eligibility. For
+  Desecrated tokens 22349–22372 use the original Tier 3 set's class. The retired quest
+  rows have missing or incorrect class masks, e.g. Cryptstalker assigned to rogues.
+  Skip unknown sets. This changes neither the quest database nor manual turn-ins. Compare the
+  score gain over the worn slot and pass if no choice improves it. The read-only command
+  `.ga admin rolescore <bot> <token>` previews the outcome for the bot's active spec.
+- The regular raid group roll determines the winner. Save the choice by voter and roll ID
+  before voting. Only a matching bot Need win queues the exchange of one actual looted token,
+  by item GUID, on the world thread. Preflight the destination, preserve any older stack units,
+  and record the actual gear once in the run history. The activity log links token and reward.
+  Failed placement or a duplicate keeps the token under normal loot routing. Existing storage,
+  manually played winners and secondary materials follow the original rules.
+- This is a direct equipment exchange. No reputation, additional materials, quest rewards or
+  quest completion are involved. Reputation turn-ins remain manual.
 
 ### Collection pages (2026-12-08)
 
@@ -567,6 +583,12 @@ the owner, 2026-11-12 (DQ3): [quote left out]. `Storage/StorageSupply.cpp`, call
     restores: its own, or one piece out of the storage when that has a better one. The game allows one potion per
     fight and a cooldown after it; none is taken while that runs. A healing potion goes through while another cast
     runs (it ends that cast). Not a druid in a form. Fight line: `, drank Lesser Healing Potion`.
+    Before ranking a potion in bags or storage, check the use spell's location including
+    `spell_area`. Bottled Nethergon Energy is unusable in AQ40 even though its item has
+    no map restriction. At the Twin Emperors, healers with mana potions enabled also
+    check between casts below 40% mana. When no potion is available, a full or nearly
+    full healer with a stable tank can use a personal Demonic Rune or a spare Dark Rune.
+    The item handler enforces their shared 15-minute cooldown.
   - **Bandages** (`Storage.Supply.Bandages`): a character with First Aid bandages itself at the start of a rest it
     began for its health (once per rest, not with the "recently bandaged" mark), with the best bandage its skill
     allows, its own or one out of the storage; the food follows for what is still missing. Rest line: `, bandaged

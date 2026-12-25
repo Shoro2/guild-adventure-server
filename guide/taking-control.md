@@ -3,6 +3,36 @@
 You can play any of your bots yourself, with its own bags, spells, talents, action bars, quest log and pet. Neither
 character logs out: the one you leave goes on with its order while you play the other.
 
+## Spectating a bot
+
+### Watching a raid from the tank
+
+Open **Dungeons** and press **Watch tank** beside the active raid. **View** beside the
+raid leader on **Roster** does the same thing. Your client switches to the tank with
+Watch enabled. If either character is fighting, the switch waits for a break. Press
+the same button again to cancel. In an instance the switch goes through character
+selection. Choose the tank there if your client does not enter automatically.
+
+The AI keeps playing the tank. You see the raid from that character, with its normal
+unit frames and action bars. Open the guild window with **/ga**. Click a bot in the
+raid panel to inspect it. **X** hides the panel and **Watch tank** brings it back.
+**Return to leader** switches characters. **Take over** gives you manual control
+of the tank, so use it only if you intend to play.
+
+### Viewing another bot
+
+Open **Roster** and click **View** beside an active bot. The bot keeps its order and its AI. Stand still,
+out of combat and in the same instance and phase for the bot camera. Your character stays where you left it
+and remains vulnerable. The panel always shows the bot's target. In camera mode, the GA client with
+**GuildAdventureClient.dll build 5** also selects the visible target in the standard WoW target frame.
+Closing the panel restores your previous selection if it is still visible. In **Remote** view the panel shows the target
+and raid from anywhere, while your own camera and selection stay with your character.
+
+Drag the panel to move it. Click another bot's health bar to switch, **−** to fold the grid or **X** to stop.
+The grid shows health and a blue mana strip where applicable. Red names indicate deaths. Hover for percentages.
+The panel includes combat time, boss health, run progress, survivors, deaths, wipes and the last three epic or
+legendary drops recorded for that run. It lists guild members in the observed bot's group and instance.
+
 ## Taking over a bot
 
 1. Press **Play** on the roster, or **Take control** in the bot's details.

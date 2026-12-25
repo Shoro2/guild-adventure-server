@@ -305,6 +305,10 @@ namespace GuildAdventure
         std::string runTraceDir = "traces";
         uint32 runTraceIntervalMs = 500;
         uint32 runTraceMaxFileMb = 64;
+        // Native Level-60 40-player Onyxia's Lair (ClassicOnyxia.h; active only when MaxPlayerLevel <= 60).
+        bool classicOnyxiaEnable = true;
+        // Native Level-60 40-player Naxxramas (ClassicNaxx.h; active only when MaxPlayerLevel <= 60).
+        bool classicNaxx40Enable = true;
     };
 
     void LoadSettings();

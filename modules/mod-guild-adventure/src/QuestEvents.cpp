@@ -13,6 +13,7 @@
 #include "Opcodes.h"
 #include "Player.h"
 #include "QuestDef.h"
+#include "QuestInteraction.h"
 #include "SmartScriptMgr.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
@@ -636,12 +637,30 @@ TalkResult QuestEvents::Talk(Player* player, WorldObject* target, QuestEventPlan
     PlayerMenu* talk = player->PlayerTalkClass;
     talk->ClearMenus();
 
-    // The greeting: the client's gossip hello, or the use of a game object (which opens its menu).
-    if (target->IsGameObject())
+    // The greeting: the client's gossip hello, or the use of a game object (which opens its menu or triggers its
+    // SmartGameObjectAI). Locked doors/containers (e.g. Q2969 Sprite Darter Cage Door 143979, LockID 859 / Bamboo Cage
+    // Key 12301) must be unlocked with their key/lockpicking spell first, followed by both CMSG_GAMEOBJ_USE and
+    // CMSG_GAMEOBJ_REPORT_USE just as a live 3.3.5a client sends.
+    std::string unlockNote;
+    if (GameObject* go = target->ToGameObject())
     {
-        WorldPacket packet(CMSG_GAMEOBJ_USE, 8);
-        packet << guid;
-        session->HandleGameObjectUseOpcode(packet);
+        if (go->GetGOInfo() && go->GetGOInfo()->GetLockId())
+        {
+            uint32 unlockResult = uint32(SPELL_CAST_OK);
+            unlockNote = QuestInteraction::UseGameObject(player, go, &unlockResult);
+            if (unlockResult != uint32(SPELL_CAST_OK))
+            {
+                detail = "unlock failed (" + unlockNote + ")";
+                talk->SendCloseGossip();
+                return TalkResult::NoWay;
+            }
+        }
+        WorldPacket usePacket(CMSG_GAMEOBJ_USE, 8);
+        usePacket << guid;
+        session->HandleGameObjectUseOpcode(usePacket);
+        WorldPacket reportPacket(CMSG_GAMEOBJ_REPORT_USE, 8);
+        reportPacket << guid;
+        session->HandleGameobjectReportUse(reportPacket);
     }
     else
     {
@@ -651,7 +670,7 @@ TalkResult QuestEvents::Talk(Player* player, WorldObject* target, QuestEventPlan
     }
     if (plan.hello)
     {
-        detail = "greeted it";
+        detail = unlockNote.empty() ? "greeted it" : ("unlocked (" + unlockNote + ") and used it");
         talk->SendCloseGossip();
         return TalkResult::Chosen;
     }

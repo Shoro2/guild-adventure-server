@@ -257,7 +257,9 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
     };
     auto canReach = [&](float fx, float fy, float fz, float tx, float ty, float tz, float maxNavLen, float& outDist) -> bool
     {
-        if (std::hypot(tx - fx, ty - fy) <= BridgeEdge && std::fabs(tz - fz) <= 3.0f)
+        // Keep the Euclidean shortcut tight (0.75 yd) so standing 1.5-2.0 yd from the outdoor endpoint of a narrow
+        // doorway seam (e.g. Everlook Goblin Inn) never falsely claims the far side of the seam is walkable.
+        if (std::hypot(tx - fx, ty - fy) <= 0.75f && std::fabs(tz - fz) <= 2.0f)
         {
             outDist = 0.0f;
             return true;
@@ -325,10 +327,13 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
                 continue;
             float const dPlayer = player->GetExactDist2d(bridge.a.x, bridge.a.y);
             float const dDest = std::hypot(bridge.a.x - x, bridge.a.y - y);
-            if (std::min(dPlayer, dDest) > BridgeReach || std::max(dPlayer, dDest) > BridgeBotReach)
+            // Exiting a bridged building/interior (e.g. Everlook/Gadgetzan/Mudsprocket Goblin Inn) toward a distant
+            // destination (> BridgeBotReach): allow checking the seam against the nearest outdoor road node.
+            bool const longExit = dPlayer <= 35.0f && dDest > BridgeBotReach;
+            if (!longExit && (std::min(dPlayer, dDest) > BridgeReach || std::max(dPlayer, dDest) > BridgeBotReach))
                 continue;
             anyInRange = true;
-            if (!directChecked)
+            if (!longExit && !directChecked)
             {
                 directChecked = true;
                 directOk = canReach(px, py, pz, x, y, z, 950.0f, directDist);
@@ -344,6 +349,38 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
                 }
                 RoutePoint const& edge = forward ? bridge.a : bridge.b;
                 RoutePoint const& beyond = forward ? bridge.b : bridge.a;
+                if (longExit)
+                {
+                    float distToEdge = 0.0f;
+                    float distBeyond = 0.0f;
+                    float tmpDist = 0.0f;
+                    if (!canReach(px, py, pz, edge.x, edge.y, edge.z, 60.0f, distToEdge))
+                        continue;
+                    // Must actually be separated by a navmesh seam from `beyond`, and `beyond` must reach a road
+                    // node that `player` cannot reach directly.
+                    if (canReach(px, py, pz, beyond.x, beyond.y, beyond.z, 60.0f, tmpDist))
+                        continue;
+                    RoutePoint roadSpot;
+                    std::string roadName;
+                    if (!sRoadMap.FindNearestNode(player->GetMapId(), beyond.x, beyond.y, 0.0f, 500.0f, roadSpot, roadName))
+                        continue;
+                    if (!canReach(beyond.x, beyond.y, beyond.z, roadSpot.x, roadSpot.y, roadSpot.z, 950.0f, distBeyond))
+                        continue;
+                    if (canReach(px, py, pz, roadSpot.x, roadSpot.y, roadSpot.z, 950.0f, tmpDist))
+                        continue;
+                    float const total = distToEdge + distBeyond;
+                    if (!picked || total < bestTotal)
+                    {
+                        picked = true;
+                        bestTotal = total;
+                        bestIndex = idx;
+                        bestForward = forward;
+                        bestEdge = edge;
+                        bestBeyond = beyond;
+                        bestComment = bridge.comment;
+                    }
+                    continue;
+                }
                 if (directOk)
                 {
                     float const lowerBound = std::hypot(px - edge.x, py - edge.y) + std::hypot(beyond.x - x, beyond.y - y);
@@ -2072,17 +2109,23 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
     }
     bool const openWorld = !map->IsDungeon();
     bool inCity = false;
+    bool inCave = false;
     if (openWorld)
     {
         uint32 const areaId = map->GetAreaId(player->GetPhaseMask(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ());
         if (AreaTableEntry const* area = areaId ? sAreaTableStore.LookupEntry(areaId) : nullptr)
             inCity = (area->flags & (AREA_FLAG_CAPITAL | AREA_FLAG_SLAVE_CAPITAL | AREA_FLAG_SLAVE_CAPITAL2 | AREA_FLAG_SANCTUARY)) != 0;
+        if (!inCity)
+            inCave = IsUnderRoof(map, player->GetPhaseMask(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), 6.0f);
     }
+    bool const tightCorridor = !openWorld || inCave;
     bool const mounted = player->IsMounted();
-    float const aheadYards = !openWorld ? 35.0f : (inCity ? 65.0f : (mounted ? 130.0f : 90.0f));
-    float const nearYards  = !openWorld ? 12.0f : (inCity ? 14.0f : (mounted ? 20.0f : 16.0f));
-    float const nextYards  = !openWorld ? 10.0f : (inCity ? 28.0f : (mounted ? 55.0f : 35.0f));
-    uint32 const refreshMs = !openWorld ? 5 * IN_MILLISECONDS : (inCity ? 6 * IN_MILLISECONDS : 8 * IN_MILLISECONDS);
+    // Underground open-world tunnels (e.g. Silithus Hive'Regal) wind tightly like dungeons: open-world 90-130 yd
+    // lookahead skips across hairpin turns through solid rock walls and causes heading-reversal oscillations.
+    float const aheadYards = inCave ? 24.0f : (!openWorld ? 35.0f : (inCity ? 65.0f : (mounted ? 130.0f : 90.0f)));
+    float const nearYards  = tightCorridor ? 10.0f : (inCity ? 14.0f : (mounted ? 20.0f : 16.0f));
+    float const nextYards  = tightCorridor ? 10.0f : (inCity ? 28.0f : (mounted ? 55.0f : 35.0f));
+    uint32 const refreshMs = inCave ? 4 * IN_MILLISECONDS : (!openWorld ? 5 * IN_MILLISECONDS : (inCity ? 6 * IN_MILLISECONDS : 8 * IN_MILLISECONDS));
     uint32 const now = std::max<uint32>(getMSTime(), 1);
     // A point a few yards off that nothing brings the bot to (the rule is below, at the way's next point): the same for
     // a destination this near. The run's stretches give the top of a drop 4.7 yd away as the destination, which NewRpg
@@ -2148,7 +2191,12 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
         task.navSplineUntil = 0;
     }
     bool const sameGoal = task.navActive && std::fabs(task.navToX - x) + std::fabs(task.navToY - y) + std::fabs(task.navToZ - z) < 3.0f;
-    if (!sameGoal || getMSTimeDiff(task.navAt, now) >= refreshMs ||
+    // Also refresh immediately if the bot is directly above/below an intermediate ramp/tower waypoint on a different
+    // floor (e.g. Searing Gorge sentry towers, Q3463), otherwise OwnStep repeatedly tries to walk straight through the
+    // ceiling for refreshMs and trips task.noWay.
+    bool const staleOverhead = !task.navDrop && player->GetExactDist2d(task.navX, task.navY) <= 12.0f &&
+        std::fabs(player->GetPositionZ() - task.navZ) > 3.5f;
+    if (!sameGoal || getMSTimeDiff(task.navAt, now) >= refreshMs || staleOverhead ||
         (!task.navDrop && player->GetExactDist(task.navX, task.navY, task.navZ) <= nextYards &&
             std::fabs(player->GetPositionZ() - task.navZ) <= 3.5f))
     {
@@ -2279,7 +2327,7 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
             stallMs = elapsed;
         }
 
-        if (map->IsDungeon())
+        if (tightCorridor)
         {
             DungeonProgress& prog = sDungeonProgress[player->GetGUID()];
             float const px = player->GetPositionX(), py = player->GetPositionY(), pz = player->GetPositionZ();
@@ -2301,20 +2349,20 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
             }
         }
     }
-    else if (map->IsDungeon())
+    else if (tightCorridor)
         sDungeonProgress.erase(player->GetGUID());
 
     auto const splineZIt = sNavSplineZ.find(player->GetGUID());
     bool const newSplineGoal = splineZIt == sNavSplineZ.end() ||
         std::fabs(task.navSplineX - task.navX) + std::fabs(task.navSplineY - task.navY) + std::fabs(splineZIt->second - task.navZ) > 1.0f;
     if (task.navActive && !task.navDrop && !player->IsInCombat() && !rt.rest.active &&
-        (player->GetExactDist(task.navX, task.navY, task.navZ) > (map->IsDungeon() ? 8.0f : 12.0f) ||
+        (player->GetExactDist(task.navX, task.navY, task.navZ) > (tightCorridor ? 8.0f : 12.0f) ||
             std::fabs(player->GetPositionZ() - task.navZ) > 3.5f) &&
         (stalled || (newSplineGoal &&
             (sGroundGuard.GetRefusals(player->GetGUID(), SurfaceRefusalWindowMs, false).count > 0 ||
              (task.navRefusedAt && getMSTimeDiff(task.navRefusedAt, now) <= SurfaceRefusalWindowMs)))))
     {
-        float const stepYards = map->IsDungeon() ? 2.5f : SurfaceStepYards;
+        float const stepYards = tightCorridor ? 2.5f : SurfaceStepYards;
         std::vector<NavPoint> surface;
         // Require 3D Z match too: on multi-deck ships/towers (e.g. Deadmines Juggernaut), SurfaceLine along the lower
         // deck stops directly beneath an upper-deck waypoint (Dist2d = 0.6 yd, |dZ| = 9.4 yd); without a Z check
@@ -2379,7 +2427,7 @@ bool OrderService::ViaDungeonPath(Player* player, BotRuntime& rt, float& x, floa
             task.navSplineY = task.navY;
             sNavSplineZ[player->GetGUID()] = task.navZ;
             task.navBestAt = now;
-            if (map->IsDungeon())
+            if (tightCorridor)
                 sDungeonProgress.erase(player->GetGUID());
             task.navSplineUntil = std::max<uint32>(now + uint32(yards / 3.0f * float(IN_MILLISECONDS)) + 5 * IN_MILLISECONDS, 1);
             BotDriver::Rest(player);
@@ -2586,6 +2634,13 @@ void OrderService::KeepDropMoving(Player* player, BotRuntime& rt)
 
 bool OrderService::WalkDungeonWay(Player* player, float x, float y, float z, bool inFight)
 {
+    // Do not cancel a follower's 1.5 s mount cast with a catch-up order.
+    // The conductor also protects its own slot moves, but spread and squad
+    // recovery both issue independent paths on the planner tick.
+    if (!inFight && !player->IsInCombat() && player->GetMap()->IsRaid())
+        if (Spell const* cast = player->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+            cast && cast->GetSpellInfo()->HasAura(SPELL_AURA_MOUNTED))
+            return true;
     uint32 const now = std::max<uint32>(getMSTime(), 1);
     BotRuntime* rt = FindRuntime(player->GetGUID());
     // A drop or swim under way: finish onto its landing (<= 0.75 yd while spline runs) so bots do not stop short
@@ -2629,6 +2684,42 @@ bool OrderService::WalkDungeonWay(Player* player, float x, float y, float z, boo
         else if (repIt->second.pausedUntil && now < repIt->second.pausedUntil)
             return false;
     }
+    struct WalkWayProgress
+    {
+        uint32 mapId = 0;
+        float lastX = 0.0f, lastY = 0.0f, lastZ = 0.0f;
+        uint32 progressAt = 0;
+        uint32 stalledUntil = 0;
+    };
+    static std::unordered_map<ObjectGuid, WalkWayProgress> sWalkWayProgress;
+    WalkWayProgress& prog = sWalkWayProgress[player->GetGUID()];
+    if (prog.mapId != player->GetMapId())
+    {
+        prog = WalkWayProgress{};
+        prog.mapId = player->GetMapId();
+    }
+    if (prog.stalledUntil && now < prog.stalledUntil)
+        return false;
+    prog.stalledUntil = 0;
+    float const curX = player->GetPositionX(), curY = player->GetPositionY(), curZ = player->GetPositionZ();
+    if (!prog.progressAt || getMSTimeDiff(prog.progressAt, now) > 60 * IN_MILLISECONDS ||
+        Dist2d(curX, curY, prog.lastX, prog.lastY) >= 1.5f || std::fabs(curZ - prog.lastZ) >= 1.5f)
+    {
+        prog.lastX = curX;
+        prog.lastY = curY;
+        prog.lastZ = curZ;
+        prog.progressAt = now;
+    }
+    uint32 const stalledMs = getMSTimeDiff(prog.progressAt, now);
+    if (stalledMs >= 10 * IN_MILLISECONDS)
+    {
+        // Zero movement for 10 s: stop holding PauseAI and return false for 15 s so OrderSquads / StepDungeonSpread
+        // stops resetting farSince = 0 forever and can recover the bot cleanly.
+        prog.progressAt = 0;
+        prog.stalledUntil = now + 15 * IN_MILLISECONDS;
+        BotDriver::PauseAI(player, 0);
+        return false;
+    }
     float fromX = player->GetPositionX(), fromY = player->GetPositionY(), fromZ = player->GetPositionZ();
     bool const fromLanding = rt && NavFrom(player, *rt, fromX, fromY, fromZ);
     NavPoint point, top;
@@ -2641,6 +2732,10 @@ bool OrderService::WalkDungeonWay(Player* player, float x, float y, float z, boo
     }
     if (point.drop)
     {
+        // Never drop off elevated ledges inside Onyxia's Lair (map 249): the entire lair has a smooth walkable ramp,
+        // and off-mesh drop links at (-75, -248, -82) throw raiders 9 yd straight into the sunken Whelp Egg pits.
+        if (map->GetId() == 249)
+            return false;
         if (Dist2d(player, top.x, top.y) <= 2.5f && std::fabs(player->GetPositionZ() - top.z) <= 3.0f)
         {
             constexpr uint32 RepeatWindowMs = 45 * IN_MILLISECONDS;
@@ -2679,6 +2774,9 @@ bool OrderService::WalkDungeonWay(Player* player, float x, float y, float z, boo
         }
         point = top;
     }
+    // Reject degenerate waypoints right under the bot's feet so WalkDungeonWay never holds PauseAI while idle.
+    if (Dist2d(player, point.x, point.y) < 1.0f && std::fabs(player->GetPositionZ() - point.z) < 2.0f)
+        return false;
     // Keep an active spline to the same navmesh waypoint running instead of restarting MovePoint every tick, and hold
     // PauseAI long enough that FollowMasterAction cannot pull the bot backwards between ticks (F-84).
     if (player->isMoving() && !player->movespline->Finalized())
@@ -2694,8 +2792,10 @@ bool OrderService::WalkDungeonWay(Player* player, float x, float y, float z, boo
     BotDriver::PauseAI(player, 3500);
     if (player->IsNonMeleeSpellCast(false))
         player->InterruptNonMeleeSpells(false);
-    // If GroundGuard recently refused the core pathfinder to this waypoint, walk the navmesh surface directly.
-    if (sGroundGuard.GetRefusals(player->GetGUID(), 10 * IN_MILLISECONDS, false).count > 0)
+    // If GroundGuard recently refused the core pathfinder OR the bot made < 1.5 yd progress for 4 s, walk the
+    // navmesh surface spline directly.
+    if (stalledMs >= 4 * IN_MILLISECONDS ||
+        sGroundGuard.GetRefusals(player->GetGUID(), 10 * IN_MILLISECONDS, false).count > 0)
     {
         std::vector<NavPoint> surface;
         if (sDungeonNav.SurfaceLine(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
@@ -2713,7 +2813,9 @@ bool OrderService::WalkDungeonWay(Player* player, float x, float y, float z, boo
             return true;
         }
     }
-    player->GetMotionMaster()->MovePoint(0, point.x, point.y, point.z);
+    if (!player->isMoving())
+        player->GetMotionMaster()->Clear();
+    player->GetMotionMaster()->MovePoint(0, point.x, point.y, point.z, FORCED_MOVEMENT_RUN);
     return true;
 }
 
@@ -2963,6 +3065,27 @@ void OrderService::WalkTo(Player* player, BotRuntime& rt, uint32 mapId, float x,
             if (!task.route.found && !player->IsInCombat() && task.ownFailStreak < 255 && ++task.ownFailStreak >= OwnFailLimit &&
                 !task.noWay)
             {
+                // If OwnStep failed against an intermediate ViaDungeonPath waypoint (e.g. an upper-floor tower ramp
+                // after the bot stepped down a level), replan cleanly from the bot's actual current position before
+                // setting task.noWay (which blocks the real task destination for 24 h).
+                static std::unordered_map<ObjectGuid, uint32> sNavReplanAt;
+                bool const intermediateNav = task.navActive &&
+                    (std::hypot(px - task.navToX, py - task.navToY) > 10.0f || std::fabs(pz - task.navToZ) > 5.0f);
+                if (intermediateNav)
+                {
+                    auto const rit = sNavReplanAt.find(player->GetGUID());
+                    if ((rit == sNavReplanAt.end() || getMSTimeDiff(rit->second, now) >= 15 * IN_MILLISECONDS) &&
+                        sDungeonNav.FindWay(mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+                            task.navToX, task.navToY, task.navToZ, nullptr, nullptr, player->GetMap()))
+                    {
+                        sNavReplanAt[player->GetGUID()] = now;
+                        task.navActive = false;
+                        task.ownSteps = false;
+                        task.ownFailStreak = 0;
+                        task.stallSince = 0;
+                        return;
+                    }
+                }
                 // Perhaps the water leads there (a ship's deck off the coast): a swim is looked for once first.
                 if (task.SwimTryDue(player->GetPositionX(), player->GetPositionY()))
                 {

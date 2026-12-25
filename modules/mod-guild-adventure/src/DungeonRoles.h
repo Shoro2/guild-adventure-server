@@ -125,6 +125,7 @@ public:
 
     [[nodiscard]] bool IsDungeonSetOn(ObjectGuid bot) const;
     [[nodiscard]] std::vector<GuildAdventure::RolePiece> const* GetStore(ObjectGuid bot) const;
+    void ReleasePlanned(Player* player);
 
     // --- what the role wants ---
     // True if that kind of item would improve the bot's dungeon set: it can wear it, and for the role it is better
@@ -153,7 +154,8 @@ public:
     bool LeaveDungeonMode(GuildAdventure::GuildBot const& bot, Player* player);
     // Guild storage (StorageSupply): takes pieces that improve the dungeon set and that no guild character in the
     // world would wear for levelling, into the role store. Returns the names for the log ("" = nothing).
-    std::string TakeFromStorage(Player* bot, uint32 owner, std::vector<GuildAdventure::StorageItem> const& stock);
+    std::string TakeFromStorage(Player* bot, uint32 owner, std::vector<GuildAdventure::StorageItem> const& stock,
+        bool entryTrinketsOnly = false);
 
     // --- readiness ---
     // The gear level of the bot in its dungeon set (Readiness.h's gear level over the set it would wear in a run).
@@ -191,7 +193,7 @@ private:
     bool PutDungeonSetOn(Player* player, GuildAdventure::BotRole& state, std::string& moved);
     bool PutLevellingSetOn(Player* player, GuildAdventure::BotRole& state, std::string& moved);
     bool SwitchTalents(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::SpecTemplate const* roleSpec, bool toRole);
-    std::string Collect(Player* player, GuildAdventure::BotRole& state);
+    std::string Collect(Player* player, GuildAdventure::BotRole& state, bool enteringRole = false);
 
     std::unordered_map<ObjectGuid::LowType, GuildAdventure::BotRole> _roles;
     uint32 _nextPieceId = 1;

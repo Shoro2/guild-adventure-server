@@ -3,11 +3,16 @@
  */
 
 #include "GroundGuard.h"
+#include "RazorgoreGate.h"
+#include "GameObject.h"
+#include "InstanceScript.h"
+#include "RunTrace.h"
 #include "BotDriver.h"
 #include "CellImpl.h"
 #include "Creature.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
+#include "Group.h"
 #include "GuildAdventureSettings.h"
 #include "GuildAdventureUtil.h"
 #include "Log.h"
@@ -32,6 +37,33 @@ using namespace GuildAdventure;
 namespace
 {
     constexpr char const* ActivityLog = "module.ga.activity";
+
+    // BWL's navmesh can route straight through the closed portcullis.
+    // Keep checking until the boss dies, including gaps between waves
+    // and the entire second phase. The instance owns the gate.
+    bool BlockedByRazorgoreGate(Player* player, PathGenerator const* path, float x, float y, float z)
+    {
+        if (!player || player->GetMapId() != 469 || !player->IsInWorld() || !player->IsAlive() ||
+            player->GetPositionZ() < 400.0f || player->GetPositionZ() > 420.0f || !BotDriver::GetAI(player))
+            return false;
+        auto const* instance = player->GetInstanceScript();
+        if (!instance)
+            return false;
+        float const from = RazorgoreGate::Depth(player->GetPositionX(), player->GetPositionY());
+        auto blocked = [from](float px, float py, float pz)
+        {
+            return RazorgoreGate::Outside(px, py, pz) && RazorgoreGate::Depth(px, py) > from;
+        };
+        if (!blocked(x, y, z) && (!path || std::none_of(path->GetPath().begin(), path->GetPath().end(),
+            [&](auto const& p) { return blocked(p.x, p.y, p.z); })))
+            return false;
+        if (instance->GetBossState(RazorgoreGate::Encounter) != DONE)
+            return true;
+        if (from <= 0.0f)
+            if (GameObject* gate = player->FindNearestGameObject(RazorgoreGate::Entry, 140.0f, true))
+                return gate->GetGoState() == GO_STATE_READY;
+        return false;
+    }
 
     // Whether the path finder has walkable ground at a point. The core looks for a polygon of the navmesh within 3 yd of
     // it across (and 50 yd up or down); for a character without one at either end it builds no way but a straight line
@@ -406,7 +438,25 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
     bool const climbsOffMesh = !swimming && (distance < MinDistance || !usesPath) && z - player->GetPositionZ() >= StepRiseYards &&
         !player->GetMap()->IsInWater(player->GetPhaseMask(), x, y, z, player->GetCollisionHeight()) && !HasNavmeshAt(player, x, y, z);
     if (!underFloor && !climbsOffMesh && distance < MinDistance)
+    {
+        // MoveSplineInit recalculates even a two-point path. In the
+        // Firemaw doorway a 2 yd sidestep on the same floor resolved
+        // to an endpoint 14 yd below it. Check the actual path before
+        // taking the short-step shortcut. A rejected flank is optional,
+        // so do not feed it to the stuck recovery counter.
+        if (!swimming && player->GetMap()->IsDungeon() && !(path.GetPathType() & PATHFIND_NOPATH) &&
+            path.GetPath().size() >= 2)
+        {
+            G3D::Vector3 const& end = path.GetPath().back();
+            if (player->GetExactDist(end.x, end.y, end.z) >= MinDistance)
+            {
+                PathReport const step = ProbeMovement(player, path, usesPath, x, y, z);
+                if (step.valid && step.LeavesTheGround())
+                    return false;
+            }
+        }
         return true;
+    }
     uint32 const now = getMSTime();
     bool pass = false;
     {
@@ -554,6 +604,17 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
         return true;
     }
 
+    // In dungeons/raids, a teammate launched mid-air by Impale/Knockup (e.g. AQ40 Vekniss Guardians, Ouro,
+    // Naxxramas Anub'Rekhan) or an airborne dragon (Onyxia/Ayamiss) produces a transient mid-air destination
+    // (>= 6 yd above the floor). Still refuse the invalid air-walk, but do NOT count it as a ground-guard
+    // refusal so healers on walkable floor never trigger LeaveUnreachableFoe and abandon healing.
+    if (player->GetMap()->IsDungeon() && !swimming && z > player->GetPositionZ() + 6.0f)
+    {
+        float const destFloor = player->GetMap()->GetHeight(player->GetPhaseMask(), x, y, z + 2.0f, true, 120.0f);
+        if (destFloor <= INVALID_HEIGHT || (z - destFloor) >= 6.0f)
+            return false;
+    }
+
     ++_refused;
     bool log = false;
     uint32 count = 0;
@@ -626,6 +687,8 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
 
 bool GroundGuard::MayLeap(Player* player, SpellInfo const* spell, float x, float y, float z, char const* targetName, Unit const* target)
 {
+    if (BlockedByRazorgoreGate(player, nullptr, x, y, z))
+        return false;
     if (!GetSettings().pathsStayOnGround || !player || !spell || !player->IsInWorld())
         return true;
     if (!BotDriver::GetAI(player) || player->GetTransport() || !player->IsAlive() || player->IsInFlight() || player->IsFlying() ||
@@ -714,6 +777,17 @@ void GroundGuard::NoHealsFor(ObjectGuid guid, uint32 durationMs)
     _noHealUntil[guid] = std::max<uint32>(getMSTime() + durationMs, 1);
 }
 
+void GroundGuard::SetHealConserveBelowPct(ObjectGuid guid, float nonTankBelowPct, uint32 durationMs)
+{
+    std::lock_guard<std::mutex> guard(_lock);
+    if (!durationMs || nonTankBelowPct <= 0.0f)
+    {
+        _healConserve.erase(guid);
+        return;
+    }
+    _healConserve[guid] = { std::max<uint32>(getMSTime() + durationMs, 1), nonTankBelowPct };
+}
+
 bool GroundGuard::MayCastHeal(Player* player, Spell* spell)
 {
     if (!player || !spell || spell->IsTriggered() || spell->m_CastItem || !player->IsInWorld())
@@ -748,18 +822,46 @@ bool GroundGuard::MayCastHeal(Player* player, Spell* spell)
     if (!heals)
         return true;
     uint32 const now = getMSTime();
-    std::lock_guard<std::mutex> guard(_lock);
-    auto itr = _noHealUntil.find(player->GetGUID());
-    if (itr == _noHealUntil.end() || int32(itr->second - now) <= 0)
-        return true;
-    uint32& logged = _healLoggedAt[player->GetGUID()];
-    if (!logged || getMSTimeDiff(logged, now) >= 5 * MINUTE * IN_MILLISECONDS)
+    float conservePct = 0.0f;
     {
-        logged = std::max<uint32>(now, 1);
-        LOG_INFO("module.ga.activity", "activity: {} does not cast {} in {}: in a raid only its healers heal", player->GetName(),
-            GuildAdventure::DbcText(info->SpellName), map->GetMapName());
+        std::lock_guard<std::mutex> guard(_lock);
+        auto itr = _noHealUntil.find(player->GetGUID());
+        if (itr != _noHealUntil.end() && int32(itr->second - now) > 0)
+        {
+            uint32& logged = _healLoggedAt[player->GetGUID()];
+            if (!logged || getMSTimeDiff(logged, now) >= 5 * MINUTE * IN_MILLISECONDS)
+            {
+                logged = std::max<uint32>(now, 1);
+                LOG_INFO("module.ga.activity", "activity: {} does not cast {} in {}: in a raid only its healers heal", player->GetName(),
+                    GuildAdventure::DbcText(info->SpellName), map->GetMapName());
+            }
+            return false;
+        }
+        if (auto cItr = _healConserve.find(player->GetGUID()); cItr != _healConserve.end() && int32(cItr->second.first - now) > 0)
+            conservePct = cItr->second.second;
     }
-    return false;
+    // P3: Healer mana conservation (e.g. Nefarian Phase 1 Drakonids): allow all heals on tanks and any member below
+    // conservePct; skip top-off heals on healthy non-tanks so healers reach Phase 2 with > 50% mana.
+    if (conservePct > 0.0f)
+    {
+        if (Unit const* target = spell->m_targets.GetUnitTarget())
+        {
+            if (target->GetHealthPct() < conservePct)
+                return true;
+            if (Player* tp = const_cast<Unit*>(target)->ToPlayer(); tp && BotDriver::IsTank(tp))
+                return true;
+            return false;
+        }
+        if (player->GetHealthPct() < conservePct)
+            return true;
+        if (Group const* grp = player->GetGroup())
+            for (GroupReference const* ref = grp->GetFirstMember(); ref; ref = ref->next())
+                if (Player const* m = ref->GetSource(); m && m->IsAlive() && m->GetMapId() == player->GetMapId() &&
+                    player->IsWithinDistInMap(m, 35.0f) && m->GetHealthPct() < conservePct)
+                    return true;
+        return false;
+    }
+    return true;
 }
 
 bool GroundGuard::MayCastOffensiveAoe(Player* player, Spell* spell)
@@ -940,12 +1042,19 @@ bool GroundGuard::HasGroundAt(Player* player, float x, float y, float z)
 
 bool GroundGuard::WouldCancel(Player* player, float x, float y, float z) const
 {
+    if (BlockedByRazorgoreGate(player, nullptr, x, y, z))
+        return true;
     if (!GetSettings().pathsStayOnGround || !player || !player->IsInWorld() || !player->FindMap())
         return false;
     EnsureNavmesh(player, player->GetPositionX(), player->GetPositionY(), x, y);
     PathGenerator path(player);
     bool const result = path.CalculatePath(x, y, z, false);
     bool const usesPath = result && !(path.GetPathType() & PATHFIND_NOPATH) && path.GetPath().size() > 2;
+    // Test the same hazards as point movement while the planner can
+    // still choose a different exit from a throne or laboratory.
+    if ((player->GetMapId() == 531 || player->GetMapId() == 509 || player->GetMapId() == 469) &&
+        BotDriver::CrossesLiveHazard(player, path, usesPath, x, y, z))
+        return true;
     PathReport const report = ProbeMovement(player, path, usesPath, x, y, z);
     // (Up through the air as in MayMove.)
     bool const climbsAir = !usesPath && ((z - player->GetPositionZ() >= 3.0f && report.offGround - report.throughSolid >= 5.0f) ||
@@ -994,6 +1103,7 @@ void GroundGuard::Forget(ObjectGuid guid)
     _leapLoggedAt.erase(guid);
     _aoeLoggedAt.erase(guid);
     _noHealUntil.erase(guid);
+    _healConserve.erase(guid);
     _healLoggedAt.erase(guid);
 }
 
@@ -1025,7 +1135,22 @@ public:
     // Core patch CP-10: before a point movement with a generated path starts; map thread.
     bool OnPlayerCanStartPointMovement(Player* player, PathGenerator const& path, bool usesPath, float x, float y, float z) override
     {
-        return sGroundGuard.MayMove(player, path, usesPath, x, y, z);
+        if (BlockedByRazorgoreGate(player, usesPath ? &path : nullptr, x, y, z))
+        {
+            if (sRunTrace.RaidEnabled())
+                sRunTrace.RaidNote(player->GetGUID(), "move", "razorgore_gate_veto", RazorgoreGate::Entry, x, y, z);
+            return false;
+        }
+        if (BotDriver::CrossesLiveHazard(player, path, usesPath, x, y, z))
+        {
+            if (sRunTrace.RaidEnabled())
+                sRunTrace.RaidNote(player->GetGUID(), "move", "hazard_veto", usesPath, x, y, z);
+            return false;
+        }
+        bool const allowed = sGroundGuard.MayMove(player, path, usesPath, x, y, z);
+        if (player && sRunTrace.RaidEnabled())
+            sRunTrace.RaidNote(player->GetGUID(), "move", allowed ? "allowed" : "ground_veto", usesPath, x, y, z);
+        return allowed;
     }
 };
 

@@ -18,7 +18,7 @@ local details -- the Details window under the bar (UI.ToggleControlDetails)
 UI.CONTROL_BAR_WIDTH = 440
 UI.DETAILS_REFRESH = 5 -- seconds between two asks for the plan while the Details window is open
 
--- A swap request the server refused with IN_COMBAT: { kind = "take" | "return", guid, name, since }.
+-- A swap request refused with IN_COMBAT. Tank view also remembers the run that requested it.
 local pending = nil
 -- Counts the player's swap requests; a reply to an older one (a retry still on its way when the player
 -- cancelled or asked for something else) is ignored.
@@ -311,8 +311,9 @@ local function StopPending(text, isError)
 end
 
 -- One swap request; a resend of a pending one stays quiet while the fight goes on.
-SendSwap = function(kind, guid, name)
+SendSwap = function(kind, guid, name, runId)
     RememberWindow(kind == "return" and State.control.leader or guid)
+    if kind == "tank" then GA.db.ui.resume = nil end
     local seq = requestSeq
     local callback = function(ok, code, msg, reason)
         if seq ~= requestSeq then
@@ -330,7 +331,7 @@ SendSwap = function(kind, guid, name)
         swapTarget = nil
         if reason == "IN_COMBAT" then
             if not pending then
-                pending = { kind = kind, guid = guid, name = name, since = time() }
+                pending = { kind = kind, guid = guid, name = name, since = time(), runId = runId }
                 Tell((msg and msg ~= "" and msg or "In combat") .. ": the switch follows as soon as the fight is over.")
                 Update()
             end
@@ -341,19 +342,34 @@ SendSwap = function(kind, guid, name)
     if kind == "return" then
         GA.Protocol.ReturnControl(callback)
     else
-        GA.Protocol.TakeControl(guid, callback)
+        GA.Protocol.TakeControl(guid, callback, kind == "tank")
     end
 end
 
 -- Pressing the same switch again while it waits for a fight cancels it.
-local function Request(kind, guid, name)
+local function Request(kind, guid, name, runId)
     if pending and pending.kind == kind and (kind == "return" or pending.guid == guid) then
         StopPending("Switch cancelled.")
         return
     end
     pending = nil
     requestSeq = requestSeq + 1
-    SendSwap(kind, guid, name)
+    SendSwap(kind, guid, name, runId)
+end
+
+function UI.WatchRunTank(run)
+    if not run or not run.g or State.control.busy then return end
+    local bot = State.GetBot(run.g)
+    if not bot then return end
+    if State.control.g == run.g then
+        if State.IsWatching() then
+            UI.Observe(run.g)
+        else
+            UI.SetWatch(true)
+        end
+        return
+    end
+    Request("tank", run.g, bot.n, run.rid)
 end
 
 function UI.TakeControl(guid)
@@ -378,7 +394,14 @@ local function RetryPending()
         StopPending("The switch was given up: the fight lasted too long.", true)
         return
     end
-    SendSwap(pending.kind, pending.guid, pending.name)
+    if pending.kind == "tank" then
+        local run = State.BotDungeonRun(pending.guid)
+        if not run or run.g ~= pending.guid or ((pending.runId or 0) > 0 and run.rid ~= pending.runId) then
+            StopPending("Tank view cancelled because the run ended.")
+            return
+        end
+    end
+    SendSwap(pending.kind, pending.guid, pending.name, pending.runId)
 end
 
 GA.Every(UI.COMBAT_RETRY_INTERVAL, RetryPending)
@@ -451,7 +474,7 @@ end)
 GA.On("CONTROL", function()
     -- the active character changed (any way, also a chat command): an older pending request is void
     if pending and ((pending.kind == "return" and State.control.g and State.control.g == State.control.leader)
-            or (pending.kind == "take" and State.control.g == pending.guid)) then
+            or (pending.kind ~= "return" and State.control.g == pending.guid)) then
         pending = nil
         requestSeq = requestSeq + 1
     end

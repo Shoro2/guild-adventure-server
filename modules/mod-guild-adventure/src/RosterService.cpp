@@ -8,6 +8,7 @@
 #include "StatWeights.h"
 #include "Bag.h"
 #include "DungeonRoles.h"
+#include "GearPlans.h"
 #include "AccountMgr.h"
 #include "CharacterCache.h"
 #include "Chat.h"
@@ -604,6 +605,7 @@ RosterResult RosterService::FinishDismiss(AdventureGuild& guild, ObjectGuid guid
     sOrderService.Forget(guid);
     sSquadService.Forget(guid);
     sRoleService.Forget(guid);
+    GearPlan::Forget(guid);
     sBotSettings.ClearAll(owner, guid);
     guild.bots.erase(guid);
     sScriptMgr->OnPlayerDelete(guid, botAccount);

@@ -290,7 +290,9 @@ void OrderService::SupplyQuestItems(AdventureGuild& guild, GuildBot& bot, Player
             bool started = false;
             for (Player* crafter : crafters)
             {
-                if (started || sCraftService.IsCrafting(crafter->GetGUID()) || crafter->IsInCombat())
+                if (started || sCraftService.IsCrafting(crafter->GetGUID()) || crafter->IsInCombat() ||
+                    crafter->IsInFlight() || !crafter->m_taxi.empty() || crafter->GetTransport() ||
+                    crafter->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
                     continue;
                 if (crafter != player)
                     if (auto rest = crafterRestUntil.find(crafter->GetGUID()); rest != crafterRestUntil.end() && now < rest->second)

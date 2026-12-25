@@ -70,10 +70,18 @@ index 89c9cf410..00cf06459 100644
      else if (ToCreature())
      {
 diff --git a/src/server/game/Entities/Player/Player.cpp b/src/server/game/Entities/Player/Player.cpp
-index 324b3d2fe..f3a60824c 100644
+index 324b3d2fe..3a2d9fec1 100644
 --- a/src/server/game/Entities/Player/Player.cpp
 +++ b/src/server/game/Entities/Player/Player.cpp
-@@ -167,6 +167,7 @@ Player::Player(WorldSession* session): Unit(), m_mover(this), _cinematicMgr(*thi
+@@ -83,6 +83,7 @@
+ #include "Trainer.h"
+ #include "Transport.h"
+ #include "Unit.h"
++#include "GuildAdventureCombatLog.h" // GuildAdventure: CP-16
+ #include "UpdateData.h"
+ #include "Util.h"
+ #include "Vehicle.h"
+@@ -167,6 +168,7 @@ Player::Player(WorldSession* session): Unit(), m_mover(this), _cinematicMgr(*thi
      m_valuesCount = PLAYER_END;
  
      m_session = session;
@@ -81,7 +89,7 @@ index 324b3d2fe..f3a60824c 100644
  
      m_ingametime = 0;
  
-@@ -492,6 +493,7 @@ bool Player::Create(ObjectGuid::LowType guidlow, CharacterCreateInfo* createInfo
+@@ -492,6 +494,7 @@ bool Player::Create(ObjectGuid::LowType guidlow, CharacterCreateInfo* createInfo
      Object::_Create(guidlow, 0, HighGuid::Player);
  
      m_name = createInfo->Name;
@@ -89,7 +97,7 @@ index 324b3d2fe..f3a60824c 100644
  
      PlayerInfo const* info = sObjectMgr->GetPlayerInfo(createInfo->Race, createInfo->Class);
      if (!info)
-@@ -879,6 +881,11 @@ int32 Player::getMaxTimer(MirrorTimerType timer)
+@@ -879,6 +882,11 @@ int32 Player::getMaxTimer(MirrorTimerType timer)
              {
                  if (!IsAlive() || HasWaterBreathingAura() || GetSession()->GetSecurity() >= AccountTypes(sWorld->getIntConfig(CONFIG_DISABLE_BREATHING)))
                      return DISABLED_MIRROR_TIMER;
@@ -101,7 +109,15 @@ index 324b3d2fe..f3a60824c 100644
                  int32 UnderWaterTime = sWorld->getIntConfig(CONFIG_WATER_BREATH_TIMER);
                  UnderWaterTime *= GetTotalAuraMultiplier(SPELL_AURA_MOD_WATER_BREATHING);
                  return UnderWaterTime;
-@@ -11823,14 +11830,16 @@ void Player::SendInitialPacketsBeforeAddToMap()
+@@ -11271,6 +11279,7 @@ void Player::_AddSpellCooldown(uint32 spellid, uint16 categoryId, uint32 itemid,
+     }
+ 
+     m_spellCooldowns[spellid] = std::move(sc);
++    GACombatLog::Emit("cooldown", this, nullptr, spellid, end_time, categoryId, itemid); // GuildAdventure: CP-16
+ }
+ 
+ void Player::AddSpellCooldown(uint32 spellid, uint32 itemid, uint32 end_time, bool needSendToClient, bool forceSendToSpectator)
+@@ -11823,14 +11832,16 @@ void Player::SendInitialPacketsBeforeAddToMap()
      sScriptMgr->OnPlayerSendInitialPacketsBeforeAddToMap(this, data);
  }
  
@@ -120,7 +136,7 @@ index 324b3d2fe..f3a60824c 100644
  
      // set some aura effects that send packet to player client after add player to map
      // SendMessageToSet not send it to player not it map, only for aura that not changed anything at re-apply
-@@ -14226,6 +14235,8 @@ void Player::HandleFall(MovementInfo const& movementInfo)
+@@ -14226,6 +14237,8 @@ void Player::HandleFall(MovementInfo const& movementInfo)
          if (damageperc > 0 && !IsImmunedToDamageOrSchool(SPELL_SCHOOL_MASK_NORMAL))
          {
              uint32 damage = (uint32)(damageperc * GetMaxHealth() * sWorld->getRate(RATE_DAMAGE_FALL));
@@ -129,7 +145,7 @@ index 324b3d2fe..f3a60824c 100644
  
              if (damage > 0)
              {
-@@ -16357,19 +16368,29 @@ void Player::_LoadPetStable(uint8 petStableSlots, PreparedQueryResult result)
+@@ -16357,19 +16370,29 @@ void Player::_LoadPetStable(uint8 petStableSlots, PreparedQueryResult result)
      }
  }
  
@@ -256,11 +272,106 @@ index c3117845d..4569a8440 100644
      if (holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_BANNED))
      {
          LOG_ERROR("entities.player", "Player ({}) is banned, can't load.", playerGuid.ToString());
+diff --git a/src/server/game/Entities/Unit/GuildAdventureCombatLog.h b/src/server/game/Entities/Unit/GuildAdventureCombatLog.h
+new file mode 100644
+index 000000000..ba4ea78d1
+--- /dev/null
++++ b/src/server/game/Entities/Unit/GuildAdventureCombatLog.h
+@@ -0,0 +1,22 @@
++// GuildAdventure: CP-16. Passive combat notifications for the optional raid recorder.
++// The sink runs synchronously. It must not retain game objects or change the simulation.
++#ifndef GUILD_ADVENTURE_COMBAT_LOG_H
++#define GUILD_ADVENTURE_COMBAT_LOG_H
++
++#include <atomic>
++#include <cstdint>
++
++class Unit;
++namespace GACombatLog
++{
++    using Sink = void (*)(char const*, Unit*, Unit*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
++    inline std::atomic<Sink> observer{ nullptr };
++
++    inline void Emit(char const* kind, Unit* actor, Unit* target, uint32_t spell, uint32_t value = 0,
++        uint32_t extra = 0, uint32_t flags = 0, uint32_t detail = 0)
++    {
++        if (auto sink = observer.load(std::memory_order_acquire))
++            sink(kind, actor, target, spell, value, extra, flags, detail);
++    }
++}
++#endif
 diff --git a/src/server/game/Entities/Unit/Unit.cpp b/src/server/game/Entities/Unit/Unit.cpp
-index f65662ac9..4e03fc99d 100644
+index f65662ac9..b65f88515 100644
 --- a/src/server/game/Entities/Unit/Unit.cpp
 +++ b/src/server/game/Entities/Unit/Unit.cpp
-@@ -11102,6 +11102,10 @@ void Unit::UpdateSpeed(UnitMoveType mtype, bool forced)
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include "Unit.h"
++#include "GuildAdventureCombatLog.h" // GuildAdventure: CP-16
+ #include "AbstractFollower.h"
+ #include "AreaDefines.h"
+ #include "ArenaSpectator.h"
+@@ -1248,6 +1249,9 @@ uint32 Unit::DealDamage(Unit* attacker, Unit* victim, uint32 damage, CleanDamage
+             damage = 0;
+     }
+ 
++    // GuildAdventure: CP-16. Final impact before health mutation, including overkill.
++    GACombatLog::Emit("damage", attacker, victim, spellProto ? spellProto->Id : 0, damage, health,
++        uint32(damagetype), cleanDamage && cleanDamage->hitOutCome == MELEE_HIT_CRIT);
+     if (health <= damage)
+     {
+         LOG_DEBUG("entities.unit", "DealDamage: victim just died");
+@@ -1675,6 +1679,9 @@ void Unit::DealSpellDamage(SpellNonMeleeDamage* damageInfo, bool durabilityLoss,
+         return;
+     }
+ 
++    // GuildAdventure: CP-16. Preserve the crit marker lost by CleanDamage.
++    if (damageInfo->HitInfo & SPELL_HIT_TYPE_CRIT)
++        GACombatLog::Emit("spell_crit", this, victim, spellProto->Id, damageInfo->damage);
+     // Call default DealDamage
+     CleanDamage cleanDamage(damageInfo->cleanDamage, damageInfo->absorb, BASE_ATTACK, MELEE_HIT_NORMAL);
+     Unit::DealDamage(this, victim, damageInfo->damage, &cleanDamage, SPELL_DIRECT_DAMAGE, SpellSchoolMask(damageInfo->schoolMask), spellProto, durabilityLoss, false, spell);
+@@ -2412,6 +2419,8 @@ void Unit::CalcAbsorbResist(DamageInfo& dmgInfo, bool Splited, uint8 casterLevel
+         }
+ 
+         dmgInfo.ResistDamage(uint32(damageResisted));
++        if (dmgInfo.GetResist()) // GuildAdventure: CP-16
++            GACombatLog::Emit("resist", attacker, victim, spellInfo ? spellInfo->Id : 0, dmgInfo.GetResist());
+     }
+ 
+     // Ignore Absorption Auras
+@@ -2471,6 +2480,9 @@ void Unit::CalcAbsorbResist(DamageInfo& dmgInfo, bool Splited, uint8 casterLevel
+         AddPct(currentAbsorb, -auraAbsorbMod);
+ 
+         dmgInfo.AbsorbDamage(currentAbsorb);
++        if (currentAbsorb > 0 && GACombatLog::observer.load(std::memory_order_relaxed)) // GuildAdventure: CP-16
++            GACombatLog::Emit("shield", absorbAurEff->GetCaster(), victim, absorbAurEff->GetId(),
++                uint32(currentAbsorb), spellInfo ? spellInfo->Id : 0, uint32(std::max(0, absorbAurEff->GetAmount() - currentAbsorb)));
+ 
+         tempAbsorb = currentAbsorb;
+         absorbAurEff->GetBase()->CallScriptEffectAfterAbsorbHandlers(absorbAurEff, aurApp, dmgInfo, tempAbsorb);
+@@ -2533,6 +2545,9 @@ void Unit::CalcAbsorbResist(DamageInfo& dmgInfo, bool Splited, uint8 casterLevel
+         currentAbsorb = currentAbsorb ? int32(float(currentAbsorb) * (float(manaTaken) / float(manaReduction))) : 0;
+ 
+         dmgInfo.AbsorbDamage(currentAbsorb);
++        if (currentAbsorb > 0 && GACombatLog::observer.load(std::memory_order_relaxed)) // GuildAdventure: CP-16
++            GACombatLog::Emit("shield", absorbAurEff->GetCaster(), victim, absorbAurEff->GetId(),
++                uint32(currentAbsorb), spellInfo ? spellInfo->Id : 0, uint32(std::max(0, absorbAurEff->GetAmount() - currentAbsorb)));
+ 
+         tempAbsorb = currentAbsorb;
+         absorbAurEff->GetBase()->CallScriptEffectAfterManaShieldHandlers(absorbAurEff, aurApp, dmgInfo, tempAbsorb);
+@@ -8178,6 +8193,9 @@ int32 Unit::HealBySpell(HealInfo& healInfo, bool critical)
+     int32 gain = Unit::DealHeal(healInfo.GetHealer(), healInfo.GetTarget(), healInfo.GetHeal());
+     healInfo.SetEffectiveHeal(gain);
+ 
++    // GuildAdventure: CP-16. Raw, effective, crit, healing absorbed.
++    GACombatLog::Emit("heal", healInfo.GetHealer(), healInfo.GetTarget(), healInfo.GetSpellInfo() ? healInfo.GetSpellInfo()->Id : 0,
++        heal, uint32(std::max(0, gain)), critical, healInfo.GetAbsorb());
+     SendHealSpellLog(healInfo, critical);
+     return gain;
+ }
+@@ -11102,6 +11120,10 @@ void Unit::UpdateSpeed(UnitMoveType mtype, bool forced)
              speed = min_speed;
      }
  
@@ -330,6 +441,71 @@ index ba4c57ed8..9d0fa1896 100644
  
          if (_updatableObjectListRecheckTimer.Passed())
          {
+diff --git a/src/server/game/Movement/MotionMaster.cpp b/src/server/game/Movement/MotionMaster.cpp
+index 5ac302288..230f20ba5 100644
+--- a/src/server/game/Movement/MotionMaster.cpp
++++ b/src/server/game/Movement/MotionMaster.cpp
+@@ -26,6 +26,7 @@
+ #include "HomeMovementGenerator.h"
+ #include "IdleMovementGenerator.h"
+ #include "Log.h"
++#include "Map.h"
+ #include "MoveSpline.h"
+ #include "MoveSplineInit.h"
+ #include "Player.h"
+@@ -35,6 +36,7 @@
+ #include "WaypointMgr.h"
+ #include "WaypointMovementGenerator.h"
+ #include "SmartScriptMgr.h"
++#include "WorldSession.h"
+ 
+ inline MovementGenerator* GetIdleMovementGenerator()
+ {
+@@ -627,7 +629,7 @@ void MotionMaster::MoveKnockbackFrom(float srcX, float srcY, float speedXY, floa
+     if (speedXY <= 0.1f)
+         return;
+ 
+-     Position dest = _owner->GetPosition();
++    Position dest = _owner->GetPosition();
+     float moveTimeHalf = speedZ / Movement::gravity;
+     float dist = 2 * moveTimeHalf * speedXY;
+     float max_height = -Movement::computeFallElevation(moveTimeHalf, false, -speedZ);
+@@ -635,6 +637,35 @@ void MotionMaster::MoveKnockbackFrom(float srcX, float srcY, float speedXY, floa
+     // Use a mmap raycast to get a valid destination.
+     _owner->MovePositionToFirstCollision(dest, dist, _owner->GetRelativeAngle(srcX, srcY) + float(M_PI));
+ 
++    // GuildAdventure: a headless client cannot collide with ceilings locally.
++    // The ground ray only checks the landing. Fit the spline's 4t(1-t)
++    // elevation to the actual static headroom along that same segment.
++    // Preserve the knockback's direction, landing point, speed and duration.
++    Player const* player = _owner->ToPlayer();
++    if (max_height > 0.0f && player && player->GetSession() && player->GetSession()->IsHeadless() &&
++        player->IsInWorld() && !player->GetTransport())
++    {
++        Position const start = player->GetPosition();
++        auto const& tree = player->GetMap()->GetMapCollisionData().GetStaticTree();
++        float const height = player->GetCollisionHeight();
++        float const original = max_height;
++        uint32 const samples = std::clamp(uint32(std::ceil(start.GetExactDist2d(&dest))), 8u, 96u);
++        for (uint32 i = 1; i < samples && max_height > 0.0f; ++i)
++        {
++            float const t = float(i) / float(samples);
++            float const scale = 4.0f * t * (1.0f - t);
++            float const x = start.GetPositionX() + t * (dest.GetPositionX() - start.GetPositionX());
++            float const y = start.GetPositionY() + t * (dest.GetPositionY() - start.GetPositionY());
++            float const z = start.GetPositionZ() + t * (dest.GetPositionZ() - start.GetPositionZ()) + height;
++            float hx, hy, hz;
++            if (tree.GetObjectHitPos(x, y, z, x, y, z + scale * max_height, hx, hy, hz, 0.0f))
++                max_height = std::min(max_height, std::max(0.0f, hz - z - 0.1f) / scale);
++        }
++        if (max_height < original)
++            LOG_DEBUG("movement", "Knockback ceiling on map {} for {}: apex {} -> {}, distance {}",
++                player->GetMapId(), player->GetName(), original, max_height, start.GetExactDist2d(&dest));
++    }
++
+     Movement::MoveSplineInit init(_owner);
+     init.MoveTo(dest.GetPositionX(), dest.GetPositionY(), dest.GetPositionZ());
+     init.SetParabolic(max_height, 0);
 diff --git a/src/server/game/Movement/MovementGenerators/PathGenerator.cpp b/src/server/game/Movement/MovementGenerators/PathGenerator.cpp
 index c2332e914..1a9e3e43b 100644
 --- a/src/server/game/Movement/MovementGenerators/PathGenerator.cpp
@@ -846,11 +1022,65 @@ index fdedd02b6..e80259562 100644
  
      // played time
      void HandlePlayedTime(WorldPackets::Character::PlayedTimeClient& packet);
+diff --git a/src/server/game/Spells/Auras/SpellAuraEffects.cpp b/src/server/game/Spells/Auras/SpellAuraEffects.cpp
+index 24e2d29e6..e671db5a0 100644
+--- a/src/server/game/Spells/Auras/SpellAuraEffects.cpp
++++ b/src/server/game/Spells/Auras/SpellAuraEffects.cpp
+@@ -36,6 +36,7 @@
+ #include "Spell.h"
+ #include "SpellMgr.h"
+ #include "Unit.h"
++#include "GuildAdventureCombatLog.h" // GuildAdventure: CP-16
+ #include "Util.h"
+ #include "Vehicle.h"
+ #include "WorldPacket.h"
+@@ -6451,6 +6452,8 @@ void AuraEffect::HandlePeriodicDamageAurasTick(Unit* target, Unit* caster) const
+     SpellPeriodicAuraLogInfo pInfo(this, damage, overkill, absorb, resist, 0.0f, crit);
+     target->SendPeriodicAuraLog(&pInfo);
+ 
++    if (crit) // GuildAdventure: CP-16
++        GACombatLog::Emit("spell_crit", caster, target, GetId(), damage);
+     Unit::DealDamage(caster, target, damage, &cleanDamage, DOT, GetSpellInfo()->GetSchoolMask(), GetSpellInfo(), true);
+ 
+     Unit::ProcSkillsAndAuras(caster, target, caster ? procAttacker : 0, procVictim, procEx, damage, BASE_ATTACK, GetSpellInfo(), nullptr, GetEffIndex(), nullptr, &dmgInfo);
+@@ -6547,6 +6550,8 @@ void AuraEffect::HandlePeriodicHealthLeechAuraTick(Unit* target, Unit* caster) c
+ 
+     int32 new_damage;
+ 
++    if (crit) // GuildAdventure: CP-16
++        GACombatLog::Emit("spell_crit", caster, target, GetId(), damage);
+     new_damage = Unit::DealDamage(caster, target, damage, &cleanDamage, DOT, GetSpellInfo()->GetSchoolMask(), GetSpellInfo(), false);
+ 
+     Unit::ProcSkillsAndAuras(caster, target, caster ? procAttacker : 0, procVictim, procEx, damage, BASE_ATTACK, GetSpellInfo(), nullptr, GetEffIndex(), nullptr, &dmgInfo);
+@@ -6693,6 +6698,7 @@ void AuraEffect::HandlePeriodicHealAurasTick(Unit* target, Unit* caster) const
+     Unit::CalcHealAbsorb(healInfo);
+     int32 gain = Unit::DealHeal(caster, target, healInfo.GetHeal());
+     healInfo.SetEffectiveHeal(gain);
++    GACombatLog::Emit("hot", caster, target, GetId(), heal, uint32(std::max(0, gain)), crit, healInfo.GetAbsorb()); // GuildAdventure: CP-16
+ 
+     SpellPeriodicAuraLogInfo pInfo(this, healInfo.GetHeal(), healInfo.GetHeal() - healInfo.GetEffectiveHeal(), healInfo.GetAbsorb(), 0, 0.0f, crit);
+     target->SendPeriodicAuraLog(&pInfo);
 diff --git a/src/server/game/Spells/Spell.cpp b/src/server/game/Spells/Spell.cpp
-index ebc0ab1b4..6f23a5918 100644
+index ebc0ab1b4..a1791d8ec 100644
 --- a/src/server/game/Spells/Spell.cpp
 +++ b/src/server/game/Spells/Spell.cpp
-@@ -4798,6 +4798,11 @@ void Spell::WriteCastResultInfo(WorldPacket& data, Player* caster, SpellInfo con
+@@ -46,6 +46,7 @@
+ #include "SpellScript.h"
+ #include "TemporarySummon.h"
+ #include "Unit.h"
++#include "GuildAdventureCombatLog.h" // GuildAdventure: CP-16
+ #include "Util.h"
+ #include "VMapFactory.h"
+ #include "Vehicle.h"
+@@ -4636,6 +4637,7 @@ void Spell::finish(bool ok)
+     if (m_spellState == SPELL_STATE_FINISHED)
+         return;
+ 
++    GACombatLog::Emit("finish", m_caster->ToUnit(), nullptr, m_spellInfo->Id, ok); // GuildAdventure: CP-16
+     // the state must be set even for non-unit casters, otherwise the SpellEvent
+     // never finishes and re-executes the spell every update tick
+     m_spellState = SPELL_STATE_FINISHED;
+@@ -4798,6 +4800,11 @@ void Spell::WriteCastResultInfo(WorldPacket& data, Player* caster, SpellInfo con
  
                      if (!caster->HasItemCount(itemid, itemcount))
                      {
@@ -862,7 +1092,16 @@ index ebc0ab1b4..6f23a5918 100644
                          missingItem = itemid;
                          break;
                      }
-@@ -5783,6 +5788,10 @@ void Spell::TakeReagents()
+@@ -4841,6 +4848,8 @@ void Spell::SendCastResult(Player* caster, SpellInfo const* spellInfo, uint8 cas
+ 
+ void Spell::SendCastResult(SpellCastResult result)
+ {
++    if (result != SPELL_CAST_OK) // GuildAdventure: CP-16
++        GACombatLog::Emit("cast_failed", m_caster->ToUnit(), nullptr, m_spellInfo->Id, uint32(result));
+     Unit* unitCaster = m_caster->ToUnit();
+     if (!unitCaster)
+         return;
+@@ -5783,6 +5792,10 @@ void Spell::TakeReagents()
          if (m_targets.GetItemTargetEntry() == itemid)
              m_targets.SetItemTarget(nullptr);
  
@@ -873,7 +1112,7 @@ index ebc0ab1b4..6f23a5918 100644
          p_caster->DestroyItemCount(itemid, itemcount, true);
      }
  }
-@@ -7636,7 +7645,13 @@ SpellCastResult Spell::CheckItems(uint32* param1, uint32* param2)
+@@ -7636,7 +7649,13 @@ SpellCastResult Spell::CheckItems(uint32* param1, uint32* param2)
                      }
                  }
                  if (!player->HasItemCount(itemid, itemcount))
@@ -888,6 +1127,44 @@ index ebc0ab1b4..6f23a5918 100644
              }
          }
  
+@@ -9299,6 +9318,9 @@ void Spell::TriggerGlobalCooldown()
+             gcd = MAX_GCD;
+     }
+ 
++    // GuildAdventure: CP-16
++    if (unitCaster->GetCharmInfo() || unitCaster->IsPlayer())
++        GACombatLog::Emit("gcd", unitCaster, nullptr, m_spellInfo->Id, uint32(gcd));
+     // Only players or controlled units have global cooldown
+     if (unitCaster->GetCharmInfo())
+         unitCaster->GetCharmInfo()->GetGlobalCooldownMgr().AddGlobalCooldown(m_spellInfo, gcd);
+diff --git a/src/server/game/Spells/SpellEffects.cpp b/src/server/game/Spells/SpellEffects.cpp
+index d684660c9..454cd4c14 100644
+--- a/src/server/game/Spells/SpellEffects.cpp
++++ b/src/server/game/Spells/SpellEffects.cpp
+@@ -56,6 +56,7 @@
+ #include "Totem.h"
+ #include "Transport.h"
+ #include "Unit.h"
++#include "GuildAdventureCombatLog.h" // GuildAdventure: CP-16
+ #include "Util.h"
+ #include "Vehicle.h"
+ #include "World.h"
+@@ -2815,6 +2816,7 @@ void Spell::EffectDispel(SpellEffIndex effIndex)
+         // Send dispelled spell info
+         dataSuccess << uint32(itr->first->GetId());              // Spell Id
+         dataSuccess << uint8(0);                        // 0 - dispelled !=0 cleansed
++        GACombatLog::Emit("dispel", unitCaster, unitTarget, m_spellInfo->Id, itr->first->GetId(), itr->second); // GuildAdventure: CP-16
+         unitTarget->RemoveAurasDueToSpellByDispel(itr->first->GetId(), m_spellInfo->Id, itr->first->GetCasterGUID(), unitCaster, itr->second);
+     }
+     unitCaster->SendMessageToSet(&dataSuccess, true);
+@@ -3963,6 +3965,7 @@ void Spell::EffectInterruptCast(SpellEffIndex effIndex)
+                     int32 duration = m_originalCaster->ModSpellDuration(m_spellInfo, unitTarget, m_originalCaster->CalcSpellDuration(m_spellInfo), false, 1 << effIndex);
+                     unitTarget->ProhibitSpellSchool(curSpellInfo->GetSchoolMask(), duration/*spellInfo->GetDuration()*/);
+                 }
++                GACombatLog::Emit("interrupt", m_caster->ToUnit(), unitTarget, m_spellInfo->Id, curSpellInfo->Id); // GuildAdventure: CP-16
+                 ExecuteLogEffectInterruptCast(effIndex, unitTarget, curSpellInfo->Id);
+                 unitTarget->InterruptSpell(CurrentSpellTypes(i), false);
+             }
 diff --git a/src/server/game/Spells/SpellInfo.cpp b/src/server/game/Spells/SpellInfo.cpp
 index 84e390079..fed4e9933 100644
 --- a/src/server/game/Spells/SpellInfo.cpp

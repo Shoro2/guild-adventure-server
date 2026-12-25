@@ -171,6 +171,12 @@ bool ClientChannel::HasCapability(WorldSession* session, uint32 capability) cons
     return dll && dll->Has(capability);
 }
 
+void ClientChannel::SendViewTarget(WorldSession* session, uint32 viewerLow, uint64 target)
+{
+    if (HasCapability(session, CLIENT_CHANNEL_CAP_VIEW_TARGET))
+        Send(session, ServerToClientMessage::ViewTarget, { viewerLow, uint32(target), uint32(target >> 32) });
+}
+
 PingResult ClientChannel::SendPing(WorldSession* session, uint32 requesterAccountId)
 {
     auto itr = _records.find(session->GetAccountId());

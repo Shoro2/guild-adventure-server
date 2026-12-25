@@ -3,6 +3,8 @@
  */
 
 #include "WorldIndex.h"
+#include "ClassicOnyxia.h"
+#include "ClassicNaxx.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "QuestInteraction.h"
@@ -902,12 +904,16 @@ void WorldIndex::IndexItemSources()
 
     std::unordered_map<uint32, std::vector<uint32>> creatureByLoot;
     for (auto const& [entry, cinfo] : *sObjectMgr->GetCreatureTemplates())
-        if (cinfo.lootid)
-            creatureByLoot[cinfo.lootid].push_back(entry);
+    {
+        uint32 lootId = (entry == ClassicOnyxiaEntry && IsClassicOnyxiaActive()) ? ClassicOnyxiaLootId : cinfo.lootid;
+        lootId = ClassicNaxxCreatureLootId(entry, lootId);
+        if (lootId)
+            creatureByLoot[lootId].push_back(entry);
+    }
 
     std::unordered_map<uint32, std::vector<uint32>> goByLoot;
     for (auto const& [entry, goinfo] : *sObjectMgr->GetGameObjectTemplates())
-        if (uint32 const lootId = goinfo.GetLootId())
+        if (uint32 const lootId = ClassicNaxxGameObjectLootId(entry, goinfo.GetLootId()))
             goByLoot[lootId].push_back(entry);
 
     // (item, entry, is GO) seen so far, so an item listed twice for a creature gives one source.

@@ -394,7 +394,8 @@ void ControlSwapService::LoadConfig()
 // Requests and checks
 // ---------------------------------------------------------------------------------------------------------------
 
-SwapRequestResult ControlSwapService::RequestSwap(WorldSession* owner, ObjectGuid target, std::optional<SwapPathMode> mode)
+SwapRequestResult ControlSwapService::RequestSwap(WorldSession* owner, ObjectGuid target, std::optional<SwapPathMode> mode,
+    bool watchTarget)
 {
     if (_shuttingDown)
         return Refuse(SwapRefusal::ShuttingDown, "the server is shutting down");
@@ -431,6 +432,7 @@ SwapRequestResult ControlSwapService::RequestSwap(WorldSession* owner, ObjectGui
     swap.ownerAccountId = account;
     swap.from = from->GetGUID();
     swap.to = target;
+    swap.watchTarget = watchTarget;
     swap.toAccountId = sCharacterCache->GetCharacterAccountIdByGuid(target);
     swap.token = ++_nextToken;
     swap.phase = SwapPhase::Requested;
@@ -1378,7 +1380,7 @@ bool ControlSwapService::Attach(WorldSession* owner, Swap& swap)
     event.from = swap.from;
     event.to = swap.to;
     event.path = SwapPath::Relog;
-    if (_watchOnLoginPolicy && _watchOnLoginPolicy(swap.ownerAccountId, swap.to, true))
+    if (swap.watchTarget || (_watchOnLoginPolicy && _watchOnLoginPolicy(swap.ownerAccountId, swap.to, true)))
         QueueWatchOnLogin(swap.ownerAccountId, swap.to);
     Emit(std::move(event));
     return true;
@@ -1661,7 +1663,7 @@ void ControlSwapService::FinishReload(WorldSession* owner, Swap& swap, Player* t
     event.from = swap.from;
     event.to = swap.to;
     event.path = taken;
-    if (_watchOnLoginPolicy && _watchOnLoginPolicy(swap.ownerAccountId, swap.to, true))
+    if (swap.watchTarget || (_watchOnLoginPolicy && _watchOnLoginPolicy(swap.ownerAccountId, swap.to, true)))
         QueueWatchOnLogin(swap.ownerAccountId, swap.to);
     Emit(std::move(event));
 }
@@ -1736,6 +1738,7 @@ void ControlSwapService::SetPhase(Swap& swap, SwapPhase phase)
 
 void ControlSwapService::Retarget(Swap& swap, ObjectGuid to)
 {
+    swap.watchTarget = false;
     swap.to = to;
     swap.toAccountId = sCharacterCache->GetCharacterAccountIdByGuid(to);
     swap.token = ++_nextToken; // results still in flight for the old target are ignored

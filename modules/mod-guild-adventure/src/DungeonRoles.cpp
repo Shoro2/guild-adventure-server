@@ -3,6 +3,7 @@
  */
 
 #include "DungeonRoles.h"
+#include "GearPlans.h"
 #include "Dungeons.h"
 #include "DungeonSupplies.h"
 #include "Fishing.h"
@@ -62,20 +63,20 @@ namespace
     // How long a computed gear level of the dungeon set is good for.
     constexpr uint32 GearLevelCacheMs = 15 * IN_MILLISECONDS;
 
-    // Places of a dungeon set. A set has one piece per place (two rings); the hands are three places: a one-hand
+    // A set has one piece per place except for rings and trinkets. The hands are three places: a one-hand
     // weapon, a two-hand weapon and what the other hand holds (the set wears the better of "two-hand" and
     // "one-hand plus other hand").
     enum SetPlace : uint8
     {
         PlaceNone = 0,
         PlaceHead, PlaceNeck, PlaceShoulders, PlaceBack, PlaceChest, PlaceWrists, PlaceHands, PlaceWaist, PlaceLegs, PlaceFeet,
-        PlaceFinger, PlaceMainHand, PlaceTwoHand, PlaceOffHand, PlaceRanged
+        PlaceFinger, PlaceMainHand, PlaceTwoHand, PlaceOffHand, PlaceRanged, PlaceTrinket
     };
 
     constexpr SetPlace BodyPlaces[] = { PlaceHead, PlaceNeck, PlaceShoulders, PlaceBack, PlaceChest, PlaceWrists, PlaceHands, PlaceWaist,
         PlaceLegs, PlaceFeet, PlaceRanged };
     constexpr SetPlace AllPlaces[] = { PlaceHead, PlaceNeck, PlaceShoulders, PlaceBack, PlaceChest, PlaceWrists, PlaceHands, PlaceWaist,
-        PlaceLegs, PlaceFeet, PlaceFinger, PlaceMainHand, PlaceTwoHand, PlaceOffHand, PlaceRanged };
+        PlaceLegs, PlaceFeet, PlaceFinger, PlaceMainHand, PlaceTwoHand, PlaceOffHand, PlaceRanged, PlaceTrinket };
 
     SetPlace PlaceOf(ItemTemplate const* proto)
     {
@@ -95,6 +96,7 @@ namespace
             case INVTYPE_LEGS: return PlaceLegs;
             case INVTYPE_FEET: return PlaceFeet;
             case INVTYPE_FINGER: return PlaceFinger;
+            case INVTYPE_TRINKET: return PlaceTrinket;
             case INVTYPE_WEAPON:
             case INVTYPE_WEAPONMAINHAND: return PlaceMainHand;
             case INVTYPE_2HWEAPON: return PlaceTwoHand;
@@ -122,6 +124,7 @@ namespace
             case PlaceLegs: return { EQUIPMENT_SLOT_LEGS };
             case PlaceFeet: return { EQUIPMENT_SLOT_FEET };
             case PlaceFinger: return { EQUIPMENT_SLOT_FINGER1, EQUIPMENT_SLOT_FINGER2 };
+            case PlaceTrinket: return { EQUIPMENT_SLOT_TRINKET1, EQUIPMENT_SLOT_TRINKET2 };
             case PlaceMainHand:
             case PlaceTwoHand: return { EQUIPMENT_SLOT_MAINHAND };
             case PlaceOffHand: return { EQUIPMENT_SLOT_OFFHAND };
@@ -132,7 +135,7 @@ namespace
 
     std::size_t Capacity(SetPlace group)
     {
-        return group == PlaceFinger ? 2 : 1;
+        return group == PlaceFinger || group == PlaceTrinket ? 2 : 1;
     }
 
     char const* SlotName(uint8 slot)
@@ -206,7 +209,7 @@ namespace
         return proto && (proto->HasFlag(ITEM_FLAG_UNIQUE_EQUIPPABLE) || proto->MaxCount == 1);
     }
 
-    std::vector<Standing> StandingOf(Player const* player, BotRole const& state, SetPlace group)
+    std::vector<Standing> StandingOf(Player const* player, BotRole const& state, SetPlace group, bool wearableOnly = false)
     {
         std::vector<Standing> list;
         for (uint8 slot : SlotsOf(group))
@@ -215,7 +218,8 @@ namespace
         for (std::size_t i = 0; i < state.store.size(); ++i)
         {
             RolePiece const& piece = state.store[i];
-            if (piece.kind == RolePieceDungeon && PlaceOf(sObjectMgr->GetItemTemplate(piece.entry)) == group)
+            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(piece.entry);
+            if (piece.kind == RolePieceDungeon && PlaceOf(proto) == group && (!wearableOnly || CanWear(player, proto)))
                 list.push_back({ ScoreOf(player, state.role, piece.entry, piece.randomProperty), int32(i), NoSlot });
         }
         std::stable_sort(list.begin(), list.end(), [](Standing const& a, Standing const& b)
@@ -286,49 +290,22 @@ namespace
                 plan.put[slot] = state.store[index].id;
         }
 
-        // Rings: the best stored ones onto the fingers with the weakest rings.
+        // Rank worn and stored pieces together. StandingOf keeps the stronger copy of a unique item.
+        // Keep winning equipped pieces where they are and replace only the weaker slots.
+        for (SetPlace group : { PlaceFinger, PlaceTrinket })
         {
-            std::vector<std::tuple<float, uint32, uint32>> rings; // score, piece id, entry
-            for (RolePiece const& piece : state.store)
-            {
-                ItemTemplate const* proto = sObjectMgr->GetItemTemplate(piece.entry);
-                if (piece.kind == RolePieceDungeon && PlaceOf(proto) == PlaceFinger && CanWear(player, proto))
-                    rings.push_back({ ScoreOf(player, state.role, piece.entry, piece.randomProperty), piece.id, piece.entry });
-            }
-            std::sort(rings.begin(), rings.end(), [](auto const& a, auto const& b) { return std::get<0>(a) > std::get<0>(b); });
-            // Of a ring it wears only once the best copy (OnceOnly).
-            {
-                std::vector<uint32> seen;
-                std::erase_if(rings, [&](auto const& ring)
+            std::vector<uint8> slots = SlotsOf(group);
+            auto const ranked = StandingOf(player, state, group, true);
+            std::size_t const count = std::min(ranked.size(), slots.size());
+            for (std::size_t i = 0; i < count; ++i)
+                if (ranked[i].index < 0)
+                    std::erase(slots, ranked[i].slot);
+            for (std::size_t i = 0; i < count; ++i)
+                if (ranked[i].index >= 0 && ranked[i].score > 0.0f)
                 {
-                    uint32 const entry = std::get<2>(ring);
-                    if (!OnceOnly(sObjectMgr->GetItemTemplate(entry)))
-                        return false;
-                    if (std::find(seen.begin(), seen.end(), entry) != seen.end())
-                        return true;
-                    seen.push_back(entry);
-                    return false;
-                });
-            }
-            std::vector<std::pair<float, uint8>> fingers = {
-                { WornScore(player, state.role, EQUIPMENT_SLOT_FINGER1), uint8(EQUIPMENT_SLOT_FINGER1) },
-                { WornScore(player, state.role, EQUIPMENT_SLOT_FINGER2), uint8(EQUIPMENT_SLOT_FINGER2) } };
-            std::sort(fingers.begin(), fingers.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
-            std::map<uint8, uint32> ringEntry;
-            for (std::size_t i = 0; i < rings.size() && i < fingers.size(); ++i)
-                if (std::get<0>(rings[i]) > fingers[i].first)
-                {
-                    plan.put[fingers[i].second] = std::get<1>(rings[i]);
-                    ringEntry[fingers[i].second] = std::get<2>(rings[i]);
+                    plan.put[slots.front()] = state.store[ranked[i].index].id;
+                    slots.erase(slots.begin());
                 }
-            // Not beside a copy of itself that stays on the other finger.
-            for (auto const& [slot, entry] : ringEntry)
-            {
-                uint8 const other = slot == EQUIPMENT_SLOT_FINGER1 ? uint8(EQUIPMENT_SLOT_FINGER2) : uint8(EQUIPMENT_SLOT_FINGER1);
-                Item const* stays = ringEntry.count(other) ? nullptr : player->GetItemByPos(INVENTORY_SLOT_BAG_0, other);
-                if (stays && stays->GetEntry() == entry && OnceOnly(stays->GetTemplate()))
-                    plan.put.erase(slot);
-            }
         }
 
         // The hands: "one-hand weapon plus what the other hand holds" against "two-hand weapon".
@@ -699,6 +676,9 @@ void RoleService::LookSoon(ObjectGuid bot)
 
 bool RoleService::IsRoleUpgrade(Player* bot, uint32 itemEntry, int32 randomProperty) const
 {
+    // Keep planned pieces available to both profiles, including trinkets.
+    if (bot && GearPlan::Protected(bot, itemEntry))
+        return false;
     BotRole const* state = bot ? Find(bot->GetGUID()) : nullptr;
     if (!state || state->role == DungeonRole::None || !GetSettings().rolesEnable)
         return false;
@@ -1092,7 +1072,7 @@ std::string RoleService::WearForLevelling(Player* player, BotRole& state)
     return on;
 }
 
-std::string RoleService::Collect(Player* player, BotRole& state)
+std::string RoleService::Collect(Player* player, BotRole& state, bool enteringRole)
 {
     std::string collected;
     if (state.role != DungeonRole::None)
@@ -1102,8 +1082,11 @@ std::string RoleService::Collect(Player* player, BotRole& state)
             int32 const randomProperty = item->GetItemRandomPropertyId();
             if (PlaceOf(item->GetTemplate()) == PlaceNone || !IsRoleUpgrade(player, entry, randomProperty))
                 continue;
-            // Levelling comes first: what the bot would put on for its levelling talents is left to it.
-            if (BotDriver::IsUpgrade(player, entry, randomProperty))
+            if (item->GetCount() != 1 || item->IsInTrade() || item->IsWrapped())
+                continue;
+            // Keep a shared upgrade available to the levelling AI until the bot
+            // actually puts on its role set. A fresh drop can still be in a bag.
+            if (!enteringRole && BotDriver::IsUpgrade(player, entry, randomProperty))
                 continue;
             Append(collected, item->GetTemplate()->Name1);
             Stash(player, state, item, RolePieceDungeon, NoSlot);
@@ -1336,11 +1319,25 @@ bool RoleService::EnterDungeonMode(AdventureGuild& guild, GuildBot const& bot, P
 
     SpecTemplate const* spec = RoleTemplate(guild.ownerAccount, bot.guid, bot.classId);
     bool const talents = SwitchTalents(bot, player, spec, true);
+    if (sGuildBotHolder.IsAIPlayed(player->GetGUID()) && !Fishing::HasPoleEquipped(player))
+    {
+        if (std::string const collected = Collect(player, *state, true); !collected.empty())
+            LOG_INFO(ActivityLog, "activity: {} adds bag upgrades to its {} set before entry: {}",
+                bot.name, ToText(state->role), collected);
+        // An idle bot can go straight into an instance without a normal supply pass.
+        auto const& settings = sBotSettings.For(player);
+        if (settings.storageEnable && settings.storageAccess && settings.storageSupplyGear && settings.rolesFromStorage)
+            if (std::string const taken = TakeFromStorage(player, guild.ownerAccount, sStorageService.List(guild.ownerAccount), true);
+                !taken.empty())
+                LOG_INFO(ActivityLog, "activity: {} takes {} trinkets from guild storage before entry: {}",
+                    bot.name, ToText(state->role), taken);
+    }
     std::string moved;
     PutDungeonSetOn(player, *state, moved);
     state->worn = true;
     BotDriver::SetRoleMode(bot.guid, uint8(state->role));
     Save(bot.guid, *state, player, true);
+    GearPlan::Step(player, true);
     LOG_INFO(ActivityLog, "activity: {} gets ready for the dungeon as {}: talents {}; dungeon set {}; gear level {}", bot.name,
         ToText(state->role), talents && spec ? Acore::StringFormat("\"{}\" ({})", spec->name, SpecService::CurrentSummary(player)) :
         std::string("unchanged"), moved.empty() ? std::string("has no piece of its own yet, it goes in what it wears") : moved,
@@ -1369,10 +1366,31 @@ bool RoleService::LeaveDungeonMode(GuildBot const& bot, Player* player)
     state->held = false;
     state->nextStep = 0;
     Save(bot.guid, *state, player, true);
+    GearPlan::Step(player, false);
     LOG_INFO(ActivityLog, "activity: {} is back from the dungeon: talents {}; levelling set {}", bot.name,
         talents ? Acore::StringFormat("for levelling again ({})", SpecService::CurrentSummary(player)) : std::string("unchanged"),
         moved.empty() ? std::string("was on all the time") : moved);
     return true;
+}
+
+// A target can predate the plan. Use the existing lossless transfer and leave
+// the levelling snapshot alone until the run ends.
+void RoleService::ReleasePlanned(Player* player)
+{
+    BotRole* state = Find(player->GetGUID());
+    if (!state || !IsQuiet(player))
+        return;
+    bool changed = false;
+    for (std::size_t i = state->store.size(); i-- > 0;)
+    {
+        auto const& piece = state->store[i];
+        uint32 copies = GearPlan::TargetCopies(player, piece.entry);
+        if (piece.kind == RolePieceDungeon && copies &&
+            !player->HasItemCount(piece.entry, copies, false) && Unstash(player, *state, i, NoSlot))
+            changed = true;
+    }
+    if (changed)
+        Save(player->GetGUID(), *state, player, true);
 }
 
 void RoleService::Step(AdventureGuild& guild, GuildBot const& bot, Player* player, bool onRun)
@@ -1454,7 +1472,7 @@ void RoleService::Step(AdventureGuild& guild, GuildBot const& bot, Player* playe
         sLootService.SweepBags(player);
 }
 
-std::string RoleService::TakeFromStorage(Player* bot, uint32 owner, std::vector<StorageItem> const& stock)
+std::string RoleService::TakeFromStorage(Player* bot, uint32 owner, std::vector<StorageItem> const& stock, bool entryTrinketsOnly)
 {
     BotRole* state = bot ? Find(bot->GetGUID()) : nullptr;
     Settings const& settings = GetSettings();
@@ -1468,10 +1486,13 @@ std::string RoleService::TakeFromStorage(Player* bot, uint32 owner, std::vector<
     // Only when the storage or the bot's level changed since the last look.
     std::pair<uint32, uint64> const totals = sStorageService.GetTotals(owner);
     uint64 const fingerprint = ((uint64(totals.first) << 40) ^ totals.second) | 1;
-    if (state->storageSeen == fingerprint && state->storageLevel == bot->GetLevel())
-        return "";
-    state->storageSeen = fingerprint;
-    state->storageLevel = bot->GetLevel();
+    if (!entryTrinketsOnly)
+    {
+        if (state->storageSeen == fingerprint && state->storageLevel == bot->GetLevel())
+            return "";
+        state->storageSeen = fingerprint;
+        state->storageLevel = bot->GetLevel();
+    }
 
     // The upgrades per place, the best first.
     struct Pick
@@ -1486,7 +1507,7 @@ std::string RoleService::TakeFromStorage(Player* bot, uint32 owner, std::vector<
             continue;
         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item.entry);
         SetPlace const group = PlaceOf(proto);
-        if (group == PlaceNone || !IsRoleUpgrade(bot, item.entry, item.randomProperty))
+        if (group == PlaceNone || (entryTrinketsOnly && group != PlaceTrinket) || !IsRoleUpgrade(bot, item.entry, item.randomProperty))
             continue;
         candidates[group].push_back({ ScoreOf(bot, state->role, item.entry, item.randomProperty), &item });
     }
@@ -1519,11 +1540,19 @@ std::string RoleService::TakeFromStorage(Player* bot, uint32 owner, std::vector<
         for (std::size_t i = 0; i < picks.size() && i < 3; ++i)
         {
             Pick const& pick = picks[i];
+            if (group == PlaceTrinket && !IsRoleUpgrade(bot, pick.item->entry, pick.item->randomProperty))
+                continue;
             if (forLevelling(*pick.item))
                 continue;
+            if (GearPlan::HeldForOther(bot, owner, pick.item->entry))
+            {
+                state->storageSeen = 0;
+                continue;
+            }
             std::string error;
             if (!sStorageService.Withdraw(bot, pick.item->entry, pick.item->randomProperty, 1, error))
                 continue;
+            uint32 const before = count;
             // Straight on into the role store.
             for (Item* item : BagItems(bot))
                 if (item->GetEntry() == pick.item->entry && item->GetItemRandomPropertyId() == pick.item->randomProperty &&
@@ -1535,7 +1564,8 @@ std::string RoleService::TakeFromStorage(Player* bot, uint32 owner, std::vector<
                     ++count;
                     break;
                 }
-            break;
+            if (group != PlaceTrinket || count == before || count >= MaxStorageTakes)
+                break;
         }
     }
     if (count)
@@ -1645,7 +1675,10 @@ namespace
         void OnStartup() override
         {
             if (IsModuleEnabled())
+            {
                 sRoleService.Load();
+                GearPlan::Load();
+            }
         }
     };
 
@@ -1995,6 +2028,15 @@ namespace
             {
                 handler->SendErrorMessage(player ? "No such item." : "The character is not in the world.", false);
                 return false;
+            }
+            if (!StorageService::TokenRewards(item).empty())
+            {
+                uint32 const reward = LootService::ChooseTokenReward(player, item);
+                ItemTemplate const* gear = reward ? sObjectMgr->GetItemTemplate(reward) : nullptr;
+                handler->SendSysMessage(Acore::StringFormat("{} for {} (tree {}) - {}", proto->Name1, bot->name,
+                    uint32(BotDriver::SpecTab(player)), gear ? Acore::StringFormat("Need for {} ({})", gear->Name1, reward)
+                        : std::string("Pass (no wearable upgrade)")));
+                return true;
             }
             int32 const property = randomProperty.value_or(0);
             DungeonRole const role = sRoleService.GetRole(bot->guid);

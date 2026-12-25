@@ -10,6 +10,7 @@
 #include "ChatCommand.h"
 #include "CommandScript.h"
 #include "Creature.h"
+#include "DungeonRoles.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureSettings.h"
 #include "GuildBank.h"
@@ -211,6 +212,22 @@ bool Ammo::Fits(Player const* player, ItemTemplate const* proto)
     return kind && proto->SubClass == kind && player->CanUseItem(proto) == EQUIP_ERR_OK;
 }
 
+bool Ammo::CanSwitchWeapon(Player const* player, ItemTemplate const* weapon)
+{
+    uint32 const next = KindOf(weapon);
+    if (!next || next == KindOf(player) || !Count(player))
+        return true;
+    bool available = false;
+    ForEachInBags(player, [&](Item* item)
+    {
+        ItemTemplate const* proto = item->GetTemplate();
+        if (proto && proto->Class == ITEM_CLASS_PROJECTILE && proto->SubClass == next &&
+            player->CanUseItem(proto) == EQUIP_ERR_OK)
+            available = true;
+    });
+    return available;
+}
+
 uint32 Ammo::Stock(Player const* player, ItemTemplate const* proto)
 {
     if (!player)
@@ -316,7 +333,10 @@ uint32 Ammo::BestInStorage(Player const* player, uint32* amount)
     // Nor worse than what a vendor sells it: Hunterbm (60) shot the storage's Thorium Shells (17.5 damage) and bought
     // none while the storage held them, where every general goods vendor sells Impact Shot (22) from level 55 (round
     // 171). It buys that at its next vendor visit, and what it took out of the storage goes back there (Trim).
-    ItemTemplate const* bought = VendorBest(player);
+    // Inside a raid the hunter cannot make a vendor trip. With an
+    // empty quiver use the best fitting guild rounds available now.
+    bool const emptyInRaid = !carried && player->FindMap() && player->FindMap()->IsRaid();
+    ItemTemplate const* bought = emptyInRaid ? nullptr : VendorBest(player);
     if (!atLeast || (bought && Better(bought, atLeast)))
         atLeast = bought;
     ItemTemplate const* best = nullptr;
@@ -625,10 +645,32 @@ std::string Ammo::Trim(Player* player)
         player->DestroyItemCount(stack.item, take, true);
     };
 
-    // What its weapon does not shoot, or it cannot use.
+    // A tank may carry a gun while levelling and a bow for pulling. Keep
+    // one normal allowance for the other set, even across a role switch.
+    uint32 spareKind = 0;
+    if (!unfit.empty())
+        if (auto const* pieces = sRoleService.GetStore(player->GetGUID()))
+            for (RolePiece const& piece : *pieces)
+                if (uint32 const ammo = KindOf(sObjectMgr->GetItemTemplate(piece.entry)); ammo && ammo != kind)
+                {
+                    spareKind = ammo;
+                    break;
+                }
+    if (spareKind)
+        std::stable_sort(unfit.begin(), unfit.end(), [](Stack const& a, Stack const& b) { return Better(a.proto, b.proto); });
+    uint32 reserved = 0;
     for (Stack const& stack : unfit)
     {
-        uint32 const count = stack.item->GetCount();
+        uint32 count = stack.item->GetCount();
+        if (spareKind && stack.proto->SubClass == spareKind && player->CanUseItem(stack.proto) == EQUIP_ERR_OK)
+        {
+            uint32 const limit = Stock(player, stack.proto);
+            uint32 const keep = reserved < limit ? std::min(count, limit - reserved) : 0u;
+            reserved += keep;
+            count -= keep;
+            if (!count)
+                continue;
+        }
         uint32 const back = giveBack(stack, count);
         if (back < count)
             sell(stack, count - back, !kind ? "it has nothing that shoots it" :

@@ -15,6 +15,7 @@
  */
 
 #include "OrderService.h"
+#include "CatchUp.h"
 #include "DungeonRoles.h"
 #include "DungeonNav.h"
 #include "Dungeons.h"
@@ -23,6 +24,7 @@
 #include "ItemTemplate.h"
 #include "BotDriver.h"
 #include "BotSettings.h"
+#include "RunTrace.h"
 #include "CellImpl.h"
 #include "Corpse.h"
 #include "Creature.h"
@@ -66,11 +68,9 @@ namespace
 
     // A member this long far behind its leader (GuildAdventure.Squads.CatchUpYards, or on another map) catches up.
     constexpr uint32 CatchUpAfterMs = 15 * IN_MILLISECONDS;
-    // In a dungeon run: a member with no way on foot to its leader catches up from this far, the way is looked at this
-    // often, and a fight it fights alone that long does not keep it from catching up.
+    // Dungeon path checks for a separated member. Combat never times out into a teleport.
     constexpr float DungeonCatchUpYards = 60.0f;
     constexpr uint32 DungeonWayCheckMs = 10 * IN_MILLISECONDS;
-    constexpr uint32 DungeonAloneFightMs = MINUTE * IN_MILLISECONDS;
     // The leader waits for a member that is alive and this far behind (closer: it is just walking behind), until it is
     // this close again (a leader that went on at 50 yards stopped every few seconds on a long walk).
     constexpr float LagStartYards = 60.0f;
@@ -572,18 +572,32 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
         bool const leaderBusy = !leader->IsAlive() || leader->IsInFlight() || leader->IsBeingTeleported() || leader->GetTransport() ||
             leader->IsInCombat();
         bool isFar = leader->GetMapId() != player->GetMapId() || !player->IsWithinDistInMap(leader, settings.squadsCatchUpYards);
-        // In a dungeon run a member that has no way on foot to its leader (it was brought back where it died, on
-        // another level; it fell or swam elsewhere) is far behind from 60 yd on, and it catches up out of a fight it
-        // has fought alone for a minute too: alone it is no match for what lives there. (Maraudon's inner part: the
-        // healer and the hunter fought alone for seven and four minutes, 100 to 150 yd from the group and two levels
-        // below it, and died; the group waited for them.)
+        // R8: During split-raid formations (Twin Emperors 130-yd two-side placement/fight, C'Thun rings), members on
+        // the far side intentionally stand > 60 yd from the leader: suppress dungeon catch-up, WalkDungeonWay back to
+        // leader, and waitsForFetch so OrderSquads never fights StepTwinsPull / StepRaidTwins / StepRaidCthun.
+        bool const raidSplitFormation = SameInstance(player, leader) &&
+            ([&]()
+            {
+                GuildAdventure::BotRuntime const* leaderRt = GetRuntime(leader->GetGUID());
+                return leaderRt && (leaderRt->dungeon.twinPlacesSince || leaderRt->dungeon.twinPulledAt ||
+                    !leaderRt->dungeon.twinSide.empty() || !leaderRt->dungeon.cthunSlot.empty());
+            })();
+        if (raidSplitFormation)
+        {
+            isFar = false;
+            squad.waitsForFetch = false;
+            squad.fetchSince = 0;
+            squad.farSince = 0;
+        }
+        // A dungeon member on another level may have no path back after a fall.
+        // Only consider a catch-up after the entire group has left combat.
         bool dungeonRun = false;
         // (And from 20 yd on with 8 yd or more of height between them: Dire Maul West, 2026-11-21, the rogue stood on top
         // of Immol'thar's force field 18 yd above the group, 27 yd from its leader, and the leader waited for it for good.)
         // (From 3 yd of height: a warlock stood on the walkway of Twilight Lord Kelris's room 5 yd below the raised floor
         // its group had got onto in a fight, 26 yd away with no way up, and the group waited for it, Blackfathom Deeps,
         // 2026-11-25.)
-        if (!isFar && player->GetMap()->IsDungeon() && leader->GetMapId() == player->GetMapId() &&
+        if (!raidSplitFormation && !isFar && player->GetMap()->IsDungeon() && leader->GetMapId() == player->GetMapId() &&
             (!player->IsWithinDistInMap(leader, DungeonCatchUpYards) ||
                 (std::fabs(player->GetPositionZ() - leader->GetPositionZ()) >= 3.0f && !player->IsWithinDistInMap(leader, LagEndYards))))
             if (GuildBot const* leaderBot = guild.FindMember(leader->GetGUID()); leaderBot && leaderBot->order.type == OrderType::Dungeon)
@@ -665,23 +679,17 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
                 }
             }
 
-        bool const fightingAlone = dungeonRun && player->IsInCombat() && rt.fight.active &&
-            getMSTimeDiff(rt.fight.startedAt, getMSTime()) >= DungeonAloneFightMs;
-        // Not in C'Thun's chamber: the raid's places there are its own (StepRaidCthun), and a member that came out of
-        // his stomach or stood on a ledge was put beside its leader, onto the melee ring, where the Giant Eye's beam
-        // chained through the bunch (2026-11-24).
-        if (dungeonRun && leader->GetMapId() == 531)
-            if (GuildAdventure::BotRuntime const* leaderRt = GetRuntime(leader->GetGUID()); leaderRt && !leaderRt->dungeon.cthunSlot.empty())
-                isFar = false;
+        // A long raid fight is not evidence that the member fought alone.
+        // Knockbacks can strand a healer above the mesh until landing.
+        // Leave movement within a raid to the fight and spread planners.
+        if (player->GetMap()->IsRaid() && SameInstance(player, leader))
+            isFar = false;
         // A member that rests finishes its rest first (it would arrive half dead beside a leader that fights).
-        if (!isFar || leaderTakesItIn || (leaderBusy && !dungeonRun) || !player->IsAlive() || (player->IsInCombat() && !fightingAlone) || player->IsInFlight() ||
-            player->IsBeingTeleported() || (rt.rest.active && !dungeonRun))
-            squad.farSince = 0;
-        else if (!squad.farSince)
-            squad.farSince = now;
-        else if (getMSTimeDiff(squad.farSince, now) >= CatchUpAfterMs)
+        bool const eligible = isFar && !leaderTakesItIn && !leaderBusy && player->IsAlive() && !player->IsInCombat() &&
+            !player->IsInFlight() && !player->IsBeingTeleported() && (!rt.rest.active || dungeonRun) &&
+            !CatchUpInCombat(leader, sSquadService.GetFollowers(guild, leader->GetGUID()), player);
+        if (CatchUpReady(squad.farSince, now, CatchUpAfterMs, eligible))
         {
-            squad.farSince = 0;
             float const away = leader->GetMapId() == player->GetMapId() ? player->GetDistance2d(leader) : -1.0f;
             // It travels after its leader as a player would: on foot, by flight, ship, zeppelin or portal (the owner: bots
             // move like players, no teleports). Only when that travel found no way at all is it put beside it, and only
@@ -725,6 +733,8 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
             {
                 if (AreaTriggerTeleport const* exit = sObjectMgr->GetGoBackTrigger(leader->GetMapId()))
                 {
+                    if (sRunTrace.RaidEnabled())
+                        sRunTrace.RaidNote(player->GetGUID(), "assistance", "squad_wrong_instance", __LINE__);
                     player->TeleportTo(exit->target_mapId, exit->target_X, exit->target_Y, exit->target_Z, exit->target_Orientation);
                     rt.hasLastPosition = false;
                     LOG_INFO(ActivityLog, "activity: {} stands in another instance of {} than its squad leader {}: it is taken out "
@@ -732,6 +742,8 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
                 }
                 return;
             }
+            if (sRunTrace.RaidEnabled() && (leader->GetMap()->IsRaid() || player->GetMap()->IsRaid()))
+                sRunTrace.RaidNote(player->GetGUID(), "assistance", "squad_catch_up", __LINE__);
             if (player->TeleportTo(leader->GetMapId(), spot.GetPositionX(), spot.GetPositionY(), leader->GetPositionZ(), leader->GetOrientation()))
             {
                 rt.hasLastPosition = false;
@@ -739,8 +751,7 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
                 rt.dropAt = 0;
                 LOG_INFO(ActivityLog, "activity: {} caught up with its squad leader {} in {} ({}{})", bot.name, leader->GetName(),
                     ZoneName(leader->GetZoneId()), away < 0.0f ? std::string("it was on another map") :
-                    Acore::StringFormat("it was {:.0f} yd behind", away), dungeonRun ? Acore::StringFormat(", with no way on foot to it{}",
-                    fightingAlone ? ", out of a fight it fought alone" : "") : std::string());
+                    Acore::StringFormat("it was {:.0f} yd behind", away), dungeonRun ? ", with no way on foot to it" : "");
             }
         }
         return;
@@ -766,6 +777,11 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     bool partnerComing = false;
     // A member with no way up to it and a way down from it (OrderService.h fetchMember): the leader walks back to it, out
     // of a fight, and waits there; the run's next place is one both reach (StepDungeonRoom).
+    if (!squad.fetchMember.IsEmpty())
+    {
+        if (rt.dungeon.twinPlacesSince || rt.dungeon.twinPulledAt || !rt.dungeon.twinSide.empty() || !rt.dungeon.cthunSlot.empty())
+            squad.fetchMember.Clear();
+    }
     if (!squad.fetchMember.IsEmpty())
     {
         Player* member = ObjectAccessor::FindConnectedPlayer(squad.fetchMember);
@@ -912,7 +928,7 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
             }
             else if (sameMap && distance <= settings.squadsWaitYards && memberRt && memberRt->rest.active)
                 consider(3, Acore::StringFormat("{} rests", member->GetName()), member->GetGUID());
-            else if (sameMap && distance <= assistYards && member->IsInCombat() && (!dungeonRun || [member, &squad, now]()
+            else if (sameMap && distance <= assistYards && member->IsInCombat() && (!dungeonRun || [member, distance, &squad, now]()
                 {
                     // (In a dungeon only a fight near it: a creature on it from 72 yd away that cannot get to it held a
                     // group for ten minutes.)
@@ -921,19 +937,29 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
                     // healer with the healer as its victim and did nothing, the healer kept 100 % health, and the leader
                     // waited "for its squad (Grpheal fights)" for four minutes until the planner ended the empty fight.)
                     constexpr uint32 ActiveFightMs = 8 * IN_MILLISECONDS;
+                    constexpr uint32 FastRespawnSecs = 120;
                     bool foeNear = false;
+                    bool realFoeNear = false;
                     bool acting = member->IsNonMeleeSpellCast(false) || member->isMoving();
                     auto look = [&](Unit const* foe)
                     {
                         if (!foe || !foe->IsAlive() || !member->IsWithinDistInMap(foe, 40.0f))
                             return;
                         foeNear = true;
+                        Creature const* c = foe->ToCreature();
+                        bool const fastRespawn = c && c->GetSpawnId() != 0 && c->GetRespawnDelay() < FastRespawnSecs && !c->isElite();
+                        if (!fastRespawn)
+                            realFoeNear = true;
                         acting = acting || member->IsWithinMeleeRange(foe) || foe->isMoving() || foe->IsNonMeleeSpellCast(false);
                     };
                     for (Unit const* attacker : member->getAttackers())
                         look(attacker);
                     look(member->GetVictim());
                     if (!foeNear)
+                        return false;
+                    // Fast-respawn gauntlet fodder (e.g. BWL Suppression Room Corrupted Whelps, BRD Lyceum Reservists):
+                    // do not halt the entire raid/group every 2-4 s while healthy nearby members cleave them on the move.
+                    if (!realFoeNear && distance <= 35.0f && member->GetHealthPct() >= 75.0f)
                         return false;
                     uint32& at = squad.foeActiveAt[member->GetGUID()];
                     if (acting || !at)
@@ -960,10 +986,11 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
             }
             else if (sameMap && distance > (squad.waitFor.empty() ? LagStartYards : LagEndYards) &&
                 distance <= settings.squadsCatchUpYards && !member->IsInFlight() && !runTakesItIn &&
-                !(dungeonRun && rt.dungeon.id && rt.dungeon.phase == 2))
-                // Inside an active dungeon run (PhaseInside), StepDungeonSpread owns waiting for lagging members
-                // (from 15 yd on, driving WalkDungeonWay and fetching strayed bots after 60-180 s). Setting waitFor
-                // here made StepSquadWait return before RunDungeon could call StepDungeonSpread for 600 s (F-84).
+                !(dungeonRun && player->GetMap()->IsDungeon()))
+                // Inside any dungeon/raid map on a Dungeon order (including right after a server restart before
+                // RunDungeon initializes rt.dungeon.id/phase == 2), RunDungeon / StepDungeonSpread owns waiting for
+                // lagging members from tick 1. Setting waitFor here made StepSquadWait return before RunDungeon could
+                // even initialize PhaseInside, deadlocking the raid for 600 s (F-84).
                 consider(1, Acore::StringFormat("{} catches up ({:.0f} yd behind)", member->GetName(), distance), member->GetGUID());
         }
     }
@@ -1057,6 +1084,10 @@ bool OrderService::StepSquadWait(Player* player, BotRuntime& rt)
     rt.strandSince = 0;
     // Inside a dungeon run the line names the run, as the conductor's lines do (the owner, 2026-11-27: [quote left out]); its members show it as their leader's (RunSquadMember).
     DungeonPlan const* runPlan = rt.dungeon.id && rt.dungeon.phase == 2 ? sDungeons.GetPlan(rt.dungeon.id) : nullptr;
+    // Urgency 3 is a resting member. Do not block a combat rescue or
+    // the leader's walk back to a member who could not follow.
+    if (runPlan && runPlan->raid && rt.squad.waitUrgency == 3 && !rt.squad.waitMember.IsEmpty())
+        StopRaidApproach(player, rt);
     rt.why = runPlan ? Acore::StringFormat("In {}: waiting for its squad ({})", runPlan->name, rt.squad.waitFor) :
         Acore::StringFormat("Squad: waiting ({})", rt.squad.waitFor);
     return true;
@@ -1187,8 +1218,10 @@ void OrderService::RunSquadMember(AdventureGuild& /*guild*/, GuildBot& bot, Play
     else
         rt.why = Acore::StringFormat("Squad: following {}; {}: {}", with, leader->GetName(), lead);
 
-    // Its leader fights and it does not yet: it helps.
-    if (leader->IsInCombat() && !player->IsInCombat() && player->IsWithinDistInMap(leader, AssistYards))
+    // Its leader fights and it does not yet: it helps (unless paused by a module mechanic such as BWL Suppression
+    // Device disarm, Razorgore Orb control, or Mandokir Threatening Gaze, or deliberately Stealthed).
+    if (leader->IsInCombat() && !player->IsInCombat() && !BotDriver::IsAIPaused(player) &&
+        !player->HasStealthAura() && player->IsWithinDistInMap(leader, AssistYards))
         if (Unit* foe = FirstAttacker(leader))
             BotDriver::Attack(player, foe);
 

@@ -287,7 +287,8 @@ namespace GuildAdventure
         // already, there is no way to the place). While BotRuntime::pull.active the bot is the pull's: nothing else
         // may move it or give it a target. StepPull: a step of the pull, true while it runs (OrderService::Update
         // calls it four times a second for every bot with a pull). CancelPull hands the bot back at once.
-        bool BeginPull(Player* player, BotRuntime& rt, Creature* target, float const* fightAt = nullptr);
+        // With stagingMs the tank is already forward. Require a ranged opener and a path back to camp.
+        bool BeginPull(Player* player, BotRuntime& rt, Creature* target, float const* fightAt = nullptr, uint32 stagingMs = 0);
         bool StepPull(Player* player, BotRuntime& rt);
         void CancelPull(Player* player, BotRuntime& rt, char const* why);
 

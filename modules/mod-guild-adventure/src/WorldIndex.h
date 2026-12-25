@@ -89,10 +89,13 @@ namespace GuildAdventure
     };
     constexpr std::size_t ServiceTypeCount = std::size_t(ServiceType::SpiritHealer) + 1;
 
-    // A teleporter inside a map: an area trigger and where it puts whoever steps into it.
+    // A teleporter inside a map: an area trigger or repeatable teleport-quest NPC and where it puts its user.
     struct LocalPortal
     {
         uint32 triggerId = 0;
+        uint32 npcEntry = 0;   // repeatable teleport-quest NPC (e.g. Sanath Lim-yo 8395, Nyrill 8399)
+        uint32 questId = 0;    // repeatable auto-complete teleport quest (e.g. Q3503, Q3421)
+        uint32 waitAura = 0;   // optional periodic-trigger aura to wait for (e.g. Spell 12521 -> 12520)
         float x = 0.0f, y = 0.0f, z = 0.0f, radius = 0.0f;
         float targetX = 0.0f, targetY = 0.0f, targetZ = 0.0f, targetO = 0.0f;
     };

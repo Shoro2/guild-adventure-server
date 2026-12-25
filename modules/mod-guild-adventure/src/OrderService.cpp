@@ -3,6 +3,8 @@
  */
 
 #include "OrderService.h"
+#include "CatchUp.h"
+#include "RaidPackThreat.h"
 #include "Ammunition.h"
 #include "BotSettings.h"
 #include "BotTelemetry.h"
@@ -31,6 +33,7 @@
 #include "GuildAdventureUtil.h"
 #include "GuildBotHolder.h"
 #include "GuildEvents.h"
+#include "InstanceScript.h"
 #include "Item.h"
 #include "Log.h"
 #include "LootService.h"
@@ -55,6 +58,7 @@
 #include "CraftOrders.h"
 #include "DungeonNav.h"
 #include "DungeonRoles.h"
+#include "GearPlans.h"
 #include "Dungeons.h"
 #include "Farming.h"
 #include "FightEscape.h"
@@ -4631,11 +4635,84 @@ namespace
     // changing BotRuntime ABI layout across incremental builds).
     std::unordered_map<ObjectGuid, uint32> sNextCombatHazardCheck;
     std::unordered_map<ObjectGuid, uint32> sNextTankHazardDrag;
+
+    // Bloodlord Mandokir's Threatening Gaze (Zul'Gurub, spell 24314): watched member must generate ZERO threat
+    // (no melee swings, casts, Auto-Shot/Wand, melee-queued spells, pet/guardian attacks, or movement) from cast START
+    // of SPELL_WATCH (2 s windup) until gaze expires. Runs on every world tick while a Zul'Gurub raid is active
+    // (<= 50 ms latency) as well as inside StepFast.
+    std::unordered_set<ObjectGuid> sGazeHeld;
+    std::unordered_map<ObjectGuid, std::vector<std::pair<ObjectGuid, ReactStates>>> sGazeSavedControlled;
+
+    bool EnforceThreateningGazeFreeze(Player* standing)
+    {
+        if (!standing || !standing->IsInWorld() || !standing->IsAlive() ||
+            !sGuildBotHolder.IsAIPlayed(standing->GetGUID()))
+            return false;
+        if (BotDriver::IsMandokirWatched(standing))
+        {
+            BotDriver::PauseAI(standing, 1000);
+            if (standing->GetVictim())
+                standing->AttackStop();
+            standing->InterruptNonMeleeSpells(true);
+            standing->InterruptSpell(CURRENT_MELEE_SPELL);
+            if (standing->isMoving())
+            {
+                standing->StopMoving();
+                standing->GetMotionMaster()->Clear();
+            }
+            auto& saved = sGazeSavedControlled[standing->GetGUID()];
+            auto freezeUnit = [&](Creature* ctrl)
+            {
+                if (!ctrl || !ctrl->IsAlive())
+                    return;
+                bool alreadySaved = false;
+                for (auto const& [guid, react] : saved)
+                    if (guid == ctrl->GetGUID())
+                    {
+                        alreadySaved = true;
+                        break;
+                    }
+                if (!alreadySaved)
+                    saved.emplace_back(ctrl->GetGUID(), ctrl->GetReactState());
+                ctrl->SetReactState(REACT_PASSIVE);
+                if (ctrl->GetVictim())
+                    ctrl->AttackStop();
+                ctrl->InterruptNonMeleeSpells(true);
+                ctrl->InterruptSpell(CURRENT_MELEE_SPELL);
+                ctrl->GetMotionMaster()->MoveFollow(standing, PET_FOLLOW_DIST, ctrl->GetFollowAngle());
+            };
+            if (Pet* pet = standing->GetPet())
+                freezeUnit(pet);
+            for (Unit* ctrl : standing->m_Controlled)
+                if (ctrl)
+                    if (Creature* c = ctrl->ToCreature())
+                        freezeUnit(c);
+            if (sGazeHeld.insert(standing->GetGUID()).second)
+            {
+                LOG_INFO(ActivityLog, "activity: {} stops attacking and casting while Bloodlord Mandokir "
+                    "watches it", standing->GetName());
+            }
+            return true;
+        }
+        if (sGazeHeld.erase(standing->GetGUID()))
+        {
+            auto it = sGazeSavedControlled.find(standing->GetGUID());
+            if (it != sGazeSavedControlled.end())
+            {
+                for (auto const& [guid, react] : it->second)
+                    if (Creature* ctrl = ObjectAccessor::GetCreature(*standing, guid); ctrl && ctrl->IsAlive())
+                        ctrl->SetReactState(react);
+                sGazeSavedControlled.erase(it);
+            }
+        }
+        return false;
+    }
 }
 
 void OrderService::StepGroundEffect(Player* player, BotRuntime& rt)
 {
-    if (!player->IsAlive() || player->HasSpiritOfRedemptionAura() || !sGuildBotHolder.IsAIPlayed(player->GetGUID()))
+    if (!player->IsAlive() || player->HasSpiritOfRedemptionAura() || !sGuildBotHolder.IsAIPlayed(player->GetGUID()) ||
+        BotDriver::IsMandokirWatched(player))
     {
         rt.groundEffectSince = 0;
         return;
@@ -4665,30 +4742,62 @@ void OrderService::StepGroundEffect(Player* player, BotRuntime& rt)
                             player->GetPositionZ(), hazards, 1.0f))
                     {
                         float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+                        // Do not restart the escape spline on each scan while the bot is still crossing the pool.
+                        if (player->isMoving() && player->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE &&
+                            player->GetMotionMaster()->GetDestination(sx, sy, sz) &&
+                            !BotDriver::IsPointInCombatHazard(sx, sy, sz, hazards, 1.5f))
+                            return;
                         if (BotDriver::FindSafeSpotFromHazards(player, hazards, sx, sy, sz, 2.0f))
                         {
                             BotDriver::PauseAI(player, 1200);
-                            player->GetMotionMaster()->Clear();
-                            player->GetMotionMaster()->MovePoint(0, sx, sy, sz, FORCED_MOVEMENT_RUN);
+                            BotDriver::MoveClearOfHazard(player, sx, sy, sz, true);
                             return;
                         }
                     }
                     // 2. Generic tank boss-drag: when a tank's movable target sits inside a persistent ground hazard
                     //    (Viscidus Toxic Slime, Venoxis Poison Cloud, Magmadar Lava Bomb, etc.), pull it into clear ground
                     //    so melee DPS can hit safely instead of standing idle or ping-ponging into the cloud.
-                    if (BotDriver::IsTank(player) && !BotDriver::IsTankHazardDragging(player->GetGUID()))
+                    //    Inside guild dungeons/raids restrict boss-drag strictly to actual GA-assigned Tank roles
+                    //    (not tank-spec DPS DKs) and ignore player/MC'd DynamicObjects (e.g. Jin'do Brain Wash Totem
+                    //    MC'ing a Paladin's Consecration or DK's Death and Decay).
+                    bool allowTankDrag = BotDriver::IsTank(player);
+                    if (allowTankDrag && player->GetMap()->IsDungeon())
+                    {
+                        if (AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(player->GetGUID()))
+                            if (GuildBot const* memberBot = guild->FindMember(player->GetGUID()))
+                                allowTankDrag = sRoleService.EffectiveRole(*memberBot) == DungeonRole::Tank;
+                    }
+                    if (allowTankDrag && !BotDriver::IsTankHazardDragging(player->GetGUID()))
                     {
                         uint32& nextDrag = sNextTankHazardDrag[player->GetGUID()];
                         if (now >= nextDrag)
                         {
                             Unit* victim = player->GetVictim();
+                            // Never let generic tank hazard-drag move a raid boss tank for a trivial add (e.g. Onyxian
+                            // Whelp 11262 dragging Onyxia's MT into the egg caves) or override boss-specific wall-anchor
+                            // positioning (Onyxia 10184, owned by StepRaidOnyxia).
+                            if (victim)
+                            {
+                                bool holdingBoss = false;
+                                for (Unit* att : player->getAttackers())
+                                    if (Creature* c = att ? att->ToCreature() : nullptr; c && c->IsAlive() && c->IsDungeonBoss())
+                                        holdingBoss = true;
+                                Creature* vicC = victim->ToCreature();
+                                bool const vicIsBoss = vicC && vicC->IsDungeonBoss();
+                                BotDriver::DungeonCombatHold labHold;
+                                bool const skipAdd = vicC && player->GetMapId() == 469 &&
+                                    SkipAddDrag(vicC->GetEntry(), BotDriver::GetDungeonCombatHold(player, labHold) && labHold.holdLabDoor);
+                                if (skipAdd || (holdingBoss && !vicIsBoss) ||
+                                    (vicC && (vicC->GetEntry() == 11262 || vicC->GetEntry() == 10184)))
+                                    victim = nullptr;
+                            }
                             if (victim && victim->IsAlive() && victim->IsInCombat() && victim->GetVictim() == player &&
                                 !victim->HasUnitState(UNIT_STATE_ROOT | UNIT_STATE_STUNNED | UNIT_STATE_CASTING) &&
                                 !victim->isFrozen())
                             {
                                 bool victimInPersistent = false;
                                 for (BotDriver::CombatHazard const& h : hazards)
-                                    if (h.persistent && std::fabs(victim->GetPositionZ() - h.z) <= 6.0f &&
+                                    if (h.persistent && !h.fromPlayer && std::fabs(victim->GetPositionZ() - h.z) <= 6.0f &&
                                         victim->GetExactDist2d(h.x, h.y) <= h.radius + victim->GetCombatReach() + 1.5f)
                                     {
                                         victimInPersistent = true;
@@ -4697,14 +4806,14 @@ void OrderService::StepGroundEffect(Player* player, BotRuntime& rt)
                                 if (victimInPersistent)
                                 {
                                     float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+                                    bool const isViscidus = victim->ToCreature() && victim->ToCreature()->GetEntry() == 15299;
                                     if (BotDriver::FindSafeSpotFromHazards(player, hazards, sx, sy, sz, 2.5f, true, victim) &&
-                                        player->GetExactDist2d(sx, sy) >= 6.0f)
+                                        player->GetExactDist2d(sx, sy) >= 6.0f && (!isViscidus || sy <= 938.0f))
                                     {
                                         nextDrag = now + 4500;
                                         BotDriver::SetTankHazardDrag(player->GetGUID(), 3500);
                                         BotDriver::PauseAI(player, 2000);
-                                        player->GetMotionMaster()->Clear();
-                                        player->GetMotionMaster()->MovePoint(0, sx, sy, sz, FORCED_MOVEMENT_RUN);
+                                        BotDriver::MoveClearOfHazard(player, sx, sy, sz, false);
                                         if (!rt.groundEffectLogAt || getMSTimeDiff(rt.groundEffectLogAt, now) >= 10 * IN_MILLISECONDS)
                                         {
                                             rt.groundEffectLogAt = now;
@@ -4890,11 +4999,14 @@ bool OrderService::StepOutOfGroundEffects(Player* player)
     if (hazards.empty())
         return false;
     float bestX = 0.0f, bestY = 0.0f, bestZ = 0.0f;
+    if (player->isMoving() && player->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE &&
+        player->GetMotionMaster()->GetDestination(bestX, bestY, bestZ) &&
+        !BotDriver::IsPointInCombatHazard(bestX, bestY, bestZ, hazards, 1.5f))
+        return true;
     if (!BotDriver::FindSafeSpotFromHazards(player, hazards, bestX, bestY, bestZ, 2.0f))
         return false;
     BotDriver::PauseAI(player, 1200);
-    player->GetMotionMaster()->Clear();
-    player->GetMotionMaster()->MovePoint(0, bestX, bestY, bestZ, FORCED_MOVEMENT_RUN);
+    BotDriver::MoveClearOfHazard(player, bestX, bestY, bestZ, true);
     return true;
 }
 
@@ -5114,6 +5226,8 @@ void OrderService::StepFast(ObjectGuid guid, BotRuntime& rt)
                 LOG_INFO(ActivityLog, "activity: {} is off its ship but still had the state of a ship's passenger (no path finding): "
                     "cleared", standing->GetName());
             }
+            if (EnforceThreateningGazeFreeze(standing))
+                return;
             StepGroundEffect(standing, rt);
             // (L20) An escort's follow movement is the core's (MoveFollow), and no ground check covers it: for a player
             // whose follow point has no navmesh the core moves it along a straight line ("not using a path"). Bramwell
@@ -5224,28 +5338,8 @@ void OrderService::StepFast(ObjectGuid guid, BotRuntime& rt)
                 if (rt.task.kind != TaskKind::None && !rt.task.ownSteps)
                     BotDriver::WakeFromIdleYield(standing, sGuildBotHolder.IsWatched(standing->GetGUID()));
 
-                // Bloodlord Mandokir's Threatening Gaze (Zul'Gurub): when it runs out on a member that gained any
-                // threat on him meanwhile (a blow, a spell, a heal), he charges it and kills it with Guillotine, and
-                // every kill makes him stronger (Level Up). A member he watches does nothing until the gaze is gone:
-                // the owner's raid of 20 lost three members to it and then the raid, 2026-11-26.
-                constexpr uint32 ThreateningGaze = 24314;
-                // (The world thread's: StepFast runs in OrderService::Update.)
-                static std::unordered_set<ObjectGuid> gazeHeld;
-                if (standing->HasAura(ThreateningGaze))
-                {
-                    BotDriver::PauseAI(standing, 750);
-                    if (standing->GetVictim())
-                        standing->AttackStop();
-                    if (standing->IsNonMeleeSpellCast(true))
-                        standing->InterruptNonMeleeSpells(true);
-                    if (gazeHeld.insert(standing->GetGUID()).second)
-                    {
-                        LOG_INFO(ActivityLog, "activity: {} stops attacking and casting while Bloodlord Mandokir "
-                            "watches it", standing->GetName());
-                    }
-                }
-                else
-                    gazeHeld.erase(standing->GetGUID());
+                if (EnforceThreateningGazeFreeze(standing))
+                    return;
                 Escape::StepStarfall(standing, rt);
                 Escape::StepSealOfCommand(standing, rt);
                 Escape::StepInterrupt(standing, rt);
@@ -5381,6 +5475,19 @@ void OrderService::Update(uint32 diff)
 
     TickRecord record;
     record.tickMs = diff;
+    // Per-world-tick (<= 50 ms) Threatening Gaze guard while any raid is active inside Zul'Gurub (map 309):
+    // cancels in-flight casts, Auto-Shot, melee swings, pets, and movement before Mandokir records threat.
+    for (auto const& [leadGuid, leadRt] : _runtime)
+    {
+        if (!leadRt.dungeon.id || leadRt.dungeon.groupGuids.empty())
+            continue;
+        Player* lead = sGuildBotHolder.GetPlannedPlayer(leadGuid);
+        if (!lead || !lead->IsInWorld() || lead->GetMapId() != 309)
+            continue;
+        for (ObjectGuid const& memberGuid : leadRt.dungeon.groupGuids)
+            if (Player* member = sGuildBotHolder.GetPlannedPlayer(memberGuid))
+                EnforceThreateningGazeFreeze(member);
+    }
     if (GetSettings().plannerSpread)
         UpdateSpread(diff, record);
     else
@@ -6017,12 +6124,19 @@ void OrderService::Step(AdventureGuild& guild, GuildBot& bot)
     SaveBotWaits(guid, rt);
     Professions::SetSkipGreyNodes(guid, bot.order.type == OrderType::Craft || rt.catchUp.skill != 0);
 
+    // Never let crafting/enchanting/glyph jobs interrupt an active taxi flight (stopping motion mid-taxi leaves the
+    // bot frozen in the air with a non-empty m_taxi queue indefinitely).
+    bool const inTaxiFlight = player->IsInFlight() || !player->m_taxi.empty() ||
+        player->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE;
+    if (inTaxiFlight && sCraftService.IsCrafting(guid))
+        sCraftService.Stop(guid, "in flight");
+
     // A bot that crafts from the guild storage stands still until its queue ends (CraftService); the plan resumes from
     // where it is afterwards.
     // (Standing there is no standstill for the rescue: its clock starts anew. UpdateBot, which holds that clock while
     // nothing walks, is not called meanwhile, and a smith that had crafted for five minutes at the forge of Light's Hope
     // was "rescued" for five minutes without moving one second after its next walk began, round 145.)
-    if (sCraftService.IsCrafting(guid))
+    if (!inTaxiFlight && sCraftService.IsCrafting(guid))
     {
         Sample(bot, player, rt);
         TrackActivity(player, rt, true);
@@ -6036,7 +6150,7 @@ void OrderService::Step(AdventureGuild& guild, GuildBot& bot)
     }
     // Likewise one that puts enchantments on its own gear for its skill (Professions::EnchantForSkill), writes one on a
     // vellum for the guild or puts a scroll of the guild storage on its gear.
-    if (sProfessions.StepEnchanting(player))
+    if (!inTaxiFlight && sProfessions.StepEnchanting(player))
     {
         Sample(bot, player, rt);
         TrackActivity(player, rt, true);
@@ -6049,7 +6163,7 @@ void OrderService::Step(AdventureGuild& guild, GuildBot& bot)
         return;
     }
     // Likewise a bot socketing a glyph withdrawn from the guild storage (real 5-second SPELL_EFFECT_APPLY_GLYPH cast).
-    if (sGlyphs.StepApplying(player))
+    if (!inTaxiFlight && sGlyphs.StepApplying(player))
     {
         Sample(bot, player, rt);
         TrackActivity(player, rt, true);
@@ -6163,6 +6277,8 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
         BotDriver::GuardConsumables(player);
         FightProfiles::Keep(player, player->GetMap()->IsDungeon() || IsOnDungeonRun(guild, bot));
     }
+    GearPlan::Step(player, sRoleService.IsDungeonSetOn(bot.guid) ||
+        (player->GetMap()->IsDungeon() && sRoleService.GetRole(bot.guid) == DungeonRole::None));
     if (getMSTime() >= rt.nextStatus)
         LogStatus(bot, player, rt);
 
@@ -6656,14 +6772,61 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
                 for (GroupReference* ref = party->GetFirstMember(); ref; ref = ref->next())
                     if (Player* member = ref->GetSource(); member && player->isResurrectRequestedBy(member->GetGUID()))
                         by = member;
-            LOG_INFO(ActivityLog, "activity: {} accepts the resurrection {} offers it{}", bot.name, by ? by->GetName() : "somebody",
-                by && by->IsInCombat() ? " in a fight" : "");
-            player->ResurectUsingRequestData();
-            rt.dungeon.deadSince = 0;
-            rt.dungeon.revivedAt = std::max<uint32>(getMSTime(), 1);
-            rt.hasLastPosition = false;
-            PauseStuck(rt);
-            return;
+            // Inside a dungeon/raid: guard against post-wipe stale resurrection requests (e.g. a ZG Chained Spirit
+            // revive firing after wipe teleport to entrance) and avoid feeding NPC combat revives (by == nullptr,
+            // Bloodlord Mandokir Chained Spirit) to non-tanks while all tanks are dead during an active encounter.
+            bool holdRes = false;
+            if (player->GetMap() && player->GetMap()->IsDungeon())
+            {
+                ObjectGuid const leadGuid = sSquadService.GetLeader(bot.guid);
+                BotRuntime const* leadRt = FindRuntime(leadGuid.IsEmpty() ? bot.guid : leadGuid);
+                uint32 const nowRes = std::max<uint32>(getMSTime(), 1);
+                if (leadRt && leadRt->dungeon.wipeRecoveredAt &&
+                    getMSTimeDiff(leadRt->dungeon.wipeRecoveredAt, nowRes) < 30 * IN_MILLISECONDS)
+                {
+                    player->clearResurrectRequestData();
+                    holdRes = true;
+                }
+                else if (!by && leadRt && leadRt->dungeon.id)
+                {
+                    bool encounterOrFight = false;
+                    if (InstanceMap* instMap = player->GetMap()->ToInstanceMap())
+                        if (InstanceScript* inst = instMap->GetInstanceScript())
+                            encounterOrFight = inst->IsEncounterInProgress();
+                    bool anyTankAlive = false;
+                    bool anyTankInGroup = false;
+                    for (ObjectGuid const& mg : leadRt->dungeon.groupGuids)
+                    {
+                        GuildBot const* mb = guild.FindMember(mg);
+                        Player* mp = ObjectAccessor::FindConnectedPlayer(mg);
+                        if (!mp || !mp->IsInWorld() || mp->GetMapId() != player->GetMapId() ||
+                            mp->GetInstanceId() != player->GetInstanceId())
+                            continue;
+                        if (mp->IsAlive() && mp->IsInCombat())
+                            encounterOrFight = true;
+                        if (mb && sRoleService.EffectiveRole(*mb) == DungeonRole::Tank)
+                        {
+                            anyTankInGroup = true;
+                            if (mp->IsAlive() && !mp->HasSpiritOfRedemptionAura())
+                                anyTankAlive = true;
+                        }
+                    }
+                    bool const selfIsTank = sRoleService.EffectiveRole(bot) == DungeonRole::Tank;
+                    if (encounterOrFight && anyTankInGroup && !anyTankAlive && !selfIsTank)
+                        holdRes = true;
+                }
+            }
+            if (!holdRes)
+            {
+                LOG_INFO(ActivityLog, "activity: {} accepts the resurrection {} offers it{}", bot.name, by ? by->GetName() : "somebody",
+                    by && by->IsInCombat() ? " in a fight" : "");
+                player->ResurectUsingRequestData();
+                rt.dungeon.deadSince = 0;
+                rt.dungeon.revivedAt = std::max<uint32>(getMSTime(), 1);
+                rt.hasLastPosition = false;
+                PauseStuck(rt);
+                return;
+            }
         }
         // In a dungeon run the group brings its dead back (OrderDungeons.cpp): no walk from a graveyard.
         if (StepDungeonDead(guild, bot, player, rt))
@@ -6947,14 +7110,19 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
             rt.why = Acore::StringFormat("Travelling to {}: flying", rt.task.targetName);
         // In a fight the planner does not plan, but a bot whose every step towards its enemy is cancelled by the ground
         // guard (the enemy shoots from a level below) must not stand there: it gets the way out.
-        if (player->IsInCombat() && !player->GetTransport() && HopDownToFight(player, rt))
-            ; // put beside what it fights in a dungeon
-        else if (player->IsInCombat() && !player->GetTransport() &&
+        if (player->IsInCombat() && !player->GetTransport() && !WalkToFight(player, rt) &&
             sGroundGuard.GetRefusals(player->GetGUID(), 45 * IN_MILLISECONDS, false).count >= 3)
         {
             sGroundGuard.GetRefusals(player->GetGUID(), 45 * IN_MILLISECONDS, true);
             if (!GroundWayOut(player, rt, "fights something it cannot get to"))
-                LeaveUnreachableFoe(player, rt); // it leaves what it cannot get to
+            {
+                // Never let LeaveUnreachableFoe disrupt a dungeon/raid Healer standing on valid walkable ground
+                // (e.g. trying to move toward a mid-air Impaled or wall-clipped teammate): healers do not chase foes.
+                bool const dungeonHealer = player->GetMap() && player->GetMap()->IsDungeon() &&
+                    sRoleService.EffectiveRole(bot) == DungeonRole::Healer;
+                if (!dungeonHealer)
+                    LeaveUnreachableFoe(player, rt); // it leaves what it cannot get to
+            }
         }
         // The fight is the interaction of an item for a weakened creature: the item when the creature is low enough.
         if (player->IsInCombat())
@@ -7363,6 +7531,20 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
             rt.lastZone = zone;
             return;
         }
+        // A step of the task's route has no way on the ground: if we failed on the very first step onto the road
+        // while standing inside a ga_path_bridge-gated building/district (e.g. Everlook Inn doorway seam), try
+        // crossing the bridge to the first road node before discarding the route.
+        if (rt.task.route.found && rt.task.routeIndex == 0 && !player->GetMap()->Instanceable() &&
+            refusals.mapId == player->GetMapId())
+        {
+            rt.task.bridgeSearched = false;
+            if (BridgeGap(player, rt.task, refusals.x, refusals.y, refusals.z))
+            {
+                BotDriver::PauseAI(player, 1500);
+                rt.lastZone = zone;
+                return;
+            }
+        }
         // A step of the task's route has no way on the ground: the navmesh judges whether the route's link is broken (it
         // is cut, a node no neighbour reaches goes out) or the core's path finder failed (nothing changes), and the task
         // walks on without a route. The guard stays on.
@@ -7651,6 +7833,13 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
         std::string lootName;
         WorldObject* lootObject = nullptr;
         bool lootWaits = BotDriver::HasLootTarget(player, LootHoldYards, &lootName, &lootObject);
+        // Never stop or detour for roadside chests/soil/herbs/corpses during an active escort: fast-walking escorts
+        // (e.g. A-Me 01 at speed_walk 2.0 = 5 yd/s, Q4245) cross the 50-yd DespawnAtFar leash in 10 seconds.
+        if (lootWaits && rt.task.kind == TaskKind::Escort)
+        {
+            BotDriver::DeferLootTarget(player);
+            lootWaits = false;
+        }
         // Not a quest object whose trap summons what the bot cannot take (the trapped Kodo Bones beside the untrapped
         // ones of "Bone Collector": mod-playerbots' loot opens quest objects beside the way).
         if (lootWaits && lootObject && lootObject->GetTypeId() == TYPEID_GAMEOBJECT &&
@@ -7777,7 +7966,11 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
         Escape::WalksLastYards(player, rt);
         // (The autopilot sets the mount strategy itself, RunAdventure: a bot that leads an NPC walks.)
         if ((bot.order.type != OrderType::Auto && bot.order.type != OrderType::LevelZone) || sFarming.IsWorkingGuildFarm(bot.guid))
-            BotDriver::SetMountAllowed(player, !lootWaits && !rt.onFoot);
+            BotDriver::SetMountAllowed(player, !lootWaits && !rt.onFoot &&
+                // The short post-combat delay suppresses opportunistic mounts.
+                // Keep a ride already started by the long travel route.
+                !(bot.order.type == OrderType::Dungeon && !player->IsMounted() && rt.dungeon.marchOnFootUntil &&
+                    int32(rt.dungeon.marchOnFootUntil - lootNow) > 0));
     }
 
     // Inside a dungeon without a run (OrderDungeons.cpp): out first.
@@ -7977,10 +8170,12 @@ void OrderService::Reconcile(GuildBot const& bot, Player* player, BotRuntime& rt
     if (!BotDriver::HasProfile(player, profile))
         BotDriver::ApplyProfile(player, profile);
 
-    // Rogues only use Stealth to initiate combat on a nearby foe, never in cities/sanctuaries or while travelling,
-    // resting, visiting NPCs, or idling (also guards guild-owned copies of older templates with OOC Stealth).
+    // Disarm Trap also requires Stealth, with a game object rather than a hostile unit as the target.
+    // The raid renews the assignment while the rogue approaches the device.
     if (player->getClass() == CLASS_ROGUE && player->IsAlive() && !player->IsInCombat() &&
-        player->HasAuraType(SPELL_AURA_MOD_STEALTH))
+        player->HasAuraType(SPELL_AURA_MOD_STEALTH) &&
+        !(player->GetMapId() == 469 && rt.disarmApproachAt &&
+            (getMSTimeDiff(rt.disarmApproachAt, getMSTime()) <= 2200 || player->FindCurrentSpellBySpellId(1842))))
     {
         AreaTableEntry const* area = sAreaTableStore.LookupEntry(player->GetAreaId());
         bool const inCity = area && (area->flags & (AREA_FLAG_CAPITAL | AREA_FLAG_SLAVE_CAPITAL |
@@ -15935,7 +16130,7 @@ bool OrderService::QuestDetour(AdventureGuild& /*guild*/, GuildBot const& bot, P
             {
                 if (player->IsSitState())
                     player->SetStandState(UNIT_STAND_STATE_STAND);
-                player->GetMotionMaster()->MoveFollow(movingNpc, 1.5f, 0.0f);
+                player->GetMotionMaster()->MoveFollow(movingNpc, 1.5f, 0.0f, MOTION_SLOT_ACTIVE, false, false);
                 rt.questDetourAssert = now;
             }
         }
@@ -16606,6 +16801,7 @@ bool OrderService::IsOffNavmesh(Player* player, std::string* why) const
     // 35 yd under the surface, with the cave's floor more than 8 yd lower on most sides, stood there 34 minutes, its
     // every way "start far from the navmesh", and no way out ran (bug triage L3).
     bool thin = false;
+    bool sawFarFromPoly = false;
     {
         constexpr float AroundYards = 4.0f;
         Map* map = player->GetMap();
@@ -16619,10 +16815,62 @@ bool OrderService::IsOffNavmesh(Player* player, std::string* why) const
                 continue;
             ++asked;
             PathReport const step = ProbePath(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), px, py, pz);
+            if (step.valid && (step.type & PATHFIND_FARFROMPOLY_START))
+                sawFarFromPoly = true;
             if (step.valid && !(step.type & (PATHFIND_NOT_USING_PATH | PATHFIND_FARFROMPOLY_START)))
                 return no(Acore::StringFormat("a path leads from it to the ground {:.0f} yd away (path type {:#x})", AroundYards, step.type));
         }
         thin = asked < 3;
+    }
+    // Dungeons and raids have no open-world RoadMap nodes: test off-navmesh via the local probes above and probes
+    // toward alive same-instance squadmates (preferring the group leader for followers, or nearest squadmates when
+    // the leader itself is knocked onto a pillar/mound) instead of returning "no road node within 1500 yd".
+    if (player->GetMap()->IsDungeon())
+    {
+        if (sawFarFromPoly)
+            return true;
+        if (Group* grp = player->GetGroup())
+        {
+            std::vector<Player*> peers;
+            if (Player* lead = ObjectAccessor::FindConnectedPlayer(grp->GetLeaderGUID());
+                lead && lead != player && lead->IsAlive() && SameInstance(lead, player))
+                peers.push_back(lead);
+            Player* nearestPeer = nullptr;
+            float nearestDist = 1e9f;
+            for (GroupReference const* ref = grp->GetFirstMember(); ref; ref = ref->next())
+            {
+                Player* member = ref->GetSource();
+                if (!member || member == player || !member->IsAlive() || !SameInstance(member, player))
+                    continue;
+                if (!peers.empty() && member == peers.front())
+                    continue;
+                float const d = player->GetExactDist(member);
+                if (d < nearestDist)
+                {
+                    nearestDist = d;
+                    nearestPeer = member;
+                }
+            }
+            if (nearestPeer)
+                peers.push_back(nearestPeer);
+            for (Player* peer : peers)
+            {
+                PathReport const toPeer = ProbePath(player, player->GetPositionX(), player->GetPositionY(),
+                    player->GetPositionZ(), peer->GetPositionX(), peer->GetPositionY(), peer->GetPositionZ());
+                if (!toPeer.valid)
+                    continue;
+                if (toPeer.type & PATHFIND_FARFROMPOLY_START)
+                    return true;
+                if (toPeer.type & PATHFIND_NOT_USING_PATH)
+                {
+                    PathReport const peerOwn = ProbePath(peer, peer->GetPositionX(), peer->GetPositionY(), peer->GetPositionZ(),
+                        peer->GetPositionX(), peer->GetPositionY(), peer->GetPositionZ());
+                    if (peerOwn.valid && !(peerOwn.type & (PATHFIND_NOT_USING_PATH | PATHFIND_FARFROMPOLY)))
+                        return true;
+                }
+            }
+        }
+        return no("in dungeon/raid: local probes did not report off-navmesh");
     }
     // The path finder answers a start (or an end) outside the navmesh with a straight line. Road map nodes lie on the
     // navmesh, so a straight line to the nearest two of them says it is the start. One node could be a bad one.
@@ -16866,25 +17114,21 @@ bool OrderService::CheckStranded(GuildBot const& /*bot*/, Player* player, BotRun
     return rescue("has not moved for 5 min", 30.0f);
 }
 
-bool OrderService::HopDownToFight(Player* player, BotRuntime& rt)
+bool OrderService::WalkToFight(Player* player, BotRuntime& rt)
 {
     // Dire Maul West, 2026-11-20: when the pylons were down the tank walked onto the top of Immol'thar's force field,
     // 18 yd above the boss (the path finder's ground has it), and stood there for 40 minutes in the fight, every step
-    // down refused as a drop with no way back up; the group below died. Inside a dungeon it is put on the ground
-    // beside what it fights, as the group is put before a boss it has no way on foot to (DG6).
+    // down refused as a drop with no way back up. Look for an actual route down even if automatic hops are off.
     constexpr float MinHeight = 8.0f;
     constexpr float MaxAcross = 40.0f;
     Map* map = player->GetMap();
-    if (!map || !map->IsDungeon() || !GetSettings().dungeonsHopWhenNoWay || !player->IsAlive())
+    if (!map || !map->IsDungeon() || !player->IsAlive())
         return false;
     constexpr uint32 LookEveryMs = 3 * IN_MILLISECONDS;
-    constexpr uint32 StuckMs = 8 * IN_MILLISECONDS;
     uint32 const now = std::max<uint32>(getMSTime(), 1);
-    if (rt.fightHopAt && getMSTimeDiff(rt.fightHopAt, now) < MINUTE * IN_MILLISECONDS)
+    if (rt.fightWayLook && getMSTimeDiff(rt.fightWayLook, now) < LookEveryMs)
         return false;
-    if (rt.fightHopLook && getMSTimeDiff(rt.fightHopLook, now) < LookEveryMs)
-        return false;
-    rt.fightHopLook = now;
+    rt.fightWayLook = now;
     Unit* enemy = player->GetVictim();
     if (!enemy || !enemy->IsAlive())
     {
@@ -16897,51 +17141,25 @@ bool OrderService::HopDownToFight(Player* player, BotRuntime& rt)
     if (!enemy || std::fabs(enemy->GetPositionZ() - player->GetPositionZ()) < MinHeight || player->GetExactDist2d(enemy) > MaxAcross ||
         WalkReaches(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), enemy->GetPositionX(),
             enemy->GetPositionY(), enemy->GetPositionZ()))
-    {
-        rt.fightHopSince = 0;
         return false;
-    }
     // A way on the whole navmesh, down a drop or across water as players go (Blackfathom Deeps, 2026-11-25: the healer
     // above a pool was put beside a myrmidon 17 yd below it in the water, where a jump leads): it walks that way.
     constexpr float FightWayYards = 120.0f;
-    if (float length = 0.0f; sDungeonNav.FindWay(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
-            enemy->GetPositionX(), enemy->GetPositionY(), enemy->GetPositionZ(), nullptr, &length, map) && length <= FightWayYards &&
-        WalkDungeonWay(player, enemy->GetPositionX(), enemy->GetPositionY(), enemy->GetPositionZ(), true))
-    {
-        rt.fightHopSince = 0;
-        return true;
-    }
-    // (For some seconds: not for a creature that only jumps down a ledge.)
-    if (!rt.fightHopSince)
-        rt.fightHopSince = now;
-    if (getMSTimeDiff(rt.fightHopSince, now) < StuckMs)
-        return false;
-    rt.fightHopSince = 0;
-    float x = 0.0f, y = 0.0f, z = 0.0f;
-    if (!FindHopSpot(player, enemy->GetPositionX(), enemy->GetPositionY(), enemy->GetPositionZ(), x, y, z, 6.0f, 12.0f))
-        return false;
-    // Never hop a bot off the dungeon navmesh onto a fallen-through under-map Z (e.g. Scarlet Monastery WMO z=0).
-    if (sDungeonNav.HasNavMesh(player->GetMapId()) &&
-        !sDungeonNav.FindWay(player->GetMapId(), x, y, z, x, y, z, nullptr, nullptr, map))
-        return false;
-    rt.fightHopAt = now;
-    LOG_INFO(ActivityLog, "activity: {} fights {} (level {}) {:.0f} yd {} it in {} with no way on foot to it: it is put beside it at ({:.0f}, {:.0f}, {:.0f})",
-        player->GetName(), enemy->GetName(), uint32(enemy->GetLevel()), std::fabs(enemy->GetPositionZ() - player->GetPositionZ()),
-        enemy->GetPositionZ() < player->GetPositionZ() ? "below" : "above", map->GetMapName(), x, y, z);
-    sGroundGuard.Forget(player->GetGUID());
-    player->NearTeleportTo(x, y, z, player->GetAngle(enemy));
-    rt.hasLastPosition = false; // no jump for the planner
-    return true;
+    float length = 0.0f;
+    return sDungeonNav.FindWay(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+        enemy->GetPositionX(), enemy->GetPositionY(), enemy->GetPositionZ(), nullptr, &length, map) && length <= FightWayYards &&
+        WalkDungeonWay(player, enemy->GetPositionX(), enemy->GetPositionY(), enemy->GetPositionZ(), true);
 }
 
 bool OrderService::GroundWayOut(Player* player, BotRuntime& rt, char const* what)
 {
+    bool const canRelocate = !CatchUpInCombat(player, {});
     // A teleporter in the room (the sanctum of Stormwind's wizard tower has no other way out): the bot takes it, as a
     // player who steps into it.
     constexpr float PortalRange = 60.0f;
     constexpr uint32 GroundPassMs = MINUTE * IN_MILLISECONDS;
     float portalX = 0.0f, portalY = 0.0f, portalZ = 0.0f, portalO = 0.0f;
-    if (sWorldIndex.FindLocalPortal(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+    if (canRelocate && sWorldIndex.FindLocalPortal(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
         PortalRange, portalX, portalY, portalZ, portalO))
     {
         LOG_INFO(ActivityLog, "activity: {} {} at ({:.0f}, {:.0f}, {:.0f}) map {} where no way on the ground leads on: it takes the "
@@ -16958,10 +17176,91 @@ bool OrderService::GroundWayOut(Player* player, BotRuntime& rt, char const* what
     // the map. It is put back on the ground.
     // (Lifted out of the ground, or a walk down off the ledge first, as CheckStranded does: the rescue is the last way.)
     std::string onMesh;
-    if (IsOffNavmesh(player, &onMesh) && (LiftOutOfGround(player, rt, Acore::StringFormat("it {}, off the walkable ground", what).c_str()) ||
-        StepOffLedge(player, rt, Acore::StringFormat("it {}, off the walkable ground", what).c_str()) ||
-        Rescue(player, rt, Acore::StringFormat("{}, off the walkable ground,", what).c_str(), 0.0f)))
-        return true;
+    bool const offNavmesh = IsOffNavmesh(player, &onMesh);
+    if (offNavmesh)
+    {
+        std::string const why = Acore::StringFormat("it {}, off the walkable ground", what);
+        if ((canRelocate && LiftOutOfGround(player, rt, why.c_str())) || StepOffLedge(player, rt, why) ||
+            (canRelocate && Rescue(player, rt, why.c_str(), 0.0f)))
+            return true;
+    }
+
+    // Dungeon/raid off-navmesh recovery: when a bot (follower OR leader) is knocked onto an off-navmesh pillar/mound
+    // (e.g. Vem Knockback onto AQ40 hive mounds) or clips onto a tunnel ceiling where LiftOutOfGround/StepOffLedge
+    // cannot recover it (dungeons have no RoadMap nodes and Rescue is disabled inside instances):
+    // 1) During any group fight, only try walking or dropping off the mound. Never fall through to a teleport.
+    // 2) Out of combat: place onto verified walkable floor beside an OOC on-navmesh leader/squadmate.
+    if (offNavmesh && player->GetMap()->IsDungeon() && !player->IsBeingTeleported())
+    {
+        if (Group* grp = player->GetGroup())
+        {
+            Player* anchor = nullptr;
+            if (Player* lead = ObjectAccessor::FindConnectedPlayer(grp->GetLeaderGUID());
+                lead && lead != player && lead->IsAlive() && !lead->IsBeingTeleported() &&
+                (player->IsInCombat() || !lead->IsInCombat()) && SameInstance(lead, player) && !IsOffNavmesh(lead))
+                anchor = lead;
+            if (!anchor)
+            {
+                float bestDist = 80.0f;
+                for (GroupReference const* ref = grp->GetFirstMember(); ref; ref = ref->next())
+                {
+                    Player* member = ref->GetSource();
+                    if (!member || member == player || !member->IsAlive() || member->IsBeingTeleported() ||
+                        (!player->IsInCombat() && member->IsInCombat()) || !SameInstance(member, player))
+                        continue;
+                    float const d = player->GetExactDist(member);
+                    if (d < bestDist && !IsOffNavmesh(member))
+                    {
+                        bestDist = d;
+                        anchor = member;
+                    }
+                }
+            }
+            if (anchor)
+            {
+                if (!canRelocate)
+                {
+                    struct DropAttempt { uint32 firstAt = 0; float x = 0.0f, y = 0.0f, z = 0.0f; };
+                    static std::unordered_map<ObjectGuid, DropAttempt> sCombatDropTry;
+                    uint32 const nowMs = std::max<uint32>(getMSTime(), 1);
+                    DropAttempt& attempt = sCombatDropTry[player->GetGUID()];
+                    bool const sameSpot = attempt.firstAt &&
+                        player->GetExactDist(attempt.x, attempt.y, attempt.z) < 3.0f &&
+                        getMSTimeDiff(attempt.firstAt, nowMs) < 4 * IN_MILLISECONDS;
+                    if (!sameSpot)
+                    {
+                        attempt = { nowMs, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ() };
+                        LOG_INFO(ActivityLog, "activity: {} {} at ({:.0f}, {:.0f}, {:.0f}) map {} off the walkable ground in combat: "
+                            "stepping down toward {}", player->GetName(), what, player->GetPositionX(), player->GetPositionY(),
+                            player->GetPositionZ(), player->GetMapId(), anchor->GetName());
+                        sGroundGuard.Forget(player->GetGUID());
+                        sGroundGuard.AllowFor(player->GetGUID(), 3500);
+                        BotDriver::PauseAI(player, 2000);
+                        player->GetMotionMaster()->Clear();
+                        player->GetMotionMaster()->MovePoint(0, anchor->GetPositionX(), anchor->GetPositionY(), anchor->GetPositionZ(),
+                            FORCED_MOVEMENT_RUN);
+                        return true;
+                    }
+                    return true;
+                }
+                Position spot = anchor->GetPosition();
+                anchor->MovePositionToFirstCollision(spot, 2.5f, float(M_PI));
+                PathReport const spotOk = ProbePath(anchor, anchor->GetPositionX(), anchor->GetPositionY(), anchor->GetPositionZ(),
+                    spot.GetPositionX(), spot.GetPositionY(), spot.GetPositionZ());
+                if (!spotOk.valid || (spotOk.type & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_FARFROMPOLY_END)))
+                    spot = anchor->GetPosition();
+                LOG_INFO(ActivityLog, "activity: {} {} at ({:.0f}, {:.0f}, {:.0f}) map {} off the walkable ground: returned to walkable floor beside {}",
+                    player->GetName(), what, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+                    player->GetMapId(), anchor->GetName());
+                sGroundGuard.Forget(player->GetGUID());
+                player->GetMotionMaster()->Clear();
+                player->StopMoving();
+                player->NearTeleportTo(spot.GetPositionX(), spot.GetPositionY(), spot.GetPositionZ(), anchor->GetOrientation());
+                rt.hasLastPosition = false;
+                return true;
+            }
+        }
+    }
 
     // Else nothing: the ground check is not switched off any more (it let the core's straight line through for a
     // minute, the way the bots walked before the guard; the owner: no walk goes blindly straight). The caller ends what it
@@ -17579,6 +17878,81 @@ namespace
         out.targetO = it->second.target_Orientation;
         return true;
     }
+    // Azshara cliff plateau (Archmage Xylem's tower, z >= 210) <-> base camp (Sanath Lim-yo 8395 / Nyrill 8399):
+    // unreachable on foot; players complete repeatable auto-complete quests Q3503 (up, Spell 12510) and Q3421 (down,
+    // Spell 12521 -> 12520).
+    constexpr uint32 AzsharaUpNpc = 8395u;
+    constexpr uint32 AzsharaUpQuest = 3503u;
+    constexpr uint32 AzsharaDownNpc = 8399u;
+    constexpr uint32 AzsharaDownQuest = 3421u;
+    constexpr uint32 AzsharaDownAura = 12521u;
+
+    bool InAzsharaTowerPlateau(uint32 mapId, float x, float y, float z)
+    {
+        return mapId == 1 && z >= 210.0f && x >= 3720.0f && x <= 4050.0f && y >= -4860.0f && y <= -4570.0f;
+    }
+
+    bool FindAzsharaTowerTeleporter(Player const* player, uint32 destMap, float destX, float destY, float destZ,
+        LocalPortal& out)
+    {
+        if (!player || player->GetMapId() != 1 || destMap != 1 || player->GetLevel() < 45)
+            return false;
+        bool const playerUp = InAzsharaTowerPlateau(1, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ());
+        bool const destUp = InAzsharaTowerPlateau(1, destX, destY, destZ);
+        if (playerUp == destUp)
+            return false;
+        out = LocalPortal{};
+        if (!playerUp && destUp)
+        {
+            out.npcEntry = AzsharaUpNpc;
+            out.questId = AzsharaUpQuest;
+            out.x = 3648.0f;
+            out.y = -4702.7f;
+            out.z = 121.1f;
+            out.radius = 4.5f;
+            out.targetX = 3778.74f;
+            out.targetY = -4611.78f;
+            out.targetZ = 227.252f;
+            out.targetO = 4.23263f;
+        }
+        else
+        {
+            out.npcEntry = AzsharaDownNpc;
+            out.questId = AzsharaDownQuest;
+            out.waitAura = AzsharaDownAura;
+            out.x = 3777.1f;
+            out.y = -4619.2f;
+            out.z = 227.4f;
+            out.radius = 4.5f;
+            out.targetX = 3644.95f;
+            out.targetY = -4700.25f;
+            out.targetZ = 120.81f;
+            out.targetO = 6.25f;
+        }
+        return true;
+    }
+
+    bool TriggerQuestPortal(Player* player, LocalPortal const& portal)
+    {
+        if (!player || !portal.npcEntry || !portal.questId)
+            return false;
+        if (portal.waitAura && player->HasAura(portal.waitAura))
+        {
+            BotDriver::Rest(player);
+            BotDriver::PauseAI(player, 1500);
+            return true;
+        }
+        Creature* npc = player->FindNearestCreature(portal.npcEntry, INTERACTION_DISTANCE);
+        Quest const* quest = sObjectMgr->GetQuestTemplate(portal.questId);
+        if (!npc || !npc->IsAlive() || !quest || !player->CanRewardQuest(quest, 0, false))
+            return false;
+        sGroundGuard.Forget(player->GetGUID());
+        BotDriver::Rest(player);
+        player->RewardQuest(quest, 0, npc);
+        if (portal.waitAura)
+            BotDriver::PauseAI(player, 3500);
+        return true;
+    }
 }
 
 bool OrderService::ThroughLocalPortal(Player* player, BotRuntime& rt)
@@ -17593,14 +17967,17 @@ bool OrderService::ThroughLocalPortal(Player* player, BotRuntime& rt)
     {
         task.portalLooked = true;
         bool const teldrassilTp = FindTeldrassilTeleporter(player, task.spot, task.portal);
-        task.viaPortal = teldrassilTp ||
+        bool const azsharaTp = !teldrassilTp &&
+            FindAzsharaTowerTeleporter(player, task.spot.mapId, task.spot.x, task.spot.y, task.spot.z, task.portal);
+        bool const specialTp = teldrassilTp || azsharaTp;
+        task.viaPortal = specialTp ||
             sWorldIndex.FindLocalPortalInto(task.spot.mapId, task.spot.x, task.spot.y, task.spot.z, RoomYards, RoomHeight,
                 task.portal);
         // (L27) Only a room no walk leads into, and only by a teleporter a walk leads to. High Sorcerer Andromath stands
         // on the top floor of Stormwind's wizard tower, which its ramp leads up to (a navmesh way of 495 yd from the inn);
         // the teleporter whose target lies beside him is the way back up out of the sanctum, which only a teleporter
         // leads into. Two bots walked 4 minutes towards it, twice each, and set him aside (2026-12-03, quest 1477).
-        if (task.viaPortal && !teldrassilTp && sDungeonNav.HasNavMesh(task.spot.mapId))
+        if (task.viaPortal && !specialTp && sDungeonNav.HasNavMesh(task.spot.mapId))
         {
             constexpr float OpenWayYards = 2500.0f;
             Map const* map = player->GetMap();
@@ -17636,10 +18013,20 @@ bool OrderService::ThroughLocalPortal(Player* player, BotRuntime& rt)
         return false;
     LocalPortal const& portal = task.portal;
     // Already on the target side (or in the room): the visit goes on as any other.
-    if (portal.triggerId == 542u ? (player->GetPositionZ() > 900.0f) :
+    bool const alreadyAcross =
+        portal.triggerId == 542u ? (player->GetPositionZ() > 900.0f) :
         portal.triggerId == 527u ? (player->GetPositionZ() < 500.0f) :
-        (Dist2d(player, portal.targetX, portal.targetY) <= RoomYards && std::fabs(player->GetPositionZ() - portal.targetZ) <= RoomHeight))
+        portal.npcEntry == AzsharaUpNpc ? InAzsharaTowerPlateau(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ()) :
+        portal.npcEntry == AzsharaDownNpc ? !InAzsharaTowerPlateau(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ()) :
+        (Dist2d(player, portal.targetX, portal.targetY) <= RoomYards && std::fabs(player->GetPositionZ() - portal.targetZ) <= RoomHeight);
+    if (alreadyAcross)
         return false;
+    if (portal.waitAura && player->HasAura(portal.waitAura))
+    {
+        BotDriver::Rest(player);
+        BotDriver::PauseAI(player, 1500);
+        return true;
+    }
 
     uint32 const now = getMSTime();
     if (!task.portalSince)
@@ -17654,20 +18041,39 @@ bool OrderService::ThroughLocalPortal(Player* player, BotRuntime& rt)
     bool const inTrigger = at ? player->IsInAreaTriggerRadius(at) : (dx * dx + dy * dy + dz * dz <= portal.radius * portal.radius);
     if (inTrigger)
     {
-        LOG_INFO(ActivityLog, "activity: {} steps into the teleporter at ({:.0f}, {:.0f}, {:.0f}) and stands at ({:.0f}, {:.0f}, {:.0f}), "
-            "{:.0f} yd from {}", player->GetName(), portal.x, portal.y, portal.z, portal.targetX, portal.targetY, portal.targetZ,
-            std::sqrt((portal.targetX - task.spot.x) * (portal.targetX - task.spot.x) + (portal.targetY - task.spot.y) * (portal.targetY - task.spot.y)),
-            task.targetName);
-        sGroundGuard.Forget(player->GetGUID());
-        BotDriver::Rest(player);
-        TriggerAreaPortal(player, portal.triggerId, player->GetMapId(), portal.targetX, portal.targetY, portal.targetZ, portal.targetO);
-        rt.hasLastPosition = false; // no jump for the planner
-        rt.stuckSince = 0;
-        task.walkX = task.walkY = 0.0f;
-        task.routePlanned = false;
-        task.route.found = false;
-        task.nearSince = 0;
-        return true;
+        if (portal.npcEntry)
+        {
+            if (TriggerQuestPortal(player, portal))
+            {
+                LOG_INFO(ActivityLog, "activity: {} takes quest {} teleporter at ({:.0f}, {:.0f}, {:.0f}) towards {} (to {:.0f}, {:.0f}, {:.0f})",
+                    player->GetName(), portal.questId, portal.x, portal.y, portal.z, task.targetName,
+                    portal.targetX, portal.targetY, portal.targetZ);
+                rt.hasLastPosition = false;
+                rt.stuckSince = 0;
+                task.walkX = task.walkY = 0.0f;
+                task.routePlanned = false;
+                task.route.found = false;
+                task.nearSince = 0;
+                return true;
+            }
+        }
+        else
+        {
+            LOG_INFO(ActivityLog, "activity: {} steps into the teleporter at ({:.0f}, {:.0f}, {:.0f}) and stands at ({:.0f}, {:.0f}, {:.0f}), "
+                "{:.0f} yd from {}", player->GetName(), portal.x, portal.y, portal.z, portal.targetX, portal.targetY, portal.targetZ,
+                std::sqrt((portal.targetX - task.spot.x) * (portal.targetX - task.spot.x) + (portal.targetY - task.spot.y) * (portal.targetY - task.spot.y)),
+                task.targetName);
+            sGroundGuard.Forget(player->GetGUID());
+            BotDriver::Rest(player);
+            TriggerAreaPortal(player, portal.triggerId, player->GetMapId(), portal.targetX, portal.targetY, portal.targetZ, portal.targetO);
+            rt.hasLastPosition = false; // no jump for the planner
+            rt.stuckSince = 0;
+            task.walkX = task.walkY = 0.0f;
+            task.routePlanned = false;
+            task.route.found = false;
+            task.nearSince = 0;
+            return true;
+        }
     }
     // The way to the teleporter did not work out: the visit as before, which gives the NPC up.
     if (now - task.portalSince > PortalWalkMs || UpdateStuck(player, rt, portal.x, portal.y))
@@ -17720,13 +18126,27 @@ bool OrderService::LeaveLocalRoom(Player* player, BotRuntime& rt, float& x, floa
     // Not again right after one: where the teleporter out puts the bot (the top of the tower) is "where a teleporter
     // leads to" as well.
     constexpr uint32 AgainMs = 3 * MINUTE * IN_MILLISECONDS;
+    if (player->HasAura(AzsharaDownAura))
+    {
+        BotDriver::Rest(player);
+        BotDriver::PauseAI(player, 1500);
+        return true;
+    }
     BotTask& task = rt.task;
     uint32 const now = getMSTime();
     if (!task.roomLooked)
     {
         task.roomLooked = true;
         LocalPortal in;
-        if (!player->IsInCombat() && player->IsAlive() && (!rt.roomExitAt || getMSTimeDiff(rt.roomExitAt, now) > AgainMs) &&
+        if (!player->IsInCombat() && player->IsAlive() &&
+            InAzsharaTowerPlateau(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ()) &&
+            FindAzsharaTowerTeleporter(player, player->GetMapId(), x, y, z, task.roomExit))
+        {
+            task.leavesRoom = true;
+            LOG_INFO(ActivityLog, "activity: {} goes to Nyrill at ({:.0f}, {:.0f}, {:.0f}) first to leave Archmage Xylem's cliff plateau",
+                player->GetName(), task.roomExit.x, task.roomExit.y, task.roomExit.z);
+        }
+        else if (!player->IsInCombat() && player->IsAlive() && (!rt.roomExitAt || getMSTimeDiff(rt.roomExitAt, now) > AgainMs) &&
             sWorldIndex.FindLocalPortalInto(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
                 RoomYards, RoomHeight, in) &&
             (std::sqrt((x - in.targetX) * (x - in.targetX) + (y - in.targetY) * (y - in.targetY)) > RoomYards ||
@@ -17743,24 +18163,58 @@ bool OrderService::LeaveLocalRoom(Player* player, BotRuntime& rt, float& x, floa
     if (!task.leavesRoom)
         return false;
     LocalPortal const& exit = task.roomExit;
+    if (exit.npcEntry == AzsharaDownNpc &&
+        !InAzsharaTowerPlateau(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ()))
+    {
+        task.leavesRoom = false;
+        rt.roomExitAt = now ? now : 1;
+        rt.hasLastPosition = false;
+        rt.stuckSince = 0;
+        task.walkX = task.walkY = 0.0f;
+        task.routePlanned = false;
+        task.route.found = false;
+        return false;
+    }
     float const dx = player->GetPositionX() - exit.x, dy = player->GetPositionY() - exit.y, dz = player->GetPositionZ() - exit.z;
     AreaTrigger const* exitAt = exit.triggerId ? sObjectMgr->GetAreaTrigger(exit.triggerId) : nullptr;
     bool const inExit = exitAt ? player->IsInAreaTriggerRadius(exitAt) : (dx * dx + dy * dy + dz * dz <= exit.radius * exit.radius);
     if (inExit)
     {
-        LOG_INFO(ActivityLog, "activity: {} steps into the teleporter at ({:.0f}, {:.0f}, {:.0f}) and stands at ({:.0f}, {:.0f}, {:.0f})",
-            player->GetName(), exit.x, exit.y, exit.z, exit.targetX, exit.targetY, exit.targetZ);
-        task.leavesRoom = false;
-        rt.roomExitAt = now ? now : 1;
-        sGroundGuard.Forget(player->GetGUID());
-        BotDriver::Rest(player);
-        TriggerAreaPortal(player, exit.triggerId, player->GetMapId(), exit.targetX, exit.targetY, exit.targetZ, exit.targetO);
-        rt.hasLastPosition = false; // no jump for the planner
-        rt.stuckSince = 0;
-        task.walkX = task.walkY = 0.0f;
-        task.routePlanned = false;
-        task.route.found = false;
-        return true;
+        if (exit.npcEntry)
+        {
+            if (TriggerQuestPortal(player, exit))
+            {
+                LOG_INFO(ActivityLog, "activity: {} takes quest {} return teleporter at ({:.0f}, {:.0f}, {:.0f}) down to ({:.0f}, {:.0f}, {:.0f})",
+                    player->GetName(), exit.questId, exit.x, exit.y, exit.z, exit.targetX, exit.targetY, exit.targetZ);
+                if (!exit.waitAura)
+                {
+                    task.leavesRoom = false;
+                    rt.roomExitAt = now ? now : 1;
+                }
+                rt.hasLastPosition = false;
+                rt.stuckSince = 0;
+                task.walkX = task.walkY = 0.0f;
+                task.routePlanned = false;
+                task.route.found = false;
+                return true;
+            }
+        }
+        else
+        {
+            LOG_INFO(ActivityLog, "activity: {} steps into the teleporter at ({:.0f}, {:.0f}, {:.0f}) and stands at ({:.0f}, {:.0f}, {:.0f})",
+                player->GetName(), exit.x, exit.y, exit.z, exit.targetX, exit.targetY, exit.targetZ);
+            task.leavesRoom = false;
+            rt.roomExitAt = now ? now : 1;
+            sGroundGuard.Forget(player->GetGUID());
+            BotDriver::Rest(player);
+            TriggerAreaPortal(player, exit.triggerId, player->GetMapId(), exit.targetX, exit.targetY, exit.targetZ, exit.targetO);
+            rt.hasLastPosition = false; // no jump for the planner
+            rt.stuckSince = 0;
+            task.walkX = task.walkY = 0.0f;
+            task.routePlanned = false;
+            task.route.found = false;
+            return true;
+        }
     }
     x = exit.x;
     y = exit.y;
@@ -17992,7 +18446,7 @@ bool OrderService::StepNpcTask(Player* player, BotRuntime& rt, bool& done)
         {
             if (player->IsSitState())
                 player->SetStandState(UNIT_STAND_STATE_STAND);
-            player->GetMotionMaster()->MoveFollow(patrol, 1.5f, 0.0f);
+            player->GetMotionMaster()->MoveFollow(patrol, 1.5f, 0.0f, MOTION_SLOT_ACTIVE, false, false);
             task.lastAssert = now;
         }
         return true;
@@ -22203,8 +22657,17 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                     {
                         if (player->IsSitState())
                             player->SetStandState(UNIT_STAND_STATE_STAND);
-                        BotDriver::GoTo(player, escort->GetMapId(), escort->GetPositionX(), escort->GetPositionY(),
-                            escort->GetPositionZ(), false);
+                        if (escortDist > 18.0f)
+                        {
+                            BotDriver::DeferLootTarget(player);
+                            player->GetMotionMaster()->MovePoint(0, escort->GetPositionX(), escort->GetPositionY(),
+                                escort->GetPositionZ(), FORCED_MOVEMENT_RUN);
+                        }
+                        else
+                        {
+                            BotDriver::GoTo(player, escort->GetMapId(), escort->GetPositionX(), escort->GetPositionY(),
+                                escort->GetPositionZ(), false);
+                        }
                         task.lastAssert = now;
                     }
                     rt.why = Acore::StringFormat("Escorting {} for \"{}\" (walking after it)", task.targetName,
@@ -22213,33 +22676,44 @@ bool OrderService::StepTask(AdventureGuild& guild, GuildBot& bot, Player* player
                 }
             }
             task.escortWalkUntil = 0;
-            // If MoveFollow stalled behind a rock/corner while the escort walked ahead (> 14 yd), or if the bot is
-            // already catching up via GoTo, refresh direct GoTo toward the escort's live position until back beside it.
+            // Keep mod-playerbots idle on non-combat tasks (no looting, skinning, gathering, or drinking detours)
+            // throughout an escort so fast escorts (e.g. A-Me 01 at 5 yd/s, 50-yd DespawnAtFar leash) never outrun us.
+            if (BotDriver::GetRpgState(player) != RpgState::Rest)
+                BotDriver::Rest(player);
             MovementGeneratorType const botMove = player->GetMotionMaster()->GetCurrentMovementGeneratorType();
-            if (escortDist > 14.0f && (!player->isMoving() || botMove != FOLLOW_MOTION_TYPE) && now - task.lastAssert >= 1500)
+            if (escortDist > 18.0f)
+            {
+                BotDriver::DeferLootTarget(player);
+                BotDriver::PauseAI(player, 2 * IN_MILLISECONDS);
+            }
+            // Prefer live MoveFollow with inheritWalkState=false so the bot always runs at 7 yd/s behind walking
+            // escorts whose speed_walk > 1 (e.g. Q4245 A-Me 01 has SetWalk(true) + speed_walk=2.0 = 5 yd/s, which
+            // outran bots inheriting MOVE_WALK at 2.5 yd/s and despawned at 50 yd). If MoveFollow itself stalls
+            // behind a rock/corner (!player->isMoving()), issue a direct run-speed MovePoint (not BotDriver::GoTo,
+            // which cannot act while PauseAI is active).
+            if (escortDist > 14.0f && botMove == FOLLOW_MOTION_TYPE && !player->isMoving() && now - task.lastAssert >= 1000)
             {
                 if (player->IsSitState())
                     player->SetStandState(UNIT_STAND_STATE_STAND);
-                if (botMove == FOLLOW_MOTION_TYPE)
-                    player->GetMotionMaster()->Clear();
-                BotDriver::GoTo(player, escort->GetMapId(), escort->GetPositionX(), escort->GetPositionY(),
-                    escort->GetPositionZ(), false);
+                player->GetMotionMaster()->Clear();
+                player->GetMotionMaster()->MovePoint(0, escort->GetPositionX(), escort->GetPositionY(),
+                    escort->GetPositionZ(), FORCED_MOVEMENT_RUN);
                 task.lastAssert = now;
                 rt.why = Acore::StringFormat("Escorting {} for \"{}\" (catching up)", task.targetName,
                     QuestTitle(task.questId));
                 return true;
             }
-            if (escortDist <= 12.0f && BotDriver::GetRpgState(player) != RpgState::Rest)
-                BotDriver::Rest(player);
-            if (botMove != FOLLOW_MOTION_TYPE && escortDist <= 14.0f && now - task.lastAssert >= IN_MILLISECONDS)
+            uint32 const followAssertMs = escortDist > 14.0f ? 500 : IN_MILLISECONDS;
+            if (botMove != FOLLOW_MOTION_TYPE && now - task.lastAssert >= followAssertMs)
             {
                 if (player->IsSitState())
                     player->SetStandState(UNIT_STAND_STATE_STAND);
-                player->GetMotionMaster()->MoveFollow(escort, EscortFollowDistance / 2.0f, float(M_PI));
+                player->GetMotionMaster()->MoveFollow(escort, EscortFollowDistance / 2.0f, float(M_PI),
+                    MOTION_SLOT_ACTIVE, false, false);
                 task.lastAssert = now;
             }
             rt.why = Acore::StringFormat("Escorting {} for \"{}\"{}", task.targetName, QuestTitle(task.questId),
-                task.escortMoved ? "" : " (waiting for it to set off)");
+                task.escortMoved ? (escortDist > 14.0f ? " (catching up)" : "") : " (waiting for it to set off)");
             return true;
         }
         case TaskKind::Hold:

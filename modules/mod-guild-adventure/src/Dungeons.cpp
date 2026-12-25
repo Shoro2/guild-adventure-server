@@ -3,6 +3,7 @@
  */
 
 #include "Dungeons.h"
+#include "ClassicNaxx.h"
 #include "CreatureData.h"
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
@@ -197,6 +198,66 @@ void Dungeons::Load()
             // The boss that ends the dungeon comes last, whatever its encounter id (the Stockade lists Dextren Ward
             // after Bazil Thredd, Razorfen Kraul Agathelos after Charlga).
             std::stable_partition(plan.bosses.begin(), plan.bosses.end(), [](DungeonBoss const& boss) { return !boss.last; });
+        }
+
+        // Native Level-60 Classic Naxxramas (map 533): route through the Eastern Plaguelands Plaguewood entrance
+        // (instead of Northrend Dragonblight map 571), inject the Four Horsemen encounter (spell credit in
+        // instance_encounters -> anchored on Sir Zeliek 16063, the last horseman killed), and enforce canonical
+        // wing-by-wing progression order (Arachnid -> Plague -> Military -> Construct -> Frostwyrm Lair).
+        if (dungeon.mapId == ClassicNaxxMapId && IsClassicNaxxActive())
+        {
+            plan.outMap = ClassicNaxxEntranceMap;
+            plan.outX = ClassicNaxxEntranceX;
+            plan.outY = ClassicNaxxEntranceY;
+            plan.outZ = ClassicNaxxEntranceZ;
+            plan.inX = ClassicNaxxInsideX;
+            plan.inY = ClassicNaxxInsideY;
+            plan.inZ = ClassicNaxxInsideZ;
+            plan.inO = ClassicNaxxInsideO;
+            entrance = true;
+
+            constexpr uint32 SirZeliekEntry = 16063;
+            if (std::none_of(plan.bosses.begin(), plan.bosses.end(), [](DungeonBoss const& b) { return b.entry == SirZeliekEntry; }))
+            {
+                if (CreatureTemplate const* proto = sObjectMgr->GetCreatureTemplate(SirZeliekEntry))
+                {
+                    for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+                    {
+                        if (data.mapid != ClassicNaxxMapId || data.id != SirZeliekEntry)
+                            continue;
+                        DungeonBoss horsemen;
+                        horsemen.entry = SirZeliekEntry;
+                        horsemen.spawnId = spawnId;
+                        horsemen.name = "The Four Horsemen";
+                        horsemen.x = data.posX;
+                        horsemen.y = data.posY;
+                        horsemen.z = data.posZ;
+                        plan.bosses.push_back(std::move(horsemen));
+                        break;
+                    }
+                }
+            }
+
+            static uint32 const NaxxWingOrder[] = {
+                15956, 15953, 15952,        // Arachnid Quarter: Anub'Rekhan, Faerlina, Maexxna
+                15954, 15936, 16011,        // Plague Quarter: Noth, Heigan, Loatheb
+                16061, 16060, 16063,        // Military Quarter: Razuvious, Gothik, The Four Horsemen
+                16028, 15931, 15932, 15928, // Construct Quarter: Patchwerk, Grobbulus, Gluth, Thaddius
+                15989, 15990                // Frostwyrm Lair: Sapphiron, Kel'Thuzad
+            };
+            auto rankOf = [](uint32 entry) -> std::size_t
+            {
+                for (std::size_t i = 0; i < std::size(NaxxWingOrder); ++i)
+                    if (NaxxWingOrder[i] == entry)
+                        return i;
+                return std::size(NaxxWingOrder);
+            };
+            std::stable_sort(plan.bosses.begin(), plan.bosses.end(), [&](DungeonBoss const& a, DungeonBoss const& b)
+            {
+                return rankOf(a.entry) < rankOf(b.entry);
+            });
+            for (DungeonBoss& b : plan.bosses)
+                b.last = (b.entry == 15990);
         }
 
         // A wing of a map with several dungeons: the boss that ends this dungeon names it. Its entrance is the one whose
@@ -466,6 +527,21 @@ void Dungeons::Load()
                             Field* point = points->Fetch();
                             stop.route.push_back({ point[0].Get<float>(), point[1].Get<float>(), point[2].Get<float>() });
                         } while (points->NextRow());
+                // If this boss already exists in plan.bosses from DungeonEncounter (e.g. Vaelastrasz the Corrupt 13020,
+                // who is spawned friendly in DB and turns hostile after talking to himself), merge the event talk/route
+                // fields into the existing boss instead of inserting a duplicate stop that double-credits the kill.
+                auto existing = std::find_if(plan.bosses.begin(), plan.bosses.end(),
+                    [&](DungeonBoss const& boss) { return boss.entry == stop.entry; });
+                if (existing != plan.bosses.end())
+                {
+                    existing->talkEntry = stop.talkEntry;
+                    existing->talkOption = stop.talkOption;
+                    existing->follow = stop.follow;
+                    existing->timeout = stop.timeout;
+                    existing->talkSteps = stop.talkSteps;
+                    existing->route = std::move(stop.route);
+                    continue;
+                }
                 auto where = std::find_if(plan.bosses.begin(), plan.bosses.end(), [&](DungeonBoss const& boss) { return beforeBoss && boss.entry == beforeBoss; });
                 if (where != plan.bosses.end())
                     stop.before = where->entry;

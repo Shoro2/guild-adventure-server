@@ -588,7 +588,9 @@ bool GlyphService::CraftForGuild(Player* scribe, std::vector<Player*> const& mem
 bool GlyphService::UseStoredGlyph(Player* bot, std::string& text)
 {
     uint32 const owner = sStorageService.GetStorageOwnerOf(bot);
-    if (!owner || !bot || !bot->IsAlive() || bot->IsInCombat() || bot->GetLevel() < 15)
+    if (!owner || !bot || !bot->IsAlive() || bot->IsInCombat() || bot->GetLevel() < 15 ||
+        bot->IsInFlight() || !bot->m_taxi.empty() || bot->GetTransport() ||
+        bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
         return false;
     if (!sBotSettings.IsOn(bot, Setting::ProfessionsGlyphs))
         return false;
@@ -703,6 +705,9 @@ bool GlyphService::StepApplying(Player* bot)
     char const* why = nullptr;
     if (!bot->IsAlive() || bot->IsInCombat())
         why = "a fight";
+    else if (bot->IsInFlight() || !bot->m_taxi.empty() || bot->GetTransport() ||
+        bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
+        why = "in flight";
     else if (bot->GetActiveSpec() != job.specIndex)
         why = "talent spec changed";
     else if (!job.left)

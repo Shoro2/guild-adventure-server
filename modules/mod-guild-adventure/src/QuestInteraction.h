@@ -178,7 +178,8 @@ namespace GuildAdventure
         // Uses the game object like the client does: a locked one with the character's open-lock spell for its lock type
         // ("Opening", the loot window opens), any other with CMSG_GAMEOBJ_USE.
         // Returns what it did, for the activity log ("open-lock spell 6478 (result 255), loot window yes").
-        std::string UseGameObject(Player* player, GameObject* object);
+        // When `castResult` is provided and an open-lock / key spell was cast, writes its SpellCastResult (255 = OK).
+        std::string UseGameObject(Player* player, GameObject* object, uint32* castResult = nullptr);
         // After UseGameObject on a chest: takes what the bot may loot and closes the loot window like the client. With
         // `neededItem`: when nothing came out although the bot still lacks that item, the chest's loot is made anew at
         // its next opening (the old loot remembers that this character took the quest item before it gave the quest up).

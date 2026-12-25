@@ -284,7 +284,7 @@ sent while the bot is in the world.
 
 ## T2 results (2026-11-10, ga-probe on the integration server)
 
-Run with the unattended client probe (PR #6) on `GAPROBE2` / leader `Probeguild`, intents sent through the
+Run with the unattended client probe (PR #6) on test leader `Probeguild`, intents sent through the
 addon's own `GuildAdventure.Protocol` functions, results checked in the addon state and the database:
 
 | Check | Result |

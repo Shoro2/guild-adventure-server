@@ -10,8 +10,11 @@
 #include "Farming.h"
 #include "Fishing.h"
 #include "Glyphs.h"
+#include "Group.h"
+#include <memory>
 #include "OrderService.h"
 #include "BotDriver.h"
+#include "GearPlans.h"
 #include "BotSettings.h"
 #include "Chat.h"
 #include "Creature.h"
@@ -406,6 +409,132 @@ std::vector<LootLogEntry> LootService::TakeNewLog(uint32 owner)
 // Loot routing
 // ---------------------------------------------------------------------------------------------------------------
 
+uint32 LootService::ChooseTokenReward(Player* bot, uint32 token)
+{
+    if (!bot || !BotDriver::GetAI(bot))
+        return 0;
+    uint32 pick = 0;
+    float bestGain = 0.0f;
+    int bestPriority = 0;
+    std::unordered_set<uint32> seen;
+    auto wornScore = [bot](uint8 slot)
+    {
+        Item* worn = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        return worn ? BotDriver::ItemScore(bot, worn->GetEntry(), worn->GetItemRandomPropertyId()) : 0.0f;
+    };
+    for (auto const& choice : StorageService::TokenRewards(token))
+    {
+        if ((choice.classes && !(choice.classes & bot->getClassMask())) ||
+            (choice.races && !(choice.races & bot->getRaceMask())) || !seen.insert(choice.item).second)
+            continue;
+        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(choice.item);
+        if (!proto || bot->CanUseItem(proto) != EQUIP_ERR_OK || bot->HasItemCount(choice.item, 1, true) ||
+            !BotDriver::IsUpgrade(bot, choice.item, 0))
+            continue;
+        uint8 const slot = bot->FindEquipSlot(proto, NULL_SLOT, true);
+        if (slot >= EQUIPMENT_SLOT_END)
+            continue;
+        // ItemScore uses the active talent tree and the active tank/healing set.
+        // Compare gains, not absolute scores across unrelated slots (AQ bindings).
+        float old = wornScore(slot);
+        if (proto->InventoryType == INVTYPE_FINGER)
+            old = std::min(wornScore(EQUIPMENT_SLOT_FINGER1), wornScore(EQUIPMENT_SLOT_FINGER2));
+        if (proto->InventoryType == INVTYPE_2HWEAPON && !bot->CanTitanGrip())
+            old += wornScore(EQUIPMENT_SLOT_OFFHAND);
+        float const gain = BotDriver::ItemScore(bot, choice.item, 0) - old;
+        int const priority = GearPlan::Priority(bot, proto);
+        if (priority > bestPriority || (priority == bestPriority &&
+            (gain > bestGain || (gain == bestGain && pick && choice.item < pick))))
+        {
+            bestPriority = priority;
+            pick = choice.item;
+            bestGain = gain;
+        }
+    }
+    return pick;
+}
+
+bool LootService::VoteToken(Player* bot, Roll const* roll)
+{
+    if (!bot || !roll || !bot->IsInWorld() || !bot->GetGroup() || !bot->GetMap()->IsRaid() || roll->itemCount != 1 ||
+        StorageService::TokenRewards(roll->itemid).empty() || !IsAIPlayed(bot) || !sStorageService.GetOwnerOf(bot))
+        return false;
+    ObjectGuid const guid = bot->GetGUID();
+    auto const vote = roll->playerVote.find(guid);
+    if (vote == roll->playerVote.end() || vote->second != NOT_EMITED_YET)
+        return true;
+    ObjectGuid const key = roll->itemGUID;
+    ItemPosCountVec dest;
+    uint32 const reward = bot->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, roll->itemid, 1) == EQUIP_ERR_OK
+        ? ChooseTokenReward(bot, roll->itemid) : 0;
+    if (reward)
+    {
+        uint32 const now = getMSTime();
+        std::lock_guard<std::mutex> lock(_queueLock);
+        auto& pending = _tokenVotes[guid];
+        for (auto it = pending.begin(); it != pending.end(); )
+            if (getMSTimeDiff(it->second.at, now) > 90000)
+                it = pending.erase(it);
+            else
+                ++it;
+        pending[key] = {now, roll->itemid, reward};
+        LOG_INFO("module.ga.activity", "activity: {} needs raid token {} for item {} (active tree {})",
+            bot->GetName(), roll->itemid, reward, uint32(BotDriver::SpecTab(bot)));
+    }
+    // CountRollVote can synchronously award the item and destroy the roll.
+    bot->GetGroup()->CountRollVote(guid, key, reward ? NEED : PASS);
+    return true;
+}
+
+bool LootService::QueueTokenAward(Player* bot, Item* item, uint32 count, Roll const* roll)
+{
+    if (!roll || count != 1 || item->GetEntry() != roll->itemid || !IsAIPlayed(bot))
+        return false;
+    std::lock_guard<std::mutex> lock(_queueLock);
+    auto player = _tokenVotes.find(bot->GetGUID());
+    if (player == _tokenVotes.end())
+        return false;
+    auto choice = player->second.find(roll->itemGUID);
+    if (choice == player->second.end() || choice->second.token != roll->itemid ||
+        getMSTimeDiff(choice->second.at, getMSTime()) > 90000)
+        return false;
+    _queue.push_back({bot->GetGUID(), item->GetGUID(), 1, roll->itemid, choice->second.reward});
+    player->second.erase(choice);
+    return true;
+}
+
+namespace
+{
+    // Match the core's summon-change-item operation. Preflight the exact slot and allocate
+    // the replacement before consuming the token. Never touch the remaining units of a stack.
+    Item* ExchangeWonToken(Player* player, Item* token, uint32 reward)
+    {
+        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(reward);
+        if (!proto || !player->IsInventoryPos(token->GetPos()) || token->IsInTrade() ||
+            player->HasItemCount(reward, 1, true) || player->CanUseItem(proto) != EQUIP_ERR_OK)
+            return nullptr;
+        ItemPosCountVec dest;
+        if (token->GetCount() > 1)
+        {
+            if (player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, reward, 1) != EQUIP_ERR_OK)
+                return nullptr;
+            Item* piece = player->StoreNewItem(dest, reward, true);
+            if (piece)
+            {
+                uint32 one = 1;
+                player->DestroyItemCount(token, one, true);
+            }
+            return piece;
+        }
+        std::unique_ptr<Item> piece(Item::CreateItem(reward, 1, player));
+        if (!piece || player->CanStoreItem(token->GetBagSlot(), token->GetSlot(), dest, piece.get(), true) != EQUIP_ERR_OK ||
+            dest.size() != 1 || dest.front().pos != token->GetPos())
+            return nullptr;
+        player->DestroyItem(token->GetBagSlot(), token->GetSlot(), true);
+        return player->StoreItem(dest, piece.release(), true);
+    }
+}
+
 void LootService::OnLooted(Player* player, Item* item, uint32 count)
 {
     if (!player || !item || !IsModuleEnabled() || !GetSettings().lootFilterEnable)
@@ -720,13 +849,18 @@ uint32 LootService::SweepBags(Player* player)
 
 namespace
 {
-    // Whether a quest in the character's log asks for this item (open, or complete and not handed in yet: the items
-    // are handed in with it). No counting: looted items join the stack in the bags, and the filter sees the stack.
+    // Whether a quest in the character's log (or a transitive provider sub-quest of an open quest) still needs THIS
+    // specific item copy/stack (capped to the required count so unstackable gear/quest items such as Twilight Cultist
+    // Robe 20407 for Quest 8574 -> 8829 are never hoarded 5-10x in bags, and redundant extra stacks beyond the quest
+    // requirement pass cleanly to the loot filter / guild storage).
     // (skipLeftAlone: not a quest the planner leaves alone, for a character the AI plays: nothing works on it, and the
     // Arcane Crystals a hunter gathered stayed in its bags for the attunement to Naxxramas, round 179.)
     bool NeededForQuest(Player* player, Item* item, bool skipLeftAlone = false)
     {
+        if (!player || !item)
+            return false;
         uint32 const entry = item->GetEntry();
+        uint32 totalNeeded = 0;
         for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
         {
             uint32 const questId = player->GetQuestSlotQuestId(slot);
@@ -740,23 +874,53 @@ namespace
             Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
             if (!quest)
                 continue;
+            uint32 questNeed = 0;
+            if (quest->GetSrcItemId() == entry)
+                questNeed = std::max<uint32>(questNeed, std::max<uint32>(1u, quest->GetSrcItemCount()));
             for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
                 if (quest->RequiredItemId[i] == entry && quest->RequiredItemCount[i])
-                    return true;
+                    questNeed = std::max<uint32>(questNeed, quest->RequiredItemCount[i]);
+            for (uint8 i = 0; i < QUEST_SOURCE_ITEM_IDS_COUNT; ++i)
+                if (quest->ItemDrop[i] == entry)
+                    questNeed = std::max<uint32>(questNeed, std::max<uint32>(1u, quest->ItemDropQuantity[i]));
             // Also keep items required by transitive provider sub-quests of this open quest (e.g. Scourgestones
             // for Argent Dawn Valor Tokens, Elemental Charms for Essence of the Exile, Hops for Thunderbrew Lager,
-            // Power Crystals for Un'Goro Crystal Pylons) so the loot filter / reputation turn-in sweep does not
-            // move them into guild storage or sell them before the sub-quest can be turned in.
+            // Power Crystals for Un'Goro Crystal Pylons, Twilight Cultist Robe for The Ultimate Deception), capped
+            // to the required count so unstackable items are never hoarded beyond what the sub-quest asks for.
             if (status == QUEST_STATUS_INCOMPLETE)
             {
                 std::vector<uint32> subQuests;
                 std::unordered_set<uint32> protectedItems;
-                QuestSupport::CollectTransitiveProviderSubQuests(player, questId, subQuests, protectedItems);
-                if (protectedItems.count(entry))
-                    return true;
+                std::unordered_map<uint32, uint32> protectedCounts;
+                QuestSupport::CollectTransitiveProviderSubQuests(player, questId, subQuests, protectedItems, &protectedCounts);
+                if (auto const cit = protectedCounts.find(entry); cit != protectedCounts.end())
+                    questNeed = std::max<uint32>(questNeed, cit->second);
+                else if (protectedItems.count(entry))
+                    questNeed = std::max<uint32>(questNeed, 1u);
             }
+            totalNeeded += questNeed;
         }
-        return false;
+        if (!totalNeeded)
+            return false;
+
+        // Deterministic total order over copies of `entry` in bags by ObjectGuid ascending (older copies have lower
+        // GUIDs, freshly looted copies have higher GUIDs): protect only the first `totalNeeded` units across bags so
+        // copy #1 stays safe for the quest while excess copies (#2..#10) or redundant extra stacks flow through the
+        // normal loot filter into Guild Storage / vendor both on fresh loot and during bag sweeps.
+        ObjectGuid const selfGuid = item->GetGUID();
+        uint32 keptBefore = 0;
+        auto countEarlier = [&](Item const* other)
+        {
+            if (other && other != item && other->GetEntry() == entry && other->GetGUID() < selfGuid)
+                keptBefore += other->GetCount();
+        };
+        for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+            countEarlier(player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
+        for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END; ++bagSlot)
+            if (Bag const* bag = player->GetBagByPos(bagSlot))
+                for (uint32 slot = 0; slot < bag->GetBagSize(); ++slot)
+                    countEarlier(bag->GetItemByPos(uint8(slot)));
+        return keptBefore < totalNeeded;
     }
 }
 
@@ -773,10 +937,33 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
     if (!item || item->IsEquipped() || item->GetOwnerGUID() != player->GetGUID())
         return;
 
+    if (looted.reward && !fromBags && item->GetEntry() == looted.token && looted.count == 1)
+    {
+        if (Item* gear = ExchangeWonToken(player, item, looted.reward))
+        {
+            item = gear;
+            player->SendNewItem(gear, 1, true, false);
+            LOG_INFO("module.ga.activity", "activity: {} exchanged one won raid token {} for {} ({})",
+                player->GetName(), looted.token, gear->GetTemplate()->Name1, looted.reward);
+        }
+        else
+            LOG_INFO("module.ga.activity", "activity: {} kept raid token {} because item {} no longer fits",
+                player->GetName(), looted.token, looted.reward);
+        sStorageService.MarkUnworn(player, item, "won in a roll");
+        sDungeonHistory.OnGroupRollWon(player, item, 1, uint8(NEED));
+        if (!GetSettings().lootFilterEnable)
+            return;
+    }
     GuildLoot& guild = Guild(owner);
     bool const ai = IsAIPlayed(player);
     uint32 const itemEntry = item->GetEntry();
     uint32 const lootedCount = looted.count ? std::min<uint32>(looted.count, item->GetCount()) : item->GetCount();
+    if (ai && GearPlan::KeepCopy(player, item))
+    {
+        if (!fromBags && Farming::IsOrderItem(player->GetGUID(), itemEntry))
+            sOrderService.OnFarmLoot(player->GetGUID(), itemEntry, lootedCount);
+        return;
+    }
     // Even if the guild turned its loot filter off, farm order progress and farmed containers (FA-5) still act.
     if (!guild.settings.filterEnabled)
     {
@@ -820,6 +1007,23 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
     // While fishing, the bot's real combat weapon and off-hand sit in its bags: leave hand gear alone during bag sweeps.
     if (fromBags && Fishing::HasPoleEquipped(player) && Fishing::IsHandGear(item->GetTemplate()))
         return;
+    // Authentic Classic raid items carried in bags: keep Hourglass Sand (19183) and swapped cloaks (15138 / regular
+    // back-slot piece) inside Blackwing Lair, and keep Tome of Tranquilizing Shot (16665) on Hunters until learned.
+    if (fromBags && ai)
+    {
+        if (player->GetMapId() == 469)
+        {
+            if (facts.entry == 19183 || facts.entry == 15138)
+                return;
+            if (item->GetTemplate()->InventoryType == INVTYPE_CLOAK &&
+                (player->HasItemCount(15138, 1, false) ||
+                    (player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_BACK) &&
+                        player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_BACK)->GetEntry() == 15138)))
+                return;
+        }
+        if (facts.entry == 16665 && player->getClass() == CLASS_HUNTER && !player->HasSpell(19801))
+            return;
+    }
     // A container a bot loots (a clam, a bag of loot, a crate, a lockbox it can pick) is opened at once (the owner,
     // 2026-11-13: [quote left out]): what comes out is loot like any other and comes back through the filter. One it cannot open right now (a
     // fight, full bags) waits in its bags for the next look (OpenContainersStep). A lockbox it cannot pick, and a
@@ -865,7 +1069,13 @@ void LootService::Process(Looted const& looted, std::unordered_map<ObjectGuid, C
     // bot killed twelve boars for them and every snout went into the storage). For a character the AI plays always;
     // for the owner's own character unless a rule of his decided.
     // (A deck an open quest of the bot hands in stays with it: its quest comes first, as for any item.)
-    if (darkmoon && !NeededForQuest(player, item, ai))
+    if (looted.reward && itemEntry == looted.reward)
+    {
+        action = LR::ActionKeep;
+        why = "won for its active specialization";
+        sRoleService.LookSoon(player->GetGUID());
+    }
+    else if (darkmoon && !NeededForQuest(player, item, ai))
     {
         action = LR::ActionStore;
         why = item->GetTemplate()->StartQuest ? "a Darkmoon deck" : "a Darkmoon card";
@@ -1117,6 +1327,13 @@ char const* LootService::WornGearKeeps(Player* player, Item* item) const
         return "not in its bags";
     if (!item->IsSoulBound() || item->IsBoundAccountWide())
         return "not soulbound";
+    // Its stat score is low, but the wearer needs the bound cloak again on every BWL lockout.
+    if (proto->ItemId == 15138)
+        return "Shadow Flame protection";
+    if (player->GetMapId() == 469 && proto->InventoryType == INVTYPE_CLOAK)
+        if (Item const* back = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_BACK);
+            back && back->GetEntry() == 15138)
+            return "the normal cloak for after Blackwing Lair";
     if ((proto->Class != ITEM_CLASS_WEAPON && proto->Class != ITEM_CLASS_ARMOR) || proto->InventoryType == INVTYPE_NON_EQUIP)
         return "no weapon or armour";
     if (proto->Quality != ITEM_QUALITY_UNCOMMON && proto->Quality != ITEM_QUALITY_RARE)
@@ -1148,6 +1365,8 @@ char const* LootService::WornGearKeeps(Player* player, Item* item) const
     if (sOrderService.IsFishingWeapon(player->GetGUID(), item->GetGUID()) ||
         (Fishing::HasPoleEquipped(player) && Fishing::IsHandGear(proto)))
         return "fishing: hand gear stays until the pole is put away";
+    if (GearPlan::KeepCopy(player, item))
+        return "gear plan";
     if (BotDriver::WantsItem(player, item))
         return "it would wear it";
     if (sRoleService.Wants(player, item) || sRoleService.IsRoleUpgrade(player, proto->ItemId, randomProperty))
@@ -1329,8 +1548,8 @@ namespace
         return protectedItems.count(entry) != 0;
     }
 
-    // How many of the item the quests in the character's log ask for (the most any one asks for); none when a quest
-    // hands it out or a provider sub-quest needs it (then every copy stays).
+    // How many of the item the quests in the character's log (or their transitive provider sub-quests) ask for;
+    // returns 0 only when a logged quest hands it out as a source/drop item with no fixed cap.
     uint32 CountAskedByLog(Player* player, uint32 entry)
     {
         uint32 most = 0;
@@ -1348,6 +1567,12 @@ namespace
                 if (quest->RequiredItemId[i] == entry)
                     most = std::max<uint32>(most, quest->RequiredItemCount[i]);
         }
+        std::vector<uint32> subQuests;
+        std::unordered_set<uint32> protectedItems;
+        std::unordered_map<uint32, uint32> protectedCounts;
+        QuestSupport::CollectTransitiveProviderSubQuests(player, 0, subQuests, protectedItems, &protectedCounts);
+        if (auto const cit = protectedCounts.find(entry); cit != protectedCounts.end())
+            most = std::max<uint32>(most, cit->second);
         return most;
     }
 }
@@ -1659,9 +1884,11 @@ bool LootService::IsJunkKind(ItemTemplate const* proto, int32 maxQuality) const
 {
     if (!proto || maxQuality < 0 || int32(proto->Quality) > maxQuality || !proto->SellPrice)
         return false;
-    // Never: quest items, keys, tools (pick, knife, rod), reputation turn-ins / raid tokens, crafting materials and what a quest asks for.
+    // Never: quest items, keys, tools (pick, knife, rod), reputation turn-ins / raid tokens, Classic raid utility
+    // items (Onyxia Scale Cloak 15138, Tome of Tranquilizing Shot 16665, Hourglass Sand 19183), crafting materials and what a quest asks for.
     if (proto->Class == ITEM_CLASS_QUEST || proto->Class == ITEM_CLASS_KEY || proto->Bonding == BIND_QUEST_ITEM
         || proto->Bonding == BIND_QUEST_ITEM1 || proto->StartQuest || proto->TotemCategory || Professions::IsTool(proto->ItemId)
+        || proto->ItemId == 15138 || proto->ItemId == 16665 || proto->ItemId == 19183
         || StorageService::IsSetToken(proto->ItemId) || StorageService::IsReputationTurnIn(proto->ItemId) || _neededItems.count(proto->ItemId))
         return false;
     // Grey: everything else only a vendor pays for.
@@ -1689,6 +1916,9 @@ bool LootService::IsJunkKind(ItemTemplate const* proto, int32 maxQuality) const
 
 bool LootService::WornByGuild(uint32 owner, ItemTemplate const* proto, int32 randomProperty)
 {
+    if (uint32 copies = GearPlan::CopiesForGuild(owner, proto->ItemId);
+        copies && sStorageService.GetAmountOfEntry(owner, proto->ItemId) <= copies)
+        return true;
     uint32 const now = getMSTime();
     uint64 const key = (uint64(owner) << 32) | proto->ItemId;
     auto cached = _wornCache.find(key);

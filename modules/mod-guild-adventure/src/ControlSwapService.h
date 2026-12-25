@@ -173,7 +173,7 @@ public:
     // success the request is queued and advanced in the next Update; the outcome arrives as a SwapEvent. 'mode'
     // picks the client path; nullopt uses GuildAdventure.Swap.Path.
     GuildAdventure::SwapRequestResult RequestSwap(WorldSession* owner, ObjectGuid target,
-        std::optional<GuildAdventure::SwapPathMode> mode = std::nullopt);
+        std::optional<GuildAdventure::SwapPathMode> mode = std::nullopt, bool watchTarget = false);
     // The phase of the owner's swap, nullopt when none is in progress.
     [[nodiscard]] std::optional<GuildAdventure::SwapPhase> GetSwapPhase(uint32 ownerAccountId) const;
     [[nodiscard]] std::string DescribeState(uint32 ownerAccountId) const;
@@ -262,6 +262,7 @@ private:
         uint32 token = 0;           // ties async query results to this swap and target
         GuildAdventure::SwapPathMode mode = GuildAdventure::SwapPathMode::Relog;
         GuildAdventure::SwapPath path = GuildAdventure::SwapPath::Relog;
+        bool watchTarget = false; // Explicit View request for this target only.
 
         bool enumReady = false;
         std::vector<uint8> enumRow; // the target's SMSG_CHAR_ENUM row (Player::BuildEnumData)

@@ -39,6 +39,7 @@
 #include <vector>
 
 class Creature;
+class Roll;
 class Item;
 class Player;
 struct ItemTemplate;
@@ -105,6 +106,9 @@ public:
 
     // Hook (any thread): a character looted an item (Player::StoreLootItem, auto loot).
     void OnLooted(Player* player, Item* item, uint32 count = 0);
+    static uint32 ChooseTokenReward(Player* bot, uint32 token);
+    bool VoteToken(Player* bot, Roll const* roll);
+    bool QueueTokenAward(Player* bot, Item* item, uint32 count, Roll const* roll);
     // Bag sweep (world thread): every item in the bags of a character the AI plays goes through the loot filter as if
     // it had just been looted (what it carried from before, what it was given). Runs by itself for AI-played guild
     // characters whose bags fill up (Update); returns how many stacks it looked at.
@@ -279,6 +283,8 @@ private:
         ObjectGuid character;
         ObjectGuid item;
         uint32 count = 0; // newly looted quantity (0 = fall back to item->GetCount())
+        uint32 token = 0;
+        uint32 reward = 0;
     };
 
     // What the owner's own character looted in one tick, for one chat line.
@@ -325,6 +331,14 @@ private:
 
     mutable std::mutex _queueLock;
     std::vector<Looted> _queue;
+    struct TokenVote
+    {
+        uint32 at;
+        uint32 token;
+        uint32 reward;
+    };
+    // A roll can finish inside CountRollVote. Record the choice before voting and release the lock.
+    std::unordered_map<ObjectGuid, std::unordered_map<ObjectGuid, TokenVote>> _tokenVotes;
 
     // The auto loot switch per owner, read on map threads.
     mutable std::mutex _autoLootLock;

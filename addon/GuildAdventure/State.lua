@@ -435,6 +435,14 @@ end
 
 function State.SetDungeonRuns(list)
     State.dungeonRuns = list or {}
+    GA.Fire("DUNGEON_RUNS")
+end
+
+function State.IsRaidRun(run)
+    if not run then return false end
+    local plan = State.dungeons and State.dungeons[run.d]
+    if plan and plan.raid ~= nil then return plan.raid end
+    return #(run.m or {}) >= 5
 end
 
 function State.SetDungeonHistory(list)

@@ -4,6 +4,8 @@
 
 #include "Farming.h"
 #include "BotSettings.h"
+#include "ClassicOnyxia.h"
+#include "ClassicNaxx.h"
 #include "CraftOrders.h"
 #include "Creature.h"
 #include "CreatureData.h"
@@ -374,8 +376,10 @@ void Farming::Load()
 
     for (auto const& [entry, cinfo] : *sObjectMgr->GetCreatureTemplates())
     {
-        if (cinfo.lootid)
-            _creaturesOfLoot[cinfo.lootid].push_back(entry);
+        uint32 lootId = (entry == ClassicOnyxiaEntry && IsClassicOnyxiaActive()) ? ClassicOnyxiaLootId : cinfo.lootid;
+        lootId = ClassicNaxxCreatureLootId(entry, lootId);
+        if (lootId)
+            _creaturesOfLoot[lootId].push_back(entry);
         if (cinfo.SkinLootId && cinfo.GetRequiredLootSkill() == SKILL_SKINNING)
             _creaturesOfSkinLoot[cinfo.SkinLootId].push_back(entry);
     }

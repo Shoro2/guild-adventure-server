@@ -9,6 +9,7 @@
 #include "GameObject.h"
 #include "GameTime.h"
 #include "Group.h"
+#include "InstanceScript.h"
 #include "Item.h"
 #include "ItemTemplate.h"
 #include "Log.h"
@@ -341,6 +342,14 @@ void DungeonHistoryService::RecordBossKill(uint32 runId, uint32 bossEntry, std::
     RecordBossKillLocked(it->second, bossEntry, bossName, wipesBefore, nowUnix);
 }
 
+bool DungeonHistoryService::HasBossKill(uint32 runId, uint32 instanceId, uint32 bossEntry)
+{
+    std::lock_guard<std::mutex> guard(_lock);
+    auto const it = _active.find(runId);
+    return instanceId && it != _active.end() && it->second.instanceId == instanceId &&
+        it->second.recordedBosses.count(bossEntry);
+}
+
 void DungeonHistoryService::RecordWipe(uint32 runId, std::string const& fallbackKiller)
 {
     if (!runId)
@@ -396,15 +405,15 @@ void DungeonHistoryService::RecordWipe(uint32 runId, std::string const& fallback
     FlushSummaryLocked(run, nowUnix);
 }
 
-void DungeonHistoryService::EndRun(uint32 runId, DH::Outcome outcome, std::string const& outcomeText)
+std::optional<uint16> DungeonHistoryService::EndRun(uint32 runId, DH::Outcome outcome, std::string const& outcomeText)
 {
     if (!runId)
-        return;
+        return std::nullopt;
     uint32 const nowUnix = uint32(GameTime::GetGameTime().count());
     std::lock_guard<std::mutex> guard(_lock);
     auto it = _active.find(runId);
     if (it == _active.end())
-        return;
+        return std::nullopt;
     ActiveRun& run = it->second;
     run.summary.endedAt = nowUnix;
     run.summary.durationSec = nowUnix >= run.summary.startedAt ? (nowUnix - run.summary.startedAt) : 0;
@@ -418,7 +427,9 @@ void DungeonHistoryService::EndRun(uint32 runId, DH::Outcome outcome, std::strin
         if (mit != _byMember.end() && mit->second == runId)
             _byMember.erase(mit);
     }
+    uint16 const bossesKilled = run.summary.bossesKilled;
     _active.erase(it);
+    return bossesKilled;
 }
 
 DungeonHistoryService::ActiveRun* DungeonHistoryService::FindActiveForPlayerLocked(Player const* player, bool requireSameMap)
@@ -439,6 +450,21 @@ DungeonHistoryService::ActiveRun* DungeonHistoryService::FindActiveForPlayerLock
     return &run;
 }
 
+std::optional<DungeonHistoryService::LiveView> DungeonHistoryService::ReadLiveView(uint32 ownerAccount, Player const* member)
+{
+    std::lock_guard<std::mutex> guard(_lock);
+    ActiveRun* run = FindActiveForPlayerLocked(member);
+    if (!run || run->summary.ownerAccount != ownerAccount || !run->members.count(member->GetGUID()))
+        return std::nullopt;
+
+    LiveView result;
+    result.summary = run->summary;
+    for (auto it = run->loot.rbegin(); it != run->loot.rend() && result.epics.size() < 3; ++it)
+        if (it->quality == ITEM_QUALITY_EPIC || it->quality == ITEM_QUALITY_LEGENDARY)
+            result.epics.push_back(*it);
+    return result;
+}
+
 void DungeonHistoryService::OnCreatureKilled(Player* killer, Creature* killed)
 {
     if (!killer || !killed || !killer->GetMap() || !killer->GetMap()->IsDungeon())
@@ -453,7 +479,17 @@ void DungeonHistoryService::OnCreatureKilled(Player* killer, Creature* killed)
         return;
 
     uint32 const entry = killed->GetEntry();
-    if (run->planBossEntries.count(entry) || killed->IsDungeonBoss() || killed->isWorldBoss())
+    // Killing Razorgore while eggs remain resets the event. The kill hook
+    // can run before JustDied, so check the eggs rather than the boss flag.
+    if (entry == 12435 && killed->GetMapId() == 469)
+        if (InstanceScript* script = killed->GetInstanceScript(); script && script->GetData(2 /* DATA_EGG_EVENT */) != DONE)
+            return;
+    // A raid plan counts encounters. An extra world-boss unit (Vek'lor,
+    // the Eye of C'Thun, a second member of a council) is still a kill in
+    // the trace, but must not increase the history or spectator numerator.
+    bool const planned = run->planBossEntries.count(entry) != 0;
+    bool const useFlags = !run->summary.isRaid || run->planBossEntries.empty();
+    if (planned || (useFlags && (killed->IsDungeonBoss() || killed->isWorldBoss())))
     {
         std::string bossName;
         if (auto nameIt = run->planBossNames.find(entry); nameIt != run->planBossNames.end() && !nameIt->second.empty())

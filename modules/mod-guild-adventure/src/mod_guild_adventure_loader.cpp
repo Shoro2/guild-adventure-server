@@ -4,6 +4,8 @@
  */
 
 void AddGuildAdventureWorldScripts();
+void AddGuildAdventureClassicOnyxiaScripts();
+void AddGuildAdventureClassicNaxxScripts();
 void AddGuildAdventureControlSwapScripts();
 void AddGuildAdventureCommandScripts();
 void AddGuildAdventureRosterScripts();
@@ -25,6 +27,7 @@ void AddGuildAdventureAmmoScripts();
 void AddGuildAdventurePoisonsScripts();
 void AddGuildAdventurePerfScripts();
 void AddGuildAdventureRaidScripts();
+void AddGuildAdventureRaidTraceScripts();
 void AddGuildAdventureFightProfileScripts();
 void AddGuildAdventureStatWeightsScripts();
 void AddGuildAdventureGlyphScripts();
@@ -34,6 +37,9 @@ void AddGuildAdventureGlyphScripts();
 void Addmod_guild_adventureScripts()
 {
     AddGuildAdventureWorldScripts();
+    // Native Level-60 40-player Onyxia's Lair and Naxxramas (before Readiness/Dungeons/Farming so sMapDifficultyMap is updated first).
+    AddGuildAdventureClassicOnyxiaScripts();
+    AddGuildAdventureClassicNaxxScripts();
     AddGuildAdventureControlSwapScripts();
     AddGuildAdventureCommandScripts();
     // Guild management (roster, progression, offline window, GADV protocol). Registered after the take-control
@@ -75,6 +81,7 @@ void Addmod_guild_adventureScripts()
     AddGuildAdventurePerfScripts();
     // Raid mechanics the core leaves out (Poisonous Blood of Hakkar's Sons; OrderDungeons.cpp).
     AddGuildAdventureRaidScripts();
+    AddGuildAdventureRaidTraceScripts();
     // Fight profiles: the bots' combat logic as profiles (FightProfiles.h, docs/fight-profiles.md).
     AddGuildAdventureFightProfileScripts();
     // Configurable gear stat weights (.ga statweights, StatWeights.h).

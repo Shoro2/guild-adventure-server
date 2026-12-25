@@ -801,7 +801,7 @@ DHIST_END
 | `d`, `dn`, `raid` | int, str, bool | dungeon/raid id, name, and raid flag |
 | `lg`, `ln` | int, str | group leader guid and name |
 | `st`, `et`, `dur` | int | start unix time, end unix time (`0` = running), duration in seconds |
-| `out`, `ot` | int, str | outcome (`0` running, `1` completed, `2` wiped, `3` stopped, `4` failed) and reason text |
+| `out`, `ot` | int, str | outcome (`0` running, `1` completed, `2` wiped, `3` stopped, `4` failed, `5` partial — bosses killed without defeating the end boss) and reason text |
 | `bk`, `bt`, `tk` | int | bosses killed, bosses total, trash mobs killed |
 | `dt`, `wt`, `gc`, `lc`, `rc` | int | total deaths, total wipes, looted gold in copper, loot entry count, roster player count |
 
@@ -1175,6 +1175,38 @@ docs/storage.md "Containers") · `8` bought at a vendor for the shopping list (`
     uses them to identify the played character.
   A failed swap ends with `CONTROL_STATE^busy=0` and the old `g`, plus an `EVENT INFO` that
   says why.
+- **Raid tank view.** The active run's **Watch tank** and the raid leader's roster
+  **View** use `CONTROL_TAKE^g=<DRUN.g>^watch=1`. This optional flag requests Watch
+  after the usual guarded handover even if automatic Watch on swap is disabled.
+  Selecting a different character at the character screen clears the request.
+  A queued combat retry expires when the originating run ends or changes.
+  After the handshake, a matching raid leader in `DRUNS` and a confirmed
+  `CONTROL_STATE^watch=1` allow the client to subscribe to its own character.
+  This also works when the owner was already watching the tank.
+- **Spectator view** (`UI/Spectator.lua`). `OBSERVE^g=<bot GUID counter>` subscribes the current
+  owner session to one of its AI-driven roster bots. Zero stops it. The server validates the owner and
+  bot on every update. It replies with `OBS_VIEW` then `ACK`, or `OBSERVE_REFUSED` / `BAD_REQUEST`.
+  Each snapshot replaces the previous one every 400 ms. `g=0` clears the display. Changes of character,
+  a new handshake, loss of the bot or an invalidated camera end observation. A switch between two valid
+  bots sends the new snapshot directly. When the observed bot dies and loses Bind Sight, the HUD
+  stays open in remote mode. The server releases the viewer and restores the previous target. When
+  the bot revives, the server retries the camera once if the viewer stayed idle in the same instance.
+  A remote-only subscription never requests a camera on revival.
+  - `self=1` is the watched roster bot on its owner's session. The server requires
+    active Watch on every update. It sends the HUD and visible target to the
+    client without Bind Sight, selection changes on the AI, or another player.
+    Hiding the panel leaves the subscription and Watch active. Taking over or
+    leaving the character ends it.
+  - For other bots the identity and target fields are `g,name,cam,target,tg,thp`. The client treats the full hex GUID `tg`
+    as text. `cam=1` uses Bind Sight and mirrors the server selection on the viewer. CP-5 capability
+    `0x8` also sends `VIEW_TARGET` to build 5 for the visible native target. `cam=0` is read-only
+    telemetry, including during remote play. Neither mode joins the raid or takes the bot's controls.
+  - Group fields are `bars,alive,count,combat,seconds`. Each semicolon-terminated row is
+    `guid,name,class,healthPct,manaPct,inCombat`, capped at 40, with -1 for no mana and 0 HP for dead.
+    The timer starts with the first observed combat frame and resumes from zero after a 3.5 s gap.
+  - Up to two current bosses use `boss1,hp1,boss2,hp2`. Active run fields are
+    `run,zone,down,total,deaths,wipes`. Up to three drops have `itemN,lootN,qN,whoN` for item entry,
+    name, quality and winner in reverse chronological order.
 - **Watch mode** (`docs/take-control.md` §5.12; as built 2026-11-12). `CONTROL_WATCH^on=1` while
   the client plays one of the owner's guild bots, or the leader once it has an order (2026-11-12,
   docs/orders.md "The leader"): the server gives that character a bot AI that
@@ -1273,6 +1305,35 @@ The addon renders a persistent `"Report a Bug"` button at the top of the screen 
 - **Storage category `glyphs`:** `StorageCategory()` maps `ITEM_CLASS_GLYPH` (`16`) to `"glyphs"` (subtype labels map `SubClass` `1..11` to class names).
 
 ---
+
+## 11e. Gear plans
+
+`GEAR_PLAN` carries a request ID `r`, an owned roster bot `g`, a profile `p` (0 main,
+1 dungeon and raid) and an action `a`. All successful actions send `GPLAN` then `ACK`.
+Invalid plans get `ERROR` with code `GEAR_INVALID` and an explanation.
+
+| Action | Additional fields | Effect |
+|---|---|---|
+| read | — | Current plan, preview and class templates |
+| search | `slot`, `q` | Up to 24 item or set matches. Slot -1 searches sets |
+| preview | `pins`, `goals` | Validate and solve the draft without writing |
+| save | `pins`, `goals` | Replace that profile. Empty fields clear it |
+| template | `pins`, `goals`, `name` | Create an independent copy for the guild, class and profile |
+| delete | `name` | Delete only the named template |
+
+`pins` contains comma-separated `slot:itemEntry` pairs. Slots use core equipment indices
+0–17 excluding shirt (3). `goals` contains up to four distinct comma-separated
+`itemSet:pieces:exact:requiredMask` tuples. A zero exact flag means a minimum.
+Each required slot sets bit `1 << slot`. The item set IDs refer to ItemSet.dbc.
+For example, `201:3:0:1,210:2:1:4` requests at least three Arcanist pieces including
+the head and exactly two Netherwind pieces including the shoulders. Names are 1–40 ASCII
+letters, digits, spaces, underscores or hyphens, with no leading or trailing space.
+
+`GPLAN_BEGIN` echoes `r,g,p,a` and the relevant plan fields or search slot.
+`GPSLOT` has `slot,w,wn,ws` for current equipment and optional `id,n,set,status,source,farm`
+for a planned piece. `GPSET` carries `id,n,mask,bonus` (eligible slots and thresholds).
+`GPTPL` carries `n,pins,goals`. Searches return `GPHIT` with `id,n` plus `mask` or `lv,set`.
+Only the matching request updates the open editor. See the [player guide](../guide/talents-roles-combat.md#gear-plans).
 
 ## 12. Mock server
 

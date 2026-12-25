@@ -339,6 +339,7 @@ private:
     static std::vector<uint32> Planned(GuildAdventure::GuildBot const& bot);
 
     std::unordered_map<uint32, Trainer::Trainer const*> _teachers; // skill -> the trainer with the most to teach
+    std::unordered_map<uint32, std::vector<Trainer::Trainer const*>> _recipeTeachers;
     std::unordered_map<uint32, std::vector<uint32>> _recipes;       // item -> profession spells that create it
     std::unordered_map<uint32, std::vector<uint32>> _toolsMade;     // tool category -> items of it profession spells create
     std::unordered_map<uint32, std::vector<GuildAdventure::NodeSpawn>> _nodes; // map -> gathering node places

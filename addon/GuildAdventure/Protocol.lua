@@ -25,6 +25,11 @@ Protocol.SCHEMA = {
         feat = "list", orders = "list", dk = "bool", ach = "int", achp = "int", achr = "int", gp = "int", gps = "int", gpg = "int", gpgold = "int",
         stk = "int", sti = "int", ms = "int", msa = "int", msp = "int", msr = "int",
     },
+    OBS_VIEW = {
+        g = "int", cam = "bool", self = "bool", thp = "int", run = "int", down = "int", total = "int", deaths = "int",
+        wipes = "int", alive = "int", count = "int", combat = "bool", seconds = "int", hp1 = "int", hp2 = "int",
+        item1 = "int", item2 = "int", item3 = "int", q1 = "int", q2 = "int", q3 = "int",
+    },
     CONTROL_STATE = { leader = "int", ln = "str", g = "int", cn = "str", busy = "bool", path = "str", watch = "bool", wend = "bool" },
     CONTROL_PENDING = { g = "int", cn = "str" },
     BOT = {
@@ -78,6 +83,10 @@ Protocol.SCHEMA = {
     -- Talent templates (docs/protocol.md "Talent templates")
     -- Role store of a bot (docs/protocol.md "Dungeon roles")
     ROLEGEAR_BEGIN = { g = "int", n = "int" },
+    GPLAN_BEGIN = { g = "int", p = "int", r = "int", slot = "int" },
+    GPSET = { id = "int", mask = "int" },
+    GPHIT = { id = "int", mask = "int", set = "int", lv = "int" },
+    GPSLOT = { slot = "int", id = "int", set = "int", w = "int", ws = "int", farm = "bool" },
     -- What a guild character does now and next (docs/protocol.md "The plan of a guild character")
     PLAN_BEGIN = { g = "int", n = "int", at = "int" },
     PL = { k = "str", t = "str" },
@@ -235,6 +244,7 @@ local RECORD_BLOCK = {
     RECIPE = "RECIPES",
     SPEC = "SPECS",
     RG = "ROLEGEAR",
+    GPSET = "GPLAN", GPHIT = "GPLAN", GPSLOT = "GPLAN", GPTPL = "GPLAN",
     PL = "PLAN",
     AUCTION_RULE = "AUCTION_RULES",
     AUCTION_CAT = "AUCTION_CATS",
@@ -514,6 +524,9 @@ local BLOCK_COMMIT = {
     SPECS = function(block)
         State.ReplaceSpecs(block.items)
     end,
+    GPLAN = function(block)
+        GA.Fire("GEAR_PLAN", block.meta, block.items)
+    end,
     ROLEGEAR = function(block)
         State.SetRoleGear(block.meta.g, block.items)
     end,
@@ -601,6 +614,10 @@ end
 
 HANDLERS.LEADER = function(f)
     State.MergeLeader(f)
+end
+
+HANDLERS.OBS_VIEW = function(f)
+    GA.Fire("OBS_VIEW", f)
 end
 
 HANDLERS.CONTROL_STATE = function(f)
@@ -827,8 +844,8 @@ function Protocol.Recruit(race, class, gender, name, cb)
     return Protocol.Request("RECRUIT", { race = race, class = class, gender = gender, name = name }, cb)
 end
 
-function Protocol.TakeControl(g, cb)
-    return Protocol.Request("CONTROL_TAKE", { g = g }, cb)
+function Protocol.TakeControl(g, cb, watch)
+    return Protocol.Request("CONTROL_TAKE", { g = g, watch = watch or nil }, cb)
 end
 
 function Protocol.ReturnControl(cb)

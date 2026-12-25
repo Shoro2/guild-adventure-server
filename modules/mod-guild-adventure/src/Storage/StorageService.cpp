@@ -366,6 +366,7 @@ namespace
     std::once_flag TurnInOnce;
     std::unordered_set<uint32> TurnInItems;
     std::unordered_set<uint32> SetTokenItems;
+    std::unordered_map<uint32, std::vector<StorageService::TokenReward>> TokenChoices;
 
     bool IsSafeTurnInMisc(ItemTemplate const* proto)
     {
@@ -403,6 +404,27 @@ namespace
         {
             return r->Class == ITEM_CLASS_WEAPON && r->Quality == ITEM_QUALITY_EPIC;
         });
+    }
+
+    // These retired quests have incomplete or shifted class masks in the
+    // Wrath DB. For example, 22436 lists rogues, and 22504 admits all classes.
+    // The nine original sets still identify their respective classes exactly.
+    // Limit this exception to Desecrated tokens. Unknown sets have no recipient.
+    constexpr uint32 DesecratedClassMask(uint32 set)
+    {
+        switch (set)
+        {
+            case 521: return 1u << (CLASS_DRUID - 1);   // Dreamwalker
+            case 523: return 1u << (CLASS_WARRIOR - 1); // Dreadnaught
+            case 524: return 1u << (CLASS_ROGUE - 1);   // Bonescythe
+            case 525: return 1u << (CLASS_PRIEST - 1);  // Faith
+            case 526: return 1u << (CLASS_MAGE - 1);    // Frostfire
+            case 527: return 1u << (CLASS_SHAMAN - 1);  // Earthshatter
+            case 528: return 1u << (CLASS_PALADIN - 1); // Redemption
+            case 529: return 1u << (CLASS_WARLOCK - 1); // Plagueheart
+            case 530: return 1u << (CLASS_HUNTER - 1);  // Cryptstalker
+            default:  return 0;
+        }
     }
 
     void FindTurnInsAndTokens()
@@ -499,6 +521,58 @@ namespace
             }
         }
 
+        // A primary raid token represents one wearable reward. Supporting materials
+        // (scarabs, idols and scraps) belong in storage even if the same quest asks for them.
+        for (auto const& [id, quest] : sObjectMgr->GetQuestTemplates())
+        {
+            for (uint8 n = 0; n < QUEST_ITEM_OBJECTIVES_COUNT; ++n)
+            {
+                uint32 const key = quest->RequiredItemId[n];
+                if (!SetTokenItems.count(key) || quest->RequiredItemCount[n] != 1)
+                    continue;
+                ItemTemplate const* token = sObjectMgr->GetItemTemplate(key);
+                if (!token || token->Bonding != BIND_WHEN_PICKED_UP || token->Quality < ITEM_QUALITY_RARE)
+                    continue;
+                AnyQuestReward(quest, [&](ItemTemplate const* reward)
+                {
+                    if ((reward->Class == ITEM_CLASS_ARMOR || reward->Class == ITEM_CLASS_WEAPON) &&
+                        reward->Quality >= ITEM_QUALITY_RARE && reward->Quality < ITEM_QUALITY_LEGENDARY &&
+                        (reward->ItemSet || key == 21232 || key == 21237))
+                    {
+                        bool const desecrated = key >= 22349 && key <= 22372;
+                        uint32 const classes = desecrated ? DesecratedClassMask(reward->ItemSet) : quest->GetRequiredClasses();
+                        if (!desecrated || classes)
+                            TokenChoices[key].push_back({ reward->ItemId, classes, quest->GetAllowableRaces() });
+                    }
+                    return false; // Include every choice on multi-reward quests.
+                });
+            }
+        }
+        // Only a one-for-one tier exchange. A purchase with a second cost is not
+        // a direct conversion, even if its first ingredient is a recognized token.
+        for (auto const& [entry, creature] : *sObjectMgr->GetCreatureTemplates())
+        {
+            VendorItemData const* vendor = sObjectMgr->GetNpcVendorItemList(entry);
+            if (!vendor)
+                continue;
+            for (uint32 i = 0; i < vendor->GetItemCount(); ++i)
+            {
+                VendorItem const* offer = vendor->GetItem(i);
+                if (!offer || !offer->ExtendedCost)
+                    continue;
+                auto const* cost = sItemExtendedCostStore.LookupEntry(offer->ExtendedCost);
+                if (!cost || cost->reqhonorpoints || cost->reqarenapoints || cost->reqpersonalarenarating ||
+                    !SetTokenItems.count(cost->reqitem[0]) || cost->reqitemcount[0] != 1 ||
+                    std::count_if(std::begin(cost->reqitem), std::end(cost->reqitem), [](uint32 id) { return id != 0; }) != 1)
+                    continue;
+                ItemTemplate const* reward = sObjectMgr->GetItemTemplate(offer->item);
+                if (reward && reward->ItemSet && reward->Class == ITEM_CLASS_ARMOR && reward->Quality == ITEM_QUALITY_EPIC &&
+                    !offer->IsGoldRequired(reward))
+                    TokenChoices[cost->reqitem[0]].push_back({ reward->ItemId, 0, 0 });
+            }
+        }
+        LOG_INFO("module", "mod-guild-adventure: {} raid tokens with equipment choices for guild bot rolls", TokenChoices.size());
+
         LOG_INFO("module", "mod-guild-adventure: {} kinds of reputation turn-ins (category Reputation turn-ins) and {} kinds of set tokens (category Set tokens) go into the guild storage",
             TurnInItems.size(), SetTokenItems.size());
     }
@@ -508,6 +582,14 @@ bool StorageService::IsReputationTurnIn(uint32 entry)
 {
     std::call_once(TurnInOnce, FindTurnInsAndTokens);
     return TurnInItems.count(entry) != 0;
+}
+
+std::vector<StorageService::TokenReward> const& StorageService::TokenRewards(uint32 token)
+{
+    std::call_once(TurnInOnce, FindTurnInsAndTokens);
+    static std::vector<TokenReward> const empty;
+    auto const it = TokenChoices.find(token);
+    return it == TokenChoices.end() ? empty : it->second;
 }
 
 bool StorageService::IsSetToken(uint32 entry)

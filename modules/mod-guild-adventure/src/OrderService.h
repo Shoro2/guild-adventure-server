@@ -27,6 +27,7 @@
 #include "Perf.h"
 #include "QuestInteraction.h"
 #include "QuestEvents.h"
+#include "RaidPackThreat.h"
 #include "RoadMap.h"
 #include "Timer.h"
 #include "WorldIndex.h"
@@ -571,9 +572,7 @@ namespace GuildAdventure
         // Stranded: where and since when the bot has not moved although its task wants it to walk.
         float strandX = 0.0f, strandY = 0.0f;
         uint32 strandSince = 0;        // getMSTime()
-        uint32 fightHopAt = 0;         // OrderService::HopDownToFight: when it was last put beside an enemy it could not walk to,
-        uint32 fightHopLook = 0;       // its last look, and since when it stands so
-        uint32 fightHopSince = 0;
+        uint32 fightWayLook = 0;       // Last search for a walkable path to an enemy on a different level.
         uint32 interactQuest = 0;      // an interaction that stands still (CheckStranded): its quest, how far the
         uint32 interactMark = 0;       // quest was when it last got anywhere, and when that was
         uint32 interactMarkAt = 0;
@@ -1058,6 +1057,7 @@ namespace GuildAdventure
         uint32 nextSelfHeal = 0;       // getMSTime(): no heal on itself before (the last one is being cast)
         uint32 nextSelfBuff = 0;       // getMSTime(): the next look at what it should always have on (StepSelfBuff)
         uint32 nextTotemLook = 0;      // getMSTime(): the next look at a shaman's totem strategies (StepSelfBuff)
+        uint32 nextRaidMana = 0;       // between-cast item check during sustained boss healing
         uint32 nextPotion = 0;         // getMSTime(): the next look for a potion in a fight (StepPotion)
         uint32 nextConjure = 0;        // getMSTime(): a mage does not conjure before (a cast failed, something hostile was near)
         uint32 autoShotIdleSince = 0;  // getMSTime(): its Auto Shot runs out of any fight since (StopLeftoverAutoShot)
@@ -1115,6 +1115,7 @@ namespace GuildAdventure
             bool active = false;
             uint8 phase = 0;           // 1 to its place, 2 the opener, 3 into the creature's sight, 4 back, 5 waiting for it
             bool ranged = false;       // opens with a ranged spell or weapon (else: into the creature's sight and back)
+            uint32 stagingMs = 0;      // time for the raid to clear the lane before the ranged opener
             bool forGroup = false;     // asked for by another caller (Escape::BeginPull: a dungeon run's tank)
             ObjectGuid target;
             uint32 spell = 0;
@@ -1360,6 +1361,9 @@ namespace GuildAdventure
         ObjectGuid runnerLetGo;        // the runner it let go of (one line per runner)
         uint32 knockSideAt = 0;        // getMSTime() of its last step round a creature that knocks back (Escape::StepKnockbackSide)
         ObjectGuid knockSideFor;       // ... and the creature (one line per creature)
+        uint32 disarmApproachAt = 0;   // Last assignment to scout a suppression device in Stealth.
+        uint32 earlyManaPotionUntil = 0; // P3: getMSTime() until which StepPotion uses earlyManaPotionPct (e.g. 40% in Rajaxx/Nefarian P1)
+        uint8 earlyManaPotionPct = 0;
         uint32 ledgeStepAt = 0;        // getMSTime() of the last step down off a ledge (one per quarter of an hour)
         uint32 liftedAt = 0;           // getMSTime() of the last lift out of the ground (LiftOutOfGround)
         // A drop or swim of a dungeon way under way (OrderService::DropDown): until then the bot's way is not planned
@@ -1453,6 +1457,11 @@ namespace GuildAdventure
             float campX = 0.0f, campY = 0.0f, campZ = 0.0f;
             uint32 campSince = 0;      // getMSTime() it was chosen
             uint32 patrolSince = 0;    // getMSTime() the group began to wait for it
+            uint8 courtyardStop = 0;
+            uint8 hiveStop = 0;
+            uint32 courtyardSince = 0;
+            uint32 patrolShoutAt = 0;
+            uint32 courtyardWalk = 0;
             uint8 bossesDown = 0;
             uint32 bossStuckSince = 0; // getMSTime() since the group got no nearer to that boss
             float bossBest = 0.0f;     // ... than this
@@ -1460,7 +1469,14 @@ namespace GuildAdventure
             uint32 stillSince = 0;     // ... since then
             uint8 wipes = 0;
             uint32 wipeSince = 0;      // getMSTime() since nobody of the group is alive inside
-            uint32 wipeRecoveredAt = 0; // getMSTime() when a full wipe resurrected/teleported the group to entrance
+            uint32 stalemateSince = 0; // getMSTime() since only non-tank/non-healer AI bots (or 1 lone survivor) remain stuck fighting with dead teammates
+            uint32 wipeRecoveredAt = 0; // getMSTime() of the last full wipe recovery
+            struct RaidRegroup
+            {
+                uint32 instance, entry;
+                float x, y, z, orientation;
+            };
+            std::vector<RaidRegroup> regroupPath; // recent walkable points on the approach to this boss
             uint32 guestDeadSince = 0; // getMSTime() since the human guest was seen dead during the run
             bool buffHoldActive = false; // holding OOC group/raid buffs while any member is dead or regrouping
             uint32 historyRunId = 0;   // ga_dungeon_run_history.run_id for this active run (0 = not started)
@@ -1514,6 +1530,8 @@ namespace GuildAdventure
             uint32 triggerSince = 0;
             uint32 triggerSeen = 0;    // the last step on the way to it
             uint32 deadSince = 0;      // getMSTime() since this character is dead in the dungeon
+            uint32 rezWindowSince = 0; // first safe break for a normal resurrection
+            uint32 rezWalkAt = 0;
             uint32 revivedAt = 0;      // ... when its group last brought it back
             uint8 quickDeaths = 0;     // ... deaths soon after that, in a row (the next revival waits longer)
             uint32 lootSince = 0;      // getMSTime() since the group waits for a boss's loot (rolls, what is left in it)
@@ -1529,6 +1547,15 @@ namespace GuildAdventure
             bool endBossDown = false;  // the boss that ends the dungeon fell in this run (the dungeon counts as finished)
             // How the group fights (OrderService::StepDungeonFight).
             uint32 fightSince = 0;     // getMSTime() since the fight that is going began (0: none)
+            uint32 chromLeverAt = 0;
+            uint32 chromBreathClock = 0; // first contact or last observed breath cast start
+            uint32 lashlayerStrikeDue = 0; // earliest next Mortal Strike from pull or observed debuff
+            uint32 buffetClock = 0; // first contact or last visible Wing Buffet cast
+            uint32 buffetBoss = 0;
+            ObjectGuid buffetRelief;
+            bool buffetTaunted = false;
+            uint32 boneShoutAt = 0;
+            uint32 boneStunAt = 0;
             uint32 nextPullLook = 0;   // getMSTime() of the next look for a group ahead the tank should pull carefully
             uint16 holds = 0;          // fights in which the others held back for the tank
             uint16 pulls = 0;          // careful pulls of the tank
@@ -1536,6 +1563,10 @@ namespace GuildAdventure
             ObjectGuid lastFleeing;    // ... the last one (its log line is written once)
             std::unordered_map<ObjectGuid, uint32> fleeSeen; // when each runner was first seen running (after a while the rule lets go of it)
             bool heldThisFight = false;
+            std::unordered_map<ObjectGuid, RaidPackApproach> packApproach;
+            bool watchPackArrival = false;
+            bool waitingForPack = false;
+            uint32 packAoeHolds = 0;
             uint32 tankDeaths = 0;     // deaths of the group's tank in this run (it pulls carefully after the first)
             // Members under attack (OrderService::StepDungeonFight): how often the group went to help one, and when
             // each member's help was last written to the log (one line per member and fight).
@@ -1547,6 +1578,10 @@ namespace GuildAdventure
             uint32 roomLogged = 0;
             uint32 roomSince = 0;
             uint32 staleSince = 0;     // since when nothing happens in the group's fight (StepDungeonFight ends it)
+            uint64 fightHpSum = 0;     // sum of living group + fight creatures + current boss health (zero-damage deadlock guard)
+            uint32 fightProgressAt = 0; // last time fightHpSum changed, a pull ran, or a member cast a spell
+            uint32 auraStepBoss = 0;   // boss index + 1 for which the group stepped back out of a passive boss aura
+            uint32 auraStepSince = 0;  // when the passive-aura step-back began (capped so geometry never stalls)
             float roomX = 0.0f, roomY = 0.0f, roomZ = 0.0f;
             bool roomDone = false;
             std::unordered_map<ObjectGuid, uint32> roomSkip;
@@ -1585,6 +1620,7 @@ namespace GuildAdventure
             bool twinOpened = false;   // the casters of Vek'lor's half have opened on him (StepRaidTwins)
             std::unordered_map<ObjectGuid, uint32> twinStepAt;
             uint8 twinNilashSide = 0;
+            ObjectGuid twinReceiver;     // physical tank chosen at the most recent teleport
             uint32 twinSwapAt = 0;
             std::unordered_map<ObjectGuid, uint32> twinPotionAt;
             // Vek'lor's guards and the bugs of the twins' room killed before the places (StepTwinGuards, StepTwinsPull):
@@ -1616,7 +1652,6 @@ namespace GuildAdventure
             uint32 cthunNoteAt = 0;     // getMSTime() of the last line on C'Thun's health
             std::unordered_map<ObjectGuid, std::pair<float, float>> cthunSlot;   // radius, angle
             uint32 cthunFightSince = 0;          // when the Eye began to fight (getMSTime), 0 before
-            std::unordered_set<ObjectGuid> cthunPut; // put at their places on the rings when the Eye began
             std::unordered_map<ObjectGuid, uint32> cthunStepAt;
             // The hunter that pulls the Eye and takes its first beams away from the raid (StepCthunPull), and when it
             // drank its nature protection potion.
@@ -1624,6 +1659,13 @@ namespace GuildAdventure
             uint32 cthunPotionAt = 0;
             // The wipes at each boss of the run's order (a raid leaves a boss that wiped it twice for this run).
             std::unordered_map<uint8, uint8> bossWipes;
+            bool bossEngagedThisAttempt = false; // true only once current target boss engaged the raid (prevents trash wipes skipping untouched bosses)
+            uint8 bossEngagedIndex = 255;        // run.boss index that bossEngagedThisAttempt belongs to
+            uint32 bossEncounterMaskBefore = 0;  // P4: snapshot of InstanceScript::GetCompletedEncounterMask() before attempt
+            // R2: single movement arbiter per bot per tick (guid -> { getMSTime(), priorityRank }):
+            // 5 = Survival (Bursts/Sicknesses/Traps/CastLos), 4 = BossMechanic (ShadowStorm/etc.),
+            // 3 = Pulser/Formation, 2 = HealerRing, 1 = Rescue/ToTank.
+            std::unordered_map<ObjectGuid, std::pair<uint32, uint8>> movedThisTick;
             // Hakkar (StepRaidHakkar): when the raid's fight with him began, when his next Blood Siphon comes, and the
             // siphon whose cloud and Son lines are in the log.
             uint32 hakkarSince = 0;
@@ -1638,7 +1680,21 @@ namespace GuildAdventure
             // Ossirian (StepRaidOssirian): the crystal its tank last took him to (logged once each).
             ObjectGuid ossirianCrystal;
             uint32 ossirianUseAt = 0;    // the next use of a crystal near Ossirian, not before (StepRaidOssirian)
+            uint32 ossirianReliefAt = 0;
+            uint32 guardianCheckAt = 0;
+            uint32 guardianWaitAt = 0;
+            uint32 terraceStart = 0;
+            uint32 terraceQuiet = 0;
+            bool terraceCleared = false;
+            std::unordered_set<ObjectGuid> guardiansDown;
+            struct QirajiLine
+            {
+                uint32 since = 0;
+                float x = 0, y = 0, z = 0, facing = 0;
+                std::unordered_map<ObjectGuid, uint32> moved;
+            } qiraji;
             uint32 raidHoldUntil = 0;    // a raid mechanic holds the raid where it stands until then: nobody goes to help
+            uint32 combatSpreadUntil = 0; // active combat raid spread (Venoxis Holy Wrath, Huhuran Noxious Poison): suppress "runs to tank" collapse
             uint8 pullPlaceLogged = 0;   // the boss (1-based) whose walk to the place it is pulled to is in the log
             uint8 longPullFor = 0;       // the boss (1-based) the tank walks up to alone to pull it to its group's place
             uint32 longPullSince = 0;
@@ -1654,6 +1710,56 @@ namespace GuildAdventure
             uint32 razorUses = 0;
             uint32 razorFailLogged = 0;
             std::unordered_map<ObjectGuid, uint32> razorEggTried;
+            // Classic raid mechanics (StepRaidMechanics / StepRaidSuppression / StepRaidBuru): throttles & BWL cloak swaps.
+            uint32 raidTranqAt = 0;
+            uint32 raidInterruptAt = 0;
+            uint32 raidDisarmAt = 0;
+            uint32 labDisarmAt = 0;
+            uint32 labDisarmSpent = 0;
+            uint32 labVolleyStarted = 0;
+            uint32 labVolleyCheckedAt = 0;
+            std::unordered_map<ObjectGuid, ObjectGuid> wyrmTanks;
+            uint32 raidBuruAt = 0;
+            uint32 raidAq20At = 0;
+            uint32 rajaxxWaveSeen = 0; // keep the terrace between waves even if the escort dies
+            uint32 raidOnyxiaAt = 0;
+            uint32 onyxiaBreathSpell = 0;  // active Phase-2 Deep Breath spell remembered through the 8 s windup + flyover
+            uint32 onyxiaBreathUntil = 0;
+            uint32 onyxiaGroundedAt = 0;
+            uint32 onyxiaHoldUntil = 0;
+            // Owner -> (pet, reaction before the recall). Never change a replacement pet.
+            using PetStances = std::unordered_map<ObjectGuid, std::pair<ObjectGuid, uint8>>;
+            PetStances venoxisPets, buruPets, ossirianPets, talonPets, commandPets;
+            struct GazeSample
+            {
+                float threat = 0.0f;
+                bool atRisk = false;
+            };
+            std::unordered_map<ObjectGuid, GazeSample> mandokirThreat;
+            ObjectGuid ohganTank;
+            uint32 ohganSwapAt = 0;
+            uint32 thekalRiseAt = 0;
+            uint32 venoxisShiftAt = 0;
+            uint32 batCampAt = 0;
+            float batCamp[3] = {};
+            uint32 garrPullAt = 0;
+            bool garrSouth = false;
+            enum class GarrPosition { Pending, WaitingForHealers, Wall, Open } garrPosition = GarrPosition::Pending;
+            bool garrAddsReady = false;
+            // The north shelf bends here. One yard farther out leaves a
+            // channel along the wall for a sideways Eruption.
+            float GarrWallX() const { return garrSouth ? 691.2f : 720.8f; }
+            float GarrWallY() const { return garrSouth ? -585.0f : -466.4f; }
+            bool AtGarrWall(float x, float y) const
+            {
+                float const dx = x - GarrWallX(), dy = y - GarrWallY();
+                return garrPosition == GarrPosition::Wall && dx * dx + dy * dy < 36.0f;
+            }
+            ObjectGuid onyxiaLandingTank, ayamissLandingTank;
+            uint32 raidNaxxAt = 0;
+            uint32 raidCloakSwapAt = 0;
+            std::unordered_map<ObjectGuid, uint32> gazeFreezeAt;
+            std::unordered_map<ObjectGuid, uint32> savedCloakEntry;
             // The character the owner plays by hand in the group (OrderService::StepDungeonGuest): since when the
             // group waits for it, whether it went on without it, when it was last offered a resurrection, and what
             // it has been told.
@@ -1750,10 +1856,21 @@ namespace GuildAdventure
             std::deque<TrailPoint> trail;
             std::unordered_map<ObjectGuid, TrailPoint> slotSent;
             std::unordered_map<ObjectGuid, uint32> slotSentAt;
+            struct MountAttempt
+            {
+                uint32 last = 0;
+                uint32 misses = 0;
+            };
+            std::unordered_map<ObjectGuid, MountAttempt> mountAttempts;
+            uint32 marchOnFootUntil = 0; // Avoid remounting immediately between nearby packs.
             std::vector<ObjectGuid> groupGuids;
             std::unordered_map<ObjectGuid, uint32> strayedSince;
+            uint32 regroupWaitSince = 0;
+            uint32 regroupReleaseUntil = 0;
             uint32 spreadSince = 0;
             uint32 spreadNextLog = 0;
+            uint32 regroupBackAt = 0;
+            ObjectGuid regroupPatrol;
             // The fight rules of package P5: the creature marked with the skull (the group's one target), the tank's next
             // taunt and area threat, and when a healer or ranged member under attack was last sent to the tank.
             ObjectGuid skull;
@@ -1773,7 +1890,9 @@ namespace GuildAdventure
             std::unordered_set<ObjectGuid> healerDpsOff;     // healers whose "healer dps" the run took away
             std::unordered_set<ObjectGuid> saveManaOff;      // ... and whose "save mana" (while healing through)
             // The group rests together (package P6b): since when, and each healer's next walk to a place that sees the tank.
+            uint32 rescueHealAt = 0;
             uint32 groupRestSince = 0;
+            bool groupRestAsked = false; // avoid another drink for a small buff after topping up
             uint32 groupRestBegan = 0; // when the rest began (its walk back to a place out of sight included)
             // Where the group goes back to before it rests, when creatures would see it where it stands.
             bool restSpot = false;
@@ -1851,6 +1970,15 @@ namespace GuildAdventure
                 uint16 fetched = 0;        // members put beside the tank after a minute without coming (P1, P2)
                 uint16 gates = 0;          // gates before a boss or a big pull that opened (P1), and the time they took
                 uint32 gateMs = 0;
+                // R4 / R6: per-rule trigger counters and self-pulled vs scripted/aggroed boss readiness split.
+                uint16 burstMoves = 0;
+                uint16 sicknessMoves = 0;
+                uint16 plagueAvoidMoves = 0;
+                uint16 shadowStormMoves = 0;
+                uint16 pulserStops = 0;
+                uint16 pulserReassigns = 0;
+                uint16 bossPulledNotReady = 0;
+                uint16 bossAggroedNotReady = 0;
                 bool hasLast = false;
                 float lastX = 0.0f, lastY = 0.0f, lastZ = 0.0f;
             };
@@ -2359,6 +2487,7 @@ private:
     // A member of a dungeon group walks the navmesh's way to (x, y, z) itself, a stretch at a time (and down a drop on
     // it). False when there is none or it fights.
     bool WalkDungeonWay(Player* player, float x, float y, float z, bool inFight = false);
+    static void StopRaidApproach(Player* leader, GuildAdventure::BotRuntime& rt);
     // NewRpg's walk to a place inside a dungeon run, along the whole navmesh's way (ViaDungeonPath) when it winds.
     void DungeonGoTo(Player* player, uint32 mapId, float x, float y, float z);
     // The tank of a dungeon group goes for the creature it walks into: its AI fights it once it is near and in its sight
@@ -2682,6 +2811,40 @@ private:
     // Razorgore: the Orb of Domination used, the eggs broken by him, no pull of him while eggs are left.
     void StepRaidRazorgore(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group,
         GuildAdventure::DungeonPlan const& plan, Player* leader);
+    // Cross-raid & Classic boss mechanics: Tranquilizing Shot (and Tome auto-learn), critical interrupts, Mandokir
+    // Threatening Gaze freeze, Majordomo reflect swaps, Firemaw Flame Buffet LoS reset, Ragnaros melee guard,
+    // Chromaggus Hourglass Sand, and authentic BWL Onyxia Scale Cloak equipping.
+    void StepRaidMechanics(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group,
+        GuildAdventure::DungeonPlan const& plan);
+    // Authentic Rogue Disarm Trap (1842) on Blackwing Lair Suppression Devices (GO 179784).
+    void StepRaidSuppression(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group,
+        std::string const& raid, Player* anchor, bool doorOnly = false);
+    // Buru the Gorger (AQ20): kite fixated victim over Buru Eggs and pop the egg within 8 yd in Phase 1.
+    void StepRaidBuru(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group,
+        std::string const& raid);
+    // Ruins of Ahn'Qiraj (AQ20) & Anubisath mechanics: Shadow Storm/Meteor positioning, Moam/Obsidian Destroyer
+    // mana drain, General Rajaxx Thundercrash re-taunt, and Ayamiss air-phase melee focus / 70% landing taunt.
+    void StepRaidCatalyst(GuildAdventure::BotRuntime::DungeonRun& run, Player* anchor, std::vector<Player*> const& group);
+    void StepRaidAyamiss(GuildAdventure::BotRuntime::DungeonRun& run, GuildAdventure::AdventureGuild& guild,
+        std::vector<Player*> const& group, Creature* ayamiss, std::string const& raid);
+    void StepRaidAq20(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group,
+        std::string const& raid);
+    // Onyxia's Lair (Classic 60): flank discipline (avoid Breath/Tail Sweep & egg alcoves), Phase-2 Deep Breath
+    // corridor dodge & Fireball spread, and Phase-3 anti-fear (Tremor Totem / Fear Ward).
+    void StepRaidOnyxia(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group,
+        std::string const& raid);
+    // Naxxramas (Classic 60, map 533): deterministic encounter survival (Heigan Safety Dance, Thaddius Polarity Shift
+    // & platform drop, Sapphiron Ice Block Frost Breath LoS & Blizzard dodge, Kel'Thuzad Shadow Fissure dodge,
+    // Four Horsemen Void Zone & mark retreat, Anub'Rekhan Locust Swarm clear, Patchwerk Hateful Strike off-tank guard).
+    void StepRaidNaxx(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group,
+        std::string const& raid);
+    // Naxxramas OOC routing: wing return portals (181575..181578), central Frostwyrm Lair hub portal (AT 4156), and
+    // Sapphiron's 21.5 s birth animation wait.
+    bool StepNaxxTravel(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::BotRuntime& rt,
+        GuildAdventure::DungeonPlan const& plan, GuildAdventure::DungeonBoss const& boss,
+        std::vector<Player*> const& group);
+    // Swaps raid members back to their saved regular cloaks when leaving BWL.
+    void RestoreRaidCloaks(GuildAdventure::BotRuntime::DungeonRun& run, std::vector<Player*> const& group);
     [[nodiscard]] static bool RazorgoreEggsLeft(Creature const* razorgore);
 public:
     // Whether a member stands in the same instance of a map as its leader.
@@ -2728,7 +2891,9 @@ private:
     void UpdateDungeonBuffHold(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, Player* leader,
         GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan, std::vector<Player*> const& group, Player* guest);
     bool StepDungeonGroupRest(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, Player* leader,
-        GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan, std::vector<Player*> const& group);
+        GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan, std::vector<Player*> const& group,
+        bool gateNeedsRest = false);
+    bool BackOffWhileRegrouping(Player* leader, GuildAdventure::BotRuntime& rt, std::vector<Player*> const& group, uint32 now);
     bool StepDungeonSpread(GuildAdventure::GuildBot const& bot, Player* leader, GuildAdventure::BotRuntime& rt,
         GuildAdventure::DungeonPlan const& plan, std::vector<Player*> const& group);
     // The bosses of a dungeon in the order of the way (package P4): from its entrance along the path finder's way, the
@@ -2812,12 +2977,13 @@ private:
     // until the boss comes, and kills it. Approach: not there yet (the caller walks on); Busy: the event goes on;
     // Done / GivenUp: on to the next boss.
     enum class EventStep : uint8 { Approach, Busy, Done, GivenUp };
-    EventStep StepDungeonEvent(GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan,
-        GuildAdventure::DungeonBoss const& boss, std::vector<Player*> const& group, bool groupBusy);
+    EventStep StepDungeonEvent(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt,
+        GuildAdventure::DungeonPlan const& plan, GuildAdventure::DungeonBoss const& boss, std::vector<Player*> const& group, Player* guest, bool groupBusy);
     // An event stop at a game object that brings its boss (DungeonBoss::summonObject): used again whenever it can be,
     // until the boss is there.
-    EventStep StepObjectEvent(GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt, GuildAdventure::DungeonPlan const& plan,
-        GuildAdventure::DungeonBoss const& boss, std::vector<Player*> const& group, bool groupBusy, Creature* creature);
+    EventStep StepObjectEvent(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, GuildAdventure::BotRuntime& rt,
+        GuildAdventure::DungeonPlan const& plan, GuildAdventure::DungeonBoss const& boss, std::vector<Player*> const& group, Player* guest,
+        bool groupBusy, Creature* creature);
     bool PutTankInFront(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot& bot, Player* player, std::vector<Player*> const& group);
     std::unordered_set<ObjectGuid::LowType> _tankFrontNoted;
     struct DungeonRuns
@@ -2966,7 +3132,7 @@ private:
     void StepSelfHeal(Player* player, GuildAdventure::BotRuntime& rt);
     // A healing or mana potion in a fight when the character is low (GuildAdventure.Fight.PotionBelowHealth,
     // .PotionBelowMana): the best it carries or its guild's storage has, one piece (StorageSupply::TakeOne).
-    void StepPotion(Player* player, GuildAdventure::BotRuntime& rt);
+    void StepPotion(Player* player, GuildAdventure::BotRuntime& rt, bool raidManaWindow = false, bool safeRune = false);
     // A priest, mage or warlock with a wand shoots it where a filler spell would burn mana for little.
     void StepWand(Player* player, GuildAdventure::BotRuntime& rt);
     // A hunter's Auto Shot that outlived its fight is ended, as a player's client does when the target dies: the core
@@ -3003,9 +3169,8 @@ private:
     // of the node (down to eight levels below it, Risk::GuardsNear), three of the strongest of them more than its fights
     // allow (Risk::CanFight). Nodes are optional: no detour and no gather round goes to such a one.
     bool NodeAmongMany(Player const* player, GuildAdventure::BotRuntime const& rt, uint32 mapId, float x, float y, float z) const;
-    // In a dungeon: a bot that fights something it cannot walk to, 8 yd or more below or above it, is put on the
-    // ground beside it (at most once a minute).
-    bool HopDownToFight(Player* player, GuildAdventure::BotRuntime& rt);
+    // Try a dungeon route across a drop or water to an enemy on another level.
+    bool WalkToFight(Player* player, GuildAdventure::BotRuntime& rt);
     // A squad member's own visit at the vendor its leader has just visited (BotRuntime::vendorVisit): true while it is
     // under way (the member walks there, then sells, is repaired and makes room).
     bool StepMemberVendorVisit(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::BotRuntime& rt);

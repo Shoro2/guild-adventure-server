@@ -38,7 +38,9 @@
 #include "SpellAuraEffects.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "RunTrace.h"
 #include "StorageSupply.h"
+#include "StorageService.h"
 #include "StringFormat.h"
 #include "Timer.h"
 #include "WorldPacket.h"
@@ -899,7 +901,7 @@ void OrderService::StepSelfHeal(Player* player, BotRuntime& rt)
         ++rt.fight.selfHeals;
 }
 
-void OrderService::StepPotion(Player* player, BotRuntime& rt)
+void OrderService::StepPotion(Player* player, BotRuntime& rt, bool raidManaWindow, bool safeRune)
 {
     // the owner, 2026-11-13: [quote left out]: the
     // best potion the bot carries or its guild's storage has, one piece, taken out when it is drunk. The game allows
@@ -908,9 +910,16 @@ void OrderService::StepPotion(Player* player, BotRuntime& rt)
     constexpr uint32 NoneMs = 10 * IN_MILLISECONDS;
     constexpr float TargetAbovePct = 25.0f;
     uint32 const now = getMSTime();
-    if (now < rt.nextPotion || !player->IsAlive() || !player->IsInCombat())
+    if (now < (raidManaWindow ? rt.nextRaidMana : rt.nextPotion) || !player->IsAlive() || !player->IsInCombat())
         return;
-    rt.nextPotion = now + LookMs;
+    // A sustained raid healer can chain casts across every normal planner
+    // sample. The encounter also calls here in the gap before the next heal.
+    if (raidManaWindow && (player->IsNonMeleeSpellCast(false) || ManaPercent(player) >= 40))
+        return;
+    if (raidManaWindow)
+        rt.nextRaidMana = now + 500;
+    else
+        rt.nextPotion = now + LookMs;
     Settings const settings = sBotSettings.For(player);
     uint8 const health = HealthPercent(player);
     uint8 const mana = ManaPercent(player);
@@ -944,8 +953,13 @@ void OrderService::StepPotion(Player* player, BotRuntime& rt)
         }
         return false;
     };
-    bool const forMana = !forHealth && settings.potionBelowMana && UsesMana(player) && mana < settings.potionBelowMana &&
-        !player->IsNonMeleeSpellCast(false) && fightStillLive();
+    uint8 manaThreshold = settings.potionBelowMana;
+    if (raidManaWindow && manaThreshold)
+        manaThreshold = std::max<uint8>(manaThreshold, 40);
+    if (manaThreshold && rt.earlyManaPotionUntil && int32(rt.earlyManaPotionUntil - now) > 0 && rt.earlyManaPotionPct > manaThreshold)
+        manaThreshold = rt.earlyManaPotionPct;
+    bool const forMana = !forHealth && manaThreshold && UsesMana(player) && mana < manaThreshold &&
+        !player->IsNonMeleeSpellCast(false) && (raidManaWindow || fightStillLive());
     // In 3.3.5a, potions, Healthstones, and Mana Gems have neither SPELL_ATTR0_NOT_SHAPESHIFTED nor stance locks, so
     // druids in Bear/Cat/Moonkin/Tree form can legally use them without dropping form (only exclude flying).
     if ((!forHealth && !forMana) || player->IsFlying() ||
@@ -1001,13 +1015,65 @@ void OrderService::StepPotion(Player* player, BotRuntime& rt)
             return;
     }
 
+    // Record decisions separately from successful casts. The trace keeps the
+    // pre-use mana and health percentages and the item entry (when known).
+    auto manaDecision = [&](uint32 reason, uint32 entry = 0)
+    {
+        if (forMana && sRunTrace.RaidEnabled())
+            sRunTrace.RaidEvent("mana_item", player, nullptr, 0, mana, health, reason, entry);
+    };
+    // These runes share a 15-minute item cooldown. Use one once a potion
+    // is unavailable and the full mana roll fits. Only use a personal
+    // Demonic Rune or a Dark Rune the guild can spare.
+    auto tryRune = [&]()
+    {
+        if (!raidManaWindow || !safeRune || !forMana || health < 98 || player->GetHealth() < 3300 ||
+            !player->getAttackers().empty() || player->HasAura(29166) || player->HasAura(26607) ||
+            player->HasAura(26050) || player->HasSpellCooldown(16666) || player->HasSpellCooldown(27869) ||
+            player->GetMaxPower(POWER_MANA) - player->GetPower(POWER_MANA) < 1500)
+            return;
+        rt.nextRaidMana = now + LookMs;
+        if (!player->HasItemCount(12662, 1) && !player->HasItemCount(20520, 1))
+        {
+            std::string error;
+            ItemTemplate const* rune = sObjectMgr->GetItemTemplate(20520);
+            if (!settings.storageEnable || !settings.storageAccess || !settings.storageSupplyPotions ||
+                !rune || player->CanUseItem(rune) != EQUIP_ERR_OK || !sStorageService.Withdraw(player, 20520, 0, 1, error))
+            {
+                manaDecision(5);
+                return;
+            }
+        }
+        uint32 const entry = player->HasItemCount(12662, 1) ? 12662 : 20520;
+        Item* rune = player->GetItemByEntry(entry);
+        if (!rune || player->CanUseItem(rune) != EQUIP_ERR_OK)
+            return;
+        uint32 const before = player->GetItemCount(entry);
+        UseOnSelf(player, rune, false, 1);
+        bool const used = player->GetItemCount(entry) < before;
+        manaDecision(used ? 6 : 7, entry);
+        if (used)
+            LOG_INFO(ActivityLog, "activity: {} used rune {} for mana at {}% mana and {}% health", rt.name, entry,
+                uint32(mana), uint32(health));
+    };
     if (player->GetLastPotionId())
+    {
+        manaDecision(1, player->GetLastPotionId());
+        tryRune();
         return;
+    }
 
+    if (raidManaWindow)
+        rt.nextRaidMana = now + LookMs;
+    rt.nextPotion = now + LookMs;
     Item* const potion = StorageSupply::TakeOne(player, forHealth ? StorageSupply::Kind::HealingPotion : StorageSupply::Kind::ManaPotion,
         Acore::StringFormat("for its fight ({} at {}%)", forHealth ? "health" : "mana", uint32(forHealth ? health : mana)).c_str());
     if (!potion)
     {
+        manaDecision(2);
+        tryRune();
+        if (raidManaWindow)
+            rt.nextRaidMana = now + NoneMs;
         rt.nextPotion = now + NoneMs; // neither its bags nor the storage have one: no need to ask every look
         return;
     }
@@ -1015,11 +1081,12 @@ void OrderService::StepPotion(Player* player, BotRuntime& rt)
     uint32 const entry = potion->GetEntry();
     uint32 const before = player->GetItemCount(entry);
     UseOnSelf(player, potion, false, forHealth ? 0 : 1);
+    manaDecision(player->GetItemCount(entry) < before ? 3 : 4, entry);
     if (player->GetItemCount(entry) < before)
     {
         if (rt.fight.active)
             rt.fight.potion = name;
-        LOG_DEBUG(ActivityLog, "activity: {} drank {} in its fight ({} at {}%)", rt.name, name, forHealth ? "health" : "mana",
+        LOG_INFO(ActivityLog, "activity: {} drank {} in its fight ({} at {}%)", rt.name, name, forHealth ? "health" : "mana",
             uint32(forHealth ? health : mana));
     }
 }
@@ -1321,7 +1388,9 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
     // The gate of its dungeon group before a boss or a big pull asks for more (OrderService::DungeonGate, package P1;
     // the owner's thresholds: health 90 %, a healer's mana 80 %, a damage dealer's 60 %): it rests from below those values
     // and up to them, eating and drinking, while the gate asks (a few seconds at a time).
-    if (rt.gateUntil && getMSTime() < rt.gateUntil)
+    // The squad leader waits while a member rests and cannot renew its
+    // six-second request. Keep the requested target for this rest only.
+    if (rt.gateUntil && (getMSTime() < rt.gateUntil || (rt.rest.active && player->GetMap()->IsDungeon())))
     {
         settings.restBelowHealth = std::max(settings.restBelowHealth, rt.gateHealth);
         settings.restUntilHealth = std::max(settings.restUntilHealth, rt.gateHealth);
@@ -1746,8 +1815,31 @@ bool OrderService::StepRest(GuildBot const& bot, Player* player, BotRuntime& rt)
                 rt.restNoPlaceUntil = now + NoPlaceHoldMs;
                 return false;
             }
-            dryLand = Escape::FindRestSpot(player, rt, AirSearchYards / 1.5f, x, y, z, here, there, false, &shoreWay) ||
-                Escape::FindRestSpot(player, rt, ShoreSearchYards / 1.5f, x, y, z, here, there, false, &shoreWay);
+            // The leader can already be on dry ground while the last rows
+            // are still in the pool. Finish these last few yards before
+            // looking for a separate landing for every drinker.
+            if (dungeonGroup && rt.squad.following && rt.gateUntil && !needsAir && player->GetMap()->IsRaid())
+                if (Player* lead = ObjectAccessor::FindConnectedPlayer(rt.squad.leader);
+                    lead && lead->IsInWorld() && lead->GetMap() == player->GetMap() && lead->IsAlive() &&
+                    !lead->isMoving() && !lead->IsInCombat() && player->GetExactDist(lead) <= 35.0f)
+                {
+                    x = lead->GetPositionX();
+                    y = lead->GetPositionY();
+                    z = lead->GetPositionZ();
+                    PathGenerator path(player);
+                    if (!Escape::TooWetToRest(lead, x, y, z) && player->IsWithinLOSInMap(lead) &&
+                        path.CalculatePath(x, y, z, false) && path.GetPathType() == PATHFIND_NORMAL &&
+                        !path.GetPath().empty() && !sGroundGuard.WouldCancel(player, x, y, z))
+                    {
+                        auto const& end = path.GetPath().back();
+                        dryLand = lead->GetExactDist(end.x, end.y, end.z) < 1.0f;
+                        if (dryLand)
+                            sRunTrace.RaidEvent("rest_at_tank", player, lead, 0, uint32(player->GetExactDist(lead)));
+                    }
+                }
+            if (!dryLand)
+                dryLand = Escape::FindRestSpot(player, rt, AirSearchYards / 1.5f, x, y, z, here, there, false, &shoreWay) ||
+                    Escape::FindRestSpot(player, rt, ShoreSearchYards / 1.5f, x, y, z, here, there, false, &shoreWay);
             if (!dryLand)
             {
                 rt.nextDryLook = now + ShoreLookMs;

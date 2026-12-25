@@ -3,6 +3,19 @@
  */
 
 #include "RunTrace.h"
+#include "GameObject.h"
+#include "InstanceScript.h"
+#include "RazorgoreGate.h"
+#include "FightProfiles.h"
+#include "GitRevision.h"
+#include "Config.h"
+#include "Item.h"
+#include "Pet.h"
+#include "ScriptMgr.h"
+#include "SpellAuras.h"
+#if __has_include("GuildAdventureCombatLog.h")
+#include "GuildAdventureCombatLog.h"
+#endif
 #include "BotDriver.h"
 #include "BugReportService.h"
 #include "Creature.h"
@@ -167,6 +180,18 @@ namespace
     double Round2(double v)
     {
         return std::round(v * 100.0) / 100.0;
+    }
+
+    void WriteCastDetails(JsonWriter& w, Unit const* u)
+    {
+        Spell* spell = u->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        if (!spell)
+            spell = u->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+        if (!spell)
+            return;
+        w.FieldUInt("left_ms", uint32(std::max<int32>(0, spell->GetCastTimeRemaining())));
+        if (ObjectGuid guid = spell->m_targets.GetUnitTargetGUID())
+            w.FieldString("cast_target", FormatGuidHex(guid));
     }
 
     void WriteCommonHeader(JsonWriter& w, char const* kind, std::string_view runId, uint64 tMs)
@@ -480,7 +505,11 @@ bool RunTrace::Start(std::string const& runId, TraceScopeKind scopeKind, ObjectG
     _startMs = Perf::NowMs();
     _startUnix = CurrentUnixSeconds();
     _endUnix = 0;
-    _intervalMs = settings.runTraceIntervalMs;
+    bool const raid = _driver == "raid" || _driver.rfind("raid-", 0) == 0;
+    _intervalMs = raid ? 250 : settings.runTraceIntervalMs;
+    _maxSampleUs = 0;
+    _totalSampleUs = 0;
+    _overTwoMs = 0;
     _maxBytes = uint64(settings.runTraceMaxFileMb) * 1024ull * 1024ull;
     _initialMap = initialBots.front()->GetMapId();
     _initialInstance = initialBots.front()->GetInstanceId();
@@ -527,8 +556,14 @@ bool RunTrace::Start(std::string const& runId, TraceScopeKind scopeKind, ObjectG
     {
         std::lock_guard<std::mutex> lock(_actionMutex);
         _scopedGuids.clear();
+        _raidInstances.clear();
+        _raidEvents = 0;
         for (Player* p : initialBots)
+        {
             _scopedGuids.insert(p->GetGUID());
+            if (raid && p->GetInstanceId() && p->GetMap()->IsRaid())
+                _raidInstances.insert(p->GetInstanceId());
+        }
         _pendingActions.clear();
         _failWindows.clear();
     }
@@ -552,6 +587,13 @@ bool RunTrace::Start(std::string const& runId, TraceScopeKind scopeKind, ObjectG
     hw.FieldString("ga_version", "mod-guild-adventure");
     hw.FieldInt("start_unix", _startUnix);
     hw.FieldUInt("interval_ms", _intervalMs);
+    hw.FieldString("driver", _driver);
+    hw.FieldString("core", GitRevision::GetHash());
+    if (raid)
+    {
+        std::string const cheats = sConfigMgr->GetOption<std::string>("Playerbots.BotCheats", "unknown", false);
+        hw.FieldString("bot_cheats", cheats == "unknown" ? "unknown" : cheats.empty() ? "empty" : "configured");
+    }
     hw.FieldUInt("max_bytes", _maxBytes);
     hw.FieldUInt("map", _initialMap);
     hw.FieldUInt("instance", _initialInstance);
@@ -561,6 +603,13 @@ bool RunTrace::Start(std::string const& runId, TraceScopeKind scopeKind, ObjectG
     hw.String("moving");
     hw.String("interrupts");
     hw.String("in_fire");
+    if (raid)
+    {
+        hw.String("raid_events_v1");
+#ifdef GUILD_ADVENTURE_COMBAT_LOG_H
+        hw.String("cp16");
+#endif
+    }
     hw.EndArray();
     hw.EndObject();
     EnqueueLine(hw.Take());
@@ -571,6 +620,15 @@ bool RunTrace::Start(std::string const& runId, TraceScopeKind scopeKind, ObjectG
             _summaryPath.string(), sumErr);
 
     _active.store(true, std::memory_order_release);
+    _raid.store(raid, std::memory_order_release);
+#ifdef GUILD_ADVENTURE_COMBAT_LOG_H
+    if (raid)
+        GACombatLog::observer.store([](char const* kind, Unit* a, Unit* b, uint32 spell, uint32 n,
+            uint32 extra, uint32 flags, uint32 detail)
+        {
+            sRunTrace.RaidEvent(kind, a, b, spell, n, extra, flags, detail);
+        }, std::memory_order_release);
+#endif
     LOG_INFO("module", "mod-guild-adventure: RunTrace started '{}' (scope={} '{}', {} bot(s), interval={}ms, cap={}MiB) -> {}",
         _runId, ToString(_scopeKind), _scopeName, initialBots.size(), _intervalMs, settings.runTraceMaxFileMb, _tracePath.string());
     return true;
@@ -604,17 +662,19 @@ void RunTrace::WriterLoop()
                     break;
                 continue;
             }
+            _writing = true;
             line = std::move(_queue.front());
             _queue.pop_front();
             _queuedBytes -= line.size();
         }
 
         uint64 const writtenSoFar = _bytesWritten.load(std::memory_order_relaxed);
-        if (_writerSizeCapHit.load(std::memory_order_relaxed) || _writerIoFailed.load(std::memory_order_relaxed))
+        bool const trailer = line.find("\"k\":\"end\"") != std::string::npos;
+        if ((!trailer && _writerSizeCapHit.load(std::memory_order_relaxed)) || _writerIoFailed.load(std::memory_order_relaxed))
         {
             _dropped.fetch_add(1, std::memory_order_relaxed);
         }
-        else if (writtenSoFar + line.size() > _maxBytes && line.find("\"k\":\"end\"") == std::string::npos)
+        else if (writtenSoFar + line.size() > _maxBytes && !trailer)
         {
             _truncated.store(true, std::memory_order_relaxed);
             _writerSizeCapHit.store(true, std::memory_order_release);
@@ -636,6 +696,7 @@ void RunTrace::WriterLoop()
         }
 
         std::lock_guard<std::mutex> lock(_queueMutex);
+        _writing = false;
         if (_queue.empty())
             _drainCv.notify_all();
     }
@@ -652,7 +713,7 @@ void RunTrace::WriterLoop()
 void RunTrace::DrainWriter()
 {
     std::unique_lock<std::mutex> lock(_queueMutex);
-    _drainCv.wait_for(lock, std::chrono::seconds(2), [this]() { return _queue.empty(); });
+    _drainCv.wait(lock, [this]() { return _queue.empty() && !_writing; });
 }
 
 void RunTrace::FlushPendingActionEntry(ObjectGuid guid, PendingAction const& entry)
@@ -702,7 +763,7 @@ void RunTrace::EmitEvent(uint64 t, char const* ev, std::string_view a, std::stri
     if (!b.empty())
         w.FieldString("b", b);
     if (hasV)
-        w.FieldInt("v", v);
+        w.FieldInt("value", v);
     if (!s.empty())
         w.FieldString("s", s);
     if (!s2.empty())
@@ -718,17 +779,17 @@ void RunTrace::RecordAction(ObjectGuid botGuid, std::string_view actionName, cha
     if (!_active.load(std::memory_order_acquire) || actionName.empty() || !outcome)
         return;
 
-    uint64 const t = ElapsedMs();
     bool emitLoopEvent = false;
     uint32 loopCount = 0;
 
     {
         std::lock_guard<std::mutex> lock(_actionMutex);
-        if (_scopedGuids.find(botGuid) == _scopedGuids.end())
+        if (!IsActive() || _scopedGuids.find(botGuid) == _scopedGuids.end())
             return;
 
+        uint64 const t = ElapsedMs();
         auto it = _pendingActions.find(botGuid);
-        if (it != _pendingActions.end() &&
+        if (!RaidEnabled() && it != _pendingActions.end() &&
             it->second.name == actionName &&
             it->second.outcome == outcome &&
             it->second.srcTrigger == srcTrigger &&
@@ -753,6 +814,12 @@ void RunTrace::RecordAction(ObjectGuid botGuid, std::string_view actionName, cha
             };
         }
 
+        if (RaidEnabled())
+        {
+            FlushPendingActionEntry(botGuid, _pendingActions.at(botGuid));
+            _pendingActions.erase(botGuid);
+        }
+
         // Live action_loop detector: same action failing > 8 times in 10 s for the same bot.
         if (std::string_view(outcome) == "FAILED")
         {
@@ -770,10 +837,137 @@ void RunTrace::RecordAction(ObjectGuid botGuid, std::string_view actionName, cha
                 _loops.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        if (emitLoopEvent)
+            EmitEvent(t, "action_loop", FormatGuidHex(botGuid), "", int64(loopCount), true, actionName, "");
     }
+}
 
-    if (emitLoopEvent)
-        EmitEvent(t, "action_loop", FormatGuidHex(botGuid), "", int64(loopCount), true, actionName, "");
+void RunTrace::RaidEvent(char const* kind, Unit* actor, Unit* target, uint32 spell, uint32 value,
+    uint32 extra, uint32 flags, uint32 detail, ObjectGuid actorGuid, ObjectGuid targetGuid)
+{
+    if (!RaidEnabled())
+        return;
+    if (actor)
+        actorGuid = actor->GetGUID();
+    if (target)
+        targetGuid = target->GetGUID();
+    Unit* where = target && target->IsInWorld() ? target : actor;
+    if (!where || !where->IsInWorld() || !where->FindMap())
+        return;
+    ObjectGuid const owner = actor ? actor->GetOwnerGUID() : ObjectGuid::Empty;
+    std::lock_guard<std::mutex> lock(_actionMutex);
+    if (!RaidEnabled() || (!_scopedGuids.count(actorGuid) && !_scopedGuids.count(targetGuid) &&
+        !_scopedGuids.count(owner) && !_raidInstances.count(where->GetInstanceId())))
+        return;
+    JsonWriter w(256);
+    WriteCommonHeader(w, "raid", _runId, ElapsedMs());
+    w.FieldUInt("seq", ++_raidEvents);
+    w.FieldString("ev", kind);
+    w.FieldUInt("map", where->GetMapId());
+    w.FieldUInt("instance", where->GetInstanceId());
+    if (actorGuid)
+        w.FieldString("a", FormatGuidHex(actorGuid));
+    if (targetGuid)
+        w.FieldString("b", FormatGuidHex(targetGuid));
+    if (owner)
+        w.FieldString("owner", FormatGuidHex(owner));
+    if (actor && actor->IsCreature())
+        w.FieldUInt("ae", actor->GetEntry());
+    if (target && target->IsCreature())
+        w.FieldUInt("be", target->GetEntry());
+    w.FieldUInt("spell", spell);
+    w.FieldUInt("n", value);
+    if (extra)
+        w.FieldUInt("extra", extra);
+    if (flags)
+        w.FieldUInt("flags", flags);
+    if (detail)
+        w.FieldUInt("detail", detail);
+    w.EndObject();
+    EnqueueLine(w.Take());
+}
+
+void RunTrace::RaidNote(ObjectGuid guid, char const* kind, char const* reason, uint32 priority, float x, float y, float z,
+    ObjectGuid entryLeader)
+{
+    if (!RaidEnabled())
+        return;
+    std::lock_guard<std::mutex> lock(_actionMutex);
+    // A watched leader leaves the world for a loading screen. An empty
+    // sample then clears the GUID set just before the followers enter.
+    // Accept the explicit entry leader of this trace during that gap.
+    bool const entryForAnchor = !entryLeader.IsEmpty() && entryLeader == _anchorGuid &&
+        (_scopeKind == TraceScopeKind::Bot || _scopeKind == TraceScopeKind::Party);
+    if (!RaidEnabled() || (!_scopedGuids.count(guid) &&
+        !entryForAnchor && (entryLeader.IsEmpty() || !_scopedGuids.count(entryLeader))))
+        return;
+    JsonWriter w(224);
+    WriteCommonHeader(w, "raid", _runId, ElapsedMs());
+    w.FieldUInt("seq", ++_raidEvents);
+    w.FieldString("a", FormatGuidHex(guid));
+    w.FieldString("ev", kind);
+    w.FieldString("why", reason);
+    if (!entryLeader.IsEmpty())
+        w.FieldString("b", FormatGuidHex(entryLeader));
+    w.FieldUInt("n", priority);
+    if (std::string_view(kind) == "move")
+    {
+        w.FieldDouble("x", Round1(x));
+        w.FieldDouble("y", Round1(y));
+        w.FieldDouble("z", Round1(z));
+    }
+    w.EndObject();
+    EnqueueLine(w.Take());
+}
+
+namespace
+{
+    class RaidUnitObserver final : public UnitScript
+    {
+    public:
+        RaidUnitObserver() : UnitScript("ga_raid_unit_observer", true, { UNITHOOK_ON_AURA_APPLY, UNITHOOK_ON_AURA_REMOVE,
+            UNITHOOK_ON_UNIT_ENTER_COMBAT, UNITHOOK_ON_UNIT_ENTER_EVADE_MODE, UNITHOOK_ON_UNIT_DEATH }) { }
+        void OnUnitEnterCombat(Unit* u, Unit* victim) override { sRunTrace.RaidEvent("engage", u, victim); }
+        void OnUnitEnterEvadeMode(Unit* u, uint8 why) override { sRunTrace.RaidEvent("evade", u, nullptr, 0, why); }
+        void OnUnitDeath(Unit* u, Unit* killer) override { sRunTrace.RaidEvent("unit_death", killer, u); }
+        void OnAuraApply(Unit* u, Aura* aura) override
+        {
+            if (sRunTrace.RaidEnabled() && aura)
+                sRunTrace.RaidEvent("aura", nullptr, u, aura->GetId(), aura->GetStackAmount(),
+                    uint32(std::max(0, aura->GetDuration())), 0, 0, aura->GetCasterGUID());
+        }
+        void OnAuraRemove(Unit* u, AuraApplication* app, AuraRemoveMode mode) override
+        {
+            if (sRunTrace.RaidEnabled() && app && app->GetBase())
+            {
+                auto* aura = app->GetBase();
+                sRunTrace.RaidEvent("aura_end", nullptr, u, aura->GetId(), uint32(mode),
+                    aura->GetStackAmount(), 0, 0, aura->GetCasterGUID());
+            }
+        }
+    };
+
+    class RaidSpellObserver final : public AllSpellScript
+    {
+        static void Observe(char const* kind, Spell* spell, Unit* caster, SpellInfo const* info, bool flag = false)
+        {
+            if (sRunTrace.RaidEnabled() && spell && caster && info)
+                sRunTrace.RaidEvent(kind, caster, nullptr, info->Id, uint32(std::max(0, spell->GetCastTime())),
+                    spell->IsTriggered(), flag, 0, {}, spell->m_targets.GetUnitTargetGUID());
+        }
+    public:
+        RaidSpellObserver() : AllSpellScript("ga_raid_spell_observer", { ALLSPELLHOOK_ON_CAST_CANCEL,
+            ALLSPELLHOOK_ON_CAST, ALLSPELLHOOK_ON_PREPARE }) { }
+        void OnSpellPrepare(Spell* s, Unit* u, SpellInfo const* i) override { Observe("prepare", s, u, i); }
+        void OnSpellCast(Spell* s, Unit* u, SpellInfo const* i, bool skip) override { Observe("cast", s, u, i, skip); }
+        void OnSpellCastCancel(Spell* s, Unit* u, SpellInfo const* i, bool self) override { Observe("cancel", s, u, i, self); }
+    };
+}
+
+void AddGuildAdventureRaidTraceScripts()
+{
+    new RaidUnitObserver();
+    new RaidSpellObserver();
 }
 
 void RunTrace::Update(uint32 diff)
@@ -798,6 +992,8 @@ void RunTrace::Update(uint32 diff)
     if (_sampleAccumMs < _intervalMs)
         return;
     _sampleAccumMs %= _intervalMs;
+    bool const raid = RaidEnabled();
+    auto const sampleStart = raid ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     uint64 const nowMs = Perf::NowMs();
     uint64 const t = ElapsedMs();
@@ -808,8 +1004,13 @@ void RunTrace::Update(uint32 diff)
     {
         std::lock_guard<std::mutex> lock(_actionMutex);
         _scopedGuids.clear();
+        _raidInstances.clear();
         for (Player* p : bots)
+        {
             _scopedGuids.insert(p->GetGUID());
+            if (raid && p->GetInstanceId() && p->GetMap()->IsRaid())
+                _raidInstances.insert(p->GetInstanceId());
+        }
         FlushPendingActionsLocked(t, false);
     }
 
@@ -868,20 +1069,42 @@ void RunTrace::Update(uint32 diff)
         pw.FieldString("class", cls);
         pw.FieldString("role", role);
         pw.FieldUInt("level", lvl);
+        if (raid)
+        {
+            pw.FieldUInt("spec_slot", bot->GetActiveSpec());
+            pw.Key("gear");
+            pw.BeginArray();
+            for (uint8 i = EQUIPMENT_SLOT_START; i < EQUIPMENT_SLOT_END; ++i)
+            {
+                Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, i);
+                pw.UInt(item ? item->GetEntry() : 0);
+            }
+            pw.EndArray();
+            pw.Key("glyphs");
+            pw.BeginArray();
+            for (uint8 i = 0; i < MAX_GLYPH_SLOT_INDEX; ++i)
+                pw.UInt(bot->GetGlyph(i));
+            pw.EndArray();
+        }
         pw.EndObject();
         EnqueueLine(pw.Take());
     }
 
     // 2. Gather deduplicated hostiles tracked by scoped bots (targets + attackers, max 24 per frame).
     std::vector<Unit*> hostiles;
-    hostiles.reserve(MaxMobsPerFrame);
+    size_t const mobLimit = raid ? 128 : MaxMobsPerFrame;
+    bool overflow = false;
+    hostiles.reserve(mobLimit);
     std::unordered_set<ObjectGuid> hostileSet;
     auto addHostile = [&](Unit* u, Player* observer)
     {
         if (!u || !u->IsInWorld() || u->IsDuringRemoveFromWorld() || !observer->IsHostileTo(u))
             return;
-        if (hostiles.size() >= MaxMobsPerFrame)
+        if (hostiles.size() >= mobLimit)
+        {
+            overflow |= !hostileSet.count(u->GetGUID());
             return;
+        }
         if (!hostileSet.insert(u->GetGUID()).second)
             return;
         hostiles.push_back(u);
@@ -903,6 +1126,8 @@ void RunTrace::Update(uint32 diff)
         ObjectGuid const mguid = u->GetGUID();
         auto it = _mobsSeen.find(mguid);
         Creature const* cr = u->ToCreature();
+        if (it == _mobsSeen.end() && _mobsSeen.size() >= MaxMobsRegistry)
+            overflow = true;
         if (it == _mobsSeen.end() && _mobsSeen.size() < MaxMobsRegistry)
         {
             uint32 const entry = u->GetEntry();
@@ -1042,6 +1267,37 @@ void RunTrace::Update(uint32 diff)
     JsonWriter fw(2048);
     WriteCommonHeader(fw, "frame", _runId, t);
 
+    BotRuntime::DungeonRun const* plan = nullptr;
+    if (raid)
+    {
+        fw.FieldBool("overflow", overflow);
+        for (Player* p : bots)
+        {
+            BotRuntime const* rt = sOrderService.GetRuntime(p->GetGUID());
+            if (!rt || !rt->dungeon.id)
+                continue;
+            plan = &rt->dungeon;
+            fw.FieldUInt("history", plan->historyRunId);
+            fw.FieldUInt("plan", plan->id);
+            fw.FieldUInt("boss_index", plan->boss);
+            if (p->GetMapId() == 469 && p->IsInWorld() && plan->boss <= 1)
+                if (auto* script = p->GetInstanceScript())
+                {
+                    fw.FieldBool("razorgore_done", script->GetBossState(RazorgoreGate::Encounter) == DONE);
+                    if (GameObject* gate = p->FindNearestGameObject(RazorgoreGate::Entry, 140.0f, true))
+                        fw.FieldBool("razorgore_gate_open", gate->GetGoState() != GO_STATE_READY);
+                }
+            if (plan->raidMainTank)
+                fw.FieldString("swap_tank", FormatGuidHex(plan->raidMainTank));
+            if (plan->onyxiaBreathSpell)
+                fw.FieldUInt("breath", plan->onyxiaBreathSpell);
+            if (plan->razorUses)
+                fw.FieldUInt("eggs", plan->razorEggs);
+            fw.FieldBool("engaged", plan->bossEngagedThisAttempt && plan->bossEngagedIndex == plan->boss);
+            fw.FieldString("why", rt->why);
+            break;
+        }
+    }
     fw.Key("bots");
     fw.BeginArray();
     for (Player* bot : bots)
@@ -1062,7 +1318,7 @@ void RunTrace::Update(uint32 diff)
 
         fw.BeginObject();
         fw.FieldString("g", FormatGuidHex(guid));
-        fw.FieldBool("al", bot->IsAlive());
+        fw.FieldBool("al", raid ? st.alive : bot->IsAlive());
         fw.FieldBool("cb", bot->IsInCombat());
         fw.FieldString("st", engineChar);
         fw.FieldUInt("hp", bot->GetHealth());
@@ -1074,15 +1330,93 @@ void RunTrace::Update(uint32 diff)
         fw.FieldDouble("y", Round1(bot->GetPositionY()));
         fw.FieldDouble("z", Round1(bot->GetPositionZ()));
         fw.FieldBool("mv", moving);
+        if (raid)
+        {
+            fw.FieldBool("mounted", bot->IsMounted());
+            fw.FieldDouble("run_speed", Round1(bot->GetSpeed(MOVE_RUN)));
+            fw.FieldUInt("map", bot->GetMapId());
+            fw.FieldUInt("instance", bot->GetInstanceId());
+            fw.FieldDouble("o", Round2(bot->GetOrientation()));
+            fw.FieldUInt("cp", bot->GetComboPoints());
+            fw.FieldUInt("cheats", BotDriver::TraceCheatMask(bot));
+            // Expensive ray casts only for injured players. Absence of a sample means unknown.
+            if (st.alive && st.inCombat && bot->GetHealthPct() <= 40.0f)
+            {
+                fw.Key("healer_view");
+                fw.BeginArray();
+                for (Player* healer : bots)
+                {
+                    auto const& hs = _botsSeen.at(healer->GetGUID());
+                    if (hs.role != "heal" || !hs.alive || !healer->IsInMap(bot))
+                        continue;
+                    float const range = healer->GetDistance(bot);
+                    fw.BeginObject();
+                    fw.FieldString("g", FormatGuidHex(healer->GetGUID()));
+                    fw.FieldDouble("distance", Round1(range));
+                    if (range <= 45.0f)
+                        fw.FieldBool("los", healer == bot || healer->IsWithinLOSInMap(bot));
+                    fw.EndObject();
+                }
+                fw.EndArray();
+            }
+            if (bot->getClass() == CLASS_DEATH_KNIGHT)
+            {
+                fw.Key("runes");
+                fw.BeginArray();
+                for (uint8 i = 0; i < MAX_RUNES; ++i)
+                    fw.UInt(bot->GetRuneCooldown(i));
+                fw.EndArray();
+            }
+            if (auto* active = FightProfiles::Active(bot, 0))
+            {
+                fw.FieldUInt("profile", active->profileId);
+                fw.FieldUInt("revision", active->revision);
+            }
+            if (Pet* pet = bot->GetPet(); pet && pet->IsInWorld())
+            {
+                fw.Key("pet");
+                fw.BeginObject();
+                fw.FieldString("g", FormatGuidHex(pet->GetGUID()));
+                fw.FieldUInt("entry", pet->GetEntry());
+                fw.FieldUInt("hp", pet->GetHealth());
+                fw.FieldDouble("x", Round1(pet->GetPositionX()));
+                fw.FieldDouble("y", Round1(pet->GetPositionY()));
+                if (Unit* victim = pet->GetVictim())
+                    fw.FieldString("tg", FormatGuidHex(victim->GetGUID()));
+                fw.EndObject();
+            }
+            if (plan)
+            {
+                if (auto it = plan->twinSide.find(guid); it != plan->twinSide.end())
+                {
+                    fw.FieldUInt("side", it->second.first);
+                    fw.FieldUInt("job", it->second.second);
+                }
+                if (auto it = plan->cthunSlot.find(guid); it != plan->cthunSlot.end())
+                {
+                    fw.FieldDouble("radius", Round1(it->second.first));
+                    fw.FieldDouble("angle", Round2(it->second.second));
+                }
+            }
+        }
 
         if (target && target->IsInWorld())
         {
             fw.FieldString("tg", FormatGuidHex(target->GetGUID()));
+            if (raid && bot->IsInMap(target))
+            {
+                fw.FieldDouble("distance", Round1(bot->GetDistance(target)));
+                fw.FieldBool("los", bot->IsWithinLOSInMap(target));
+            }
             if (bot->IsHostileTo(target))
                 fw.FieldDouble("fa", Round1(FacingDegrees(bot, target)));
         }
         if (castSpell != 0)
+        {
             fw.FieldUInt("cs", castSpell);
+            if (raid)
+                WriteCastDetails(fw, bot);
+        }
         if (fireSpell != 0)
             fw.FieldUInt("fr", fireSpell);
         if (!lastAct.empty())
@@ -1112,10 +1446,25 @@ void RunTrace::Update(uint32 diff)
         fw.FieldDouble("y", Round1(u->GetPositionY()));
         fw.FieldDouble("z", Round1(u->GetPositionZ()));
         fw.FieldBool("cb", u->IsInCombat());
+        if (raid)
+        {
+            fw.FieldDouble("o", Round2(u->GetOrientation()));
+            fw.FieldUInt("health", u->GetHealth());
+            fw.FieldUInt("instance", u->GetInstanceId());
+            if (cr && cr->GetEntry() == 15340) // Moam can erupt as soon as the bar fills.
+            {
+                fw.FieldUInt("mana", u->GetPower(POWER_MANA));
+                fw.FieldUInt("max_mana", u->GetMaxPower(POWER_MANA));
+            }
+        }
         if (Unit* victim = u->GetVictim(); victim && victim->IsInWorld())
             fw.FieldString("tg", FormatGuidHex(victim->GetGUID()));
         if (castSpell != 0)
+        {
             fw.FieldUInt("cs", castSpell);
+            if (raid)
+                WriteCastDetails(fw, u);
+        }
         if (evading)
             fw.FieldBool("ev", true);
         if (cc)
@@ -1143,6 +1492,8 @@ void RunTrace::Update(uint32 diff)
                 {
                     fw.BeginObject();
                     fw.FieldString("g", FormatGuidHex(te.g));
+                    if (raid)
+                        fw.FieldDouble("raw", Round2(te.threat));
                     fw.FieldDouble("s", Round2(double(te.threat) / double(maxThr)));
                     fw.EndObject();
                 }
@@ -1156,6 +1507,14 @@ void RunTrace::Update(uint32 diff)
     fw.EndObject();
     _frames.fetch_add(1, std::memory_order_relaxed);
     EnqueueLine(fw.Take());
+    if (raid)
+    {
+        auto cost = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - sampleStart);
+        _maxSampleUs = std::max(_maxSampleUs, uint64(cost.count()));
+        _totalSampleUs += uint64(cost.count());
+        if (cost.count() > 2000)
+            ++_overTwoMs;
+    }
 }
 
 bool RunTrace::WriteSummaryFile(char const* status, char const* endReason, bool finalSummary, std::string& outError) const
@@ -1368,6 +1727,10 @@ bool RunTrace::Stop(std::string const& expectedRunId, char const* reason, std::s
         return false;
     }
 
+    _raid.store(false, std::memory_order_release);
+#ifdef GUILD_ADVENTURE_COMBAT_LOG_H
+    GACombatLog::observer.store(nullptr, std::memory_order_release);
+#endif
     _active.store(false, std::memory_order_release);
     uint64 const endT = ElapsedMs();
     _endUnix = CurrentUnixSeconds();
@@ -1389,6 +1752,10 @@ bool RunTrace::Stop(std::string const& expectedRunId, char const* reason, std::s
     ew.FieldString("reason", endReason);
     ew.Key("counters");
     ew.BeginObject();
+    ew.FieldUInt("raid_events", _raidEvents);
+    ew.FieldUInt("max_sample_us", _maxSampleUs);
+    ew.FieldUInt("total_sample_us", _totalSampleUs);
+    ew.FieldUInt("samples_over_2ms", _overTwoMs);
     ew.FieldUInt("frames", _frames.load(std::memory_order_relaxed));
     ew.FieldUInt("events", _events.load(std::memory_order_relaxed));
     ew.FieldUInt("actions", _actions.load(std::memory_order_relaxed));

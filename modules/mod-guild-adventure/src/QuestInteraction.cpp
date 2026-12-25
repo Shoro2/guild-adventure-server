@@ -1600,8 +1600,10 @@ uint32 QuestInteraction::UseItem(Player* player, uint32 itemId, uint32 spellId, 
     return result;
 }
 
-std::string QuestInteraction::UseGameObject(Player* player, GameObject* object)
+std::string QuestInteraction::UseGameObject(Player* player, GameObject* object, uint32* castResult)
 {
+    if (castResult)
+        *castResult = uint32(SPELL_CAST_OK);
     // A locked object (a chest with an "open" lock): the client casts the character's open-lock spell for the lock's type
     // ("Opening"), which opens the loot; using the object would do nothing for a chest. Instant, as the planner's
     // gathering in passing does (AutoLoot).
@@ -1616,6 +1618,8 @@ std::string QuestInteraction::UseGameObject(Player* player, GameObject* object)
                     if (uint32 const keySpell = UseSpellOf(lock->Index[i]))
                     {
                         SpellCastResult const result = player->CastSpell(object, keySpell, true, key);
+                        if (castResult)
+                            *castResult = uint32(result);
                         return Acore::StringFormat("key item {} spell {} for lock {} (result {}), loot window {}",
                             lock->Index[i], keySpell, lock->ID, uint32(result),
                             player->GetLootGUID() == object->GetGUID() ? "yes" : "no");
@@ -1634,8 +1638,12 @@ std::string QuestInteraction::UseGameObject(Player* player, GameObject* object)
                 {
                     SpellCastResult const result = player->CastSpell(object, spellId, true);
                     if (result == SPELL_CAST_OK || object->GetGoType() != GAMEOBJECT_TYPE_GOOBER)
+                    {
+                        if (castResult)
+                            *castResult = uint32(result);
                         return Acore::StringFormat("open-lock spell {} for lock {} type {} (result {}), loot window {}", spellId,
                             lock->ID, lock->Index[i], uint32(result), player->GetLootGUID() == object->GetGUID() ? "yes" : "no");
+                    }
                     // Goobers with tinkering/quest locks whose open-lock spell fails fall back to direct CMSG_GAMEOBJ_USE.
                     break;
                 }

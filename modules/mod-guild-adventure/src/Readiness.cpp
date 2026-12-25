@@ -7,6 +7,8 @@
  */
 
 #include "Readiness.h"
+#include "ClassicOnyxia.h"
+#include "ClassicNaxx.h"
 #include "DungeonRoles.h"
 #include "Chat.h"
 #include "CommandScript.h"
@@ -38,10 +40,12 @@ namespace
     constexpr RaidGear RaidGearLevels[] =
     {
         { 409, 58 },  // Molten Core
+        { 249, 59 },  // Onyxia's Lair (Classic 60, 40-player; before Blackwing Lair for Onyxia Scale Cloak)
         { 309, 60 },  // Zul'Gurub
         { 509, 60 },  // Ruins of Ahn'Qiraj
         { 469, 64 },  // Blackwing Lair
-        { 531, 68 }   // Temple of Ahn'Qiraj
+        { 531, 68 },  // Temple of Ahn'Qiraj
+        { 533, 72 }   // Naxxramas (Classic 60, 40-player; pinnacle Classic raid after AQ40)
     };
 
     // The dungeons inside a capital (map id, TeamId of the side that gets in).
@@ -115,7 +119,9 @@ void Readiness::Load()
     {
         if (!entry || (entry->TypeID != lfg::LFG_TYPE_DUNGEON && entry->TypeID != lfg::LFG_TYPE_RAID) || entry->Difficulty != 0)
             continue;
-        if (lock && entry->ExpansionLevel > expansion)
+        bool const classicOny = entry->MapID == ClassicOnyxiaMapId && entry->Difficulty == 0 && IsClassicOnyxiaActive();
+        bool const classicNaxx = entry->MapID == ClassicNaxxMapId && entry->Difficulty == 0 && IsClassicNaxxActive();
+        if (lock && !classicOny && !classicNaxx && entry->ExpansionLevel > expansion)
             continue;
         // A holiday boss (the Headless Horseman in the Scarlet Monastery, the Crown Chemical Co. in Shadowfang Keep,
         // Coren Direbrew in the Blackrock Depths) is an entry of the dungeon finder on another dungeon's map, no
@@ -131,13 +137,22 @@ void Readiness::Load()
         dungeon.id = entry->ID;
         dungeon.mapId = entry->MapID;
         dungeon.name = dungeonName;
-        dungeon.minLevel = uint8(std::min<uint32>(entry->MinLevel, 255));
-        dungeon.maxLevel = uint8(std::min<uint32>(std::max(entry->MaxLevel, entry->MinLevel), 255));
-        uint32 const target = entry->TargetLevel ? entry->TargetLevel : (entry->MinLevel + entry->MaxLevel) / 2;
-        dungeon.targetLevel = uint8(std::clamp<uint32>(target, dungeon.minLevel, dungeon.maxLevel));
+        if (classicOny || classicNaxx)
+        {
+            dungeon.minLevel = 60;
+            dungeon.maxLevel = 60;
+            dungeon.targetLevel = 60;
+        }
+        else
+        {
+            dungeon.minLevel = uint8(std::min<uint32>(entry->MinLevel, 255));
+            dungeon.maxLevel = uint8(std::min<uint32>(std::max(entry->MaxLevel, entry->MinLevel), 255));
+            uint32 const target = entry->TargetLevel ? entry->TargetLevel : (entry->MinLevel + entry->MaxLevel) / 2;
+            dungeon.targetLevel = uint8(std::clamp<uint32>(target, dungeon.minLevel, dungeon.maxLevel));
+        }
         dungeon.raid = map->IsRaid();
         MapDifficulty const* difficulty = GetMapDifficultyData(entry->MapID, Difficulty(0));
-        uint32 const players = difficulty && difficulty->maxPlayers ? difficulty->maxPlayers : map->maxPlayers;
+        uint32 const players = (classicOny || classicNaxx) ? 40u : (difficulty && difficulty->maxPlayers ? difficulty->maxPlayers : map->maxPlayers);
         dungeon.size = uint8(players ? std::min<uint32>(players, 40) : (dungeon.raid ? 40 : 5));
         dungeon.gearLevel = uint16(std::max<int32>(int32(dungeon.targetLevel) - GearBelowTarget, 5));
         for (RaidGear const& raid : RaidGearLevels)
@@ -152,6 +167,8 @@ void Readiness::Load()
     {
         if (a.raid != b.raid)
             return !a.raid;
+        if (a.raid && a.gearLevel != b.gearLevel)
+            return a.gearLevel < b.gearLevel;
         if (a.minLevel != b.minLevel)
             return a.minLevel < b.minLevel;
         return a.id < b.id;

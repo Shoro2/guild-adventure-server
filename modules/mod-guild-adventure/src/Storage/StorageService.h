@@ -93,6 +93,13 @@ public:
     // regalia, rings/drapes/hilts, scarabs and idols; ZG Primal Hakkari armour tokens; Naxx40 Desecrated T3 tokens and
     // Wartorn scraps; TBC/WotLK ItemExtendedCost tier tokens): category "tokens" (the owner, 2026-12-13).
     static bool IsSetToken(uint32 entry);
+    struct TokenReward
+    {
+        uint32 item;
+        uint32 classes;
+        uint32 races;
+    };
+    static std::vector<TokenReward> const& TokenRewards(uint32 token);
     // A page of a collection a quest asks for in a set, the pages of the Green Hills of Stranglethorn for its four
     // chapters (the owner, 2026-12-08: [quote left out]): a
     // quest that is not repeatable asks for three or more different unbound quest items that stack, one of each. They

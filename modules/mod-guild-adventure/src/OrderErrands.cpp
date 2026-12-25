@@ -653,6 +653,17 @@ bool OrderService::PlanErrand(AdventureGuild& guild, GuildBot& bot, Player* play
         travelSpot.y = portal.y;
         travelSpot.z = portal.z;
     }
+    else if (player->GetMapId() == 1 && rt.errandSpot.mapId == 1 && player->GetLevel() >= 45 &&
+        !(player->GetPositionZ() >= 210.0f && player->GetPositionX() >= 3720.0f && player->GetPositionX() <= 4050.0f &&
+            player->GetPositionY() >= -4860.0f && player->GetPositionY() <= -4570.0f) &&
+        (rt.errandSpot.z >= 210.0f && rt.errandSpot.x >= 3720.0f && rt.errandSpot.x <= 4050.0f &&
+            rt.errandSpot.y >= -4860.0f && rt.errandSpot.y <= -4570.0f))
+    {
+        // Archmage Xylem's cliff plateau in Azshara is only reachable via Sanath Lim-yo (NPC 8395, Q3503).
+        travelSpot.x = 3648.0f;
+        travelSpot.y = -4702.7f;
+        travelSpot.z = 121.1f;
+    }
     if (Dist2d(player, travelSpot) > ErrandArriveDistance)
     {
         // Begun again and again without getting nearer (a pack or a fight on the way ended it each time; a level-22

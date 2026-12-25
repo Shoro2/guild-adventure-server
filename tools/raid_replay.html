@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Raid review • Guild Adventure</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0d141b;color:#e8eef4;font:15px/1.5 system-ui,sans-serif}
+main{width:min(1360px,96%);margin:24px auto}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+small,.key{font-size:12px;color:#95acbe;letter-spacing:.08em;text-transform:uppercase}
+h1{font-size:clamp(20px,3vw,30px);margin:0;letter-spacing:-.03em;overflow-wrap:anywhere}
+h2{font-size:18px;margin:0 0 12px}
+#clock{font:600 26px ui-monospace,monospace;color:#85e8dc}
+#warning{color:#ffcd83;overflow-wrap:anywhere}
+section,footer{border:1px solid #293745;border-radius:12px;background:#131e29;padding:16px}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:12px;margin:16px 0}
+canvas{display:block;width:100%;height:clamp(380px,58vh,800px);background:#0d1721;border-radius:6px;cursor:crosshair;margin:10px 0}
+#detail,#state,#deaths,#markers{font-size:14px;white-space:pre-line;overflow-wrap:anywhere}
+#markers,#deaths{max-height:160px;overflow:auto}
+#detail{min-height:180px}
+hr{border:none;border-top:1px solid #293745;margin:16px 0}
+button,select{font:inherit;border:1px solid #3c5163;border-radius:6px;background:#203241;color:inherit;padding:6px 12px;cursor:pointer;max-width:100%}
+button:hover,select:hover{border-color:#85e8dc}
+#play{background:#85e8dc;color:#0d1721;min-width:80px;font-weight:650}
+#deaths button,#markers button{display:block;width:100%;text-align:left;font-size:13px;margin:4px 0}
+#deaths button{color:#ffabab}
+#slider{flex:1;min-width:150px;accent-color:#85e8dc}
+#state{min-height:44px;color:#adc1cf}
+@media(max-width:850px){.grid{grid-template-columns:1fr}#detail{min-height:0}footer{position:sticky;bottom:0}}
+</style>
+<main>
+<header><div><small>Guild Adventure &nbsp; / &nbsp; Pull review</small><h1 id="title"></h1></div><div id="clock"></div></header>
+<p id="warning"></p>
+<div id="kill" hidden style="color:#85e8dc;margin-bottom:12px;font-size:14px"></div>
+<div id="mana" hidden style="color:#b4d7ff;font-size:14px"></div>
+<div class="grid">
+<section>
+<div class="row"><div class="key">Plan view · north up</div><small id="scale"></small></div>
+<canvas id="map" aria-label="Player and enemy positions, facing, selected target and movement trail"></canvas>
+<div class="row"><small><span style="color:#ff9478">◆ Enemy</span> &nbsp; <span style="color:#85e8dc">○ Selected</span> &nbsp; <span style="color:#ffd27c">◎ Ground effect</span> &nbsp; × Dead</small><small id="sample"></small></div>
+<hr><div id="state"></div>
+</section>
+<section>
+<h2>Inspect a unit</h2>
+<select id="unit" aria-label="Focus unit"></select>
+<p id="detail"></p>
+<hr><h2 id="deathTitle">Deaths</h2><div id="deaths"></div>
+<hr><h2>Encounter events</h2><div id="markers"></div>
+</section>
+</div>
+<footer>
+<button id="play">Play</button><button id="prev" aria-label="Previous frame">−</button>
+<input id="slider" type="range" min="0" value="0" aria-label="Frame">
+<button id="next" aria-label="Next frame">+</button>
+<select id="speed" aria-label="Speed"><option>0.25</option><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select>
+</footer>
+</main>
+<script type="application/json" id="data">__TRACE__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const {frames,party,mobs,pull,issues}=JSON.parse($("data").textContent);
+const cv=$("map"), ctx=cv.getContext("2d"), slider=$("slider"), unit=$("unit");
+const colors={warrior:"#d5ac84",paladin:"#ff93c4",hunter:"#b8df80",rogue:"#fff073",priest:"#fff",deathknight:"#f65f73",shaman:"#609fff",mage:"#79dfff",warlock:"#c095ff",druid:"#ffa04c"};
+const label=g=>party[g]?.name||mobs[g]||g||"—";
+const time=t=>((t-pull.start_ms)/1000).toFixed(2)+" s";
+const all=f=>f.bots.concat(f.mobs);
+const guids=new Set(),xs=[],ys=[];
+let i=0,playing=false,stamp=0,at=0,points=[];
+for(const f of frames)for(const p of all(f)){
+  guids.add(p.g);
+  if(p.cb){xs.push(p.x);ys.push(p.y)}
+}
+if(!xs.length)for(const p of all(frames[0])){xs.push(p.x);ys.push(p.y)}
+const extent=v=>{v.sort((a,b)=>a-b);return [v[Math.floor(v.length*.01)],v[Math.floor(v.length*.99)]]};
+const [x0,x1]=extent(xs),[y0,y1]=extent(ys);
+for(const g of guids)unit.add(new Option(label(g)+" · "+g,g));
+$("title").textContent=pull.id+"  /  "+pull.outcome.replaceAll("_"," ");
+$("warning").textContent=issues.length?"Recording limits · "+issues.join(", "):"Observed samples only · encounter review required";
+$("deathTitle").textContent="Deaths · "+pull.deaths.length;
+if(pull.boss_death_ms!=null){
+  const count=group=>Object.values(group).reduce((a,b)=>a+b,0);
+  const fields=Object.values(pull.players).reduce((a,b)=>a+(b.blizzard_fields||0),0);
+  const returns=Object.values(pull.players).reduce((a,b)=>a+(b.blizzard_reentries||0),0);
+  $("kill").hidden=false;
+  $("kill").textContent="Boss kill at "+time(pull.boss_death_ms)+"   ·   Assistance through kill "+
+    count(pull.assistance_through_kill)+"   ·   After kill "+count(pull.assistance_after_kill)+
+    (fields?"   ·   Blizzard exposures "+fields+"   ·   Re-entries "+returns:"");
+}
+const mana=pull.healer_mana;
+if(mana && mana.low_pct!=null){
+  $("mana").hidden=false;
+  $("mana").textContent=mana.sampled_healers+" healers   ·   "+mana.low_pct+"% of observed combat time below 10% mana"+
+    "   ·   "+mana.mana_potion+" mana potions   ·   "+mana.dark_rune+" Dark Runes   ·   "+mana.demonic_rune+
+    " Demonic Runes   ·   "+mana.innervates_received+" Innervates   ·   "+mana.mana_tide_pulses+" Mana Tide pulse targets";
+}
+slider.max=frames.length-1;
+function marker(parent,t,title,g,lead=0){
+  const button=document.createElement("button");
+  button.textContent=time(t)+"  ·  "+title;
+  button.onclick=()=>{stop();if(guids.has(g))unit.value=g;const j=frames.findIndex(f=>f.t>=t-lead);seek(j<0?frames.length-1:j)};
+  $(parent).append(button);
+}
+for(const d of pull.deaths)marker("deaths",d.t,d.name+" · "+(d.lethal?"spell "+d.lethal.spell:"unknown impact"),d.g,2000);
+for(const e of pull.markers)if(e.ev!=="unit_death"||mobs[e.b]){
+  const who=e.ev==="unit_death"?e.b:e.a;
+  const target=e.ev==="Innervate"?" → "+label(e.b):"";
+  marker("markers",e.t,e.ev.replaceAll("_"," ")+" · "+label(who)+target,who);
+}
+function render(){
+  const f=frames[i], g=unit.value, p=all(f).find(q=>q.g===g), w=cv.clientWidth,h=cv.clientHeight,r=window.devicePixelRatio||1;
+  cv.width=w*r;cv.height=h*r;ctx.scale(r,r);
+  const s=Math.min((h-56)/Math.max(x1-x0,30),(w-56)/Math.max(y1-y0,30));
+  const cx=p&&Math.abs(p.x-(x0+x1)/2)*s>h/2-8?p.x:(x0+x1)/2;
+  const cy=p&&Math.abs(p.y-(y0+y1)/2)*s>w/2-8?p.y:(y0+y1)/2;
+  const xy=q=>[w/2-(q.y-cy)*s,h/2-(q.x-cx)*s];
+  function line(a,b,color,width=1){ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.lineWidth=width;ctx.strokeStyle=color;ctx.stroke()}
+  const step=Math.max(5,Math.ceil(36/s/5)*5);
+  for(let x=w/2;x<w;x+=step*s){line([x,0],[x,h],"#1b2b39");line([w-x,0],[w-x,h],"#1b2b39")}
+  for(let y=h/2;y<h;y+=step*s){line([0,y],[w,y],"#1b2b39");line([0,h-y],[w,h-y],"#1b2b39")}
+  $("scale").textContent=step+" yd grid";
+  if(p){
+    const target=all(f).find(q=>q.g===p.tg);
+    if(target)line(xy(p),xy(target),"#e2ba6f",1.5);
+    let tail=p;
+    for(let j=i-1;j>=0&&f.t-frames[j].t<3000;j--){
+      const q=all(frames[j]).find(x=>x.g===g);
+      if(!q||frames[j+1].t-frames[j].t>1000||tail.instance!==q.instance)break;
+      line(xy(tail),xy(q),"#85e8dc99",3);tail=q;
+    }
+  }
+  points=[];
+  for(const q of all(f)){
+    const [x,y]=xy(q),enemy=!party[q.g],dead=q.al===false;
+    points.push({x,y,g:q.g});
+    ctx.save();ctx.translate(x,y);
+    ctx.fillStyle=enemy?"#ff9478":colors[party[q.g].class]||"#8aaeca";
+    if(dead){line([-4,-4],[4,4],"#b8b8b8",2);line([-4,4],[4,-4],"#b8b8b8",2)}
+    else{
+      ctx.beginPath();
+      if(enemy){ctx.moveTo(0,-7);ctx.lineTo(7,0);ctx.lineTo(0,7);ctx.lineTo(-7,0);ctx.closePath()}
+      else ctx.arc(0,0,5,0,Math.PI*2);
+      ctx.fill();
+      if(q.o!==undefined)line([0,0],[-Math.sin(q.o)*11,-Math.cos(q.o)*11],ctx.fillStyle,2);
+    }
+    if(q.fr||q.g===g){ctx.beginPath();ctx.arc(0,0,13,0,Math.PI*2);ctx.strokeStyle=q.fr?"#ffd27c":"#85e8dc";ctx.lineWidth=2;ctx.stroke()}
+    if(q.g===g){ctx.font="bold 13px system-ui";ctx.fillStyle="#fff";ctx.fillText(label(q.g),15,-9)}
+    ctx.restore();
+  }
+  $("clock").textContent=time(f.t);
+  $("sample").textContent="Frame "+(i+1)+" / "+frames.length;
+  $("state").textContent=f.why||"No planner note in this sample";
+  const hp=p?(p.mhp?Math.round(p.hp*100/p.mhp):p.hp):0;
+  const lines=p?["Health  "+hp+"%     "+(p.mv?"Moving":p.al===false?"Dead":""),
+    "Target  "+label(p.tg),"Cast  "+(p.cs?p.cs+" to "+label(p.cast_target)+"  "+(p.left_ms??"?")+" ms":"—"),"Action  "+(p.act||"—"),
+    "Position  "+[p.x,p.y,p.z].join(" / "),"Ground effect  "+(p.fr||"—")]:["Outside this sample"];
+  if(p?.pt===0&&p.mpw&&p.pw!==undefined){
+    const stats=pull.players[g]||{};
+    lines.splice(1,0,"Mana  "+p.pw+" / "+p.mpw+" ("+Math.round(100*p.pw/p.mpw)+"%)");
+    if(stats.min_mana_pct!==undefined){
+      lines.push("Pull minimum  "+stats.min_mana+" mana ("+stats.min_mana_pct+"%) · "+((stats.low_mana_ms||0)/1000).toFixed(1)+"s below 10%");
+      lines.push("Pull totals  "+(stats.mana_potion||0)+" mana pots · "+((stats.dark_rune||0)+(stats.demonic_rune||0))+" runes · "+(stats.innervates_received||0)+" Innervates · "+(stats.mana_tide_pulses||0)+" Tide pulses");
+    }
+  }
+  if(p?.thr)lines.push("Threat  "+p.thr.map(v=>label(v.g)+" "+Math.round(v.s*100)+"%").join(", "));
+  if(p?.side!==undefined)lines.push("Twin side "+p.side+" · job "+p.job);
+  if(p?.radius!==undefined)lines.push("Slot "+p.radius+" yd · "+p.angle+" rad");
+  $("detail").textContent=lines.join("\n");
+}
+function seek(j){i=Math.max(0,Math.min(frames.length-1,j));slider.value=i;render()}
+function stop(){playing=false;$("play").textContent="Play"}
+function tick(ts){
+  if(!playing)return;
+  at+=(ts-stamp)*Number($("speed").value);stamp=ts;
+  let j=i;while(j<frames.length-1&&frames[j+1].t<=at)j++;
+  if(i!==j)seek(j);
+  if(i===frames.length-1)stop();else requestAnimationFrame(tick);
+}
+$("play").onclick=()=>{if(playing)return stop();if(i===frames.length-1)seek(0);playing=true;at=frames[i].t;stamp=performance.now();$("play").textContent="Pause";requestAnimationFrame(tick)};
+$("prev").onclick=()=>{stop();seek(i-1)};
+$("next").onclick=()=>{stop();seek(i+1)};
+slider.oninput=()=>{stop();seek(Number(slider.value))};
+unit.onchange=render;
+cv.onclick=e=>{let best=20;for(const q of points){const d=Math.hypot(e.offsetX-q.x,e.offsetY-q.y);if(d<best){best=d;unit.value=q.g}}render()};
+window.addEventListener("resize",render);
+seek(0);
+</script>
+</html>

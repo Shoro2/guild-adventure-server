@@ -92,21 +92,48 @@ namespace
         }
     }
 
-    void CollectTransitiveProviderSubQuestsImpl(Player* player, uint32 questId, int depth,
+    uint32 ProviderRewardCountFor(Quest const* provQ, uint32 itemId)
+    {
+        if (!provQ || !itemId)
+            return 1u;
+        for (uint8 i = 0; i < QUEST_REWARDS_COUNT; ++i)
+            if (provQ->RewardItemId[i] == itemId && provQ->RewardItemIdCount[i] > 0)
+                return provQ->RewardItemIdCount[i];
+        for (uint8 i = 0; i < QUEST_REWARD_CHOICES_COUNT; ++i)
+            if (provQ->RewardChoiceItemId[i] == itemId && provQ->RewardChoiceItemCount[i] > 0)
+                return provQ->RewardChoiceItemCount[i];
+        return 1u;
+    }
+
+    void NoteProtectedItem(uint32 itemId, uint32 neededCount, std::unordered_set<uint32>& outProtectedItems,
+        std::unordered_map<uint32, uint32>* outProtectedCounts)
+    {
+        if (!itemId)
+            return;
+        outProtectedItems.insert(itemId);
+        if (outProtectedCounts)
+        {
+            uint32& slot = (*outProtectedCounts)[itemId];
+            slot = std::max<uint32>(slot, std::max<uint32>(1u, neededCount));
+        }
+    }
+
+    void CollectTransitiveProviderSubQuestsImpl(Player* player, uint32 questId, int depth, uint32 turnsNeeded,
         std::unordered_set<uint32>& visited, std::vector<uint32>& outSubQuests,
-        std::unordered_set<uint32>& outProtectedItems)
+        std::unordered_set<uint32>& outProtectedItems, std::unordered_map<uint32, uint32>* outProtectedCounts)
     {
         if (!player || !questId || depth > 4 || !visited.insert(questId).second)
             return;
         Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
         if (!quest)
             return;
+        uint32 const mult = std::max<uint32>(1u, turnsNeeded);
 
         if (uint32 const srcItem = quest->GetSrcItemId())
-            outProtectedItems.insert(srcItem);
+            NoteProtectedItem(srcItem, std::max<uint32>(1u, quest->GetSrcItemCount()), outProtectedItems, outProtectedCounts);
         for (uint8 i = 0; i < QUEST_SOURCE_ITEM_IDS_COUNT; ++i)
             if (quest->ItemDrop[i])
-                outProtectedItems.insert(quest->ItemDrop[i]);
+                NoteProtectedItem(quest->ItemDrop[i], std::max<uint32>(1u, quest->ItemDropQuantity[i]), outProtectedItems, outProtectedCounts);
 
         // Follow prerequisite chain (PrevQuestId > 0) when this sub-quest is still gated behind a prereq.
         if (depth > 0)
@@ -117,7 +144,8 @@ namespace
                 uint32 const prevId = uint32(prev);
                 if (std::find(outSubQuests.begin(), outSubQuests.end(), prevId) == outSubQuests.end())
                     outSubQuests.push_back(prevId);
-                CollectTransitiveProviderSubQuestsImpl(player, prevId, depth + 1, visited, outSubQuests, outProtectedItems);
+                CollectTransitiveProviderSubQuestsImpl(player, prevId, depth + 1, 1u, visited, outSubQuests,
+                    outProtectedItems, outProtectedCounts);
             }
         }
 
@@ -127,9 +155,12 @@ namespace
             uint32 const reqCount = quest->RequiredItemCount[i];
             if (!reqItem || !reqCount)
                 continue;
-            outProtectedItems.insert(reqItem);
-            if (player->GetItemCount(reqItem, false) >= reqCount)
+            uint32 const scaledNeed = reqCount * mult;
+            NoteProtectedItem(reqItem, scaledNeed, outProtectedItems, outProtectedCounts);
+            uint32 const have = player->GetItemCount(reqItem, false);
+            if (have >= scaledNeed)
                 continue;
+            uint32 const stillNeed = scaledNeed - have;
 
             for (uint32 pqid : sWorldIndex.GetQuestsRewarding(reqItem))
             {
@@ -141,11 +172,15 @@ namespace
                 {
                     if (std::find(outSubQuests.begin(), outSubQuests.end(), lockedByPrev) == outSubQuests.end())
                         outSubQuests.push_back(lockedByPrev);
-                    CollectTransitiveProviderSubQuestsImpl(player, lockedByPrev, depth + 1, visited, outSubQuests, outProtectedItems);
+                    CollectTransitiveProviderSubQuestsImpl(player, lockedByPrev, depth + 1, 1u, visited, outSubQuests,
+                        outProtectedItems, outProtectedCounts);
                 }
                 if (std::find(outSubQuests.begin(), outSubQuests.end(), pqid) == outSubQuests.end())
                     outSubQuests.push_back(pqid);
-                CollectTransitiveProviderSubQuestsImpl(player, pqid, depth + 1, visited, outSubQuests, outProtectedItems);
+                uint32 const rewPerTurn = ProviderRewardCountFor(provQ, reqItem);
+                uint32 const subTurns = provQ->IsRepeatable() ? ((stillNeed + rewPerTurn - 1u) / rewPerTurn) : 1u;
+                CollectTransitiveProviderSubQuestsImpl(player, pqid, depth + 1, subTurns, visited, outSubQuests,
+                    outProtectedItems, outProtectedCounts);
             }
         }
     }
@@ -415,6 +450,9 @@ bool QuestSupport::MayTake(Player* player, Quest const* quest) const
     // Issue Flare Gun): Player::CanRewardQuest(quest, choice, false) would refuse the turn-in with CANT_CARRY_MORE_OF_THIS.
     if (!isProvider && OwnsUniqueQuestReward(player, quest))
         return false;
+    // Azshara Tower repeatable teleporter quests (Sanath Lim-yo 3503, Nyrill 3421) are used only by LocalPortal routing.
+    if (quest->GetQuestId() == 3503u || quest->GetQuestId() == 3421u)
+        return false;
     // Repeatable Writs / reputation turn-ins are done at most once per bot in AUTO / quest mode: AzerothCore records
     // first completion in m_RewardedQuests (IsQuestRewarded) even though GetQuestRewardStatus returns false for repeats.
     if (!isProvider && quest->IsRepeatable() &&
@@ -602,7 +640,7 @@ bool QuestSupport::IsProviderSubQuestCandidate(Player* player, Quest const* prov
 }
 
 void QuestSupport::CollectTransitiveProviderSubQuests(Player* player, uint32 rootQuestId, std::vector<uint32>& outSubQuests,
-    std::unordered_set<uint32>& outProtectedItems)
+    std::unordered_set<uint32>& outProtectedItems, std::unordered_map<uint32, uint32>* outProtectedCounts)
 {
     if (!player)
         return;
@@ -610,7 +648,8 @@ void QuestSupport::CollectTransitiveProviderSubQuests(Player* player, uint32 roo
     std::unordered_set<uint32> visited;
     if (rootQuestId)
     {
-        CollectTransitiveProviderSubQuestsImpl(player, rootQuestId, 0, visited, outSubQuests, outProtectedItems);
+        CollectTransitiveProviderSubQuestsImpl(player, rootQuestId, 0, 1u, visited, outSubQuests,
+            outProtectedItems, outProtectedCounts);
         return;
     }
     for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
@@ -620,19 +659,20 @@ void QuestSupport::CollectTransitiveProviderSubQuests(Player* player, uint32 roo
             continue;
         QuestStatus const status = player->GetQuestStatus(qid);
         if (status == QUEST_STATUS_INCOMPLETE)
-            CollectTransitiveProviderSubQuestsImpl(player, qid, 0, visited, outSubQuests, outProtectedItems);
+            CollectTransitiveProviderSubQuestsImpl(player, qid, 0, 1u, visited, outSubQuests,
+                outProtectedItems, outProtectedCounts);
         else if (status == QUEST_STATUS_COMPLETE)
         {
             if (Quest const* q = sObjectMgr->GetQuestTemplate(qid))
             {
                 if (uint32 const src = q->GetSrcItemId())
-                    outProtectedItems.insert(src);
+                    NoteProtectedItem(src, std::max<uint32>(1u, q->GetSrcItemCount()), outProtectedItems, outProtectedCounts);
                 for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
                     if (q->RequiredItemId[i] && q->RequiredItemCount[i])
-                        outProtectedItems.insert(q->RequiredItemId[i]);
+                        NoteProtectedItem(q->RequiredItemId[i], q->RequiredItemCount[i], outProtectedItems, outProtectedCounts);
                 for (uint8 i = 0; i < QUEST_SOURCE_ITEM_IDS_COUNT; ++i)
                     if (q->ItemDrop[i])
-                        outProtectedItems.insert(q->ItemDrop[i]);
+                        NoteProtectedItem(q->ItemDrop[i], std::max<uint32>(1u, q->ItemDropQuantity[i]), outProtectedItems, outProtectedCounts);
             }
         }
     }

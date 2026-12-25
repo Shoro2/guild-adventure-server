@@ -325,6 +325,7 @@ void Professions::Load()
 {
     uint32 const start = getMSTime();
     _teachers.clear();
+    _recipeTeachers.clear();
     std::unordered_map<uint32, std::size_t> spells; // skill -> spells of its teacher so far
     for (auto const& [entry, creature] : *sObjectMgr->GetCreatureTemplates())
     {
@@ -335,7 +336,14 @@ void Professions::Load()
         if (!trainer || trainer->GetTrainerType() != Trainer::Type::Tradeskill || trainer->GetTrainerRequirement())
             continue;
         uint32 const skill = SkillOfTrainer(*trainer);
-        if (!skill || !::IsProfessionSkill(skill) || trainer->GetSpells().size() <= spells[skill])
+        if (!skill || !::IsProfessionSkill(skill))
+            continue;
+        // The largest trade trainer can omit recipes taught only by a
+        // lower-tier trainer (e.g. Onyxia Scale Cloak, Leatherworking 300).
+        auto& teachers = _recipeTeachers[skill];
+        if (std::find(teachers.begin(), teachers.end(), trainer) == teachers.end())
+            teachers.push_back(trainer);
+        if (trainer->GetSpells().size() <= spells[skill])
             continue;
         spells[skill] = trainer->GetSpells().size();
         _teachers[skill] = trainer;
@@ -693,6 +701,22 @@ uint32 Professions::LearnPlanned(GuildBot const& bot, Player* player) const
                 ++here;
             }
         }
+        // Keep the normal rank and specialisation rules. A second trainer
+        // may only fill missing crafting recipes for this planned trade.
+        if (auto providers = _recipeTeachers.find(skill); providers != _recipeTeachers.end() && player->HasSkill(skill))
+            for (Trainer::Trainer const* other : providers->second)
+                if (other != trainer && other->IsTrainerValidForPlayer(player))
+                    for (Trainer::Spell const& spell : other->GetSpells())
+                    {
+                        if (spell.ReqSkillLine != skill || spell.IsCastable() || player->HasSpell(spell.SpellId))
+                            continue;
+                        SpellInfo const* info = sSpellMgr->GetSpellInfo(spell.SpellId);
+                        if (!info || !info->HasEffect(SPELL_EFFECT_CREATE_ITEM) || !other->CanTeachSpell(player, &spell))
+                            continue;
+                        player->learnSpell(spell.SpellId, false);
+                        if (player->HasSpell(spell.SpellId))
+                            ++here;
+                    }
         // Its tools, once it has the profession. Out of the guild storage when one lies there; a new one only when
         // neither the character (bags, bank) nor the storage has one, and not more than once in half an hour per
         // character and tool. (A Jeweler's Kit is no tool by its item data, the recipes name it as an item: the bag sweep
@@ -2210,6 +2234,9 @@ bool Professions::EnchantForSkill(GuildBot const& bot, Player* player, uint32 ba
     std::vector<uint32> const planned = Planned(bot);
     if (std::find(planned.begin(), planned.end(), Skill) == planned.end() || !player->HasSkill(Skill) || _enchanting.count(player->GetGUID()))
         return false;
+    if (player->IsInFlight() || !player->m_taxi.empty() || player->GetTransport() ||
+        player->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
+        return false;
     uint32 const value = player->GetPureSkillValue(Skill);
     if (!value || value >= player->GetPureMaxSkillValue(Skill))
         return false;
@@ -2372,7 +2399,9 @@ bool Professions::EnchantScrollForGuild(Player* player, std::vector<Player*> con
 {
     lackVellum = 0;
     uint32 const owner = sStorageService.GetStorageOwnerOf(player);
-    if (!owner || !player->HasSkill(SKILL_ENCHANTING) || _enchanting.count(player->GetGUID()))
+    if (!owner || !player->HasSkill(SKILL_ENCHANTING) || _enchanting.count(player->GetGUID()) ||
+        player->IsInFlight() || !player->m_taxi.empty() || player->GetTransport() ||
+        player->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
         return false;
 
     // The enchantments it can write on a vellum: a recipe of its own whose enchantment has a scroll, the rod in its bags.
@@ -2499,7 +2528,9 @@ bool Professions::EnchantScrollForGuild(Player* player, std::vector<Player*> con
 bool Professions::UseEnchantScroll(Player* player, std::string& text)
 {
     uint32 const owner = sStorageService.GetStorageOwnerOf(player);
-    if (!owner || !BotDriver::GetAI(player) || _enchanting.count(player->GetGUID()) || !player->IsAlive() || player->IsInCombat())
+    if (!owner || !BotDriver::GetAI(player) || _enchanting.count(player->GetGUID()) || !player->IsAlive() || player->IsInCombat() ||
+        player->IsInFlight() || !player->m_taxi.empty() || player->GetTransport() ||
+        player->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
         return false;
     std::vector<std::pair<uint32, SpellInfo const*>> const stored = StoredScrolls(owner);
     if (stored.empty())
@@ -2587,6 +2618,9 @@ bool Professions::StepEnchanting(Player* player)
     char const* why = nullptr;
     if (!player->IsAlive() || player->IsInCombat())
         why = "a fight";
+    else if (player->IsInFlight() || !player->m_taxi.empty() || player->GetTransport() ||
+        player->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
+        why = "in flight";
     else if (!job.left)
         why = "done";
     else if (!info || !item || (!job.vellum && !item->IsEquipped()))

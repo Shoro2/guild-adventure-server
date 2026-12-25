@@ -23,7 +23,7 @@ if (-not $GA.Instance) { throw 'Set GA_INSTANCE to the load test instance' }
 
 $out = Join-Path $GA.Server 'loadtest'
 New-Item -ItemType Directory -Force $out | Out-Null
-$cred = Get-Content (Join-Path $GA.Work 'probe-accounts.local.txt') | Where-Object { $_ -match '^GAPROBE1\t' } | Select-Object -First 1
+$cred = Get-Content (Join-Path $GA.Work 'generated-accounts.local.txt') | Where-Object { $_ -match '^LOADADMIN\t' } | Select-Object -First 1
 $parts = $cred -split "`t"
 $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($parts[0]):$($parts[1])"))
 

@@ -2177,6 +2177,48 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
     if (starts.empty() || ends.empty())
         return route;
 
+    // Measure deep-water crossings along off-road start/end legs so Dijkstra does not snap across open bays or wide
+    // rivers (e.g. Wetlands Ironbeards Tomb -> Faldir's Cove or Faldir's Cove beach -> Wetlands Saltspray Glen) when
+    // dry bridges (Thandol Span) or the cove exit tunnel exist. Bridges and piers stay dry via GetHeight(MAX_HEIGHT).
+    auto measureLegSwim = [&](float x1, float y1, float z1, float x2, float y2, float z2, float distance) -> float
+    {
+        if (!baseMap || distance < 25.0f)
+            return 0.0f;
+        bool const hasHeights = z1 > NoHeight && z2 > NoHeight;
+        uint32 const steps = std::max<uint32>(2u, uint32(std::ceil(distance / 25.0f)));
+        float const seg = distance / float(steps);
+        auto sampleLegWet = [&](float px, float py, float lz) -> bool
+        {
+            float const ground = baseMap->GetHeight(px, py, MAX_HEIGHT, true);
+            float const probeZ = ground > INVALID_HEIGHT
+                ? std::max(ground, hasHeights ? lz : ground) + 2.0f
+                : (hasHeights ? std::max(lz, 2.0f) + 2.0f : 5.0f);
+            LiquidData const liquid = baseMap->GetLiquidData(PHASEMASK_NORMAL, px, py, probeZ,
+                DEFAULT_COLLISION_HEIGHT, {});
+            if (liquid.Status != LIQUID_MAP_NO_WATER &&
+                (liquid.Flags & (MAP_LIQUID_TYPE_WATER | MAP_LIQUID_TYPE_OCEAN)) != 0)
+            {
+                float const solid = std::max(liquid.DepthLevel, ground);
+                return solid < liquid.Level - SwimDepth;
+            }
+            return false;
+        };
+        float wet = 0.0f;
+        bool prevWet = false;
+        for (uint32 s = 0; s <= steps; ++s)
+        {
+            float const t = float(s) / float(steps);
+            float const px = x1 + (x2 - x1) * t;
+            float const py = y1 + (y2 - y1) * t;
+            float const lz = hasHeights ? z1 + (z2 - z1) * t : MAX_HEIGHT;
+            bool const isWet = sampleLegWet(px, py, lz);
+            if (s > 0 && (isWet || prevWet))
+                wet += (isWet && prevWet) ? seg : (seg * 0.5f);
+            prevWet = isWet;
+        }
+        return wet;
+    };
+
     auto legCost = [&](float x1, float y1, float z1, float x2, float y2, float z2, uint8& danger, bool deck = false)
     {
         // (To or from a ship's node, for a walker or a destination above the water or right at the node, where the
@@ -2191,7 +2233,18 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
         // above it): beyond the first stretch it costs much more than links, so a route takes the node next to the
         // destination when there is one.
         float const distance = Dist2d(x1, y1, x2, y2);
-        float const weighted = std::min(distance, OffRoadNear) * OffRoadFactor + std::max(0.0f, distance - OffRoadNear) * OffRoadFarFactor;
+        float weighted = std::min(distance, OffRoadNear) * OffRoadFactor + std::max(0.0f, distance - OffRoadNear) * OffRoadFarFactor;
+        if (!deck)
+        {
+            float const legSwim = measureLegSwim(x1, y1, z1, x2, y2, z2, distance);
+            if (legSwim > 0.0f)
+            {
+                float const effSwimFactor = (legSwim > SwimDeepYards) ? SwimDeepFactor
+                    : ((legSwim > SwimMediumYards) ? SwimMediumFactor : SwimFactor);
+                float const riverPenalty = legSwim > 2.0f ? 220.0f : 0.0f;
+                weighted += legSwim * (effSwimFactor - 1.0f) + riverPenalty;
+            }
+        }
         float const dangerMult = danger >= TownDanger ? TownDangerFactor : DangerFactor(int32(danger) - int32(level));
         return weighted * dangerMult * (lineAvoided(x1, y1, x2, y2) ? AvoidedFactor : 1.0f);
     };
@@ -2250,14 +2303,25 @@ RoadRoute RoadMap::FindRoute(uint32 mapId, float fromX, float fromY, float fromZ
     // If every WalkReaches-verified start node (~180 yd single-PathGenerator reach) sits inside a hostile camp (e.g.
     // Westfall Moonbrook, Loch Modan The Loch, Darkshore Cliffspring), also consider clean fallback nodes further out
     // within NodeRadius so Dijkstra can route cleanly instead of poisoning all walks out of the area (QR-20).
+    // When starting on dry land, verify a dry-land navmesh walk reaches the fallback node so coastal coves (e.g.
+    // Arathi Highlands Faldir's Cove) cannot snap straight across open bay water to Wetlands Saltspray Glen.
     if (!anyCleanStart && legWalkable && !startGuessed)
     {
+        bool const startInWater = InDeepWater(mapId, fromX, fromY);
         std::vector<std::pair<float, uint32>> const wideStarts = nearest(fromX, fromY, fromZ, true, false);
         uint32 addedClean = 0;
         for (auto const& [distance, node] : wideStarts)
         {
             if (addedClean >= MaxEndNodes || startDanger.count(node))
                 continue;
+            if (!startInWater)
+            {
+                std::vector<NavPoint> dryPath;
+                float dryLen = 0.0f;
+                if (!sDungeonNav.FindDryWay(mapId, fromX, fromY, fromZ, _nodes[node].x, _nodes[node].y, _nodes[node].z,
+                        dryPath, &dryLen) || dryLen > distance * 2.5f + 200.0f)
+                    continue;
+            }
             if (addStartCandidate(distance, node))
                 ++addedClean;
         }

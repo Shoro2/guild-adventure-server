@@ -6,7 +6,7 @@
 #
 #   .\tools\create-account.ps1 -Username CHRIS -GmLevel 3          # prompts for the password
 #   .\tools\create-account.ps1 -Username GATEST1 -GmLevel 3 -Generate
-#       # random password, written to _work\test-accounts.local.txt (git-ignored)
+#       # random password, written to _work\generated-accounts.local.txt (git-ignored)
 #
 # Run it while the worldserver is stopped or idle; the account is usable immediately.
 
@@ -71,7 +71,7 @@ Write-Host "account created: $user (id $id, gmlevel $GmLevel)"
 
 if ($Generate)
 {
-    $file = Join-Path $GA.Work 'test-accounts.local.txt'
+    $file = Join-Path $GA.Work 'generated-accounts.local.txt'
     Add-Content -Path $file -Value "$user`t$plain`tgm=$GmLevel`t$(Get-Date -Format s)" -Encoding ascii
     Write-Host "password stored in $file"
 }

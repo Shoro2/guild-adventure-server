@@ -30,6 +30,11 @@ echoes the addon whispers back) with a **Start demo mode** button.
 Key bindings (Key Bindings menu, section "Guild Adventure"): open or close the window, open
 the roster, return to your leader, watch mode (let the AI play / take over).
 
+## Spectating
+
+**Roster → View** follows a roster bot without a swap. See [the player guide](../guide/taking-control.md#spectating-a-bot).
+`UI/Spectator.lua` consumes `OBS_VIEW` snapshots. Restart the client once after adding that file to the TOC.
+
 ## Taking control
 
 Swap requests go through one place (`UI.TakeControl` / `UI.ReturnControl` in
@@ -60,7 +65,7 @@ leader and on every bot.
   Idle, Follow; `ORDER_SET` for the leader, record `LEADER`), its why line and Watch / Take over while you play it
   (docs/orders.md "The leader").
 - **Roster** — sortable/filterable table (name, level, gear level, dungeon role, the two primary professions with
-  their skill, zone, order, state, XP) with a **Play** button per bot, free slots and the next locked slot step. The
+  their skill, zone, order, state, XP) with **View** and **Play** buttons per bot, free slots and the next locked slot step. The
   role is bright when you gave the bot a dungeon role and grey when it comes from its levelling talents; a benched bot
   shows its gear level of when it was last seen, in grey; the row's tooltip lists every profession with skill and cap;
   the search also finds professions and roles ("mining", "tank").
@@ -80,7 +85,11 @@ leader and on every bot.
   a window of its own: the profiles of the class, both lists with up / down / on-off / remove, add spell and add item,
   the selected rule's settings and conditions, the profile's options, save / discard / assign; also `UI/Talents.lua`). The Orders sub-tab's dungeon text
   counts the squad's roles by the dungeon role first and names each tank and healer with the readiness of its
-  dungeon set. The order *Farm item* (docs/orders.md "Farm orders") has a search box in the Orders sub-tab: a name,
+  dungeon set.
+  **Gear plan** in Character and Dungeon role opens one editor with separate main and run profiles,
+  per-slot items, up to four concurrent set goals and shared class templates
+  (`UI/GearPlan.lua`, [player guide](../guide/talents-roles-combat.md#gear-plans)).
+  The order *Farm item* (docs/orders.md "Farm orders") has a search box in the Orders sub-tab: a name,
   an item id or a shift-clicked item, *Search*, and the list below it offers what creatures drop, with "(from level
   N)" where the bot is too low; *Target stock* ends the order when the guild storage holds that many (0 = it farms
   on and on).

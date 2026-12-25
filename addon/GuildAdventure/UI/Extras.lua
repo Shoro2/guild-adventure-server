@@ -535,6 +535,8 @@ local function OutcomeBadge(out)
         return "|cffff4040Wiped|r"
     elseif out == 3 then
         return "|cff9d9d9dStopped|r"
+    elseif out == 5 then
+        return "|cffffd100Partial|r"
     end
     return "|cffff8040Failed|r"
 end
@@ -588,6 +590,11 @@ local function CreateRunRow(list)
     end)
     row.log:SetPoint("RIGHT", row.last, "LEFT", -3, 0)
     W.SetTooltip(row.log, "Run loot & stats", "Opens the live loot, boss timeline, gold and death log for this run.")
+    row.watch = W.Button(row, "Watch tank", 86, 20, function(self)
+        UI.WatchRunTank(self:GetParent().run)
+    end)
+    row.watch:SetPoint("RIGHT", row.log, "LEFT", -3, 0)
+    W.SetTooltip(row.watch, "Watch the raid tank", "Switch to the tank with the AI playing. In combat, click again to cancel the queued switch.")
     row.title = W.Label(row, "", "GameFontNormal")
     row.title:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -5)
     row.title:SetPoint("RIGHT", row.log, "LEFT", -4, 0)
@@ -601,6 +608,18 @@ end
 local function UpdateRunRow(row, run)
     row.run = run
     local leader = State.GetBot(run.g)
+    local raid = State.IsRaidRun(run)
+    row.title:ClearAllPoints()
+    row.title:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -5)
+    row.title:SetPoint("RIGHT", raid and row.watch or row.log, "LEFT", -4, 0)
+    if raid then
+        local pending = UI.PendingSwap()
+        row.watch:SetText(pending and pending.kind == "tank" and pending.guid == run.g and "Cancel" or "Watch tank")
+        W.SetEnabled(row.watch, leader and run.ph ~= 0 and State.IsConnected() and not State.control.busy)
+        row.watch:Show()
+    else
+        row.watch:Hide()
+    end
     local isFarm = (run.fi or 0) > 0
     if isFarm then
         local farmName = (run.fin and run.fin ~= "") and run.fin or ("Item #" .. run.fi)

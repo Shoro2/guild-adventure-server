@@ -3,6 +3,7 @@
  */
 
 #include "GadvProtocol.h"
+#include "ClientChannel.h"
 #include "FightProfiles.h"
 #include "AchievementService.h"
 #include "BotDriver.h"
@@ -16,6 +17,9 @@
 #include "Dungeons.h"
 #include "GameTime.h"
 #include "Guild.h"
+#include "Group.h"
+#include "DungeonHistory.h"
+#include "Creature.h"
 #include "GuildAdventureMgr.h"
 #include "GuildAdventureSettings.h"
 #include "GuildAdventureUtil.h"
@@ -212,6 +216,8 @@ void GadvProtocol::Update(uint32 diff)
     uint32 const now = NowMs();
     for (auto& [account, link] : _links)
     {
+        if (link.observed && int32(now - link.viewDue) >= 0)
+            UpdateObserver(account, link, now);
         for (auto itr = link.partials.begin(); itr != link.partials.end();)
         {
             if (now - itr->second.firstAtMs > PartialTimeoutMs)
@@ -347,6 +353,52 @@ void GadvProtocol::HandleMessage(uint32 accountId, Player* player, Message const
         return;
     }
 
+    if (op == "OBSERVE")
+    {
+        auto const g = message.GetInt("g");
+        if (!g || *g < 0 || *g > std::numeric_limits<uint32>::max())
+        {
+            Error(accountId, RequestId(message), "BAD_REQUEST", "Choose a guild bot.");
+            return;
+        }
+        if (!*g)
+        {
+            StopObserving(accountId, *link, player);
+            Ack(accountId, RequestId(message));
+            return;
+        }
+        ObjectGuid const guid = ObjectGuid::Create<HighGuid::Player>(uint32(*g));
+        bool const ownView = guid == player->GetGUID() && sGuildBotHolder.IsWatched(guid);
+        Player* bot = guild->FindBot(guid) ?
+            (ownView ? player : sGuildBotHolder.GetAIDrivenPlayer(guid)) : nullptr;
+        if (!bot || !bot->IsInWorld() || bot->IsBeingTeleported() ||
+            sControlSwapService.GetSwapPhase(accountId).has_value())
+        {
+            Error(accountId, RequestId(message), "OBSERVE_REFUSED", "Choose one of your active AI bots.");
+            return;
+        }
+        if (link->observed)
+            StopObserving(accountId, *link, player, false);
+        link->observed = guid;
+        link->savedSelection = player->GetTarget();
+        if (!ownView && bot->GetMap() == player->GetMap() && bot->InSamePhase(player) && player->IsAlive() &&
+            !player->GetViewpoint() && !player->IsInCombat() && !player->IsInFlight() && !player->GetVehicle() &&
+            !player->GetTransport() && !sGuildBotHolder.IsWatched(player->GetGUID()) &&
+            !player->IsNonMeleeSpellCast(false) && !player->isMoving() && !player->HasUnitState(UNIT_STATE_CONTROLLED))
+        {
+            // The core detaches Bind Sight on either unit's removal from the world.
+            player->AddAura(6277, bot);
+            link->camera = player->GetViewpoint() == bot;
+            if (link->camera)
+                player->SetClientControl(player, false, true);
+        }
+        UpdateObserver(accountId, *link, NowMs());
+        Ack(accountId, RequestId(message));
+        return;
+    }
+    if (link->observed && (op == "CONTROL_TAKE" || op == "CONTROL_RETURN" || op == "CONTROL_WATCH"))
+        StopObserving(accountId, *link, player);
+
     if (op == "GET")
         OnGet(accountId, player, *guild, message);
     else if (op == "ORDER_SET")
@@ -437,6 +489,8 @@ void GadvProtocol::HandleMessage(uint32 accountId, Player* player, Message const
         OnCraftOrderDelete(accountId, *guild, message);
     else if (op == "SETTING_SET")
         OnSettingSet(accountId, *guild, message);
+    else if (op == "GEAR_PLAN")
+        OnGearPlan(accountId, *guild, message);
     else if (op == "SW_SET")
         OnStatWeightSet(accountId, *guild, message);
     else if (op == "FARM_SEARCH")
@@ -483,6 +537,8 @@ void GadvProtocol::HandleMessage(uint32 accountId, Player* player, Message const
 void GadvProtocol::OnHello(uint32 accountId, Player* player, AdventureGuild* guild, Message const& message)
 {
     Link& link = _links[accountId];
+    if (link.observed)
+        StopObserving(accountId, link, player);
     link.connected = false;
     link.player = player->GetGUID();
     link.sentBots.clear();
@@ -1119,7 +1175,8 @@ void GadvProtocol::OnControl(uint32 accountId, Player* player, AdventureGuild& g
         }
     }
 
-    SwapRequestResult const result = sControlSwapService.RequestSwap(player->GetSession(), target);
+    SwapRequestResult const result = sControlSwapService.RequestSwap(player->GetSession(), target,
+        std::nullopt, take && message.GetBool("watch").value_or(false));
     if (!result)
     {
         Error(accountId, r, "SWAP_REFUSED", result.message, ToString(result.refusal));
@@ -1131,6 +1188,165 @@ void GadvProtocol::OnControl(uint32 accountId, Player* player, AdventureGuild& g
     // character's HELLO sync; Paths W and S push CONTROL_STATE and the BOT deltas on completion.
     Send(accountId, BuildControlState(guild, player, true).Set("path", ToString(result.path))); // relog, reload, switch
     Ack(accountId, r);
+}
+
+void GadvProtocol::StopObserving(uint32 accountId, Link& link, Player* viewer, bool notify)
+{
+    if (link.camera && viewer && viewer->GetGUID() == link.player)
+    {
+        if (WorldObject* view = viewer->GetViewpoint(); view && view->GetGUID() == link.observed)
+            viewer->StopCastingBindSight();
+        if (!viewer->GetVehicle() && !viewer->GetCharmerGUID() && !sGuildBotHolder.IsWatched(link.player))
+            viewer->SetClientControl(viewer, true, true);
+        ObjectGuid const restore = link.savedSelection && viewer->HaveAtClient(link.savedSelection)
+            ? link.savedSelection : ObjectGuid::Empty;
+        viewer->SetSelection(restore);
+        sClientChannel.SendViewTarget(viewer->GetSession(), viewer->GetGUID().GetCounter(), restore.GetRawValue());
+    }
+    link.observed.Clear();
+    link.savedSelection.Clear();
+    link.camera = false;
+    link.resumeCamera = false;
+    link.combatSince = link.lastFight = 0;
+    if (notify && viewer && link.connected && viewer->GetGUID() == link.player)
+        Send(accountId, Message("OBS_VIEW").Set("g", 0));
+}
+
+void GadvProtocol::UpdateObserver(uint32 accountId, Link& link, uint32 now)
+{
+    link.viewDue = now + 400;
+    Player* viewer = GetClientPlayer(accountId);
+    AdventureGuild* guild = sGuildAdventureMgr.FindGuild(accountId);
+    bool const ownView = viewer && link.observed == link.player && sGuildBotHolder.IsWatched(link.player);
+    Player* bot = guild && guild->FindBot(link.observed) ?
+        (ownView ? viewer : sGuildBotHolder.GetAIDrivenPlayer(link.observed)) : nullptr;
+    // Accepting a resurrection can start a near teleport. It has no new
+    // HELLO, so keep the tank's own subscription until the client acks.
+    if (ownView && bot && link.connected && viewer->GetGUID() == link.player &&
+        viewer->IsBeingTeleportedNear() && !sControlSwapService.GetSwapPhase(accountId).has_value())
+        return;
+    if (!link.connected || !viewer || viewer->GetGUID() != link.player || !bot || !bot->IsInWorld() ||
+        bot->IsBeingTeleported() || viewer->IsBeingTeleported() || sControlSwapService.GetSwapPhase(accountId).has_value() ||
+        ((link.camera || link.resumeCamera) && (viewer->IsInCombat() || !viewer->IsAlive() ||
+            viewer->GetMap() != bot->GetMap() || !viewer->InSamePhase(bot) || viewer->GetVehicle() ||
+            viewer->HasUnitState(UNIT_STATE_CONTROLLED) || sGuildBotHolder.IsWatched(link.player))))
+    {
+        StopObserving(accountId, link, viewer);
+        return;
+    }
+
+    // Death removes Bind Sight. Keep the HUD subscribed and release the viewer while waiting.
+    // Only resume a camera the user actually had, and never replace another viewpoint.
+    if (link.camera && viewer->GetViewpoint() != bot)
+    {
+        if (bot->IsAlive() || viewer->GetViewpoint() || viewer->GetCharmerGUID())
+        {
+            StopObserving(accountId, link, viewer);
+            return;
+        }
+        link.camera = false;
+        link.resumeCamera = true;
+        viewer->SetClientControl(viewer, true, true);
+        ObjectGuid const restore = link.savedSelection && viewer->HaveAtClient(link.savedSelection)
+            ? link.savedSelection : ObjectGuid::Empty;
+        viewer->SetSelection(restore);
+        sClientChannel.SendViewTarget(viewer->GetSession(), viewer->GetGUID().GetCounter(), restore.GetRawValue());
+    }
+    if (link.resumeCamera)
+    {
+        if (viewer->GetViewpoint() || viewer->GetCharmerGUID() || viewer->IsInFlight() || viewer->GetTransport() ||
+            viewer->isMoving() || viewer->IsNonMeleeSpellCast(false))
+            link.resumeCamera = false;
+        else if (bot->IsAlive())
+        {
+            link.resumeCamera = false;
+            link.savedSelection = viewer->GetTarget();
+            viewer->AddAura(6277, bot);
+            link.camera = viewer->GetViewpoint() == bot;
+            if (link.camera)
+                viewer->SetClientControl(viewer, false, true);
+        }
+    }
+
+    Message view("OBS_VIEW");
+    view.Set("g", bot->GetGUID().GetCounter()).Set("name", bot->GetName()).Set("cam", link.camera)
+        .Set("self", ownView);
+    Unit* target = bot->GetVictim();
+    if (!target)
+        target = bot->GetSelectedUnit();
+    if (target && (!target->IsInWorld() || target->GetMap() != bot->GetMap()))
+        target = nullptr;
+    if (link.camera || ownView)
+    {
+        // The server selection alone does not change the client's locked target. Repeat
+        // after visibility updates and if the viewer selected another unit manually.
+        ObjectGuid const selection = target && viewer->HaveAtClient(target) ? target->GetGUID() : ObjectGuid::Empty;
+        // A watched player's selection belongs to its AI. Only mirror it to the client.
+        if (!ownView)
+            viewer->SetSelection(selection);
+        sClientChannel.SendViewTarget(viewer->GetSession(), viewer->GetGUID().GetCounter(), selection.GetRawValue());
+    }
+    if (target)
+        view.Set("target", target->GetName()).Set("thp", uint32(target->GetHealthPct()))
+            .Set("tg", Acore::StringFormat("0x{:016X}", target->GetGUID().GetRawValue()));
+
+    auto live = sDungeonHistory.ReadLiveView(accountId, bot);
+    if (live)
+    {
+        auto const& run = live->summary;
+        view.Set("run", run.runId).Set("zone", run.dungeonName).Set("down", run.bossesKilled)
+            .Set("total", run.bossesTotal).Set("deaths", run.deathsTotal).Set("wipes", run.wipesTotal);
+        uint32 i = 0;
+        for (auto const& drop : live->epics)
+        {
+            std::string const suffix = std::to_string(++i);
+            view.Set("item" + suffix, drop.itemEntry).Set("loot" + suffix, drop.itemName)
+                .Set("q" + suffix, drop.quality).Set("who" + suffix, drop.winnerName);
+        }
+    }
+
+    std::string bars;
+    bool fighting = false;
+    uint32 alive = 0, count = 0, bossCount = 0;
+    ObjectGuid seen[2];
+    auto include = [&](Player* p)
+    {
+        if (!p || !p->IsInWorld() || p->GetMap() != bot->GetMap() || count >= 40 ||
+            (p->GetGUID() != guild->leader && !guild->FindBot(p->GetGUID())))
+            return;
+        ++count;
+        bool const up = p->IsAlive() && !p->HasAura(27827);
+        if (up)
+            ++alive;
+        fighting |= up && p->IsInCombat();
+        uint32 const mana = p->GetMaxPower(POWER_MANA);
+        bars += Acore::StringFormat("{},{},{},{},{},{};", p->GetGUID().GetCounter(), p->GetName(),
+            uint32(p->getClass()), up ? std::max(1u, uint32(p->GetHealthPct())) : 0u,
+            mana ? int32(100ull * p->GetPower(POWER_MANA) / mana) : -1, p->IsInCombat() ? 1 : 0);
+        Unit* foe = p->GetVictim();
+        Creature* boss = foe ? foe->ToCreature() : nullptr;
+        if (boss && bossCount < 2 && boss->IsAlive() && boss->IsInCombat() &&
+            (boss->isWorldBoss() || boss->IsDungeonBoss()) && seen[0] != boss->GetGUID())
+        {
+            seen[bossCount++] = boss->GetGUID();
+            std::string const suffix = std::to_string(bossCount);
+            view.Set("boss" + suffix, boss->GetName()).Set("hp" + suffix, uint32(boss->GetHealthPct()));
+        }
+    };
+    include(bot);
+    if (Group* group = bot->GetGroup())
+        for (auto const& slot : group->GetMemberSlots())
+            if (slot.guid != link.observed && (slot.guid == guild->leader || guild->FindBot(slot.guid)))
+                include(ObjectAccessor::FindPlayer(slot.guid));
+    if (fighting)
+    {
+        if (!link.combatSince || getMSTimeDiff(link.lastFight, now) > 3500)
+            link.combatSince = now;
+        link.lastFight = now;
+    }
+    view.Set("bars", bars).Set("alive", alive).Set("count", count).Set("combat", fighting)
+        .Set("seconds", link.combatSince ? getMSTimeDiff(link.combatSince, link.lastFight) / IN_MILLISECONDS : 0);
+    Send(accountId, view);
 }
 
 void GadvProtocol::OnControlWatch(uint32 accountId, Player* player, AdventureGuild& guild, Message const& message)
@@ -1915,6 +2131,8 @@ void GadvProtocol::OnPlayerLogout(uint32 accountId, ObjectGuid guid)
     auto itr = _links.find(accountId);
     if (itr != _links.end() && itr->second.player == guid)
     {
+        if (itr->second.observed)
+            StopObserving(accountId, itr->second, GetClientPlayer(accountId));
         itr->second.connected = false;
         itr->second.partials.clear();
         itr->second.partialOrder.clear();

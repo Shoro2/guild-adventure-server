@@ -36,10 +36,47 @@ class can), in its **Dungeon role** sub-tab:
   are better for the role than what it has. The set is kept in a role store of its own, outside its bags; the sub-tab
   lists it piece by piece with its gear level and readiness.
 - At the entrance it puts the set on, afterwards it puts its levelling gear back on.
+- The set includes both trinket slots. With gear supply enabled, bots check guild stock for trinkets before entry.
+  A tank saves Lifegiving Gem for low health and Zandalarian Hero Badge for melee pressure from a boss or a pack.
 - Pieces of the set that are better for levelling than what it wears it also wears while it levels.
 
 The Roster's role column shows the role in bright letters when you gave one, in grey when it only comes from the
 talents.
+
+## Gear plans
+
+Open a bot in **Roster**. **Character → Gear plan** opens its main gear.
+**Dungeon role → Gear plan** opens its dungeon and raid gear. The two plans are independent.
+Bots without a plan keep choosing upgrades automatically.
+
+1. Select a slot on the left. **Keep equipped** fixes the current item by item ID.
+   To plan ahead, search by name or ID, or focus the search field and Shift-click an item link.
+   **Automatic** clears the fixed choice. A set can still use that slot.
+   Fixing the same item in two slots requires two copies and a type you can equip twice.
+2. Under **Sets**, add up to four different sets. Search for a tier such as **T2**, a set name
+   or a set ID. Select one set to see its bonus thresholds. Choose **At least** or **Exactly**,
+   set the piece count and tick only the slots that must belong to this set.
+3. Check the preview and click **Save plan**. The server counts a matching fixed item once
+   and chooses the remaining slots together using the bot's stat weights. If two sets require
+   the same slot, clear one requirement. **Revert** restores the last saved plan.
+
+For example, set **T1** to at least three pieces including the head and fix **Arcanist Crown**.
+Add exactly two **T2** pieces including the shoulders. The crown counts as one T1 piece.
+You can also fix **Trinket 1** and **Trinket 2** separately, even if neither belongs to a set.
+
+Automatic upgrades leave enough available copies in guild storage for outstanding fixed
+slots. The bot can use one item in both profiles. Other bots may take spare copies.
+The guild's storage reserves still apply, and you can still withdraw items by hand.
+
+The preview distinguishes worn items, bags, the role store, available guild storage and
+missing pieces. Hover over a set for the worn count. The bot keeps a fallback until it can
+equip the planned item. An exact count can take time if a surplus piece needs a replacement.
+For a missing item with a supported source, **Farm → Confirm** requests one in guild storage.
+Saving a plan alone creates no farm orders.
+
+**Templates** saves a copy of the draft for bots of this class and profile. Pick a template,
+press **Load copy**, adjust the draft and **Save plan** on the receiving bot. Deleting a
+template leaves every bot's saved plan intact. Each class can have 20 templates per profile.
 
 ## Fight profiles
 

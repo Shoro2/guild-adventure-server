@@ -88,10 +88,30 @@ bool CraftService::Start(Player* player, uint32 spellId, uint32 count, std::stri
         text = Acore::StringFormat("{} does not know that recipe.", player->GetName());
         return false;
     }
+    if (player->HasSpellCooldown(spellId))
+    {
+        error = "COOLDOWN";
+        text = Acore::StringFormat("{}'s recipe is on cooldown.", player->GetName());
+        return false;
+    }
     if (!player->IsAlive())
     {
         error = "DEAD";
         text = Acore::StringFormat("{} is dead.", player->GetName());
+        return false;
+    }
+    if (player->IsInFlight() || !player->m_taxi.empty() ||
+        player->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
+    {
+        error = "IN_FLIGHT";
+        text = Acore::StringFormat("{} is in flight.", player->GetName());
+        return false;
+    }
+    if (sGuildBotHolder.GetPlannedPlayer(player->GetGUID()) == player &&
+        (player->GetTransport() || player->IsInCombat()))
+    {
+        error = "BUSY";
+        text = Acore::StringFormat("{} cannot stop to craft right now.", player->GetName());
         return false;
     }
     if (_jobs.count(player->GetGUID()))
@@ -131,7 +151,9 @@ bool CraftService::Start(Player* player, uint32 spellId, uint32 count, std::stri
 
     Job job;
     job.spellId = spellId;
-    job.total = std::clamp<uint32>(count, 1, std::min(craftable, MaxCount));
+    uint32 const maxForSpell = (spell->RecoveryTime > 5 * IN_MILLISECONDS || spell->CategoryRecoveryTime > 5 * IN_MILLISECONDS)
+        ? 1u : std::min(craftable, MaxCount);
+    job.total = std::clamp<uint32>(count, 1, maxForSpell);
     job.owner = sStorageService.GetStorageOwnerOf(player);
 
     // A bot stands still while it crafts; the order planner leaves it alone until the queue ends (IsCrafting).
@@ -239,6 +261,12 @@ void CraftService::Update(uint32 /*diff*/)
             why = "died";
             finished = true;
         }
+        else if (player->IsInFlight() || !player->m_taxi.empty() ||
+            player->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
+        {
+            why = "in flight";
+            finished = true;
+        }
         else
         {
             // A bot rides between its tasks (riding from level 20): crafting is refused on a mount (NOT_MOUNTED) and
@@ -282,13 +310,29 @@ void CraftService::Update(uint32 /*diff*/)
                 ++itr;
                 continue;
             }
-            SpellCastResult const result = player->CastSpell(player, job.spellId, false);
-            if (result == SPELL_CAST_OK)
-                job.casting = true;
-            else
+            if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(job.spellId))
             {
-                why = result == SPELL_FAILED_REAGENTS ? "out of materials" : Acore::StringFormat("cast failed ({})", uint32(result));
-                finished = true;
+                if (player->HasSpellCooldown(job.spellId))
+                {
+                    why = job.done ? "" : "on cooldown";
+                    finished = true;
+                }
+                else if (player->GetGlobalCooldownMgr().HasGlobalCooldown(spellInfo))
+                {
+                    ++itr;
+                    continue;
+                }
+            }
+            if (!finished)
+            {
+                SpellCastResult const result = player->CastSpell(player, job.spellId, false);
+                if (result == SPELL_CAST_OK)
+                    job.casting = true;
+                else
+                {
+                    why = result == SPELL_FAILED_REAGENTS ? "out of materials" : Acore::StringFormat("cast failed ({})", uint32(result));
+                    finished = true;
+                }
             }
         }
 

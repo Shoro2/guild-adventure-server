@@ -33,9 +33,6 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
-# Claude Code local state
-.claude/settings.local.json
-
 # Python
 __pycache__/
 *.pyc

@@ -14,7 +14,7 @@ class Player;
 
 namespace GuildAdventure
 {
-    inline constexpr char const* ModuleVersion = "0.3.1";
+    inline constexpr char const* ModuleVersion = "0.3.2";
 
     // The profession skill lines the protocol knows (docs/protocol.md section 8.7).
     inline constexpr uint16 PrimaryProfessionSkills[] = { 164, 165, 171, 182, 186, 197, 202, 333, 393, 755, 773 };

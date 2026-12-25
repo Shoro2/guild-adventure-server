@@ -330,7 +330,11 @@ function UI.CreateBotRole(parent)
 
     f.setLine = W.Label(f, "", "GameFontHighlightSmall")
     f.setLine:SetPoint("TOPLEFT", f, "TOPLEFT", 6, -110)
-    f.setLine:SetWidth(620)
+    f.setLine:SetWidth(510)
+    f.gearPlan = W.Button(f, "Gear plan...", 106, 20, function()
+        UI.OpenGearPlan(UI.SelectedBot(), 1)
+    end)
+    f.gearPlan:SetPoint("TOPRIGHT", f, "TOPRIGHT", -92, -106)
     f.reload = W.Button(f, "Refresh", 80, 20, function()
         local bot = State.GetBot(UI.SelectedBot())
         if bot then

@@ -55,10 +55,22 @@ spirit, healing, mana regeneration for a healer). This is not `BotDriver::ItemSc
 the bot has at the moment, so it cannot say what a levelling Arms warrior's tank set should hold.
 
 A set has one piece per place: head, neck, shoulders, back, chest, wrists, hands, waist, legs, feet, ranged, two
-rings, and three places for the hands: a one-hand weapon, a two-hand weapon, and what the other hand holds (shield
+rings, two trinkets, and three places for the hands: a one-hand weapon, a two-hand weapon, and what the other hand holds (shield
 or held item). In a run the bot holds the better of "two-hand weapon" and "one-hand weapon plus other hand". A
 warrior or paladin tank collects no two-hand weapon and only a shield for the other hand, and changes its weapon
-only once the set has a shield (a one-hand weapon alone is no gain); a death knight tank only two-hand weapons. Trinkets are not collected (their worth is in effects no score reads).
+only once the set has a shield (a one-hand weapon alone is no gain). A death knight tank collects only two-hand weapons.
+
+The role compares the two trinket slots together, like rings. Before entry the AI checks bags first and may take
+up to two upgrades from guild stock, subject to normal supply settings, levelling priority, access and reserves.
+For effects the stat collector scores at zero, `TankTrinkets.h` supplies three estimates for tanks. Lifegiving
+Gem uses 150 stamina for 20 of 300 seconds. Zandalarian Hero Badge uses five stacks of 200 armor and five defense
+rating for 20 of 120 seconds. Uther's Strength uses the expected absorb of one hit (2% of 200 hp). These estimates
+use the character's stat weights. A situational cleanse such as Luffa gets no general tank bonus.
+
+The default AI saves the Gem for a tank under melee attack at 55% health or lower with at least 1,200 hp missing.
+The Badge is for boss melee or at least two melee attackers at 85% or lower. The Gem takes priority when both fit.
+The tank waits during Shield Wall, Last Stand and the active trinket effects. The normal item request handles
+equipment, casts and cooldowns. An explicit item rule in a custom fight profile can still request the item.
 
 A piece **improves the dungeon set** (`RoleService::IsRoleUpgrade`) when the bot can wear it now (class, level and
 the armour or weapon proficiency: the core's own check for a kind of item leaves the proficiency out, and a priest
@@ -167,6 +179,13 @@ activity: Tankwar is back from the dungeon: talents for levelling again (10/0/0)
 activity: Tankwar put into its role store for its dungeon set (tank): Worn Mail Bracers
 activity: Tankwar took out of its role store what its dungeon set no longer needs: Light Mail Belt
 ```
+
+When an AI character enters its role, `EnterDungeonMode` checks its bags once
+more before choosing the set. A fresh drop can improve both specs and still be in the
+bag because levelling had first choice. At entry, evaluate it for the role even in
+that case. The usual score threshold, hand pairing, uniqueness and equip checks apply.
+Leave wrapped items, stacks and items in trade alone. The regular role-store save
+covers this step. The levelling order keeps its existing priority between runs.
 
 ### Readiness
 

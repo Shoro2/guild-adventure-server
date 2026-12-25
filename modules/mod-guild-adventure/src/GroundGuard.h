@@ -73,6 +73,9 @@ public:
     // while the run goes on. Map thread (the spell check): false refuses a healing spell such a member casts on a raid
     // map (not one from an item, not a triggered one, not one on its own pet).
     void NoHealsFor(ObjectGuid guid, uint32 durationMs);
+    // P3: Healer mana conservation during protracted add phases (e.g. Nefarian Phase 1 Drakonids): while active,
+    // healers still heal all tanks freely and heal non-tanks below `nonTankBelowPct`, skipping top-off heals above it.
+    void SetHealConserveBelowPct(ObjectGuid guid, float nonTankBelowPct, uint32 durationMs);
     bool MayCastHeal(Player* player, Spell* spell);
 
     // World thread: the refusals of a character within the last `windowMs`, and forgets them when `take` is set.
@@ -101,6 +104,7 @@ private:
     std::unordered_map<ObjectGuid, uint32> _leapLoggedAt; // getMSTime()
     std::unordered_map<ObjectGuid, uint32> _aoeLoggedAt; // getMSTime()
     std::unordered_map<ObjectGuid, uint32> _noHealUntil; // getMSTime()
+    std::unordered_map<ObjectGuid, std::pair<uint32, float>> _healConserve; // getMSTime() until, non-tank HP% threshold
     std::unordered_map<ObjectGuid, uint32> _healLoggedAt; // getMSTime()
 
     // The last movement the guard let through, per character: for the log line of a bot found under the ground.

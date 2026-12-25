@@ -327,12 +327,23 @@ std::vector<Player*> CraftOrders::Members(AdventureGuild const& guild)
 
 SpellInfo const* CraftOrders::KnownRecipe(Player const* player, uint32 item)
 {
+    SpellInfo const* fallback = nullptr;
+    SpellInfo const* readyCooldown = nullptr;
     for (uint32 spellId : sProfessions.RecipesFor(item))
         if (player->HasSpell(spellId))
             if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId))
                 if (CraftService::IsCraftRecipe(spell))
-                    return spell;
-    return nullptr;
+                {
+                    bool const onCooldown = player->HasSpellCooldown(spellId);
+                    bool const longCooldown = spell->RecoveryTime > 5 * IN_MILLISECONDS || spell->CategoryRecoveryTime > 5 * IN_MILLISECONDS;
+                    if (!onCooldown && !longCooldown)
+                        return spell;
+                    if (!onCooldown && !readyCooldown)
+                        readyCooldown = spell;
+                    if (!fallback)
+                        fallback = spell;
+                }
+    return readyCooldown ? readyCooldown : fallback;
 }
 
 std::string CraftOrders::MissingMaterials(Player* player, SpellInfo const* spell)
@@ -559,6 +570,12 @@ std::vector<CraftOrderView> CraftOrders::Describe(AdventureGuild const& guild) c
                 SpellInfo const* spell = KnownRecipe(member, order.item);
                 if (!spell)
                     continue;
+                if (member->HasSpellCooldown(spell->Id))
+                {
+                    if (waiting.empty())
+                        waiting = Acore::StringFormat("{}'s recipe is on cooldown", member->GetName());
+                    continue;
+                }
                 SpellInfo const* toolRecipe = nullptr;
                 std::string const tool = MissingTool(member, spell, &toolRecipe);
                 std::string const materials = MissingMaterials(member, spell);
@@ -1152,10 +1169,21 @@ void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
             for (Player* member : members)
                 if (SpellInfo const* candidate = KnownRecipe(member, order.item))
                 {
-                    crafter = member;
-                    spell = candidate;
-                    if (MissingTool(member, candidate, nullptr).empty())
+                    bool const longCooldown = candidate->RecoveryTime > 5 * IN_MILLISECONDS ||
+                        candidate->CategoryRecoveryTime > 5 * IN_MILLISECONDS;
+                    bool const prevLongCooldown = spell &&
+                        (spell->RecoveryTime > 5 * IN_MILLISECONDS || spell->CategoryRecoveryTime > 5 * IN_MILLISECONDS);
+                    if (!spell || (prevLongCooldown && !longCooldown))
+                    {
+                        crafter = member;
+                        spell = candidate;
+                    }
+                    if (!longCooldown && MissingTool(member, candidate, nullptr).empty())
+                    {
+                        crafter = member;
+                        spell = candidate;
                         break;
+                    }
                 }
             if (!spell || !crafter)
             {
@@ -1358,7 +1386,7 @@ bool CraftOrders::Work(AdventureGuild& guild, Player* player, std::string& text)
         if (order.made >= order.amount || InWork(order.id))
             continue;
         SpellInfo const* spell = KnownRecipe(player, order.item);
-        if (!spell)
+        if (!spell || player->HasSpellCooldown(spell->Id))
             continue;
 
         // The tool the recipe asks for: made first when the bot knows how and has what that takes.
@@ -1366,7 +1394,8 @@ bool CraftOrders::Work(AdventureGuild& guild, Player* player, std::string& text)
         if (std::string const tool = MissingTool(player, spell, &toolRecipe); !tool.empty())
         {
             std::string error;
-            if (toolRecipe && (!toolRecipe->RequiresSpellFocus || Professions::FocusNear(player, toolRecipe->RequiresSpellFocus)) &&
+            if (toolRecipe && !player->HasSpellCooldown(toolRecipe->Id) &&
+                (!toolRecipe->RequiresSpellFocus || Professions::FocusNear(player, toolRecipe->RequiresSpellFocus)) &&
                 MissingTool(player, toolRecipe, nullptr).empty() && sCraftService.Start(player, toolRecipe->Id, 1, error, text))
             {
                 Job job;

@@ -201,19 +201,19 @@ namespace
     }
 
     // An event without an NPC to protect: the nearest creature in a fight that the bot may attack.
-    Unit* PickFightNearby(Player* player)
+    Unit* PickFightNearby(Player* player, float range = NearDistance, bool requireLos = true)
     {
         std::list<Unit*> units;
-        Acore::AnyUnfriendlyUnitInObjectRangeCheck check(player, player, NearDistance);
+        Acore::AnyUnfriendlyUnitInObjectRangeCheck check(player, player, range);
         Acore::UnitListSearcher<Acore::AnyUnfriendlyUnitInObjectRangeCheck> searcher(player, units, check);
-        Cell::VisitObjects(player, searcher, NearDistance);
+        Cell::VisitObjects(player, searcher, range);
 
         Unit* best = nullptr;
         float bestDistance = 0.0f;
         for (Unit* unit : units)
         {
             if (!unit->IsCreature() || !unit->IsAlive() || !unit->IsInCombat() || unit->IsCritter() ||
-                !player->IsValidAttackTarget(unit) || !player->IsWithinLOSInMap(unit))
+                !player->IsValidAttackTarget(unit) || (requireLos && !player->IsWithinLOSInMap(unit)))
                 continue;
             float const distance = player->GetDistance(unit);
             if (!best || distance < bestDistance)
@@ -223,6 +223,28 @@ namespace
             }
         }
         return best;
+    }
+
+    // A friendly quest NPC actively following the bot (e.g. Kindal Moonweaver in Q2969) that needs protection during
+    // a GameObject-triggered event.
+    Creature* FindFriendlyFollowerInCombat(Player* player, float range = SightDistance)
+    {
+        std::list<Unit*> units;
+        Acore::AnyFriendlyUnitInObjectRangeCheck check(player, player, range);
+        Acore::UnitListSearcher<Acore::AnyFriendlyUnitInObjectRangeCheck> searcher(player, units, check);
+        Cell::VisitObjects(player, searcher, range);
+
+        for (Unit* unit : units)
+        {
+            Creature* creature = unit->ToCreature();
+            if (!creature || !creature->IsAlive() || creature->IsPet() || creature->IsTotem())
+                continue;
+            if (creature->GetMotionMaster()->GetCurrentMovementGeneratorType() != FOLLOW_MOTION_TYPE)
+                continue;
+            if (creature->IsInCombat() || !creature->getAttackers().empty())
+                return creature;
+        }
+        return nullptr;
     }
 
     // The creatures a quest's event brought that stand and wait to be attacked: summoned by a script, or made hostile by
@@ -842,12 +864,26 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
         {
             if (now < task.eventWaitUntil)
             {
-                bool defended = Defend(player, target->ToCreature());
+                Creature* ward = target->ToCreature();
+                if (!ward && plan.gameObject)
+                    ward = FindFriendlyFollowerInCombat(player, SightDistance);
+                bool defended = Defend(player, ward);
                 if (!defended && plan.gameObject)
                 {
-                    Unit* foe = PickFightNearby(player);
+                    Unit* foe = PickFightNearby(player, SightDistance, true);
+                    if (!foe)
+                        foe = PickFightNearby(player, SightDistance, false);
                     if (!foe)
                         foe = PickWaitingEventFoe(player, nullptr);
+                    // Clear nearby non-elite hostiles camping around a GameObject event (e.g. Grimtotem guards on the
+                    // Q2969 Sprite Darter escape path) so escaping quest NPCs are not killed while the bot waits.
+                    if (!foe && !player->IsInCombat() && player->GetHealthPct() >= 70.0f)
+                    {
+                        if (Unit* guard = PickHostileAround(player, task.spot, 28.0f))
+                            if (Creature* guardCreature = guard->ToCreature(); guardCreature && !guardCreature->isElite() &&
+                                Risk::CanFight(player, rt, guardCreature->GetLevel(), 1))
+                                foe = guard;
+                    }
                     defended = foe && BotDriver::Attack(player, foe);
                 }
                 if (!defended)
@@ -885,10 +921,19 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
         }
 
         // NewRpg stops where it can interact, which may be a step farther than TalkReach: having stood at the NPC counts.
+        // For GameObjects, HandleGameObjectUseOpcode enforces IsWithinDistInMap(player, GetInteractionDistance())
+        // (center distance <= 5 yd for doors), which can be stricter than bounding-box IsAtInteractDistance (e.g.
+        // Q2969 Cage Door 143979 stopped the escort at 6.4 yd and silently dropped every CMSG_GAMEOBJ_USE). Locked objects
+        // cast an open-lock / key spell (5 yd range without bounding-box slack, e.g. spell 3366 failing with result 97
+        // at 6.8 yd on Aeloria), so require exact center distance <= 4.5 yd.
         GameObject const* targetGo = target->ToGameObject();
-        if (!player->IsWithinDistInMap(target, TalkReach) &&
-            !(targetGo && targetGo->IsAtInteractDistance(player)) &&
-            !(BotDriver::HasReachedVisitTarget(player, target->GetGUID()) && player->IsWithinDistInMap(target, INTERACTION_DISTANCE)))
+        bool const lockedGo = targetGo && targetGo->GetGOInfo() && targetGo->GetGOInfo()->GetLockId() != 0;
+        bool const inReach = lockedGo
+            ? player->GetExactDist(targetGo) <= 4.5f
+            : (player->IsWithinDistInMap(target, TalkReach) ||
+                (targetGo && targetGo->IsWithinDistInMap(player, targetGo->GetInteractionDistance())) ||
+                (BotDriver::HasReachedVisitTarget(player, target->GetGUID()) && player->IsWithinDistInMap(target, INTERACTION_DISTANCE)));
+        if (!inReach)
         {
             if (!task.nearSince)
             {
@@ -901,8 +946,21 @@ bool OrderService::StepEvent(AdventureGuild& guild, GuildBot& bot, Player* playe
                 ClearTask(rt, 5 * IN_MILLISECONDS, "talk partner not reached");
                 return false;
             }
+            // If already at the GameObject's bounding box (IsAtInteractDistance) but outside HandleGameObjectUseOpcode's
+            // or the key spell's 5 yd range, walk directly to the object center because BotDriver::Visit / GoCamp
+            // treat IsAtInteractDistance (3-6 yd) as arrived.
+            if (targetGo && targetGo->IsAtInteractDistance(player))
+            {
+                if (now - task.lastAssert >= 1500)
+                {
+                    BotDriver::PauseAI(player, 1500);
+                    player->GetMotionMaster()->MovePoint(0, targetGo->GetPositionX(), targetGo->GetPositionY(),
+                        targetGo->GetPositionZ(), FORCED_MOVEMENT_RUN);
+                    task.lastAssert = now;
+                }
+            }
             // NewRpg picks another NPC after a while at one: the visit is set again then.
-            if (!BotDriver::IsVisiting(player, target->GetGUID()) ||
+            else if (!BotDriver::IsVisiting(player, target->GetGUID()) ||
                 (BotDriver::GetRpgState(player) != RpgState::WanderNpc && now - task.lastAssert >= AssertGapMs))
             {
                 BotDriver::Visit(player, target->GetGUID());

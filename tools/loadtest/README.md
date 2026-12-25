@@ -1,3 +1,5 @@
+Create a dedicated LOADADMIN account on the disposable instance with tools/create-account.ps1 -Generate before running the load driver.
+
 # Load test and profiling harness
 
 Measures how the worldserver behaves with hundreds to thousands of guild bots, and where its CPU

@@ -2212,7 +2212,9 @@ GuildAdventure.BugReport.CooldownSeconds = 5
 #    GuildAdventure.RunTrace.MaxFileMb
 #        Description: Opt-in bt-trace v1 run recorder (".ga admin trace start/stop/status"). Writes
 #                     <run_id>.jsonl and <run_id>.summary.json for offline 10-oracle scoring via
-#                     tools/trace_score.py. Zero runtime overhead while no trace is active.
+#                     tools/trace_score.py. The optional driver=raid or driver=raid-<tag> records
+#                     raid events and 250 ms frames for tools/raid_trace.py. See docs/raid-telemetry.md.
+#                     No events are written until a trace starts.
 #                     Dir is relative to LogsDir unless an absolute path is given.
 #                     IntervalMs is clamped to 250-10000 ms; MaxFileMb is clamped to 1-1024 MiB.
 #        Default:     "traces", 500, 64
@@ -2220,3 +2222,28 @@ GuildAdventure.BugReport.CooldownSeconds = 5
 GuildAdventure.RunTrace.Dir = "traces"
 GuildAdventure.RunTrace.IntervalMs = 500
 GuildAdventure.RunTrace.MaxFileMb = 64
+
+#
+#    GuildAdventure.ClassicOnyxia.Enable
+#        Description: Restores Onyxia's Lair (map 249) to its authentic Classic Level-60 40-player
+#                     raid encounter, stats, spell scaling, and Classic loot table (Tier 2 Helms,
+#                     Classic Epics, Onyxia Hide Backpack, Scale of Onyxia for crafting real
+#                     Onyxia Scale Cloaks for Blackwing Lair, and Level-60 Head of Onyxia).
+#                     Automatically inactive on servers with MaxPlayerLevel > 60 (TBC/WotLK).
+#        Default:     1 - (Enabled on Cap-60 servers)
+#                     0 - (Disabled; keep stock WotLK Level-80 Onyxia)
+
+GuildAdventure.ClassicOnyxia.Enable = 1
+
+#
+#    GuildAdventure.ClassicNaxx40.Enable
+#        Description: Restores Naxxramas (map 533) to its authentic Classic Level-60 40-player
+#                     raid stats, Spell.dbc-scaled spells, Eastern Plaguelands Plaguewood
+#                     entrance/exit portal, Tier 3 Light's Hope Chapel exchanges, and Classic
+#                     Naxx40 loot tables (Tier 3 tokens, Corrupted Ashbringer, Atiesh splinters,
+#                     Frozen Runes, Sapphiron enchants, Kel'Thuzad Phylactery).
+#                     Only takes effect when MaxPlayerLevel <= 60.
+#        Default:     1 - (Enabled on Cap-60 servers)
+#                     0 - (Disabled; keep stock WotLK Level-80 Naxxramas)
+
+GuildAdventure.ClassicNaxx40.Enable = 1

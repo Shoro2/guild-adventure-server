@@ -56,6 +56,8 @@
 #include "Bag.h"
 #include "BotSettings.h"
 #include "GuildBank.h"
+#include "GearPlans.h"
+#include "GuildBotHolder.h"
 #include "GuildBudget.h"
 #include "CharacterCache.h"
 #include "Chat.h"
@@ -199,6 +201,7 @@ public:
         PLAYERHOOK_ON_TAKE_REAGENT,
         PLAYERHOOK_ON_MONEY_CHANGED,
         PLAYERHOOK_ON_QUEST_COMPUTE_EXP,
+        PLAYERHOOK_CAN_EQUIP_ITEM,
         PLAYERHOOK_CAN_SELL_ITEM
     }) { }
 
@@ -216,8 +219,16 @@ public:
     }
 
     // Right before a vendor pays for an item: the tax line names the item.
+    bool OnPlayerCanEquipItem(Player* player, uint8 slot, uint16&, Item* item, bool swap, bool live) override
+    {
+        return !live || !swap || GearPlan::AllowEquip(player, item, slot);
+    }
+
     bool OnPlayerCanSellItem(Player* player, Item* item, Creature* /*creature*/) override
     {
+        if (item && GearPlan::KeepCopy(player, item) &&
+            (sGuildBotHolder.IsAIDriven(player->GetGUID()) || sGuildBotHolder.IsWatched(player->GetGUID())))
+            return false;
         if (item)
             GuildBank::OnVendorSale(player, item->GetEntry());
         return true;
@@ -249,7 +260,7 @@ public:
     }
 
     // What a character won in a roll is loot like any other: the loot filter decides (what it will wear stays).
-    void OnPlayerGroupRollRewardItem(Player* player, Item* item, uint32 count, RollVote voteType, Roll* /*roll*/) override
+    void OnPlayerGroupRollRewardItem(Player* player, Item* item, uint32 count, RollVote voteType, Roll* roll) override
     {
         if (!player || !item)
             return;
@@ -258,6 +269,9 @@ public:
                 item->GetTemplate()->Name1, voteType == NEED ? "need" : voteType == GREED ? "greed" : "disenchant");
         if (IsModuleEnabled())
         {
+            // The core and other scripts still hold the token pointer until this hook returns.
+            if (voteType == NEED && sLootService.QueueTokenAward(player, item, count, roll))
+                return;
             sStorageService.MarkUnworn(player, item, "won in a roll");
             sDungeonHistory.OnGroupRollWon(player, item, count, uint8(voteType));
         }

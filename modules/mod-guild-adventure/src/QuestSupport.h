@@ -110,8 +110,9 @@ public:
         uint32& outLockedByPrev);
     // Collects all transitive provider sub-quests (and their PrevQuestId prerequisites, up to depth 4) plus all item IDs
     // required by those quests for `rootQuestId` (or for every incomplete/complete logged quest when `rootQuestId == 0`).
+    // When `outProtectedCounts` is non-null, also records the maximum needed copy count per protected item ID.
     static void CollectTransitiveProviderSubQuests(Player* player, uint32 rootQuestId, std::vector<uint32>& outSubQuests,
-        std::unordered_set<uint32>& outProtectedItems);
+        std::unordered_set<uint32>& outProtectedItems, std::unordered_map<uint32, uint32>* outProtectedCounts = nullptr);
     // True when `questId` is needed as a transitive provider sub-quest (or prerequisite) for an active logged quest.
     [[nodiscard]] static bool IsNeededAsProviderSubQuest(Player* player, uint32 questId);
 
