@@ -45,8 +45,9 @@ bots switch to the profession mode on their own until both primary professions r
 
 Want something made? The **Storage** tab's **Craft orders** view lists what your guild's characters can make. Order "make
 N of this item"; a bot that knows the recipe makes it on its next town trip from its bags and the guild storage, buys
-vendor materials from the guild's budget, makes a tool it lacks first, and puts the result into the storage. The view
-also lists your casters without a wand and who could make one.
+vendor materials from the guild's budget, makes a tool it lacks first, and puts the result into the storage. Names are
+in the item's rarity colour; hover a row for the item's tooltip. The view also lists your casters without a wand and who
+could make one.
 
 An enchanter may disenchant green and blue items of the storage that nobody would wear, to get the dust and essences an
 order needs. With **Professions.CraftOrderAutoSupply** enabled, missing reagents for a craft order can also be supplied

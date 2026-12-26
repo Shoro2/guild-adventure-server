@@ -86,7 +86,8 @@ local SLIDER = { "SetMinMaxValues", "GetMinMaxValues", "SetValue", "GetValue", "
     "IsEnabled" }
 local SCROLL_FRAME = { "SetScrollChild", "GetScrollChild", "SetVerticalScroll", "GetVerticalScroll",
     "SetHorizontalScroll", "GetVerticalScrollRange", "UpdateScrollChildRect" }
-local TOOLTIP = { "SetOwner", "SetText", "AddLine", "AddDoubleLine", "ClearLines", "IsOwned", "NumLines" }
+local TOOLTIP = { "SetOwner", "SetText", "AddLine", "AddDoubleLine", "ClearLines", "IsOwned", "NumLines",
+    "SetHyperlink" }
 local MESSAGE = { "AddMessage", "Clear" }
 
 local METHODS = {
@@ -600,7 +601,12 @@ end
 function Impl.GetVerticalScroll(self) return rawget(self, "__vscroll") or 0 end
 
 -- tooltip
-function Impl.SetOwner(self, owner) rawset(self, "__owner", owner); rawset(self, "__lines", {}) end
+function Impl.SetOwner(self, owner)
+    rawset(self, "__owner", owner)
+    rawset(self, "__lines", {})
+    rawset(self, "__link", nil)
+end
+function Impl.SetHyperlink(self, link) rawset(self, "__link", link) end
 function Impl.IsOwned(self, owner) return rawget(self, "__owner") == owner and 1 or nil end
 function Impl.AddLine(self, text) table.insert(rawget(self, "__lines") or {}, text) end
 
@@ -677,6 +683,10 @@ local TEMPLATES = {
         rawget(o, "__scripts").OnMouseWheel = function(self, delta)
             ScrollFrameTemplate_OnMouseWheel(self, delta)
         end
+    end },
+    GameTooltipTemplate = { types = { GameTooltip = true }, build = function(o)
+        Child(o, "FontString", "TextLeft1")
+        Child(o, "FontString", "TextRight1")
     end },
     OptionsSliderTemplate = { types = { Slider = true }, build = function(o)
         Child(o, "FontString", "Text")
@@ -767,6 +777,22 @@ function UnitName(unit) if unit == "player" then return Stub.player.name end end
 function UnitGUID(unit) if unit == "player" then return Stub.player.guid end end
 -- Spell info: the stub knows no spells.
 function GetSpellInfo() return nil end
+-- What the client's item cache knows: Stub.items[entry] = { name =, quality =, texture = }; nil for the rest, as in the client.
+Stub.items = {}
+function GetItemInfo(item)
+    local entry = tonumber(item) or tonumber(string.match(tostring(item), "item:(%d+)"))
+    local i = Stub.items[entry]
+    if i then
+        return i.name, "|Hitem:" .. entry .. ":0:0:0:0:0:0:0|h[" .. i.name .. "]|h", i.quality, 1, 0, "", "", 1, "", i.texture
+    end
+end
+ITEM_QUALITY_COLORS = {
+    [0] = { r = 0.62, g = 0.62, b = 0.62, hex = "|cff9d9d9d" },
+    [1] = { r = 1, g = 1, b = 1, hex = "|cffffffff" },
+    [2] = { r = 0.12, g = 1, b = 0, hex = "|cff1eff00" },
+    [3] = { r = 0, g = 0.44, b = 0.87, hex = "|cff0070dd" },
+    [4] = { r = 0.64, g = 0.21, b = 0.93, hex = "|cffa335ee" },
+}
 function UnitFactionGroup(unit) if unit == "player" then return Stub.player.faction, Stub.player.faction end end
 function UnitLevel(unit) if unit == "player" then return Stub.player.level end end
 function UnitIsDeadOrGhost() return nil end

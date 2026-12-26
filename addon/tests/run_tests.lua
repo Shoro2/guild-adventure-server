@@ -1222,12 +1222,41 @@ Test("craft orders", function()
     Equal(#GA.UI.CraftableChoices(""), 4, "what the guild can make")
     Equal(#GA.UI.CraftableChoices("wand"), 2, "the search narrows the list")
     Equal(#GA.UI.CraftableChoices("brom"), 2, "... by the crafter's name too")
+
+    -- both lists: the item's icon, its name in the rarity colour, its tooltip on hover
+    local view = GA.UI.StorageViewFrame("orders")
+    local function RowOf(list, item)
+        for _, row in ipairs(list.rows) do
+            if row:IsShown() and row.craftItem == item then
+                return row
+            end
+        end
+    end
+    local wand = RowOf(view.craftables, 11287)
+    Check(wand, "the wand has a row")
+    Equal(wand.label:GetText(), "|cffffffffLesser Magic Wand|r", "an item the client does not know yet keeps the server's name")
+    Stub.items[11287] = { name = "Lesser Magic Wand", quality = 2, texture = "Interface\\Icons\\INV_Staff_02" }
+    view.craftables:Refresh()
+    Equal(wand.label:GetText(), "|cff1eff00Lesser Magic Wand|r", "... and shows its rarity once it does")
+    Equal(wand.icon:GetTexture(), "Interface\\Icons\\INV_Staff_02", "... and its icon")
+    wand:GetScript("OnEnter")(wand)
+    Check(GameTooltip:IsOwned(wand) and GameTooltip:IsShown(), "hovering a row shows a tooltip")
+    Equal(rawget(GameTooltip, "__link"), "item:11287:0:0:0:0:0:0:0", "... the item's own")
+    wand:GetScript("OnLeave")(wand)
+    Check(not GameTooltip:IsShown(), "... until the mouse leaves")
+
     Equal(GA.UI.OrderCraft(nil, 3), false, "no order without an item")
     Check(GA.UI.OrderCraft(11287, 3), "three Lesser Magic Wands are ordered")
     Pump(1)
     Equal(#GA.State.craftOrders, 1, "the order is listed")
     Equal(GA.State.craftOrders[1].amt, 3, "... with its amount")
     Equal(GA.State.craftOrders[1].n, "Lesser Magic Wand", "... and the item's name")
+    local order = RowOf(view.orders, 11287)
+    Check(order, "the order has a row")
+    Equal(order.item:GetText(), "|cff1eff00Lesser Magic Wand|r", "... with the item in its rarity colour")
+    order:GetScript("OnEnter")(order)
+    Equal(rawget(GameTooltip, "__link"), "item:11287:0:0:0:0:0:0:0", "... and its tooltip")
+    order:GetScript("OnLeave")(order)
     Check(GA.UI.OrderCraft(11287, 2), "the same item again")
     Pump(1)
     Equal(#GA.State.craftOrders, 1, "adds to the order")
@@ -1240,6 +1269,7 @@ Test("craft orders", function()
     Pump(1)
     Equal(done, true, "the order is taken back")
     Equal(#GA.State.craftOrders, 0, "no orders left")
+    Stub.items[11287] = nil
 end)
 
 Test("shopping list", function()
