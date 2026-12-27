@@ -68,6 +68,10 @@ namespace
         if (!proto || proto->Class != ITEM_CLASS_CONSUMABLE || !proto->Spells[0].SpellId || proto->RequiredLevel > bot->GetLevel() ||
             proto->Area || proto->Map)
             return 0;
+        // Before ranking either bags or storage: what the core refuses here would win every retry and never be used up
+        // (Nethergon Energy outside Tempest Keep, Highlander's Iron Ration outside Arathi Basin).
+        if (!StorageSupply::WorksHere(bot, proto))
+            return 0;
         switch (kind)
         {
             case Kind::Food:
@@ -81,14 +85,7 @@ namespace
                 if (proto->SubClass != ITEM_SUBCLASS_POTION)
                     return 0;
                 SpellInfo const* info = sSpellMgr->GetSpellInfo(proto->Spells[0].SpellId);
-                // The spell_area table also limits items without an AreaGroupId.
-                // Match Spell::CheckCast before ranking either bags or storage.
-                // Otherwise Nethergon Energy wins every retry outside Tempest Keep.
-                if (!info || bot->HasSpellCooldown(info->Id) || !bot->IsInWorld())
-                    return 0;
-                uint32 zone, area;
-                bot->GetZoneAndAreaId(zone, area);
-                if (info->CheckLocation(bot->GetMapId(), zone, area, bot) != SPELL_CAST_OK)
+                if (!info || bot->HasSpellCooldown(info->Id))
                     return 0;
                 for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
                     if (kind == Kind::HealingPotion ? info->Effects[i].Effect == SPELL_EFFECT_HEAL :
@@ -699,6 +696,17 @@ bool StorageSupply::Conjures(Player const* bot, Kind kind)
         if (bot->HasSpell(spell))
             return true;
     return false;
+}
+
+bool StorageSupply::WorksHere(Player const* bot, ItemTemplate const* proto)
+{
+    SpellInfo const* info = proto && proto->Spells[0].SpellId ? sSpellMgr->GetSpellInfo(proto->Spells[0].SpellId) : nullptr;
+    if (!info || !bot || !bot->IsInWorld())
+        return false;
+    uint32 zone, area;
+    bot->GetZoneAndAreaId(zone, area);
+    // (CheckLocation only reads the player, but takes it non-const.)
+    return info->CheckLocation(bot->GetMapId(), zone, area, const_cast<Player*>(bot)) == SPELL_CAST_OK;
 }
 
 bool StorageSupply::Has(Player* bot, Kind kind)

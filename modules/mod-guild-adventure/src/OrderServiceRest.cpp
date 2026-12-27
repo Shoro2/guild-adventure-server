@@ -79,7 +79,8 @@ namespace
         {
             ItemTemplate const* proto = item ? item->GetTemplate() : nullptr;
             if (!proto || proto->Spells[0].SpellCategory != spellCategory || !proto->Spells[0].SpellId ||
-                proto->RequiredLevel > player->GetLevel() || player->CanUseItem(item) != EQUIP_ERR_OK)
+                proto->RequiredLevel > player->GetLevel() || player->CanUseItem(item) != EQUIP_ERR_OK ||
+                !StorageSupply::WorksHere(player, proto))
                 return;
             if (!best || proto->RequiredLevel > best->GetTemplate()->RequiredLevel)
                 best = item;
@@ -109,14 +110,15 @@ namespace
         player->GetSession()->HandleUseItemOpcode(packet);
     }
 
-    // Pieces of food or drink in the bags the character can use at its level.
+    // Pieces of food or drink in the bags the character can use at its level and where it is.
     uint32 CountUsable(Player const* player, uint32 spellCategory)
     {
         uint32 count = 0;
         auto add = [&](Item const* item)
         {
             ItemTemplate const* proto = item ? item->GetTemplate() : nullptr;
-            if (proto && proto->Spells[0].SpellCategory == spellCategory && proto->RequiredLevel <= player->GetLevel())
+            if (proto && proto->Spells[0].SpellCategory == spellCategory && proto->RequiredLevel <= player->GetLevel() &&
+                StorageSupply::WorksHere(player, proto))
                 count += item->GetCount();
         };
         for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)

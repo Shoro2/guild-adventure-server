@@ -885,6 +885,13 @@ namespace
                 if (!BotDriver::GetAI(player) || !sStorageService.GetOwnerOf(player) || ShoppingList::IsBuying() ||
                     Ammo::IsDirectBuying() || NeededForActiveQuest(player, item))
                     return;
+                // Not what works only in a battleground (Highlander's Iron Ration): it could not eat it here.
+                if (!StorageSupply::WorksHere(player, proto))
+                {
+                    LOG_DEBUG(ActivityLog, "activity: {} does not buy {}: it does not work here", player->GetName(), proto->Name1);
+                    item = 0;
+                    return;
+                }
                 bool const isDrink = proto->Spells[0].SpellCategory == DrinkSpellCategory;
                 StorageSupply::Kind const kind = isDrink ? StorageSupply::Kind::Drink : StorageSupply::Kind::Food;
                 bool const conjures = StorageSupply::Conjures(player, kind);
@@ -905,7 +912,7 @@ namespace
                 ForEachInBags(player, [&](Item* carried)
                 {
                     if (ItemTemplate const* cp = carried->GetTemplate(); cp && cp->Class == ITEM_CLASS_CONSUMABLE &&
-                        cp->Spells[0].SpellCategory == cat)
+                        cp->Spells[0].SpellCategory == cat && StorageSupply::WorksHere(player, cp))
                         have += carried->GetCount();
                 });
                 uint32 const bundle = std::max<uint32>(1, proto->BuyCount);

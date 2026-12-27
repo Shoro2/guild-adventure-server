@@ -792,7 +792,8 @@ namespace
         {
             ItemTemplate const* proto = item ? item->GetTemplate() : nullptr;
             found = found || (proto && proto->Class == ITEM_CLASS_CONSUMABLE && proto->Spells[0].SpellId &&
-                proto->Spells[0].SpellCategory == DrinkCategory && proto->RequiredLevel <= player->GetLevel());
+                proto->Spells[0].SpellCategory == DrinkCategory && proto->RequiredLevel <= player->GetLevel() &&
+                StorageSupply::WorksHere(player, proto));
         };
         for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
             look(player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
@@ -15176,7 +15177,8 @@ namespace
         auto drink = [player](Item const* item)
         {
             ItemTemplate const* proto = item ? item->GetTemplate() : nullptr;
-            return proto && proto->Spells[0].SpellCategory == DrinkCategory && proto->RequiredLevel <= player->GetLevel();
+            return proto && proto->Spells[0].SpellCategory == DrinkCategory && proto->RequiredLevel <= player->GetLevel() &&
+                StorageSupply::WorksHere(player, proto);
         };
         for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
             if (drink(player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot)))

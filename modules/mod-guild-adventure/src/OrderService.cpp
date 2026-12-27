@@ -1387,14 +1387,15 @@ namespace
         return total;
     }
 
-    // Food or drink items in the bags the bot can use at its level.
+    // Food or drink items in the bags the bot can use at its level and where it is.
     uint32 CountConsumables(Player const* player, uint32 spellCategory)
     {
         uint32 count = 0;
         auto add = [&](Item const* item)
         {
             ItemTemplate const* proto = item ? item->GetTemplate() : nullptr;
-            if (proto && proto->Spells[0].SpellCategory == spellCategory && proto->RequiredLevel <= player->GetLevel())
+            if (proto && proto->Spells[0].SpellCategory == spellCategory && proto->RequiredLevel <= player->GetLevel() &&
+                StorageSupply::WorksHere(player, proto))
                 count += item->GetCount();
         };
         for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
@@ -1449,7 +1450,7 @@ namespace
                 ItemTemplate const* proto = item ? sObjectMgr->GetItemTemplate(item->item) : nullptr;
                 if (!proto || item->ExtendedCost || !proto->BuyPrice || proto->Spells[0].SpellCategory != category ||
                     proto->RequiredLevel > player->GetLevel() || player->CanUseItem(proto) != EQUIP_ERR_OK ||
-                    proto->BuyPrice > share)
+                    proto->BuyPrice > share || !StorageSupply::WorksHere(player, proto))
                     continue;
                 if (!best || proto->RequiredLevel > best->RequiredLevel)
                 {
@@ -1562,7 +1563,8 @@ namespace
         sBuyItemFails.erase(BuyFailKey(guid, itemId));
     }
 
-    // Whether the vendor of that creature entry sells food or drink (spell category) the bot can use at its level.
+    // Whether the vendor of that creature entry sells food or drink (spell category) the bot can use at its level and
+    // where it is (the quartermasters of the battlegrounds sell food for their battleground only).
     bool VendorSells(uint32 entry, uint32 spellCategory, Player const* player)
     {
         VendorItemData const* items = sObjectMgr->GetNpcVendorItemList(entry);
@@ -1573,7 +1575,7 @@ namespace
             VendorItem const* item = items->GetItem(slot);
             ItemTemplate const* proto = item ? sObjectMgr->GetItemTemplate(item->item) : nullptr;
             if (proto && !item->ExtendedCost && proto->BuyPrice && proto->Spells[0].SpellCategory == spellCategory &&
-                proto->RequiredLevel <= player->GetLevel())
+                proto->RequiredLevel <= player->GetLevel() && StorageSupply::WorksHere(player, proto))
                 return true;
         }
         return false;
