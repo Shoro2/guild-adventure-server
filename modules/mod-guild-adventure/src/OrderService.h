@@ -766,6 +766,7 @@ namespace GuildAdventure
         bool gearCraftRole = false;    // ... for that character's dungeon set (DungeonRoles.h), not to level in
         uint32 gearCraftHad = 0;       // ... and how many of it the bot and the guild storage held before
         uint8 hubGearSteps = 0;        // steps towards gear for the guild since the last hand-in (materials made, purchases)
+        uint32 nextOrderFocus = 0;     // getMSTime(): no walk to an anvil for a craft order of the guild before this
         uint8 hubFocusTrips = 0;       // walks to an anvil or forge next to the hub since the last hand-in
         std::unordered_set<uint32> gearFailed; // pieces whose cast failed twice: not chosen again (until the server restarts)
         std::unordered_set<uint32> gearFailedOnce; // ... and those whose cast failed once
@@ -3489,6 +3490,8 @@ private:
     // guild storage, where its wearer takes it (StorageSupply).
     // What the piece lacks comes first (Professions::CraftGearFor): a material the bot makes itself, a purchase at a
     // vendor near the hub, and in the profession mode the walk to an anvil or forge.
+    bool WalkForCraftOrder(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, Player* player,
+        GuildAdventure::BotRuntime& rt, bool professionMode = false);
     bool CraftGearForGuild(GuildAdventure::AdventureGuild& guild, GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::BotRuntime& rt,
         bool professionMode = false);
     void FinishGearCraft(GuildAdventure::GuildBot const& bot, Player* player, GuildAdventure::BotRuntime& rt);

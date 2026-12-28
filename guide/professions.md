@@ -73,6 +73,11 @@ by the wearer's stat weights. Item level only settles a draw.
 With **Professions.CraftPlanned** (also off by default) your guild gathers what such a planned piece lacks, the same way it
 does for a craft order. A crafter still needs the recipe and the skill for it.
 
+With **Professions.CraftBest** (off by default) you need no plan at all: for every character at level 60 your guild finds the
+best piece it can craft for each slot, makes a craft order for it and gathers what it lacks. The craft orders say for whom
+they are. When a piece is worn, the next best one follows. Pieces that need a recipe nobody knows, or something only a
+dungeon or raid drops, are left out.
+
 ## Crafting yourself
 
 When you play a character of your guild, its profession window counts the guild storage's materials too: the recipe list

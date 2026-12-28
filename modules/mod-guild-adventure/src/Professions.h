@@ -118,8 +118,9 @@ namespace GuildAdventure
         ItemTemplate const* proto = nullptr;
         Player* wearer = nullptr;
         bool forRole = false;      // for the wearer's dungeon set (DungeonRoles.h)
+        bool goal = false;         // the best its guild can craft for it (GearGoals.h); planned like a fixed slot
         GearRanking::Rank rank;    // planned, how much better it is than what the wearer has there
-        // "in its gear plan", "nothing of worth there now", "+35 % by its stat weights"
+        // "in its gear plan", "the best the guild can craft for it", "nothing of worth there now", "+35 % by its stat weights"
         [[nodiscard]] std::string Reason() const;
     };
 }
@@ -158,7 +159,7 @@ public:
     void KeepMadeFor(ObjectGuid wearer, uint32 owner, uint32 item);
     [[nodiscard]] bool IsMadeForOther(Player const* bot, uint32 owner, uint32 item);
     // The gear the bot's recipes make for `wearers`, in the order it is made in (GearRanking.h): what a fixed slot of a
-    // wearer's gear plan waits for, whatever its stats; then by how much the piece is better than what the wearer has in
+    // wearer's gear plan waits for, whatever its stats, and the goals of GearGoals.h; then by how much the piece is better than what the wearer has in
     // that place, by the score its gear is chosen with (weapon damage included). After every piece somebody would level
     // in come those that improve the dungeon set of one of them (DungeonRoles.h: a tank's or healer's set, rated for the
     // role). Whether materials, tool and anvil are at hand is not looked at. `take` is asked about each piece in that

@@ -3165,6 +3165,37 @@ one that binds when it is made cannot go through the guild storage; its crafter 
 `Professions.CraftGear` for that crafter and `Professions.CraftOrderAutoSupply`. The leader's own character has no gear
 plan; for it the order by stats applies.
 
+**The best craftable gear by itself** (`GearGoals.h`, guild setting `Professions.CraftBest`, off by default). A gear plan has to
+be filled in by the leader. With this setting the guild does it for every character at the level cap, the leader's own too:
+
+- **What can be made** (`ListProducts`, every ten minutes): every green or better piece a character in the world with
+  `Professions.CraftGear` knows a recipe for, if the guild can get all it takes: from the storage, another recipe, a
+  vendor, creatures at `Farm.MinDropChance`, or nodes and waters somebody has the skill for. Not what only a dungeon or raid
+  gives, not more than 60 of one farmed material for a piece, no more than four casts that take a day.
+- **For whom** (`Rate`, three characters per look): each piece the character would put on, by the score its gear is chosen
+  with, at least 5 % better than what it has; for a tank or healer the same for the dungeon set.
+- **Which** (`Choose`): the best score for each place on the body. When that cannot be had, the next best. At most 15 pieces
+  and 6 farmed materials are under way at once, the greatest gain first; what was begun stays, unless another piece is more
+  than 10 % better. Two fingers are one place: the second ring follows when the first is worn. A trinket is no goal
+  while both places hold one and the weaker scores nothing: it is worn for an effect the weights do not know.
+- **The orders** (`CraftOrders::OrderGoals`): a craft order per piece, marked in `ga_supply_order` with kind 3, so it follows
+  the goals and the leader's own orders are left alone. It is a root of the need tree. A piece that binds when it is made
+  gets no order; its materials are asked for and its wearer makes it (`RankGear`). Fixed slots of gear plans get orders the
+  same way. An order the leader removes does not come back until he asks for the item again.
+- **When a farm order brings nothing for two hours** its material counts as out of reach for a day (`NoteFarm`).
+
+A **Salt Shaker** has no recipe the resolver could follow: Refined Deeprock Salt (for Cured Rugged Hide) is made of Deeprock
+Salt from the storage when a leatherworker of 250 is in the world and the guild has the tool. An engineer who knows the
+recipe makes it first.
+
+**To the anvil for an order** (`CraftOrders::FocusWanted`, `OrderService::WalkForCraftOrder`): a craft order whose recipe needs an
+anvil, forge or fire was made only when the crafter happened to stand at one. A crafter that has everything else walks there
+now, in the profession mode and from a hub, once in five minutes at most.
+
+`Farming` listed creatures and vendors of Outland and Northrend as sources although the level cap keeps everybody out (only
+the choice of a hunting ground knew), so Knothide Leather Scraps became a farm order that waited for good. Those are left out
+now.
+
 **Readiness** (`Readiness.h`, `.ga readiness <character>`). One number per character and dungeon, 0 to 100, the
 entry condition of the dungeon orders (package K6):
 

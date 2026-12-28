@@ -9199,6 +9199,8 @@ void OrderService::RunAdventure(AdventureGuild& guild, GuildBot& bot, Player* pl
             rt.why = "Crafting for the guild's order: " + text;
             return;
         }
+        if (quiet && WalkForCraftOrder(guild, bot, player, rt))
+            return;
         // Its professions take turns, each with its own look (WorkOnProfessions): at most MaxHubBatches batches per
         // hand-in, the next one when the batch before is made.
         constexpr uint8 MaxHubBatches = 3;
@@ -13872,6 +13874,8 @@ void OrderService::RunProfessions(AdventureGuild& guild, GuildBot& bot, Player* 
             rt.nextCraftCheck = 0;
             return;
         }
+        if (crafts && WalkForCraftOrder(guild, bot, player, rt, true))
+            return;
         // A piece of gear for the guild, once in five minutes, before what only gives skill (as at a hub).
         if (crafts && CraftGearForGuild(guild, bot, player, rt, true))
         {
@@ -14788,6 +14792,30 @@ bool OrderService::IsPlaceUsable(Player const* player, BotRuntime const& rt, uin
     place.z = z;
     place.gameObject = true;
     return Risk::JudgeSpot(player, rt, place).usable;
+}
+
+// A craft order was made only when the crafter happened to stand at an anvil or forge: a smith's and an engineer's orders
+// waited with everything there. It walks to one now, as it does for its gear and its skill.
+bool OrderService::WalkForCraftOrder(AdventureGuild& guild, GuildBot const& bot, Player* player, BotRuntime& rt, bool professionMode)
+{
+    constexpr uint32 WalkGapMs = 5 * MINUTE * IN_MILLISECONDS;
+    constexpr float HubFocusYards = 200.0f; // as for gear (CraftGearForGuild)
+    constexpr uint8 MaxHubFocusTrips = 2;
+    uint32 const now = getMSTime();
+    if (now < rt.nextOrderFocus || (!professionMode && rt.hubFocusTrips >= MaxHubFocusTrips))
+        return false;
+    uint32 item = 0;
+    uint32 const focus = sCraftOrders.FocusWanted(guild, player, item);
+    if (!focus || !(professionMode ? PlanFocusTrip(bot, player, rt, focus) : PlanFocusTrip(bot, player, rt, focus, HubFocusYards)))
+        return false;
+    if (!professionMode)
+        ++rt.hubFocusTrips;
+    rt.nextOrderFocus = now + WalkGapMs;
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
+    std::string const what = proto ? proto->Name1 : "it";
+    LOG_INFO(ActivityLog, "activity: {} walks to {} for the guild's craft order: {}", bot.name, rt.task.targetName, what);
+    rt.why = Acore::StringFormat("On the way to {} for the guild's order: {}", rt.task.targetName, what);
+    return true;
 }
 
 bool OrderService::CraftGearForGuild(AdventureGuild& guild, GuildBot const& bot, Player* player, BotRuntime& rt, bool professionMode)

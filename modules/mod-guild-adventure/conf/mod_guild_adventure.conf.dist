@@ -1262,6 +1262,19 @@ GuildAdventure.Professions.CraftGear = 0
 GuildAdventure.Professions.CraftPlanned = 0
 
 #
+#    GuildAdventure.Professions.CraftBest
+#        Description: For every character at the level cap the guild finds the best piece it can craft for each slot (by
+#                     the stat weights, also for the dungeon set of a tank or healer) and makes a craft order for it. What
+#                     it lacks is ordered like the materials of any craft order. Pieces that need a recipe nobody knows, or
+#                     a material only a dungeon or raid gives, are left out. A material that brings nothing for two hours
+#                     gives way to the next best piece for a day. Needs CraftGear and CraftOrderAutoSupply, and does what
+#                     CraftPlanned does as well (bot setting, per guild).
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+
+GuildAdventure.Professions.CraftBest = 0
+
+#
 #    GuildAdventure.Professions.CraftOrders
 #    GuildAdventure.Professions.DisenchantForOrders
 #        Description: Craft orders (the addon's Storage tab, "Craft orders"): the guild leader orders "make N x item",

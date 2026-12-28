@@ -184,6 +184,7 @@ namespace GuildAdventure
         ProfessionsGatherBandFactor = 928,
         ProfessionsGlyphs = 929,
         ProfessionsCraftPlanned = 930,
+        ProfessionsCraftBest = 931,
         // Guild chat (700s)
         BotGuildChatMinSeconds = 701,
         BotGuildChatMaxSeconds = 702,

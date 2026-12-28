@@ -18,6 +18,7 @@
 #include "DungeonSupplies.h"
 #include "Farming.h"
 #include "GameObject.h"
+#include "GearGoals.h"
 #include "GearPlans.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
@@ -2987,6 +2988,8 @@ bool Professions::StepEnchanting(Player* player)
 
 std::string GearChoice::Reason() const
 {
+    if (goal)
+        return "the best the guild can craft for it";
     if (rank.planned)
         return "in its gear plan";
     if (rank.gain == GearRanking::BarePlace)
@@ -3021,8 +3024,9 @@ void Professions::RankGear(GuildBot const& bot, Player* player, std::vector<Play
         SkillLineAbilityMapBounds const bounds = sSpellMgr->GetSkillLineAbilityMapBounds(spellId);
         for (auto ability = bounds.first; ability != bounds.second && !mine; ++ability)
             mine = std::find(planned.begin(), planned.end(), ability->second->SkillLine) != planned.end();
-        // One that waits for its wearer is enough.
-        if (!mine || (store && sStorageService.GetAmount(store, product, 0)) || !seen.insert(product).second)
+        // One that waits for its wearer is enough, and so is one somebody makes for a craft order right now.
+        if (!mine || (store && (sStorageService.GetAmount(store, product, 0) || sCraftOrders.IsBeingMade(store, product))) ||
+            !seen.insert(product).second)
             continue;
         pieces.emplace_back(spellId, proto);
     }
@@ -3048,10 +3052,16 @@ void Professions::RankGear(GuildBot const& bot, Player* player, std::vector<Play
             choice.wearer = candidate;
             // (A fixed slot of either plan: the one of its dungeon set counts while it levels as well.)
             choice.rank.planned = GearPlan::PinsMissing(candidate, proto->ItemId) != 0;
+            if (!choice.rank.planned)
+                if (GearGoal const* goal = sGearGoals.Find(candidate->GetGUID(), proto->ItemId))
+                {
+                    choice.goal = choice.rank.planned = true;
+                    choice.forRole = goal->forRole;
+                }
             choice.rank.itemLevel = proto->ItemLevel;
             choice.rank.item = proto->ItemId;
             choice.rank.wearer = candidate->GetGUID().GetCounter();
-            if (!choice.rank.planned && candidate->HasItemCount(proto->ItemId, 1, true))
+            if ((!choice.rank.planned || choice.goal) && candidate->HasItemCount(proto->ItemId, 1, true))
                 continue;
             own.push_back(choice);
             rated.push_back(proto);
