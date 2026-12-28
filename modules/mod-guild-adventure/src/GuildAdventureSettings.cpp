@@ -148,6 +148,7 @@ void GuildAdventure::LoadSettings()
     settings.professionsCraftAtHub = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.CraftAtHub", true);
     settings.professionsCraftGear = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.CraftGear", false);
     settings.professionsCraftOrders = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.CraftOrders", true);
+    settings.professionsCraftPlanned = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.CraftPlanned", false);
     settings.professionsCraftOrderAutoSupply = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.CraftOrderAutoSupply", true);
     settings.professionsDisenchantForOrders = sConfigMgr->GetOption<bool>("GuildAdventure.Professions.DisenchantForOrders", true);
     settings.professionsCraftBatch = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GuildAdventure.Professions.CraftBatch", 5), 1, 50);

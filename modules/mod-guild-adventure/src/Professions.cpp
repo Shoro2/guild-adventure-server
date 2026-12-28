@@ -18,6 +18,7 @@
 #include "DungeonSupplies.h"
 #include "Farming.h"
 #include "GameObject.h"
+#include "GearPlans.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "GearUpkeep.h"
@@ -31,6 +32,7 @@
 #include "Spell.h"
 #include "Log.h"
 #include "Map.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "ScriptMgr.h"
@@ -917,16 +919,6 @@ namespace
         way.spell = info->Id;
         way.count = casts;
         return way;
-    }
-
-    // The item level of what a character has in the place a piece would go to (0: the place is bare).
-    uint32 WornLevelFor(Player* who, ItemTemplate const* proto)
-    {
-        uint8 const slot = who->FindEquipSlot(proto, NULL_SLOT, true);
-        if (slot == NULL_SLOT)
-            return 0;
-        Item const* worn = who->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-        return worn ? worn->GetTemplate()->ItemLevel : 0;
     }
 }
 
@@ -2993,13 +2985,146 @@ bool Professions::StepEnchanting(Player* player)
     return false;
 }
 
-bool Professions::CraftGearFor(GuildBot const& bot, Player* player, std::vector<Player*> const& wearers, std::string& text, uint32& item,
-    Player*& wearer, bool& forRole, GearStep* step, bool mayWalk, std::unordered_set<uint32> const* failed) const
+std::string GearChoice::Reason() const
+{
+    if (rank.planned)
+        return "in its gear plan";
+    if (rank.gain == GearRanking::BarePlace)
+        return "nothing of worth there now";
+    return Acore::StringFormat("+{:.0f} % by its stat weights", rank.gain * 100.0f);
+}
+
+void Professions::RankGear(GuildBot const& bot, Player* player, std::vector<Player*> const& wearers,
+    std::unordered_set<uint32> const* failed, std::function<bool(GearChoice const&)> const& take) const
+{
+    uint32 const store = sStorageService.GetStorageOwnerOf(player);
+    std::vector<uint32> const planned = Planned(bot);
+
+    // What its planned professions make that is worn for the fights (a weapon, armour).
+    std::vector<std::pair<uint32, ItemTemplate const*>> pieces;
+    std::unordered_set<uint32> seen;
+    for (auto const& [spellId, state] : player->GetSpellMap())
+    {
+        if (!state || state->State == PLAYERSPELL_REMOVED || !state->Active)
+            continue;
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+        if (!info || !CraftService::IsCraftRecipe(info))
+            continue;
+        uint32 const product = MadeBy(info);
+        ItemTemplate const* proto = product ? sObjectMgr->GetItemTemplate(product) : nullptr;
+        if (!proto || !Gear::SlotGroup(proto) || (failed && failed->count(product)))
+            continue;
+        // Only green or better pieces are made as upgrades (the owner, 2026-11-13: [quote left out]).
+        if (proto->Quality < ITEM_QUALITY_UNCOMMON)
+            continue;
+        bool mine = false;
+        SkillLineAbilityMapBounds const bounds = sSpellMgr->GetSkillLineAbilityMapBounds(spellId);
+        for (auto ability = bounds.first; ability != bounds.second && !mine; ++ability)
+            mine = std::find(planned.begin(), planned.end(), ability->second->SkillLine) != planned.end();
+        // One that waits for its wearer is enough.
+        if (!mine || (store && sStorageService.GetAmount(store, product, 0)) || !seen.insert(product).second)
+            continue;
+        pieces.emplace_back(spellId, proto);
+    }
+
+    std::vector<GearChoice> choices, forSets;
+    std::vector<ItemTemplate const*> rated;
+    std::vector<GearChoice> own;
+    std::vector<BotDriver::PieceScore> scores;
+    for (Player* candidate : wearers)
+    {
+        rated.clear();
+        own.clear();
+        for (auto const& [spell, proto] : pieces)
+        {
+            // Not for somebody who could not put it on (mod-playerbots' rating asks the core too; this is the rule
+            // in the module's own words, with the proficiency and the reputation).
+            if (proto->RequiredLevel > candidate->GetLevel() || (proto->Bonding == BIND_WHEN_PICKED_UP && candidate != player) ||
+                !CanWearCrafted(candidate, proto))
+                continue;
+            GearChoice choice;
+            choice.spell = spell;
+            choice.proto = proto;
+            choice.wearer = candidate;
+            // (A fixed slot of either plan: the one of its dungeon set counts while it levels as well.)
+            choice.rank.planned = GearPlan::PinsMissing(candidate, proto->ItemId) != 0;
+            choice.rank.itemLevel = proto->ItemLevel;
+            choice.rank.item = proto->ItemId;
+            choice.rank.wearer = candidate->GetGUID().GetCounter();
+            if (!choice.rank.planned && candidate->HasItemCount(proto->ItemId, 1, true))
+                continue;
+            own.push_back(choice);
+            rated.push_back(proto);
+        }
+        BotDriver::PieceScores(candidate, rated, scores);
+        for (std::size_t i = 0; i < own.size(); ++i)
+        {
+            own[i].rank.score = scores[i].piece;
+            own[i].rank.gain = GearRanking::Gain(scores[i].piece, scores[i].worn);
+            choices.push_back(own[i]);
+        }
+    }
+    auto const before = [](GearChoice const& a, GearChoice const& b) { return GearRanking::Before(a.rank, b.rank); };
+    std::sort(choices.begin(), choices.end(), before);
+
+    // (The wearer's own rating is the dear part: it is asked piece by piece in this order, not of all of them.)
+    for (GearChoice const& choice : choices)
+        if ((choice.rank.planned || BotDriver::IsUpgrade(choice.wearer, choice.proto->ItemId, 0)) && take(choice))
+            return;
+
+    // Nothing to level in: the dungeon sets of the tanks and healers, against what each set has for that place.
+    for (GearChoice& choice : choices)
+    {
+        float piece = 0.0f, set = 0.0f;
+        if (choice.rank.planned || !sRoleService.IsRoleUpgrade(choice.wearer, choice.proto->ItemId, 0, &piece, &set))
+            continue;
+        choice.forRole = true;
+        choice.rank.score = piece;
+        choice.rank.gain = GearRanking::Gain(piece, set);
+        forSets.push_back(choice);
+    }
+    std::sort(forSets.begin(), forSets.end(), before);
+    for (GearChoice const& choice : forSets)
+        if (take(choice))
+            return;
+}
+
+void Professions::KeepMadeFor(ObjectGuid wearer, uint32 owner, uint32 item)
+{
+    _madeFor.push_back({ wearer, owner, item, getMSTime() });
+}
+
+bool Professions::IsMadeForOther(Player const* bot, uint32 owner, uint32 item)
+{
+    constexpr uint32 KeepMs = 10 * MINUTE * IN_MILLISECONDS;
+    std::erase_if(_madeFor, [](MadeFor const& made)
+    {
+        if (getMSTimeDiff(made.since, getMSTime()) > KeepMs)
+            return true;
+        Player const* wearer = ObjectAccessor::FindPlayer(made.wearer);
+        if (!wearer || wearer->GetItemCount(made.item, true))
+            return true;
+        std::vector<RolePiece> const* set = sRoleService.GetStore(made.wearer);
+        return set && std::any_of(set->begin(), set->end(), [&](RolePiece const& piece) { return piece.entry == made.item; });
+    });
+    uint32 others = 0;
+    for (MadeFor const& made : _madeFor)
+    {
+        if (made.owner != owner || made.item != item)
+            continue;
+        if (made.wearer == bot->GetGUID())
+            return false;
+        ++others;
+    }
+    return others && sStorageService.GetAmount(owner, item, 0) <= others;
+}
+
+bool Professions::CraftGearFor(GuildBot const& bot, Player* player, std::vector<Player*> const& wearers, std::string& text,
+    GearChoice& made, GearStep* step, bool mayWalk, std::unordered_set<uint32> const* failed) const
 {
     uint32 const store = sStorageService.GetStorageOwnerOf(player);
     uint32 const owner = GetSettings().storageReagents ? store : 0;
-    std::vector<uint32> const planned = Planned(bot);
-    forRole = false;
+    made = GearChoice();
     if (step)
         *step = GearStep();
 
@@ -3016,101 +3141,34 @@ bool Professions::CraftGearFor(GuildBot const& bot, Player* player, std::vector<
             makers.emplace(product, spellId);
     }
 
-    struct Choice
+    // The first piece of the ranking it can get to: nothing it lacks that the bot cannot get by itself, and no walk
+    // where none is made (a town trip).
+    std::unordered_map<uint32, GearStep> ways;
+    GearStep way;
+    RankGear(bot, player, wearers, failed, [&](GearChoice const& choice)
     {
-        uint32 spell = 0, product = 0, gain = 0, level = 0;
-        Player* wearer = nullptr;
-        GearStep way;
-    };
-    // The piece somebody would level in, and the best one for somebody's dungeon set (DungeonRoles.h): made when
-    // nobody would level in anything.
-    Choice best, role;
-    auto better = [](Choice const& a, uint32 gain, uint32 level, GearStep const& way)
-    {
-        if (!a.spell || gain != a.gain)
-            return !a.spell || gain > a.gain;
-        bool const ready = way.kind == GearStep::Kind::Piece, wasReady = a.way.kind == GearStep::Kind::Piece;
-        return ready != wasReady ? ready : level > a.level;
-    };
-    for (auto const& [product, spellId] : makers)
-    {
-        SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
-        bool mine = false;
-        SkillLineAbilityMapBounds const bounds = sSpellMgr->GetSkillLineAbilityMapBounds(spellId);
-        for (auto ability = bounds.first; ability != bounds.second && !mine; ++ability)
-            mine = std::find(planned.begin(), planned.end(), ability->second->SkillLine) != planned.end();
-        ItemTemplate const* proto = mine ? sObjectMgr->GetItemTemplate(product) : nullptr;
-        // Something worn for the fights (a weapon, armour).
-        if (!proto || !Gear::SlotGroup(proto) || (failed && failed->count(product)))
-            continue;
-        // Only green or better pieces are made as upgrades (the owner, 2026-11-13: [quote left out]).
-        if (proto->Quality < ITEM_QUALITY_UNCOMMON)
-            continue;
-        // No wearer can gain more from it than its item level.
-        if (best.spell && proto->ItemLevel < best.gain)
-            continue;
-        // One that waits for its wearer is enough.
-        if (store && sStorageService.GetAmount(store, product, 0))
-            continue;
-        // What it takes: nothing the bot cannot get by itself, and no walk where none is made (a town trip).
-        GearStep const way = WayToCast(player, info, 1, owner, makers, 2);
-        if (way.kind == GearStep::Kind::None || (way.kind == GearStep::Kind::Focus && !mayWalk))
-            continue;
-        for (Player* candidate : wearers)
-        {
-            // Not for somebody who could not put it on (mod-playerbots' rating asks the core too; this is the rule
-            // in the module's own words, with the proficiency and the reputation).
-            if (!CanWearCrafted(candidate, proto))
-                continue;
-            if (proto->Bonding == BIND_WHEN_PICKED_UP && candidate != player)
-                continue;
-            if (proto->RequiredLevel > candidate->GetLevel() || candidate->HasItemCount(product, 1, true))
-                continue;
-            // Whoever gains most from it: the item levels above what it wears there (a bare place: all of them).
-            uint32 const worn = WornLevelFor(candidate, proto);
-            uint32 const gain = proto->ItemLevel > worn ? proto->ItemLevel - worn : 1;
-            bool const forLevelling = better(best, gain, proto->ItemLevel, way);
-            bool const forSet = better(role, gain, proto->ItemLevel, way);
-            if (!forLevelling && !forSet)
-                continue;
-            Choice choice;
-            choice.spell = spellId;
-            choice.product = product;
-            choice.gain = gain;
-            choice.level = proto->ItemLevel;
-            choice.wearer = candidate;
-            choice.way = way;
-            if (BotDriver::IsUpgrade(candidate, product, 0))
-            {
-                if (forLevelling)
-                    best = choice;
-            }
-            // Not to level in: for its dungeon role (a tank's or healer's set, rated for the role)?
-            else if (forSet && sRoleService.IsRoleUpgrade(candidate, product, 0))
-                role = choice;
-        }
-    }
-    if (!best.spell && role.spell)
-    {
-        best = role;
-        forRole = true;
-    }
-    if (!best.spell)
+        auto [known, first] = ways.try_emplace(choice.spell);
+        if (first)
+            known->second = WayToCast(player, sSpellMgr->GetSpellInfo(choice.spell), 1, owner, makers, 2);
+        GearStep const& found = known->second;
+        if (found.kind == GearStep::Kind::None || (found.kind == GearStep::Kind::Focus && !mayWalk) ||
+            (found.kind == GearStep::Kind::Buy && failed && failed->count(found.item)))
+            return false;
+        made = choice;
+        way = found;
+        return true;
+    });
+    if (!made.proto)
         return false;
-    item = best.product;
-    wearer = best.wearer;
     if (step)
-    {
-        *step = best.way;
-        step->gain = best.gain;
-    }
+        *step = way;
     std::string error;
-    switch (best.way.kind)
+    switch (way.kind)
     {
         case GearStep::Kind::Piece:
-            return sCraftService.Start(player, best.spell, 1, error, text);
+            return sCraftService.Start(player, made.spell, 1, error, text);
         case GearStep::Kind::Material:
-            return sCraftService.Start(player, best.way.spell, std::max<uint32>(best.way.count, 1), error, text);
+            return sCraftService.Start(player, way.spell, std::max<uint32>(way.count, 1), error, text);
         default:
             return false; // a purchase or a walk: the caller's
     }

@@ -29,6 +29,7 @@
 #include "OrderService.h"
 #include "CharacterCache.h"
 #include "Player.h"
+#include "Professions.h"
 #include "QuestDef.h"
 #include "Readiness.h"
 #include "ScriptMgr.h"
@@ -674,7 +675,7 @@ void RoleService::LookSoon(ObjectGuid bot)
         state->nextStep = 0;
 }
 
-bool RoleService::IsRoleUpgrade(Player* bot, uint32 itemEntry, int32 randomProperty) const
+bool RoleService::IsRoleUpgrade(Player* bot, uint32 itemEntry, int32 randomProperty, float* pieceScore, float* setScore) const
 {
     // Keep planned pieces available to both profiles, including trinkets.
     if (bot && GearPlan::Protected(bot, itemEntry))
@@ -710,6 +711,10 @@ bool RoleService::IsRoleUpgrade(Player* bot, uint32 itemEntry, int32 randomPrope
         }
     std::size_t const capacity = Capacity(group);
     float const threshold = standing.size() >= capacity ? standing[capacity - 1].score : 0.0f;
+    if (pieceScore)
+        *pieceScore = score;
+    if (setScore)
+        *setScore = threshold;
     return score > threshold * UpgradeFactor + UpgradeMargin;
 }
 
@@ -1544,7 +1549,7 @@ std::string RoleService::TakeFromStorage(Player* bot, uint32 owner, std::vector<
                 continue;
             if (forLevelling(*pick.item))
                 continue;
-            if (GearPlan::HeldForOther(bot, owner, pick.item->entry))
+            if (GearPlan::HeldForOther(bot, owner, pick.item->entry) || sProfessions.IsMadeForOther(bot, owner, pick.item->entry))
             {
                 state->storageSeen = 0;
                 continue;

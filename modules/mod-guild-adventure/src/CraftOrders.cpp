@@ -15,6 +15,7 @@
 #include "Farming.h"
 #include "Fishing.h"
 #include "GadvProtocol.h"
+#include "GearPlans.h"
 #include "GameTime.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureMgr.h"
@@ -1058,6 +1059,74 @@ bool CraftOrders::MillForOrder(AdventureGuild const& guild, Player* player, Spel
     return milled != 0;
 }
 
+std::vector<CraftOrders::PlannedNeed> CraftOrders::PlannedNeeds(AdventureGuild const& guild, std::vector<Player*> const& members, bool& unknown)
+{
+    std::vector<PlannedNeed> needs;
+    auto const here = [&](ObjectGuid guid)
+    {
+        return std::any_of(members.begin(), members.end(), [guid](Player* member) { return member->GetGUID() == guid; });
+    };
+    bool const allHere = std::all_of(guild.bots.begin(), guild.bots.end(), [&](auto const& entry) { return here(entry.first); });
+    // A crafter that makes gear for the guild at all (its bot setting).
+    auto const recipeOf = [](Player* member, uint32 item)
+    {
+        return sBotSettings.IsOn(member, Setting::ProfessionsCraftGear) ? KnownRecipe(member, item) : nullptr;
+    };
+    std::map<uint32, PlannedNeed> shared; // what any crafter makes for whoever waits for it, by item
+    for (auto const& [guid, bot] : guild.bots)
+        for (uint32 item : GearPlan::Pins(guid))
+        {
+            if (sProfessions.RecipesFor(item).empty())
+                continue; // (most planned pieces are loot)
+            Player* wearer = here(guid) ? ObjectAccessor::FindPlayer(guid) : nullptr;
+            if (!wearer)
+            {
+                unknown = true;
+                continue;
+            }
+            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
+            uint32 const missing = GearPlan::PinsMissing(wearer, item);
+            if (!missing || !proto || proto->RequiredLevel > wearer->GetLevel() || !Professions::CanWear(wearer, proto))
+                continue;
+            // A piece that binds when it is made is only made by its wearer.
+            bool const bound = proto->Bonding == BIND_WHEN_PICKED_UP;
+            SpellInfo const* spell = recipeOf(wearer, item);
+            Player* crafter = wearer;
+            if (!bound)
+                for (auto member = members.begin(); !spell && member != members.end(); ++member)
+                {
+                    spell = recipeOf(*member, item);
+                    crafter = *member;
+                }
+            if (!spell)
+            {
+                if (!bound && !allHere)
+                    unknown = true;
+                continue;
+            }
+            if (bound)
+                needs.push_back({ item, 1, spell, crafter });
+            else
+            {
+                PlannedNeed& need = shared[item];
+                need.item = item;
+                need.spell = spell;
+                need.crafter = crafter;
+                need.count += missing;
+            }
+        }
+    for (auto& [item, need] : shared)
+    {
+        // What lies in the storage already goes to those who wait for it (GearPlan::Supply).
+        uint32 const stored = sStorageService.GetAmountOfEntry(guild.ownerAccount, item);
+        if (stored >= need.count)
+            continue;
+        need.count -= stored;
+        needs.push_back(need);
+    }
+    return needs;
+}
+
 void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
 {
     uint32 const owner = guild.ownerAccount;
@@ -1115,9 +1184,10 @@ void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
         return fallbackSpell;
     };
 
-    // The need tree. Its roots are the guild's own open orders (the leader's and those for quest items), never what
-    // this resolver made. Each root's remaining casts ask for reagents; what the guild storage holds is given to a need
-    // once (`stock` is the storage as the plan has not handed it out yet), and what is short is classified:
+    // The need tree. Its roots are the guild's own open orders (the leader's and those for quest items) and the planned
+    // gear a crafter can make (PlannedNeeds), never what this resolver made. Each root's remaining casts ask for
+    // reagents; what the guild storage holds is given to a need once (`stock` is the storage as the plan has not handed
+    // it out yet), and what is short is classified:
     // a material a guild character can make -> a craft order of exactly that, with its own reagents expanded below it;
     // a disenchant product -> a reversible conversion of what is there, the rest disenchanted; a pigment -> milled;
     // a vendor-only material -> the shopping list; a material creatures drop and nobody makes -> a guild farm order of
@@ -1291,6 +1361,16 @@ void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
             std::vector<uint32> path;
             expand(order.item, spell, order.amount - order.made, path, 0, ItemName(order.item), crafter);
         }
+    // The planned gear: no craft order is made for the piece itself (one that binds when made cannot go through the
+    // guild storage), its crafter makes it as gear for the guild once the materials are there (Professions::RankGear).
+    if (sBotSettings.GetForGuild(owner, Setting::ProfessionsCraftPlanned) &&
+        sBotSettings.GetForGuild(owner, Setting::ProfessionsCraftOrderAutoSupply))
+        for (PlannedNeed const& need : PlannedNeeds(guild, members, partial))
+            if (!HasOpen(owner, need.item)) // (an order of it asks for the materials already)
+            {
+                std::vector<uint32> path;
+                expand(need.item, need.spell, need.count, path, 0, ItemName(need.item), need.crafter);
+            }
 
     // What the auction house leaves in the storage. (While a crafter is away its order's need is not known: the old one stays.)
     std::map<uint32, uint32>& openNeed = _openNeed[owner];
@@ -1615,6 +1695,10 @@ void CraftOrders::StoreCrafted(AdventureGuild& guild, Player* player, uint32 job
             why = "a tool";
         else if (player->HasQuestForItem(entry))
             why = "for its quest";
+        // (A piece of its dungeon plan is worn on a run only. In the storage it would come back to the same bot at its
+        // next look there: GearPlan::Supply.)
+        else if (GearPlan::PinsCovered(player, entry))
+            why = "for its gear plan";
         if (why)
         {
             kept += Acore::StringFormat("{}{} x {} ({})", kept.empty() ? "" : ", ", count, proto->Name1, why);
@@ -1674,7 +1758,7 @@ void CraftOrders::StoreUnworn(AdventureGuild& guild, Player* player, bool now)
             ItemTemplate const* proto = item->GetTemplate();
             if ((proto->Class != ITEM_CLASS_WEAPON && proto->Class != ITEM_CLASS_ARMOR) || proto->HasFlag(ITEM_FLAG_CONJURED) ||
                 sProfessions.RecipesFor(proto->ItemId).empty() || player->HasQuestForItem(proto->ItemId) ||
-                StorageService::RefuseReason(item) || sRoleService.Wants(player, item))
+                StorageService::RefuseReason(item) || sRoleService.Wants(player, item) || GearPlan::KeepCopy(player, item))
                 return;
             bool const tool = proto->TotemCategory || Professions::IsTool(proto->ItemId) ||
                 (proto->Class == ITEM_CLASS_WEAPON && proto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE);
@@ -1852,6 +1936,29 @@ std::string CraftOrders::WandMaker(AdventureGuild const& guild, Player const* ca
     return best ? Acore::StringFormat("{} can make {}", best->crafters, best->name) : std::string();
 }
 
+std::vector<std::string> CraftOrders::GearLines(AdventureGuild const& guild, Player* player) const
+{
+    constexpr std::size_t MaxLines = 15;
+    std::vector<std::string> lines;
+    GuildBot const* bot = guild.FindMember(player->GetGUID());
+    if (!bot)
+        return lines;
+    std::vector<Player*> wearers{ player };
+    for (Player* member : Members(guild))
+        if (member != player && member->IsAlive() && BotDriver::GetAI(member) && sStorageService.HasAccess(member))
+            wearers.push_back(member);
+    sProfessions.RankGear(*bot, player, wearers, nullptr, [&](GearChoice const& choice)
+    {
+        std::string const lacks = MissingMaterials(player, sSpellMgr->GetSpellInfo(choice.spell));
+        lines.push_back(Acore::StringFormat("{}. {} (item level {}) for {}{}: {}{}", lines.size() + 1, choice.proto->Name1, choice.proto->ItemLevel,
+            choice.wearer->GetName(), choice.forRole ? "'s dungeon set" : "", choice.Reason(), lacks.empty() ? "" : "; lacks " + lacks));
+        return lines.size() >= MaxLines;
+    });
+    if (lines.empty())
+        lines.push_back(Acore::StringFormat("{} knows no recipe for gear somebody of the guild would put on.", player->GetName()));
+    return lines;
+}
+
 std::vector<std::string> CraftOrders::Lines(AdventureGuild const& guild) const
 {
     std::vector<std::string> lines;
@@ -1979,6 +2086,7 @@ namespace
                 { "del", HandleDel, SEC_ADMINISTRATOR, Console::Yes },
                 { "work", HandleWork, SEC_ADMINISTRATOR, Console::Yes },
                 { "disenchant", HandleDisenchant, SEC_ADMINISTRATOR, Console::Yes },
+                { "gear", HandleGear, SEC_ADMINISTRATOR, Console::Yes },
                 { "resolve", HandleResolve, SEC_ADMINISTRATOR, Console::Yes }
             };
             static ChatCommandTable adminTable =
@@ -2070,6 +2178,22 @@ namespace
                 return false;
             handler->SendSysMessage(sCraftOrders.DisenchantStored(*guild, item, 0, std::max<uint32>(1, count.value_or(1)),
                 "on an administrator's command").text);
+            return true;
+        }
+
+        // .ga admin craftorder gear <crafter>: what it would make as gear for the guild (Professions.CraftGear), best first.
+        static bool HandleGear(ChatHandler* handler, PlayerIdentifier target)
+        {
+            AdventureGuild* guild = GuildOf(handler, target);
+            Player* player = target.GetConnectedPlayer();
+            if (!guild || !player || !player->IsInWorld())
+            {
+                if (guild)
+                    handler->SendErrorMessage(Acore::StringFormat("{} is not in the world.", target.GetName()), false);
+                return false;
+            }
+            for (std::string const& line : sCraftOrders.GearLines(*guild, player))
+                handler->SendSysMessage(line);
             return true;
         }
 

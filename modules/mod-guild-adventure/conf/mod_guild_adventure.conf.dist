@@ -1240,7 +1240,8 @@ GuildAdventure.Professions.CraftBatch = 5
 #                     it ends in that character's role store. At most one piece every five minutes per crafter, and none
 #                     while such a piece already lies in the storage. It uses the recipe's materials out of the guild
 #                     storage, so it is off until the guild leader switches it on (bot setting, per guild or per bot).
-#                     The piece whose wearer gains most is made. What it lacks comes first: a material the crafter has
+#                     What a fixed slot of a wearer's gear plan names is made first, then the piece whose wearer gains
+#                     most by the stat weights its gear is chosen with. What it lacks comes first: a material the crafter has
 #                     a recipe for is made out of the storage (bars out of ore, bolts, cured hides), a vendor's material
 #                     (thread, salt, dye) is bought within 300 yd from the guild's budget, and an anvil or forge within
 #                     200 yd of the hub is walked to.
@@ -1248,6 +1249,17 @@ GuildAdventure.Professions.CraftBatch = 5
 #                     1 - (Enabled)
 
 GuildAdventure.Professions.CraftGear = 0
+
+#
+#    GuildAdventure.Professions.CraftPlanned
+#        Description: When a fixed slot of a bot's gear plan names something a crafter of the guild can make, the
+#                     materials it lacks are ordered like those of a craft order: sub-craft orders, guild farm orders,
+#                     the shopping list. The crafter makes the piece as soon as they are there. Needs CraftGear and
+#                     CraftOrderAutoSupply (bot setting, per guild).
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+
+GuildAdventure.Professions.CraftPlanned = 0
 
 #
 #    GuildAdventure.Professions.CraftOrders

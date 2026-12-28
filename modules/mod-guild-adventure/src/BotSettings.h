@@ -183,6 +183,7 @@ namespace GuildAdventure
         ProfessionsSkipGreyNodes = 927,
         ProfessionsGatherBandFactor = 928,
         ProfessionsGlyphs = 929,
+        ProfessionsCraftPlanned = 930,
         // Guild chat (700s)
         BotGuildChatMinSeconds = 701,
         BotGuildChatMaxSeconds = 702,

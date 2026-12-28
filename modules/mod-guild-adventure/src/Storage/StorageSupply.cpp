@@ -19,6 +19,7 @@
 #include "Map.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "Professions.h"
 #include "RaidPreparation.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
@@ -610,9 +611,9 @@ namespace
         {
             if (!BotDriver::IsUpgrade(bot, candidate.item->entry, candidate.item->randomProperty))
                 continue;
-            if (GearPlan::HeldForOther(bot, owner, candidate.item->entry))
+            if (GearPlan::HeldForOther(bot, owner, candidate.item->entry) || sProfessions.IsMadeForOther(bot, owner, candidate.item->entry))
             {
-                memory.seen = 0; // A plan can change without changing storage totals.
+                memory.seen = 0; // A plan can change (and a piece made for somebody come free) without changing storage totals.
                 continue;
             }
             float const score = candidate.score;

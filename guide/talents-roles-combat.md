@@ -72,7 +72,9 @@ The preview distinguishes worn items, bags, the role store, available guild stor
 missing pieces. Hover over a set for the worn count. The bot keeps a fallback until it can
 equip the planned item. An exact count can take time if a surplus piece needs a replacement.
 For a missing item with a supported source, **Farm → Confirm** requests one in guild storage.
-Saving a plan alone creates no farm orders.
+Saving a plan alone creates no farm orders, unless you switch on the bot setting **Professions.CraftPlanned**: then the
+guild gathers the materials for fixed slots its crafters can fill. With **Professions.CraftGear** they make those pieces first
+([Professions](professions.md#what-crafters-make-for-the-guild-by-themselves)).
 
 **Templates** saves a copy of the draft for bots of this class and profile. Pick a template,
 press **Load copy**, adjust the draft and **Save plan** on the receiving bot. Deleting a

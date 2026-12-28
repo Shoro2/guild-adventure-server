@@ -129,8 +129,10 @@ public:
 
     // --- what the role wants ---
     // True if that kind of item would improve the bot's dungeon set: it can wear it, and for the role it is better
-    // than what the set has for that place (the collected piece, else the levelling piece worn there).
-    [[nodiscard]] bool IsRoleUpgrade(Player* bot, uint32 itemEntry, int32 randomProperty) const;
+    // than what the set has for that place (the collected piece, else the levelling piece worn there). `pieceScore` and
+    // `setScore` get the two worths compared (0: the set has nothing there), when the answer is yes.
+    [[nodiscard]] bool IsRoleUpgrade(Player* bot, uint32 itemEntry, int32 randomProperty, float* pieceScore = nullptr,
+        float* setScore = nullptr) const;
     // Loot filter, bag sweeps, sales: true if the item stays with the bot for its role (an upgrade of its dungeon
     // set, or a levelling piece that was taken off while the dungeon set is on).
     [[nodiscard]] bool Wants(Player* bot, Item const* item) const;

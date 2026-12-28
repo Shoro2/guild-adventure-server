@@ -167,6 +167,7 @@ namespace GuildAdventure
         bool professionsCraftGear = false;      // ... and a piece of gear a guild character would wear (package K5;
                                                 // off until the owner switches it on: it uses the storage's materials)
         bool professionsCraftOrders = true;         // bots make what the guild ordered on their town trips (CraftOrders.h)
+        bool professionsCraftPlanned = false;   // materials for craftable fixed slots of the gear plans are ordered like a craft order's
         bool professionsCraftOrderAutoSupply = true; // auto-create sub-craft orders, guild farm orders & shopping list entries for missing craft-order mats
         bool professionsDisenchantForOrders = true;  // ... and an enchanter disenchants storage items for what is missing
         uint32 professionsCraftBatch = 5;       // at most this many casts of one recipe per visit

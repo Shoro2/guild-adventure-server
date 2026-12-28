@@ -20,8 +20,10 @@
 #define MOD_GUILD_ADVENTURE_PROFESSIONS_H
 
 #include "Define.h"
+#include "GearRanking.h"
 #include "WorldIndex.h"
 #include "ObjectGuid.h"
+#include <functional>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -106,7 +108,19 @@ namespace GuildAdventure
         uint32 item = 0;   // Material: what is being made; Buy: what the vendor sells
         uint32 count = 0;  // Material: casts started; Buy: how many are missing
         uint32 focus = 0;  // Focus: the object it is made at
-        uint32 gain = 0;   // item levels the piece is above what its wearer has in that place
+        uint32 gain = 0;   // a consumable or processed material: the item the step is for
+    };
+
+    // A piece of gear a crafter knows how to make, for one guild character that would put it on (Professions::RankGear).
+    struct GearChoice
+    {
+        uint32 spell = 0;
+        ItemTemplate const* proto = nullptr;
+        Player* wearer = nullptr;
+        bool forRole = false;      // for the wearer's dungeon set (DungeonRoles.h)
+        GearRanking::Rank rank;    // planned, how much better it is than what the wearer has there
+        // "in its gear plan", "nothing of worth there now", "+35 % by its stat weights"
+        [[nodiscard]] std::string Reason() const;
     };
 }
 
@@ -127,19 +141,30 @@ public:
     // fire it is made at, or a material vendors sell.
     // Gear for the guild (package K5; second version 2026-11-14): of the recipes of the bot's planned professions that
     // make a piece of equipment one of `wearers` would put on (mod-playerbots' rating; the bot itself is one of them; a
-    // piece that binds when made only for itself), the one whose wearer gains most: the item levels above what it has
-    // in that place. Not while such a piece lies in the storage or in the wearer's bags already, not without the
-    // recipe's tool, not a piece in `failed`. `item` and `wearer` say what it is and for whom.
+    // piece that binds when made only for itself), the first of RankGear's order it can get to. Not while such a piece
+    // lies in the storage or in the wearer's bags already, not without the recipe's tool, not a piece in `failed` (nor
+    // one whose next step is to buy a material in it). `made` says what it is and for whom.
     // The piece is made when its materials lie in the bags and the guild storage and its anvil or forge is here. Else
     // what it lacks comes first, as far as the bot can get it by itself: a material it has a recipe for is made (bars
     // out of the storage's ore, a bolt out of its cloth, a cured hide; two steps deep), a material a vendor sells is
     // named in `step` for the caller to buy, and so is the place it is made at (`mayWalk`: else a piece whose place
     // is not here is no choice). True when casts were started: `step` says of what.
-    // A piece that improves the dungeon set of one of them (DungeonRoles.h: a tank's or healer's set, rated for the
-    // role) counts too, after every piece somebody would level in; `forRole` says so.
     bool CraftGearFor(GuildAdventure::GuildBot const& bot, Player* player, std::vector<Player*> const& wearers, std::string& text,
-        uint32& item, Player*& wearer, bool& forRole, GuildAdventure::GearStep* step = nullptr, bool mayWalk = false,
+        GuildAdventure::GearChoice& made, GuildAdventure::GearStep* step = nullptr, bool mayWalk = false,
         std::unordered_set<uint32> const* failed = nullptr) const;
+    // A piece made for a guild character lies in the guild storage of `owner` for it: for ten minutes nobody else takes it
+    // by itself, as long as the wearer is in the world and has none yet (the wearer looks into the storage within a
+    // minute, unless it fights or is on a run). World thread, automatic gear withdrawals only, like GearPlan::HeldForOther.
+    void KeepMadeFor(ObjectGuid wearer, uint32 owner, uint32 item);
+    [[nodiscard]] bool IsMadeForOther(Player const* bot, uint32 owner, uint32 item);
+    // The gear the bot's recipes make for `wearers`, in the order it is made in (GearRanking.h): what a fixed slot of a
+    // wearer's gear plan waits for, whatever its stats; then by how much the piece is better than what the wearer has in
+    // that place, by the score its gear is chosen with (weapon damage included). After every piece somebody would level
+    // in come those that improve the dungeon set of one of them (DungeonRoles.h: a tank's or healer's set, rated for the
+    // role). Whether materials, tool and anvil are at hand is not looked at. `take` is asked about each piece in that
+    // order, after the wearer's own rating agreed to it; the first yes ends the look.
+    void RankGear(GuildAdventure::GuildBot const& bot, Player* player, std::vector<Player*> const& wearers,
+        std::unordered_set<uint32> const* failed, std::function<bool(GuildAdventure::GearChoice const&)> const& take) const;
     // `notSkill`: a profession to pass over while another one has a recipe to make (a bot's two professions take
     // turns); `skillOut` gets the profession of what was started; `onlySkill`: only the recipes of that profession
     // (and `need` is what the best blocked recipe of that profession lacks).
@@ -362,6 +387,15 @@ public:
     [[nodiscard]] std::size_t GetTeacherCount() const { return _teachers.size(); }
 
 private:
+    struct MadeFor
+    {
+        ObjectGuid wearer;
+        uint32 owner = 0;
+        uint32 item = 0;
+        uint32 since = 0; // getMSTime
+    };
+    std::vector<MadeFor> _madeFor;
+
     Professions() = default;
 
     // The planned skills of a bot: its primaries, then its secondaries.

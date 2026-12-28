@@ -154,6 +154,8 @@ public:
     // enchanters, mills stored herbs via scribes, creates sub-craft orders for craftable reagents, adds vendor-only
     // reagents to the shopping list, and creates guild farm orders for non-craftable farmable items. Throttled to
     // once every 30 s per guild unless `force` is true.
+    // Beside the open orders it sees to what a fixed slot of a bot's gear plan waits for, when somebody of the guild can
+    // make it (guild setting Professions.CraftPlanned; PlannedNeeds).
     void ResolveSupply(GuildAdventure::AdventureGuild& guild, bool force = false);
     // User explicitly removed an order: do not auto-recreate it until a new craft order is added.
     void NoteDismissedCraft(uint32 owner, uint32 item);
@@ -183,6 +185,8 @@ public:
     // use at its level; empty when nobody can.
     [[nodiscard]] std::string WandMaker(GuildAdventure::AdventureGuild const& guild, Player const* caster) const;
 
+    // What `player` would make as gear for the guild, best first (Professions::RankGear), for ".ga admin craftorder gear".
+    [[nodiscard]] std::vector<std::string> GearLines(GuildAdventure::AdventureGuild const& guild, Player* player) const;
     // Lines for ".ga craftorders".
     [[nodiscard]] std::vector<std::string> Lines(GuildAdventure::AdventureGuild const& guild) const;
 
@@ -217,6 +221,17 @@ private:
     [[nodiscard]] bool InWork(uint32 orderId) const;
     // The characters of the guild that are in the world (the leader and the roster bots).
     static std::vector<Player*> Members(GuildAdventure::AdventureGuild const& guild);
+    // A piece the fixed slots of the guild's gear plans wait for and a character of `members` can make.
+    struct PlannedNeed
+    {
+        uint32 item = 0;
+        uint32 count = 0;
+        SpellInfo const* spell = nullptr;
+        Player* crafter = nullptr; // who makes it (what binds to that one is in its bags)
+    };
+    // `unknown` is set when somebody who could change the answer is not in the world: a bot with a plan (what it holds
+    // is not known), or a bot that may know a recipe nobody here knows.
+    static std::vector<PlannedNeed> PlannedNeeds(GuildAdventure::AdventureGuild const& guild, std::vector<Player*> const& members, bool& unknown);
     // The recipe for `item` this character knows, nullptr when none.
     static SpellInfo const* KnownRecipe(Player const* player, uint32 item);
     // What the recipe lacks for one cast ("1 x Simple Wood, 1 x Lesser Magic Essence"), empty when nothing.
