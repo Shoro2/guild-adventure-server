@@ -493,6 +493,11 @@ public:
         sGuildBotHolder.SetLeaderPlanPolicy([](ObjectGuid guid) { return sOrderService.IsLeaderPlanned(guid); });
         // A member of a dungeon group that its owner plays by hand carries a placeholder AI (GuildBotHolder.h).
         sGuildBotHolder.SetPlaceholderPolicy([](ObjectGuid guid) { return sOrderService.IsDungeonGuest(guid); });
+        // Rotation assist (docs/take-control.md §5.15): a guild's own characters, with or without an order.
+        sGuildBotHolder.SetAssistPolicy([](ObjectGuid guid)
+        {
+            return sGuildAdventureMgr.FindGuildOfBot(guid) || sGuildAdventureMgr.FindGuildOfLeader(guid);
+        });
         sControlSwapService.SetWatchOnLoginPolicy(&WatchOnLeaderLogin);
         // GuildAdventure.Leader.OfflinePlay = 0: the leader logs out with its owner whatever its order (D12).
         sControlSwapService.SetLeaderStaysPolicy([](uint32 ownerAccount, ObjectGuid guid)

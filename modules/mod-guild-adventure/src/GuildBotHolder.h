@@ -149,8 +149,19 @@ public:
     // For the leader its owner logged into from the character screen: it may have no entry yet, so the tick does not see
     // it (OrderService::StepGuild asks for it).
     void StartPlaceholderInPartyOfBots(Player* player);
+    // (An AI that is there for the rotation assist alone does not count: a party of bots has to ask for its own.)
     [[nodiscard]] bool HasPlaceholder(ObjectGuid guid) const;
+    // Either of the two: an AI of the module on a character played by hand, no "self bot" of playerbots.
+    [[nodiscard]] bool HasIdleAI(ObjectGuid guid) const;
     void SetPlaceholderPolicy(std::function<bool(ObjectGuid)> wants) { _placeholderPolicy = std::move(wants); }
+
+    // Rotation assist (RotationAssist.h, docs/take-control.md §5.15): the owner's wish holds for whichever character of
+    // his guild he plays by hand, through swaps and watch mode, until he takes it back or the server stops. Update
+    // puts the AI on the character and takes it off.
+    void SetAssistWanted(uint32 ownerAccountId, bool wanted);
+    [[nodiscard]] bool IsAssistWanted(uint32 ownerAccountId) const { return _assistWanted.count(ownerAccountId) != 0; }
+    // Which characters it is for (a guild's leader and its bots).
+    void SetAssistPolicy(std::function<bool(ObjectGuid)> allowed) { _assistPolicy = std::move(allowed); }
 
     // Records 'master' as the character ownerAccountId plays now and makes it the playerbots master of every AI-driven
     // character of that owner that wants a master (the leader always; guild bots per the master policy).
@@ -232,6 +243,9 @@ private:
         // Placeholder AI (state Controlled only, never together with watched)
         bool placeholder = false;
         bool placeholderForRun = false;      // for a dungeon run: at its end the character leaves the bots' party
+        bool guest = false;                  // it is there for a party of bots (NeedsPlaceholder)
+        bool assist = false;                 // it is there for the rotation assist
+        uint32 assistKeptAt = 0;             // getMSTime() of the last look at its strategies
     };
 
     static WorldSession* CreateHomeSession(uint32 accountId);
@@ -250,6 +264,9 @@ private:
     void UpdatePlaceholders();
     [[nodiscard]] bool IsInPartyOfBots(Player const* player) const;
     [[nodiscard]] bool NeedsPlaceholder(Player const* player) const;
+    // An AI that playerbots never updates, on a character played by hand; its entry, nullptr when it cannot have one.
+    Entry* StartIdleAI(Player* player);
+    void UpdateAssist();
     [[nodiscard]] bool WantsMaster(ObjectGuid guid, Entry const& entry) const;
 
     std::unordered_map<ObjectGuid, Entry> _entries;
@@ -260,6 +277,8 @@ private:
     std::function<bool(ObjectGuid)> _masterPolicy;
     std::function<bool(ObjectGuid)> _leaderPlanPolicy;
     std::function<bool(ObjectGuid)> _placeholderPolicy;
+    std::unordered_set<uint32> _assistWanted; // owner accounts
+    std::function<bool(ObjectGuid)> _assistPolicy;
 };
 
 #define sGuildBotHolder GuildBotHolder::Instance()

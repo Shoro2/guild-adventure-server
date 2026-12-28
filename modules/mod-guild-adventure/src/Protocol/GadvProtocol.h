@@ -56,6 +56,8 @@ public:
     // Pushes to the owner's addon (no-ops while it is not connected).
     void PushEvent(GuildAdventure::AdventureGuild const& guild, GuildAdventure::GuildEvent const& event);
     void PushState(GuildAdventure::AdventureGuild const& guild);
+    // CONTROL_STATE after a change from outside the addon (".ga assist").
+    void PushControl(GuildAdventure::AdventureGuild const& guild);
     void PushBot(GuildAdventure::AdventureGuild const& guild, ObjectGuid bot, bool full);
     void PushBotRemoved(GuildAdventure::AdventureGuild const& guild, ObjectGuid bot);
     void PushUnlocks(GuildAdventure::AdventureGuild const& guild);
@@ -155,6 +157,8 @@ private:
     void StopObserving(uint32 accountId, Link& link, Player* viewer, bool notify = true);
     void UpdateObserver(uint32 accountId, Link& link, uint32 now);
     void OnControlWatch(uint32 accountId, Player* player, GuildAdventure::AdventureGuild& guild, Message const& message);
+    // CONTROL_ASSIST^on: the rotation assist of the owner (docs/take-control.md §5.15)
+    void OnControlAssist(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     void OnUnlockBuy(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     // Guild storage, loot filter, crafting (GadvStorage.cpp)
     // Talent templates (GadvSpecs.cpp)

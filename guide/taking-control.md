@@ -64,6 +64,15 @@ Watch mode starts automatically when you log in and whenever you switch to a bot
 leader has an order other than **Hold position**. When your leader is on **Hold position**, you stay in manual control
 immediately.
 
+## Rotation assist
+
+You move, turn and pick the target; the AI casts your rotation. Press **Assist** on the control bar, or in the leader panel
+of the **Overview** tab while you play your leader (or `/ga assist`, or its key binding). It stays on through character
+swaps and pauses while you watch. After a restart of the server it is off.
+
+It never starts a fight, so attack your target first (right click). It stops casting at what is not in front of you, only
+casts what can be cast on the run while you move, and drinks no potions. A key you press yourself goes first.
+
 ## Playing along in a dungeon run
 
 Your own character can join a dungeon run of your bots, played by you or by the AI, and you can switch between the two

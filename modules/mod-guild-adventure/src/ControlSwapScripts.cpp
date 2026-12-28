@@ -27,6 +27,7 @@
 #include "Opcodes.h"
 #include "Player.h"
 #include "QuestDef.h"
+#include "RotationAssist.h"
 #include "ScriptMgr.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
@@ -216,6 +217,12 @@ public:
                 if (Player* player = session->GetPlayer())
                     if (sGuildBotHolder.IsWatchedAnyThread(player->GetGUID()))
                         return false;
+                return true;
+            case CMSG_CAST_SPELL:
+            case CMSG_USE_ITEM:
+                // Map threads: a key of the owner's own goes before the rotation assist.
+                if (Player* player = session->GetPlayer())
+                    GuildAdventure::Assist::NoteManualCast(player->GetGUID());
                 return true;
             case CMSG_SET_ACTIVE_MOVER:
             case CMSG_TIME_SYNC_RESP:

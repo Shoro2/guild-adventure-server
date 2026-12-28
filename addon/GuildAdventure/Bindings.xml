@@ -11,6 +11,9 @@
 	<Binding name="GUILDADVENTURE_WATCH">
 		GuildAdventure.UI.ToggleWatch();
 	</Binding>
+	<Binding name="GUILDADVENTURE_ASSIST">
+		GuildAdventure.UI.ToggleAssist();
+	</Binding>
 	<Binding name="GUILDADVENTURE_BUGREPORT">
 		GuildAdventure.UI.ToggleBugReport();
 	</Binding>

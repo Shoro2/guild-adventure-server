@@ -30,7 +30,8 @@ Protocol.SCHEMA = {
         wipes = "int", alive = "int", count = "int", combat = "bool", seconds = "int", hp1 = "int", hp2 = "int",
         item1 = "int", item2 = "int", item3 = "int", q1 = "int", q2 = "int", q3 = "int",
     },
-    CONTROL_STATE = { leader = "int", ln = "str", g = "int", cn = "str", busy = "bool", path = "str", watch = "bool", wend = "bool" },
+    CONTROL_STATE = { leader = "int", ln = "str", g = "int", cn = "str", busy = "bool", path = "str", watch = "bool", wend = "bool",
+        assist = "bool" },
     CONTROL_PENDING = { g = "int", cn = "str" },
     BOT = {
         g = "int", n = "str", race = "int", class = "int", gender = "int", slot = "int",
@@ -862,6 +863,11 @@ end
 -- Watch mode (docs/protocol.md §9 "Watch mode"): on = true lets the AI play the bot you control, false takes the controls back.
 function Protocol.Watch(on, cb)
     return Protocol.Request("CONTROL_WATCH", { on = on and true or false }, cb)
+end
+
+-- Rotation assist (docs/protocol.md §9 "Rotation assist"): the AI casts for whichever guild character you play by hand.
+function Protocol.Assist(on, cb)
+    return Protocol.Request("CONTROL_ASSIST", { on = on and true or false }, cb)
 end
 
 function Protocol.BuyUnlock(id, cb)

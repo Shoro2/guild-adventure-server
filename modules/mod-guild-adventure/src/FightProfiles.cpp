@@ -3367,7 +3367,7 @@ uint32 FP::DefaultFor(Player* player, bool groupSlot)
     return role != TemplateSolo ? PlayableTemplate(player, sFightProfileStore.TemplateFor(classId, tab, role)) : 0;
 }
 
-void FP::Keep(Player* player, bool groupSlot)
+void FP::Keep(Player* player, bool groupSlot, bool inFight)
 {
     ObjectGuid const guid = player->GetGUID();
     uint32 const solo = sFightProfileStore.Assigned(guid, Slot::Solo);
@@ -3403,7 +3403,7 @@ void FP::Keep(Player* player, bool groupSlot)
     if (!wanted && !playing)
         return;
     PlayerbotAI* ai = BotDriver::GetAI(player);
-    if (!ai || !ai->GetAiObjectContext() || player->IsInCombat())
+    if (!ai || !ai->GetAiObjectContext() || (player->IsInCombat() && !inFight))
         return;
 
     // Which profile, if any: the group slot on a dungeon or raid map and in a dungeon run, else (or when it is empty)

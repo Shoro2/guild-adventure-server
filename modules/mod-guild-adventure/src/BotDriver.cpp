@@ -26,6 +26,7 @@
 #include "RaidPatrol.h"
 #include "RaidPackThreat.h"
 #include "RazorgoreGate.h"
+#include "RotationAssist.h"
 #include "InstanceScript.h"
 #include "TankTrinkets.h"
 #include "CombatData.h"
@@ -152,7 +153,8 @@ char const* GuildAdventure::ToString(RpgState state)
 PlayerbotAI* BotDriver::GetAI(Player* bot)
 {
     // (A placeholder AI is no AI for the module: its character is played by hand, GuildBotHolder::StartPlaceholder.)
-    if (!bot || GuildAdventure::IdleAI::IsSet(bot->GetGUID()))
+    // The rotation assist opens it for the length of its own step (RotationAssist.h).
+    if (!bot || (GuildAdventure::IdleAI::IsSet(bot->GetGUID()) && !GuildAdventure::Assist::InScope(bot->GetGUID())))
         return nullptr;
     return GET_PLAYERBOT_AI(bot);
 }
@@ -2755,6 +2757,15 @@ void BotDriver::ResetStrategies(Player* bot)
         // playerbots loads what it stored for the bot at every login (SyncStrategies): store the new ones now, a
         // server that stops without logging the bots out would bring the old ones back.
         PlayerbotRepository::instance().Save(ai);
+    }
+}
+
+void BotDriver::ResetAssistStrategies(Player* bot)
+{
+    if (PlayerbotAI* ai = GetAI(bot))
+    {
+        ai->ResetStrategies();
+        ApplySoloTotems(ai, bot);
     }
 }
 

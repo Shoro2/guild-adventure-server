@@ -232,6 +232,7 @@ All intents accept an optional `r` (int). Defaults apply to keys that are missin
 | `FARM_SEARCH` | `q` str a text of at least two letters (items whose name holds it) or an item id · `g` int (optional) the bot the search is for | the block `FARM_ITEMS` (§7.23), `ACK`; or `ERROR BAD_REQUEST` for a shorter text |
 | `ORDER_SET` for the leader | `g` = the leader's guid, `o` = `HOLD` (no order, the default) or any order above, with its keys (`aa` is ignored: the leader always auto-advances) | `LEADER` delta, `EVENT ORDER`, `ACK`; `HOLD` also ends watch mode of the leader (`CONTROL_STATE^watch=0`). docs/orders.md "The leader" |
 | `CONTROL_WATCH` | `on` bool — watch mode of the character the client plays: `1` lets the server's AI play it with its order while the client watches, `0` takes the controls back | `CONTROL_STATE` (with `watch`), the bot's `BOT` delta, `ACK`; or `ERROR WATCH_REFUSED` with `reason` (see §9 "Watch mode") |
+| `CONTROL_ASSIST` | `on` bool — rotation assist: the owner moves and picks the target, the AI casts (see §9 "Rotation assist") | `CONTROL_STATE` (with `assist`), `ACK` |
 | `UNLOCK_BUY` | `id` int unlock id | `STATE` (slots, `bank`, `ulgold`), the `UNLOCKS` block (covered tiers change too), `EVENT UNLOCK`, `ACK`; or `ERROR` `LOCKED` (renown level not reached) \| `COVERED` (the guild has as many slots / as long a window already) \| `NOT_ENOUGH_GOLD` (the message names what the payer has) \| `BAD_REQUEST` (unknown, owned) |
 | `AWAY_ACK` | — (the player closed the "while you were away" summary) | none; the server clears the pending summary |
 | `STORAGE_TAKE` | `e` int item entry · `rp` int random property (0 = none) · `n` int how many (as many as fit) | `STORAGE_DELTA` (within a second), `ACK`; or `ERROR STORAGE_REFUSED` with `reason` (the server's reason text, e.g. `not enough bag space`) |
@@ -329,6 +330,7 @@ ignores them and keeps the defaults. Reserved for later orders: `skill` (`GATHER
 | `busy` | bool | a swap is in progress (the UI disables control buttons) |
 | `path` | `relog` \| `reload` \| `switch` | optional, with `busy=1`: how the running swap reaches the target — `relog` = warm relog (Path R, character screen + loading screen), `reload` = world reload (Path W, loading screen, UI stays loaded), `switch` = in-world switch (Path S). The server picks the path (module setting relog / reload / auto); the addon only uses it for the wording of its notice |
 | `watch` | bool | watch mode: the server's AI plays the character `g` (a guild bot the owner controls) and the client only watches (§9 "Watch mode"); always `0` on the leader and while a swap runs. Servers before watch mode leave it out (= `0`) |
+| `assist` | bool | rotation assist: the owner's switch, whichever character he plays and also while he watches (§9 "Rotation assist"). Servers before it leave it out; the addon then shows no button |
 
 **`CONTROL_PENDING^g=<guid>^cn=<name>`** (not a record) — warm relog only (Path R,
 `docs/take-control.md`): sent once, right before the server moves the client to the character
@@ -1250,6 +1252,9 @@ docs/storage.md "Containers") · `8` bought at a vendor for the shopping list (`
   not refuse it. A swap requested while watching ends watch mode first (`CONTROL_STATE^watch=0`); so do a logout and a
   lost connection (the bot plays on as an ordinary guild bot). The server may also change it on its own (`.ga watch`);
   every change is pushed as `CONTROL_STATE`.
+- **Rotation assist** (`docs/take-control.md` §5.15). `CONTROL_ASSIST^on=1` is the owner's wish and never refused: the
+  server applies it to whichever guild character he plays by hand, keeps it through swaps and watch mode, and forgets it
+  when it stops. Answer order: `CONTROL_STATE` (with `assist`), then `ACK`. `.ga assist` pushes `CONTROL_STATE` too.
 
 ---
 

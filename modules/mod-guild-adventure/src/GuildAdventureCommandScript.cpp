@@ -27,9 +27,11 @@
 #include "CommandScript.h"
 #include "ControlSwapService.h"
 #include "CharacterCache.h"
+#include "GadvProtocol.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureMgr.h"
 #include "GuildBotHolder.h"
+#include "RotationAssist.h"
 #include "Player.h"
 #include "WorldSession.h"
 #include <algorithm>
@@ -76,6 +78,8 @@ public:
             { "client", clientCommandTable },
             { "swap",   HandleSwapCommand,   SEC_GAMEMASTER, Console::No },
             { "watch",  HandleWatchCommand,  SEC_GAMEMASTER, Console::No },
+            // For every player: it only touches the character he plays (docs/take-control.md §5.15).
+            { "assist", HandleAssistCommand, SEC_PLAYER, Console::No },
             { "status", HandleStatusCommand, SEC_GAMEMASTER, Console::No }
         };
 
@@ -204,6 +208,49 @@ public:
         else
             handler->PSendSysMessage("Switch to {} requested. You return to the character screen; pick {} there and enter the world.",
                 target.GetName(), target.GetName());
+        return true;
+    }
+
+    // ".ga assist [on|off|status]": the add-on's Assist button without the add-on, and what the gate did.
+    static bool HandleAssistCommand(ChatHandler* handler, Optional<std::string> state)
+    {
+        if (!CheckEnabled(handler))
+            return false;
+
+        WorldSession* session = handler->GetSession();
+        Player* player = session->GetPlayer();
+        if (!player)
+            return false;
+
+        uint32 const account = session->GetAccountId();
+        std::string text = state ? *state : std::string();
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (text == "status")
+        {
+            handler->PSendSysMessage("Rotation assist {}: {}.", sGuildBotHolder.IsAssistWanted(account) ? "on" : "off",
+                GuildAdventure::Assist::Describe(player->GetGUID()));
+            return true;
+        }
+        bool on = !sGuildBotHolder.IsAssistWanted(account);
+        if (text == "on" || text == "1")
+            on = true;
+        else if (text == "off" || text == "0")
+            on = false;
+        else if (!text.empty())
+        {
+            handler->SendErrorMessage(Acore::StringFormat("Unknown state '{}'; use on, off or status.", text), false);
+            return false;
+        }
+
+        sGuildBotHolder.SetAssistWanted(account, on);
+        if (GuildAdventure::AdventureGuild const* guild = sGuildAdventureMgr.FindGuild(account))
+            sGadvProtocol.PushControl(*guild);
+        if (!on)
+            handler->PSendSysMessage("Rotation assist off: you cast yourself.");
+        else if (GuildAdventure::Assist::IsSet(player->GetGUID()))
+            handler->PSendSysMessage("Rotation assist on: you move and pick the target, the AI casts for {}.", player->GetName());
+        else
+            handler->PSendSysMessage("Rotation assist on: it starts when you play a character of your guild by hand.");
         return true;
     }
 
