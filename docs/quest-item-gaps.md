@@ -1,6 +1,6 @@
 # Quest items the order planner has no source for
 
-Generated on 2026-11-12 by `_work\research\quest-classify\item_made_by.py` from the world database and the client's
+Generated on 2026-11-12 by a script from the world database and the client's
 `Spell.dbc` / `SkillLineAbility.dbc`. Scope: zone quests of level 1-58 that are not repeatable, not for a group, a
 dungeon, a raid or PvP, and not disabled; objective items that are not the quest's own start item and that neither
 a loot source of the planner (creature or object loot flagged for the quest or from 10 %, one level of reference

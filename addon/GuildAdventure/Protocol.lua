@@ -149,6 +149,9 @@ Protocol.SCHEMA = {
     -- The preparation step of the dungeon run window (docs/protocol.md "Dungeon runs")
     DPREP_BEGIN = { n = "int", tl = "int", em = "int", cp = "int", cpon = "bool", ff = "bool", md = "int", gr = "int", gc = "int" },
     DITEM = { e = "int", n = "str", q = "int", k = "int", amt = "int", lvl = "int" },
+    -- The raid preparation (docs/protocol.md "Raid preparation")
+    RPREP_BEGIN = { n = "int", on = "bool", d = "int", dn = "str", runs = "int" },
+    RPNEED = { e = "int", n = "str", q = "int", want = "int", have = "int", ord = "int", note = "str" },
     DUNGEONS_BEGIN = { n = "int" },
     DUNGEON = { id = "int", map = "int", n = "str", min = "int", max = "int", tgt = "int", size = "int", raid = "bool",
         gl = "int", run = "bool", ord = "int", fin = "int", lock = "bool", need = "str" },
@@ -264,6 +267,7 @@ local RECORD_BLOCK = {
     DRLOOT = "DRDET",
     DRDEATH = "DRDET",
     DITEM = "DPREP",
+    RPNEED = "RPREP",
     CORDER = "CRAFT_ORDERS",
     CRAFTABLE = "CRAFTABLES",
     FARM_ITEM = "FARM_ITEMS",
@@ -461,6 +465,9 @@ local BLOCK_COMMIT = {
     end,
     DPREP = function(block)
         State.SetDungeonPrep(block.meta, block.items)
+    end,
+    RPREP = function(block)
+        State.SetRaidPreparation(block.meta, block.items)
     end,
     CRAFT_ORDERS = function(block)
         State.ReplaceCraftOrders(block.items)
@@ -1022,6 +1029,22 @@ end
 -- g: the bot that leads the run. now: it ends at once; else the run that is going is the last.
 function Protocol.StopDungeon(g, now, cb)
     return Protocol.Request("DUNGEON_STOP", { g = g, now = now and true or false }, cb)
+end
+
+-- The raid preparation: the guild gathers and crafts what a raid needs. d: the dungeon or raid, runs: for how many runs.
+function Protocol.StartRaidPreparation(d, runs, cb)
+    return Protocol.Request("RAID_PREP_START", { d = d, runs = runs or 1 }, cb)
+end
+
+function Protocol.StopRaidPreparation(cb)
+    return Protocol.Request("RAID_PREP_STOP", {}, cb)
+end
+
+-- What a raid needs and what the guild has of it (d: a look ahead while nothing is prepared).
+function Protocol.GetRaidPreparation(d, runs)
+    if State.IsConnected() then
+        Protocol.Send("GET", { what = "raidprep", d = d or 0, runs = runs or 1 })
+    end
 end
 
 function Protocol.SetRole(g, role, t, cb)

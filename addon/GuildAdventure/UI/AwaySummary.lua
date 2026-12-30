@@ -18,7 +18,7 @@ local function Create()
     frame:SetFrameStrata("DIALOG")
     frame:SetToplevel(true)
     frame:SetBackdrop(W.BACKDROP_DIALOG)
-    W.DarkenBackground(frame, 0.55)
+    W.DarkenBackground(frame, 0.94) -- opaque: the window behind it must not show through
     frame:EnableMouse(true)
     frame:SetMovable(true)
     frame:RegisterForDrag("LeftButton")
@@ -27,6 +27,7 @@ local function Create()
     end)
     frame:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
+        self:Raise() -- it may lie over another dialog now
     end)
     tinsert(UISpecialFrames, "GuildAdventureAwayFrame")
 
@@ -114,6 +115,7 @@ function UI.ShowAwaySummary()
     end
     Fill(summary)
     frame:Show()
+    frame:Raise() -- above another open dialog (the gear plan), not in between its parts
 end
 
 GA.On("AWAY", function()

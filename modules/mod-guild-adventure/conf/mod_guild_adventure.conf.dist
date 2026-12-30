@@ -503,11 +503,11 @@ GuildAdventure.Shopping.Enable = 1
 #    GuildAdventure.Shopping.MaxPerDay
 #        Description: The most the shopping list may spend of the guild bank at one vendor visit, and in one day
 #                     (server time, UTC), in copper. 0 = nothing is bought. Bot settings, guild-wide.
-#        Default:     50000  (5 gold per visit)
-#                     500000 (50 gold per day)
+#        Default:     500000  (50 gold per visit)
+#                     5000000 (500 gold per day)
 
-GuildAdventure.Shopping.MaxPerVisit = 50000
-GuildAdventure.Shopping.MaxPerDay = 500000
+GuildAdventure.Shopping.MaxPerVisit = 500000
+GuildAdventure.Shopping.MaxPerDay = 5000000
 
 #
 #    GuildAdventure.Shopping.FromPurse
@@ -1190,9 +1190,9 @@ GuildAdventure.Professions.BuyRecipes = 1
 #
 #    GuildAdventure.Professions.RecipeMaxPrice
 #        Description: The most one recipe may cost, in copper (10000 = 1 gold). A bot setting.
-#        Default:     10000
+#        Default:     100000
 
-GuildAdventure.Professions.RecipeMaxPrice = 10000
+GuildAdventure.Professions.RecipeMaxPrice = 100000
 
 #
 #    GuildAdventure.Professions.RecipeYards
@@ -1283,6 +1283,18 @@ GuildAdventure.Professions.DisenchantForOrders = 1
 
 GuildAdventure.BotGuildChat.MinSeconds = 30
 GuildAdventure.BotGuildChat.MaxSeconds = 60
+
+#
+#    GuildAdventure.BotWhispers.Enable
+#        Description: Whispers of guild characters the AI plays that nobody asked for (playerbots tells the leader of the
+#                     bot's group what it equips, loots or does with a quest). They reach a client when it plays or
+#                     watches that leader, for example the tank of a raid. 0 = the client does not show them. For one
+#                     minute after the player whispers to a bot, or writes in group, raid or guild chat, the answers
+#                     come through as before. Characters outside the guild system are never affected.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled, every whisper is shown)
+
+GuildAdventure.BotWhispers.Enable = 0
 
 #
 #    GuildAdventure.Fight.SelfHealBelow
@@ -1499,6 +1511,13 @@ GuildAdventure.Provisions.ConjureBelow = 4
 #                     guild storage and buys none while the storage holds some for it.
 #        Default:     2000, 1000, 200
 #
+#    GuildAdventure.Ammo.HunterStockRaid
+#        Description: The rounds a hunter stocks up to while its guild prepares for a raid, and on a raid run: a full clear
+#                     of the Temple of Ahn'Qiraj or Naxxramas takes 6000 to 8000. While the guild prepares, a hunter with less
+#                     than three quarters of it walks to a vendor for it. What is left after the raid it keeps. A bot
+#                     setting.
+#        Default:     8000
+#
 #    GuildAdventure.Ammo.RestockBelow
 #        Description: A hunter with fewer rounds than this walks to the nearest vendor that sells its ammunition, from
 #                     wherever it is. Above it a hunter tops up at a vendor it visits anyway and at a vendor within
@@ -1536,6 +1555,7 @@ GuildAdventure.Provisions.ConjureBelow = 4
 GuildAdventure.Ammo.HunterStock = 2000
 GuildAdventure.Ammo.HunterStockBelow20 = 1000
 GuildAdventure.Ammo.HunterStockBelow5 = 200
+GuildAdventure.Ammo.HunterStockRaid = 8000
 GuildAdventure.Ammo.RestockBelow = 100
 GuildAdventure.Ammo.OthersStacks = 1
 GuildAdventure.Ammo.TopUpYards = 200
@@ -1817,12 +1837,22 @@ GuildAdventure.Dungeons.TakeOwnerAlong = 1
 #        Description: Before a boss or a big pull the group waits at the tank until everybody has this much health,
 #                     the healer this much mana and a damage dealer this much mana (the owner's E2). Bot settings.
 #        Default:     90, 80, 60
+#
+#    GuildAdventure.Dungeons.RaidStartReady
+#        Description: A raid goes in as soon as its leader, all its tanks and healers and this share of its members
+#                     (percent, 50 to 100) are ready: alive, in no fight, on no flight, health and mana up. The others
+#                     are taken in when they are free and the raid is in no fight. Creatures on the way are fought
+#                     without them, a boss waits for them (at most 15 minutes for a flight, 6 minutes for one that is
+#                     dead or in a fight). 100: the raid waits outside until everybody is ready. Needs
+#                     GuildAdventure.Dungeons.Teleport. Bot setting.
+#        Default:     80
 
 GuildAdventure.Dungeons.EngageMargin = 8
 GuildAdventure.Dungeons.BigPullAt = 4
 GuildAdventure.Dungeons.GateHealth = 90
 GuildAdventure.Dungeons.GateHealerMana = 80
 GuildAdventure.Dungeons.GateDamageMana = 60
+GuildAdventure.Dungeons.RaidStartReady = 80
 
 #
 #    GuildAdventure.Dungeons.SuppliesByDefault
@@ -2216,7 +2246,8 @@ GuildAdventure.BugReport.CooldownSeconds = 5
 #                     raid events and 250 ms frames for tools/raid_trace.py. See docs/raid-telemetry.md.
 #                     No events are written until a trace starts.
 #                     Dir is relative to LogsDir unless an absolute path is given.
-#                     IntervalMs is clamped to 250-10000 ms; MaxFileMb is clamped to 1-1024 MiB.
+#                     IntervalMs is clamped to 250-10000 ms; MaxFileMb is clamped to 1-4096 MiB
+#                     (a complete raid of two and a half hours takes a little more than 1024).
 #        Default:     "traces", 500, 64
 
 GuildAdventure.RunTrace.Dir = "traces"

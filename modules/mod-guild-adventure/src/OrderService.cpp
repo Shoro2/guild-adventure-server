@@ -5,6 +5,7 @@
 #include "OrderService.h"
 #include "CatchUp.h"
 #include "RaidPackThreat.h"
+#include "RaidPreparation.h"
 #include "Ammunition.h"
 #include "BotSettings.h"
 #include "BotTelemetry.h"
@@ -564,12 +565,15 @@ namespace
     constexpr float ObjectiveMaxRoute = 2500.0f;
     constexpr float ObjectiveMaxDetour = 4.0f;
     // Vendor trips "at a hub" (GuildAdventure.Vendor.Trips = 0): this long after a hand-in, to a vendor this close;
-    // urgent: this few free bag slots, gear below this, and no trip for ammunition more often than the last value.
+    // urgent: this few free bag slots, gear below this, and no visit for ammunition more often than AmmoTripGapMs. A trip
+    // that something cut short is taken up again after AmmoTripRetryMs. (A hunter with 23 rounds left for a vendor, teamed up
+    // for a quest five seconds later and went on questing with 2 rounds for the rest of the half hour, 2026-12-30.)
     constexpr uint32 HubWindowMs = 3 * MINUTE * IN_MILLISECONDS;
     constexpr float HubDistance = 200.0f;
     constexpr uint32 UrgentFreeSlots = 1;
     constexpr uint32 UrgentRepairPercent = 20;
     constexpr uint32 AmmoTripGapMs = 30 * MINUTE * IN_MILLISECONDS;
+    constexpr uint32 AmmoTripRetryMs = 3 * MINUTE * IN_MILLISECONDS;
     // A top-up of a hunter's ammunition at a vendor in reach: not more often than this, and only when at least one
     // vendor bundle is missing.
     constexpr uint32 AmmoTopUpGapMs = 10 * MINUTE * IN_MILLISECONDS;
@@ -2707,6 +2711,44 @@ namespace
         BotTask task;
     };
 
+    // Ranking: bucket, then quest color (yellow > green > orange > red), then nearest, then more progress, then lowest quest id.
+    bool RanksBefore(QuestCandidate const& a, QuestCandidate const& b)
+    {
+        if (a.bucket != b.bucket)
+            return a.bucket < b.bucket;
+        if (a.colorRank != b.colorRank)
+            return a.colorRank < b.colorRank;
+        if (a.distance != b.distance)
+            return a.distance < b.distance;
+        if (a.progress != b.progress)
+            return a.progress > b.progress;
+        return a.questId < b.questId;
+    }
+
+    // The best few of them, one per quest, for the Details window (OrderPlanView.cpp). The planner itself never reads them:
+    // it ranks afresh for every task.
+    std::vector<BotRuntime::Upcoming> BestOf(std::vector<QuestCandidate> const& candidates)
+    {
+        constexpr std::size_t Kept = 5;
+        std::vector<QuestCandidate const*> ranked;
+        ranked.reserve(candidates.size());
+        for (QuestCandidate const& candidate : candidates)
+            ranked.push_back(&candidate);
+        std::sort(ranked.begin(), ranked.end(), [](QuestCandidate const* a, QuestCandidate const* b) { return RanksBefore(*a, *b); });
+        std::vector<BotRuntime::Upcoming> best;
+        for (QuestCandidate const* candidate : ranked)
+        {
+            // (A quest from a provider for another quest is that quest's work, not a step of its own.)
+            if (!candidate->questId || candidate->task.parentQuestId ||
+                std::any_of(best.begin(), best.end(), [&](BotRuntime::Upcoming const& step) { return step.questId == candidate->questId; }))
+                continue;
+            best.push_back({ candidate->task.kind, candidate->questId, candidate->task.targetName });
+            if (best.size() == Kept)
+                break;
+        }
+        return best;
+    }
+
     // The work the quest log holds in a zone: a turn-in for a completed quest, else one task per open objective the
     // planner has a spot for. A quest it cannot act on (no objective spawn or POI in the zone, exploration and talk
     // quests NewRpg picked up in passing, blocked, set aside, out-levelled) yields nothing: it gets no task, and it does
@@ -4711,8 +4753,10 @@ namespace
 
 void OrderService::StepGroundEffect(Player* player, BotRuntime& rt)
 {
+    // (Heigan's fissures and his cloud: StepRaidHeigan has a place for everybody at every moment.)
+    BotDriver::DungeonCombatHold given;
     if (!player->IsAlive() || player->HasSpiritOfRedemptionAura() || !sGuildBotHolder.IsAIPlayed(player->GetGUID()) ||
-        BotDriver::IsMandokirWatched(player))
+        BotDriver::IsMandokirWatched(player) || (BotDriver::GetDungeonCombatHold(player, given) && given.givenPlace))
     {
         rt.groundEffectSince = 0;
         return;
@@ -4760,7 +4804,8 @@ void OrderService::StepGroundEffect(Player* player, BotRuntime& rt)
                     //    Inside guild dungeons/raids restrict boss-drag strictly to actual GA-assigned Tank roles
                     //    (not tank-spec DPS DKs) and ignore player/MC'd DynamicObjects (e.g. Jin'do Brain Wash Totem
                     //    MC'ing a Paladin's Consecration or DK's Death and Decay).
-                    bool allowTankDrag = BotDriver::IsTank(player);
+                    // (The Bug Trio's tanks have places of their own, away from Lord Kri's cloud: StepRaidTrio.)
+                    bool allowTankDrag = BotDriver::IsTank(player) && !(player->GetVictim() && player->GetVictim()->GetEntry() == 15544);
                     if (allowTankDrag && player->GetMap()->IsDungeon())
                     {
                         if (AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(player->GetGUID()))
@@ -5207,6 +5252,40 @@ void OrderService::StepFast(ObjectGuid guid, BotRuntime& rt)
         {
             StepDungeonConductor(lead, rt);
             StepRaidCthunFast(lead, rt);
+            StepRaidOuro(lead, rt);
+            StepRaidSkeram(lead, rt);
+            StepRaidTrio(lead, rt);
+            StepRaidSartura(lead, rt);
+            StepRaidFankriss(lead, rt);
+            StepHuhuranBolts(lead, rt);
+            StepRaidHeigan(lead, rt);
+            StepRaidEmbalming(lead, rt);
+            StepRaidPatchwerk(lead, rt);
+            StepRaidRazuvious(lead, rt);
+            StepRaidGothik(lead, rt);
+            StepRaidLoatheb(lead, rt);
+            StepRaidGrobbulus(lead, rt);
+            StepRaidPipe(lead, rt);
+            StepRaidGluth(lead, rt);
+            StepRaidThaddius(lead, rt);
+            StepRaidHorsemen(lead, rt);
+            StepRaidSapphiron(lead, rt);
+            StepRaidAnubrekhan(lead, rt);
+            StepRaidKelthuzad(lead, rt);
+            StepRaidWebs(lead, rt);
+            StepRaidStrays(lead, rt);
+            StepRaidCharmed(lead, rt);
+            StepRaidThorns(lead, rt);
+            StepRaidLedges(lead, rt);
+            StepRaidFloors(lead, rt);
+            StepRaidSlime(lead, rt);
+            StepRaidSlimeFight(lead, rt);
+            StepPatchwerkRound(lead, rt);
+            StepRaidPoisonLanes(lead, rt);
+            StepRaidNurse(lead, rt);
+            StepRaidHots(lead, rt);
+            StepRaidStones(lead, rt);
+            StepRaidFlays(lead, rt);
             StepDungeonHealer(lead, rt);
             StepDungeonMetricsTick(lead, rt);
         }
@@ -5446,12 +5525,19 @@ void OrderService::StepFast(ObjectGuid guid, BotRuntime& rt)
 
 void OrderService::StepGuild(AdventureGuild& guild, bool pairSquads)
 {
+    // The guild leader played by hand in a party that a bot leads (docs/take-control.md §5.14).
+    if (Player* leader = ObjectAccessor::FindConnectedPlayer(guild.leader); leader && leader->IsInWorld() &&
+        leader->GetSession() && !leader->GetSession()->IsHeadless())
+        sGuildBotHolder.StartPlaceholderInPartyOfBots(leader);
     if (pairSquads)
         sSquadService.AutoPair(guild);
     // Quest partners (QuestPartners.h) pair up and part on a clock of their own.
     sQuestPartners.Update(guild);
     // Guild-wide farm orders (Farming.h): assign free AUTO/IDLE bots, form temporary elite farm squads, complete targets.
     sFarming.UpdateGuildOrders(guild);
+    // What the guild lacks for the raid it prepares for (RaidPreparation.h) becomes craft orders.
+    if (pairSquads)
+        sRaidPreparation.Step(guild);
     // Craft-order supply chain (CraftOrders.h): disenchant/mill on demand, auto-create sub-craft & farm orders for missing mats.
     sCraftOrders.ResolveSupply(guild);
     // Recipes in the guild storage go to whoever can learn them (once a minute, like the squads' look).
@@ -6263,6 +6349,7 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
     StepSelfBuff(player, rt);
     StepSelfHeal(player, rt);
     StepPotion(player, rt);
+    StepTankPotion(player, rt);
     Escape::StepRacials(player, rt);
     Escape::StepDefend(player, rt);
     if (!Escape::StepBack(player, rt))
@@ -7091,7 +7178,7 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
         // Cancel any active OOC server travel spline when unexpected combat aggro begins so the bot stops gliding
         // through mob camps and lets combat AI fight back immediately (leave escapes, pulls, retreats and falls intact).
         if (player->IsInCombat() && !player->GetTransport() && !player->IsInFlight() && !player->IsFalling() &&
-            !rt.escape.active && !rt.pull.active && !rt.task.retreat)
+            !rt.escape.active && !rt.pull.active && !rt.task.retreat && !(rt.dropUntil && getMSTime() < rt.dropUntil))
         {
             MovementGeneratorType const mg = player->GetMotionMaster()->GetCurrentMovementGeneratorType();
             if (mg == ESCORT_MOTION_TYPE || (mg == POINT_MOTION_TYPE && (rt.task.navSplineUntil || rt.task.wadeUntil ||
@@ -7285,6 +7372,8 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
             rt.nextScrollUse = now + ScrollUseMs;
             if (std::string used; sProfessions.UseEnchantScroll(player, used))
                 LOG_INFO(ActivityLog, "activity: {} takes a scroll out of the guild storage for its gear: {}", bot.name, used);
+            else if (sProfessions.UseBoundEnchant(player, used))
+                LOG_INFO(ActivityLog, "activity: {} puts an enchantment from its bags on its gear: {}", bot.name, used);
         }
         // Classic-60 authentic glyphs out of the guild storage (Glyphs.h): also allowed when quiet out of combat in
         // pre-pull dungeon staging so Dual-Spec (Spec 1 Tank/Healer) bots socket their dungeon role glyphs too.
@@ -7534,7 +7623,10 @@ void OrderService::UpdateBot(AdventureGuild& guild, GuildBot& bot, Player* playe
         // A step of the task's route has no way on the ground: if we failed on the very first step onto the road
         // while standing inside a ga_path_bridge-gated building/district (e.g. Everlook Inn doorway seam), try
         // crossing the bridge to the first road node before discarding the route.
-        if (rt.task.route.found && rt.task.routeIndex == 0 && !player->GetMap()->Instanceable() &&
+        // (Nor with a gap right beside it: the road out of Booty Bay goes up the ramp to the tunnel, whose town end is
+        // listed. Three members on their way to Yojamba Isle came to it with the route's 86th step, the road was left for
+        // the navmesh's way through Grom'gol, and the walk ended there, 2026-12-27.)
+        if (rt.task.route.found && (rt.task.routeIndex == 0 || IsBesideGap(player, 80.0f)) && !player->GetMap()->Instanceable() &&
             refusals.mapId == player->GetMapId())
         {
             rt.task.bridgeSearched = false;
@@ -8047,12 +8139,22 @@ void OrderService::Reconcile(GuildBot const& bot, Player* player, BotRuntime& rt
         wantedMaster = squadLeader;
     else if (bot.order.type == OrderType::Follow && !watched)
         wantedMaster = sGuildBotHolder.GetOwnerCharacter(bot.guid);
-    if (BotDriver::GetMaster(player) != wantedMaster)
-        BotDriver::SetMaster(player, wantedMaster);
+    // A squad whose leader follows the owner's character stands in that character's party, and there mod-playerbots
+    // makes the owner's character the master of every bot (UpdateAIGroupMaster). The member keeps that master: set back
+    // to its squad leader it was taken again at its next AI update, with a greeting and its strategies reset each time.
+    Player* master = wantedMaster;
+    if (squadLeader && wantedMaster && player->GetGroup())
+        if (Player* followed = BotDriver::GetMaster(squadLeader); followed && followed != player &&
+            followed->GetGroup() == player->GetGroup() && !sGuildBotHolder.IsAIPlayed(followed->GetGUID()) &&
+            !sGuildBotHolder.HasPlaceholder(followed->GetGUID()))
+            master = followed;
+    if (BotDriver::GetMaster(player) != master)
+        BotDriver::SetMaster(player, master);
 
-    // Party: a following bot joins the owner's party, every other bot plays alone.
+    // Party: a following bot joins the owner's party, every other bot plays alone. (A watched character that leads a
+    // squad is looked at too: it only leaves what a run left behind, LeadsSquadInOldGroup.)
     uint32 const now = getMSTime();
-    if ((!watched || squadLeader) && now >= rt.nextGroupCheck)
+    if ((!watched || squadLeader || rt.squad.leads) && now >= rt.nextGroupCheck)
     {
         rt.nextGroupCheck = now + GroupCheckMs;
         if (squadLeader && wantedMaster)
@@ -8068,7 +8170,21 @@ void OrderService::Reconcile(GuildBot const& bot, Player* player, BotRuntime& rt
         }
         else if (player->GetGroup() && !rt.squad.leads)
             BotDriver::LeaveNormalGroup(player);
+        else if (LeadsSquadInOldGroup(bot, player))
+        {
+            LOG_INFO(ActivityLog, "activity: {} leaves an old group of {} members: it leads a squad of its own", bot.name,
+                player->GetGroup()->GetMembersCount());
+            BotDriver::LeaveNormalGroup(player);
+        }
     }
+
+    // A voyage: it walks or flies to the dock by itself, then the planner moves it on the pier and on board.
+    auto const voyageProfile = [&]
+    {
+        return rt.task.voyage == VoyagePhase::ToDock || (rt.task.voyage == VoyagePhase::Wait && !player->GetTransport() &&
+            Dist2d(player, rt.task.link.from.x, rt.task.link.from.y) > DockReachedDistance) ?
+            StrategyProfile::Travel : StrategyProfile::Hold;
+    };
 
     StrategyProfile profile = StrategyProfile::Adventure;
     if (squadLeader && wantedMaster)
@@ -8095,9 +8211,11 @@ void OrderService::Reconcile(GuildBot const& bot, Player* player, BotRuntime& rt
             profile = rt.task.kind == TaskKind::SafeSpot ? StrategyProfile::Travel : StrategyProfile::Hold;
             break;
         // The profession mode: it walks (to a place of nodes, a vendor, the inn) or hunts for skins with the targets the
-        // planner picks; else it stands and crafts.
+        // planner picks; else it stands and crafts. (A voyage to a vendor across the sea too: held, it stood beside the flight
+        // master with its flight booked and never took off.)
         case OrderType::Craft:
-            profile = rt.task.kind == TaskKind::Travel || rt.task.kind == TaskKind::Grind || rt.task.kind == TaskKind::Vendor ||
+            profile = rt.task.kind == TaskKind::Voyage ? voyageProfile() :
+                rt.task.kind == TaskKind::Travel || rt.task.kind == TaskKind::Grind || rt.task.kind == TaskKind::Vendor ||
                 rt.task.kind == TaskKind::SafeSpot || (rt.task.kind == TaskKind::Fish && !rt.task.nearSince) ?
                 StrategyProfile::Travel : StrategyProfile::Hold;
             break;
@@ -8108,10 +8226,7 @@ void OrderService::Reconcile(GuildBot const& bot, Player* player, BotRuntime& rt
                     profile = StrategyProfile::Hold;
                     break;
                 case TaskKind::Voyage:
-                    profile = rt.task.voyage == VoyagePhase::ToDock ||
-                        (rt.task.voyage == VoyagePhase::Wait && !player->GetTransport() &&
-                         Dist2d(player, rt.task.link.from.x, rt.task.link.from.y) > DockReachedDistance) ?
-                        StrategyProfile::Travel : StrategyProfile::Hold;
+                    profile = voyageProfile();
                     break;
                 // Walking somewhere: no detours after quest mobs.
                 case TaskKind::Travel:
@@ -8841,6 +8956,10 @@ void OrderService::RunAdventure(AdventureGuild& guild, GuildBot& bot, Player* pl
         }
     }
 
+    // The guild prepares for a raid: the signet its shoulders lack (OrderEnchants.cpp).
+    if (bot.order.type == OrderType::Auto && rt.task.kind == TaskKind::None && PlanSignet(guild, bot, player, rt))
+        return;
+
     // Between two tasks: a gathering skill of its plan that is too low for everything its zone has is caught up before
     // the next quest task (CatchUpGathering). Looked at once the zone is picked, wherever the bot stands.
     if (bot.order.type == OrderType::Auto && rt.task.kind == TaskKind::None && CatchUpGathering(guild, bot, player, rt))
@@ -9408,9 +9527,10 @@ void OrderService::RunAdventure(AdventureGuild& guild, GuildBot& bot, Player* pl
             sStorageService.GetStorageOwnerOf(player) && sBotSettings.IsOn(player, Setting::ProfessionsEnchantScrolls))
         {
             SlowLook const timed("enchantments for the guild's gear", bot.name);
+            SeeToLackedRod(guild, bot, player, rt);
             std::string what;
-            uint32 lack = 0;
-            if (sProfessions.EnchantScrollForGuild(player, GuildEnchantWearers(guild), what, lack, false))
+            uint32 lack = 0, disenchanted = 0;
+            if (sProfessions.EnchantScrollForGuild(player, GuildEnchantWearers(guild), what, lack, false, &disenchanted))
             {
                 LOG_INFO(ActivityLog, "activity: {} is level {} (the level cap): it can write {} on a vellum for the guild: its order "
                     "is the profession mode", bot.name, uint32(level), what);
@@ -10676,7 +10796,9 @@ bool OrderService::PlanUpkeep(GuildBot const& /*bot*/, Player* player, BotRuntim
     bool const shoots = player->getClass() == CLASS_HUNTER && Ammo::KindOf(player);
     uint32 const rounds = shoots ? Ammo::Count(player) : 0;
     bool const ammoShort = shoots && rounds + AmmoBundle <= Ammo::Stock(player) && !Ammo::InStorage(player);
-    bool const noAmmo = ammoShort && rounds < settings.ammoRestockBelow && now >= rt.nextAmmoTrip;
+    // (While the guild prepares for a raid a hunter that lacks more than a quarter of the raid's rounds goes too.)
+    bool const raidAmmo = ammoShort && Ammo::ForRaid(player) && !Ammo::EnoughForRaid(player);
+    bool const noAmmo = ammoShort && (rounds < settings.ammoRestockBelow || raidAmmo) && now >= rt.nextAmmoTrip;
     bool const ammoWanted = ammoShort && now >= rt.nextAmmoTopUp;
     // A squad member plans no upkeep of its own (it follows): its leader's vendor trip is the squad's. So a member with
     // full bags sends its leader, and at the visit the member's bags get the same care (two members of the guild carried
@@ -10763,13 +10885,13 @@ bool OrderService::PlanUpkeep(GuildBot const& /*bot*/, Player* player, BotRuntim
             // (A repairer without ammunition does not count as the trip for it: that follows.)
             bool const forAmmo = (noAmmo || ammoWanted) && sellsAmmo(*vendor);
             if (forAmmo && noAmmo)
-                rt.nextAmmoTrip = now + AmmoTripGapMs;
+                rt.nextAmmoTrip = now + AmmoTripRetryMs;
             if (forAmmo)
                 rt.nextAmmoTopUp = now + AmmoTopUpGapMs;
             LOG_INFO(ActivityLog, "activity: {} goes to a vendor ({}, {:.0f} yd): {}{}{}{}; {} free bag slots, gear at {}%{}",
                 player->GetName(), vendor->name, Dist2d(player, vendor->spawn), atHub ? "at a hub after a hand-in" : "",
                 memberFull ? " a squad member's bags full" : bagsFull ? " bags full" : "", gearBreaking ? " gear breaking" : "",
-                !forAmmo ? "" : noAmmo ? " nearly out of ammunition" : " ammunition below its stock",
+                !forAmmo ? "" : noAmmo ? raidAmmo ? " ammunition for a raid" : " nearly out of ammunition" : " ammunition below its stock",
                 player->GetFreeInventorySpace(), uint32(MinDurabilityPercent(player)),
                 shoots ? Acore::StringFormat(", ammunition {} of {}", rounds, Ammo::Stock(player)) : std::string());
             BotTask task;
@@ -11276,6 +11398,9 @@ bool OrderService::PlanQuests(GuildBot const& bot, Player* player, BotRuntime& r
             return (!anyKind && ((candidate.task.kind != TaskKind::Pickup && candidate.task.kind != TaskKind::TurnIn) ||
                 candidate.bucket >= 0)) || candidate.distance > within;
         });
+    // (Only a look at the whole zone: one at what stands near on the way to a vendor says nothing about what comes next.)
+    if (within <= 0.0f)
+        rt.upcoming = BestOf(candidates);
     // A quest partner squad (QuestPartners.h) works the quest it was formed for first.
     auto matchesQuest = [](QuestCandidate const& c, uint32 qid) { return c.questId == qid || c.task.parentQuestId == qid; };
     bool const hasPartner = rt.squad.partnerQuest &&
@@ -11369,19 +11494,7 @@ bool OrderService::PlanQuests(GuildBot const& bot, Player* player, BotRuntime& r
     if (candidates.empty())
         return false;
 
-    // Ranking: bucket, then quest color (yellow > green > orange > red), then nearest, then more progress, then lowest quest id.
-    auto best = std::min_element(candidates.begin(), candidates.end(), [](QuestCandidate const& a, QuestCandidate const& b)
-    {
-        if (a.bucket != b.bucket)
-            return a.bucket < b.bucket;
-        if (a.colorRank != b.colorRank)
-            return a.colorRank < b.colorRank;
-        if (a.distance != b.distance)
-            return a.distance < b.distance;
-        if (a.progress != b.progress)
-            return a.progress > b.progress;
-        return a.questId < b.questId;
-    });
+    auto best = std::min_element(candidates.begin(), candidates.end(), RanksBefore);
 
     BotTask task = best->task;
     rt.gateRecheck = false;
@@ -12364,7 +12477,9 @@ bool OrderService::OpenWayAfterRefusal(Player* player, BotRuntime& rt)
     // without asking the whole navmesh, which had a way of 2159 yd. WalkTo asks it only after three failed own steps in
     // a row, which the stones and the routes planned again after them never let happen. Asked here once per task
     // (OpenTryDue, shared with WalkTo's and CutOffWayOut's question), for every task kind the reaction would end.
-    constexpr float OpenWayYards = 4000.0f;
+    // (6000 yd: from the end of Booty Bay's upper walkway to Yojamba Isle the way is 4457 yd, and every travel there ended
+    // "stuck" after half a minute.)
+    constexpr float OpenWayYards = 6000.0f;
     BotTask& task = rt.task;
     if (task.kind == TaskKind::None || player->GetTransport() || player->IsInFlight())
         return false;
@@ -15356,58 +15471,66 @@ OrderService::ProfessionWork OrderService::WorkOnProfessions(AdventureGuild& gui
     {
         uint32 const stock = uint32(sBotSettings.Get(player, Setting::ProfessionsConsumableStock));
         uint8 const top = GuildTopLevel(guild);
-        std::unordered_set<uint32> const skip = ConsumableSkips(player, rt, owner, now);
-        GearStep step;
-        std::string made;
-        bool const found = stock && sProfessions.ConsumablesForGuild(player, top, stock, batch, made, step, true, &skip);
-        ItemTemplate const* product = found ? sObjectMgr->GetItemTemplate(step.gain) : nullptr;
-        std::string const what = product ? product->Name1 : std::string("a consumable");
-        if (found && (step.kind == GearStep::Kind::Piece || step.kind == GearStep::Kind::Material))
+        // (One kind after the other: seven alchemists found no vendor for Elixir of Brute Force, and none of them brewed any of
+        // the others for a quarter of an hour, their herbs in the storage, 2026-12-26.)
+        constexpr uint8 KindsTried = 16;
+        for (uint8 kind = 0; kind < KindsTried; ++kind)
         {
-            LOG_INFO(ActivityLog, "activity: {} makes consumables for the guild's dungeon runs {}: {} (the guild storage is to hold {} of "
-                "each kind, the best its recipes make for level {})", bot.name, where, made, stock, uint32(top));
-            if (step.kind == GearStep::Kind::Piece)
+            std::unordered_set<uint32> const skip = ConsumableSkips(player, rt, owner, now);
+            GearStep step;
+            std::string made;
+            bool const found = stock && sProfessions.ConsumablesForGuild(player, top, stock, batch, made, step, true, &skip);
+            ItemTemplate const* product = found ? sObjectMgr->GetItemTemplate(step.gain) : nullptr;
+            std::string const what = product ? product->Name1 : std::string("a consumable");
+            if (found && (step.kind == GearStep::Kind::Piece || step.kind == GearStep::Kind::Material))
             {
-                rt.consumableItem = step.gain;
-                rt.consumableHad = player->GetItemCount(step.gain, true) + sStorageService.GetAmount(owner, step.gain, 0);
+                LOG_INFO(ActivityLog, "activity: {} makes consumables for the guild's dungeon runs {}: {} (the guild storage is to hold {} of "
+                    "each kind, the best its recipes make for level {})", bot.name, where, made, stock, uint32(top));
+                if (step.kind == GearStep::Kind::Piece)
+                {
+                    rt.consumableItem = step.gain;
+                    rt.consumableHad = player->GetItemCount(step.gain, true) + sStorageService.GetAmount(owner, step.gain, 0);
+                }
+                BotDriver::Rest(player);
+                if (player->getClass() == CLASS_DRUID || player->GetShapeshiftForm() == FORM_GHOSTWOLF)
+                    player->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
+                rt.why = "Making consumables for the guild: " + made;
+                consumableMaker[guild.ownerAccount] = { bot.guid, now + ConsumableClaimMs };
+                return ProfessionWork::Crafting;
             }
-            BotDriver::Rest(player);
-            if (player->getClass() == CLASS_DRUID || player->GetShapeshiftForm() == FORM_GHOSTWOLF)
-                player->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
-            rt.why = "Making consumables for the guild: " + made;
-            consumableMaker[guild.ownerAccount] = { bot.guid, now + ConsumableClaimMs };
-            return ProfessionWork::Crafting;
-        }
-        if (found && step.kind == GearStep::Kind::Buy &&
-            (professionMode || rt.craftPurchases < MaxHubPurchases) &&
-            PlanMaterialPurchase(bot, player, rt, step.item, step.count, professionMode ? 0.0f : HubShopYards, "Consumables for the guild"))
-        {
-            ItemTemplate const* material = sObjectMgr->GetItemTemplate(step.item);
-            LOG_INFO(ActivityLog, "activity: {} buys {} x {} from {} for consumables for the guild: {}", bot.name, rt.task.buyCount,
-                material ? material->Name1 : "a material", rt.task.targetName, what);
-            ++rt.craftPurchases;
-            consumableMaker[guild.ownerAccount] = { bot.guid, now + ConsumableClaimMs };
-            return ProfessionWork::Shopping;
-        }
-        if (found && step.kind == GearStep::Kind::Focus &&
-            (professionMode ? PlanFocusTrip(bot, player, rt, step.focus) :
-                (rt.hubFocusTrips < MaxHubFocusTrips && PlanFocusTrip(bot, player, rt, step.focus, HubFocusYards))))
-        {
-            if (!professionMode)
-                ++rt.hubFocusTrips;
-            LOG_INFO(ActivityLog, "activity: {} walks to {} to make consumables for the guild: {}", bot.name, rt.task.targetName, what);
-            rt.why = Acore::StringFormat("On the way to {} to make {} for the guild", rt.task.targetName, what);
-            consumableMaker[guild.ownerAccount] = { bot.guid, now + ConsumableClaimMs };
-            return ProfessionWork::Walking;
-        }
-        // A material it cannot buy here or a place it does not get to: that consumable is left out for a while, so the
-        // look at the level cap does not send the bot into the profession mode for it again.
-        if (found && (step.kind == GearStep::Kind::Buy || step.kind == GearStep::Kind::Focus))
-        {
-            rt.consumableSkip[step.gain] = now + ConsumableSkipMs;
-            LOG_INFO(ActivityLog, "activity: {} cannot make {} for the guild here ({}): left out for {} min", bot.name, what,
-                step.kind == GearStep::Kind::Buy ? "no vendor in reach sells what it lacks" : "no place to make it in reach",
-                ConsumableSkipMs / (MINUTE * IN_MILLISECONDS));
+            if (found && step.kind == GearStep::Kind::Buy &&
+                (professionMode || rt.craftPurchases < MaxHubPurchases) &&
+                PlanMaterialPurchase(bot, player, rt, step.item, step.count, professionMode ? 0.0f : HubShopYards, "Consumables for the guild"))
+            {
+                ItemTemplate const* material = sObjectMgr->GetItemTemplate(step.item);
+                LOG_INFO(ActivityLog, "activity: {} buys {} x {} from {} for consumables for the guild: {}", bot.name, rt.task.buyCount,
+                    material ? material->Name1 : "a material", rt.task.targetName, what);
+                ++rt.craftPurchases;
+                consumableMaker[guild.ownerAccount] = { bot.guid, now + ConsumableClaimMs };
+                return ProfessionWork::Shopping;
+            }
+            if (found && step.kind == GearStep::Kind::Focus &&
+                (professionMode ? PlanFocusTrip(bot, player, rt, step.focus) :
+                    (rt.hubFocusTrips < MaxHubFocusTrips && PlanFocusTrip(bot, player, rt, step.focus, HubFocusYards))))
+            {
+                if (!professionMode)
+                    ++rt.hubFocusTrips;
+                LOG_INFO(ActivityLog, "activity: {} walks to {} to make consumables for the guild: {}", bot.name, rt.task.targetName, what);
+                rt.why = Acore::StringFormat("On the way to {} to make {} for the guild", rt.task.targetName, what);
+                consumableMaker[guild.ownerAccount] = { bot.guid, now + ConsumableClaimMs };
+                return ProfessionWork::Walking;
+            }
+            // A material it cannot buy here or a place it does not get to: that consumable is left out for a while, so the
+            // look at the level cap does not send the bot into the profession mode for it again.
+            if (found && (step.kind == GearStep::Kind::Buy || step.kind == GearStep::Kind::Focus))
+            {
+                rt.consumableSkip[step.gain] = now + ConsumableSkipMs;
+                LOG_INFO(ActivityLog, "activity: {} cannot make {} for the guild here ({}): left out for {} min", bot.name, what,
+                    step.kind == GearStep::Kind::Buy ? "no vendor in reach sells what it lacks" : "no place to make it in reach",
+                    ConsumableSkipMs / (MINUTE * IN_MILLISECONDS));
+                continue;
+            }
+            break;
         }
         rt.nextConsumableLook = now + ConsumableLookMs;
         ReleaseConsumableClaim(guild, bot.guid);
@@ -15474,15 +15597,23 @@ OrderService::ProfessionWork OrderService::WorkOnProfessions(AdventureGuild& gui
     if (uint32 const now = std::max<uint32>(getMSTime(), 1); owner && player->HasSkill(SKILL_ENCHANTING) && now >= rt.nextScrollLook &&
         sBotSettings.IsOn(player, Setting::ProfessionsEnchantScrolls))
     {
+        SeeToLackedRod(guild, bot, player, rt);
         std::string made;
-        uint32 lack = 0;
-        if (sProfessions.EnchantScrollForGuild(player, GuildEnchantWearers(guild), made, lack, true))
+        uint32 lack = 0, disenchanted = 0;
+        if (sProfessions.EnchantScrollForGuild(player, GuildEnchantWearers(guild), made, lack, true, &disenchanted))
         {
             LOG_INFO(ActivityLog, "activity: {} enchants a vellum for the guild {}: {}", bot.name, where, made);
             BotDriver::Rest(player);
             if (player->getClass() == CLASS_DRUID || player->GetShapeshiftForm() == FORM_GHOSTWOLF)
                 player->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
             rt.why = "Enchanting a scroll for the guild: " + made;
+            return ProfessionWork::Crafting;
+        }
+        // (Three pieces for the dust or the shard of the best one: the next look goes on from there.)
+        if (disenchanted)
+        {
+            rt.nextScrollLook = now + 6 * IN_MILLISECONDS;
+            rt.why = "Disenchanting for the guild's enchantments: " + made;
             return ProfessionWork::Crafting;
         }
         rt.nextScrollLook = now + ScrollLookMs;
@@ -15761,6 +15892,39 @@ void OrderService::SeeToLackedTool(AdventureGuild& guild, GuildBot const& bot, P
     }
 }
 
+void OrderService::SeeToLackedRod(AdventureGuild& guild, GuildBot const& bot, Player* player, BotRuntime& rt)
+{
+    // (An enchanter at 302 knew Crusader, Spellpower and Greater Stats and wrote none of them for weeks: its best rod was the
+    // Runed Truesilver one, and past its planned skill nothing looked for the next, 2026-12-26.)
+    constexpr uint32 RodLookMs = 10 * MINUTE * IN_MILLISECONDS;
+    uint32 const now = std::max<uint32>(getMSTime(), 1), owner = guild.ownerAccount;
+    if (now < rt.nextRodLook || !sStorageService.HasAccess(player))
+        return;
+    rt.nextRodLook = now + RodLookMs;
+    for (Professions::RodNeed const& need : sProfessions.LackedRods(player))
+    {
+        uint32 const item = need.known ? need.tool : need.formula;
+        ItemTemplate const* rod = sObjectMgr->GetItemTemplate(need.tool);
+        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
+        // (What the leader took off the lists stays off.)
+        if (!rod || !proto || sCraftOrders.WasDismissed(owner, item) || sStorageService.GetAmount(owner, item, 0))
+            continue;
+        std::string code, text;
+        if (need.known)
+        {
+            if (!sCraftOrders.HasOpen(owner, item) && sCraftOrders.Add(guild, item, 1, code, text))
+                LOG_INFO(ActivityLog, "activity: {} orders 1 x {} of itself: {} enchantments it knows for the guild's gear lack it", bot.name,
+                    rod->Name1, need.enchantments);
+        }
+        else if (!sFarming.HasOpenOrder(owner, item) && sFarming.InspectItem(item, guild.team).hasVendor &&
+            sFarming.AddOrder(guild, item, 1, 1, { bot.guid }, FarmSource::Vendor, code, text))
+            LOG_INFO(ActivityLog, "activity: {} is to buy {}: {} enchantments it knows for the guild's gear lack the {}", bot.name, proto->Name1,
+                need.enchantments, rod->Name1);
+        if (!text.empty())
+            LOG_INFO(ActivityLog, "activity: {}: {}", bot.name, text);
+    }
+}
+
 bool OrderService::PlanMaterialPurchase(GuildBot const& bot, Player* player, BotRuntime& rt, uint32 item, uint32 count, float reach,
     char const* why)
 {
@@ -15918,7 +16082,8 @@ bool OrderService::QuestDetour(AdventureGuild& /*guild*/, GuildBot const& bot, P
         return false;
     };
 
-    if (!player->IsAlive() || player->GetTransport() || player->IsInFlight() || player->GetMap()->Instanceable())
+    // (On its way to its signet neither: Rin'wosho the Trader took one of its honor tokens for a potion in passing.)
+    if (!player->IsAlive() || player->GetTransport() || player->IsInFlight() || player->GetMap()->Instanceable() || rt.signet.active)
         return rt.questDetourNpc ? finishDetour(false) : false;
     if (player->IsInCombat() || rt.rest.active || player->IsNonMeleeSpellCast(false))
         return false;
@@ -18576,6 +18741,9 @@ bool OrderService::StepNpcTask(Player* player, BotRuntime& rt, bool& done)
         // stock by the vendor hook, as is the one stack of any other class with a bow or gun).
         if (std::string const ammo = Ammo::BuyAt(player, target->ToCreature()); !ammo.empty())
             LOG_INFO(ActivityLog, "activity: {} bought {} from {}", player->GetName(), ammo, task.targetName);
+        // (Only the visit starts the long pause, whatever it could buy.)
+        if (player->getClass() == CLASS_HUNTER && Ammo::VendorSells(target->GetEntry(), player))
+            rt.nextAmmoTrip = getMSTime() + AmmoTripGapMs;
         // A rogue's poisons up to its stock, when this vendor sells them (RoguePoisons.h). The visit ends a trip for
         // them and starts the pause before the next one, whatever it could buy.
         if (std::string const poisons = Poisons::BuyAt(player, target->ToCreature()); !poisons.empty())
@@ -18644,6 +18812,16 @@ bool OrderService::StepNpcTask(Player* player, BotRuntime& rt, bool& done)
                 if (GuildBot const* selfBot = ownGuild->FindPlanned(player->GetGUID()))
                     farmTarget = selfBot->order.farmTarget;
             }
+            // (A recipe it was sent for and has bought and learned on this very visit is the order's one: the vendor had
+            // only that copy, and the order went on for another, 2026-12-26.)
+            if (ItemTemplate const* wanted = isGuildOrder && !skipBuy ? sObjectMgr->GetItemTemplate(task.farmItem) : nullptr;
+                wanted && wanted->Class == ITEM_CLASS_RECIPE)
+                for (auto const& spell : wanted->Spells)
+                    if (spell.SpellId > 0 && spell.SpellTrigger == ITEM_SPELLTRIGGER_LEARN_SPELL_ID && player->HasSpell(uint32(spell.SpellId)) && !skipBuy)
+                    {
+                        skipBuy = true;
+                        OnFarmLoot(player->GetGUID(), task.farmItem, 1);
+                    }
             std::string buyNote;
             uint32 const got = skipBuy ? 0u : sShoppingList.BuyItemForFarm(player, target->ToCreature(), task.farmItem,
                 farmTarget, buyNote, isGuildOrder);
@@ -24151,153 +24329,6 @@ std::vector<std::string> OrderService::Describe(ObjectGuid guid) const
         if (now < until)
             lines.push_back(Acore::StringFormat("set aside: zone {} (stuck on the way) for {} s", ZoneName(zoneId),
                 (until - now) / IN_MILLISECONDS));
-    return lines;
-}
-
-std::vector<std::pair<std::string, std::string>> OrderService::DescribeNext(ObjectGuid guid) const
-{
-    std::vector<std::pair<std::string, std::string>> lines;
-    AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(guid);
-    GuildBot const* bot = guild ? guild->FindPlanned(guid) : nullptr;
-    if (!bot)
-    {
-        lines.emplace_back("now", guild ? "It has no order: it holds its position." : "Not a guild character.");
-        return lines;
-    }
-    // A character its owner plays by hand: no plan, but its quest log and upkeep all the same.
-    Player* planned = sGuildBotHolder.GetPlannedPlayer(guid);
-    Player* player = planned ? planned : ObjectAccessor::FindPlayer(guid);
-    if (!player)
-    {
-        lines.emplace_back("now", "It is not in the world.");
-        return lines;
-    }
-    static BotRuntime const noRuntime;
-    auto itr = _runtime.find(guid);
-    BotRuntime const& rt = itr != _runtime.end() ? itr->second : noRuntime;
-    bool const byHand = !planned;
-    uint32 const now = getMSTime();
-    uint8 const level = player->GetLevel();
-    auto minutes = [](uint32 ms) { return Acore::StringFormat("{}:{:02}", ms / MINUTE / IN_MILLISECONDS, ms / IN_MILLISECONDS % MINUTE); };
-
-    lines.emplace_back("now", byHand ? std::string("You play it yourself: the AI plans nothing for it.") :
-        itr == _runtime.end() ? std::string("The planner has not looked at it yet.") :
-        rt.why.empty() ? std::string("Thinking about its next step.") : rt.why);
-
-    // The task it works on.
-    if (BotTask const& task = rt.task; !byHand && task.kind != TaskKind::None)
-    {
-        std::string text = ToString(task.kind);
-        if (!text.empty())
-            text[0] = char(std::toupper(static_cast<unsigned char>(text[0])));
-        if (task.questId)
-            text += Acore::StringFormat(": \"{}\"", QuestTitle(task.questId));
-        if (!task.targetName.empty())
-            text += (task.questId ? ", " : ": ") + task.targetName;
-        if (task.kind == TaskKind::Voyage)
-            text += Acore::StringFormat(" ({}, {})", task.link.name, ToString(task.voyage));
-        if (task.hasSpot && task.spot.mapId == player->GetMapId())
-            text += Acore::StringFormat(", {:.0f} yd away", Dist2d(player, task.spot));
-        text += ", for " + minutes(GetMSTimeDiffToNow(task.startedAt));
-        if (task.deaths)
-            text += Acore::StringFormat(", {} death{}", task.deaths, task.deaths == 1 ? "" : "s");
-        lines.emplace_back("task", text);
-    }
-
-    // Its squad and the dungeon run it is on.
-    if (SquadState const squad = SquadState(rt.squad.state); !byHand && squad != SquadState::None)
-    {
-        std::string members;
-        for (ObjectGuid const& member : sSquadService.GetMembers(guid))
-            if (GuildBot const* memberBot = guild->FindBot(member))
-                members += (members.empty() ? "" : ", ") + memberBot->name;
-        GuildBot const* leaderBot = guild->FindBot(sSquadService.GetLeader(guid));
-        lines.emplace_back("squad", Acore::StringFormat("Squad: {}{}{}{}", GuildAdventure::Describe(squad),
-            leaderBot ? ", follows " + leaderBot->name : "", members.empty() ? "" : ", leads " + members,
-            rt.squad.waitFor.empty() ? "" : ", waits for " + rt.squad.waitFor));
-    }
-    if (!byHand && rt.squad.partnerQuest)
-        lines.emplace_back("squad", Acore::StringFormat("Quest partner for \"{}\"{}", QuestTitle(rt.squad.partnerQuest),
-            rt.squad.meeting ? " (on its way to its partner)" : ""));
-    if (!byHand && rt.dungeon.id)
-        if (auto const* plan = sDungeons.GetPlan(rt.dungeon.id))
-            lines.emplace_back("run", Acore::StringFormat("Dungeon run: {}{}", plan->name, rt.dungeon.phase == 2 ? " (inside)" : ""));
-    // A member: what its leader does and why it waits (the owner, 2026-11-27, watching a member in a raid: [quote left out]), and the run it leads.
-    if (ObjectGuid const leaderGuid = sSquadService.GetLeader(guid); !byHand && !leaderGuid.IsEmpty() && leaderGuid != guid)
-        if (auto const leadItr = _runtime.find(leaderGuid); leadItr != _runtime.end())
-        {
-            BotRuntime const& lead = leadItr->second;
-            std::string const leaderName = guild->FindBot(leaderGuid) ? guild->FindBot(leaderGuid)->name :
-                leaderGuid == guild->leader ? guild->leaderPlan.name : std::string("its leader");
-            if (std::string const what = LeaderWhyForMember(&lead); !what.empty())
-                lines.emplace_back("wait", leaderName + ": " + what);
-            if (!rt.dungeon.id && lead.dungeon.id)
-                if (auto const* plan = sDungeons.GetPlan(lead.dungeon.id))
-                    lines.emplace_back("run", Acore::StringFormat("Dungeon run: {}{}, led by {}", plan->name,
-                        lead.dungeon.phase == 2 ? " (inside)" : "", leaderName));
-        }
-    if (!byHand && rt.errandQuest)
-        lines.emplace_back("errand", Acore::StringFormat("Errand: hand in \"{}\" at {}", QuestTitle(rt.errandQuest), rt.errandName));
-
-    // The quest log: what waits to be handed in first, then what is left to do, with what keeps a quest waiting.
-    std::vector<uint32> const partnerWait = sQuestPartners.Waiting(*bot, player);
-    std::vector<std::pair<std::string, std::string>> open;
-    for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
-    {
-        uint32 const questId = player->GetQuestSlotQuestId(slot);
-        Quest const* quest = questId ? sObjectMgr->GetQuestTemplate(questId) : nullptr;
-        if (!quest)
-            continue;
-        QuestStatus const status = player->GetQuestStatus(questId);
-        std::string const title = Acore::StringFormat("\"{}\" (level {})", QuestTitle(questId), quest->GetQuestLevel());
-        if (status == QUEST_STATUS_COMPLETE)
-        {
-            lines.emplace_back("hand", "Hand in " + title + (!byHand && questId == rt.task.questId && rt.task.kind == TaskKind::TurnIn ?
-                " (now)" : ""));
-            continue;
-        }
-        if (status == QUEST_STATUS_FAILED)
-        {
-            open.emplace_back("quest", title + ": failed, it gives it back");
-            continue;
-        }
-        // Progress: creatures and objects, then items.
-        std::string progress;
-        for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
-            if (quest->RequiredNpcOrGo[i] && quest->RequiredNpcOrGoCount[i])
-                progress += Acore::StringFormat("{}{}/{}", progress.empty() ? "" : ", ",
-                    std::min<uint32>(player->GetQuestSlotCounter(slot, i), quest->RequiredNpcOrGoCount[i]), quest->RequiredNpcOrGoCount[i]);
-        for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
-            if (quest->RequiredItemId[i] && quest->RequiredItemCount[i])
-                progress += Acore::StringFormat("{}{}/{}", progress.empty() ? "" : ", ",
-                    std::min<uint32>(player->GetItemCount(quest->RequiredItemId[i]), quest->RequiredItemCount[i]), quest->RequiredItemCount[i]);
-        std::string note;
-        if (rt.IsDangerous(questId, level))
-        {
-            auto danger = rt.dangerousQuests.find(questId);
-            note = danger != rt.dangerousQuests.end() ? Acore::StringFormat("waits until level {} or {}", uint32(danger->second.level) + 1,
-                minutes(danger->second.until > now ? danger->second.until - now : 0)) : std::string("waits");
-        }
-        else if (std::find(partnerWait.begin(), partnerWait.end(), questId) != partnerWait.end())
-            note = "waits for a quest partner";
-        else if (!byHand && questId == rt.task.questId)
-            note = "now";
-        open.emplace_back("quest", title + (progress.empty() ? "" : ": " + progress) + (note.empty() ? "" : " - " + note));
-    }
-    lines.insert(lines.end(), open.begin(), open.end());
-
-    // Upkeep and what it keeps away from.
-    lines.emplace_back("upkeep", Acore::StringFormat("Bags {} free, gear at {}%, quest log {} free, money {}g {}s", player->GetFreeInventorySpace(),
-        MinDurabilityPercent(player), FreeQuestSlots(player), player->GetMoney() / GOLD, player->GetMoney() % GOLD / SILVER));
-    for (auto const& [zoneId, until] : rt.unreachableZones)
-        if (now < until)
-            lines.emplace_back("aside", Acore::StringFormat("Zone {} waits for {}", ZoneName(zoneId), minutes(until - now)));
-    uint32 places = 0;
-    for (BotRuntime::AvoidArea const& area : rt.avoidAreas)
-        if (level <= area.level && now < area.until)
-            ++places;
-    if (places)
-        lines.emplace_back("aside", Acore::StringFormat("{} place{} set aside (deaths, packs, no way)", places, places == 1 ? "" : "s"));
     return lines;
 }
 

@@ -84,7 +84,9 @@
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
+#include "FightEscape.h"
 #include <algorithm>
+#include <cmath>
 #include <cctype>
 
 using namespace Acore::ChatCommands;
@@ -286,6 +288,7 @@ public:
             { "gfarm",   HandleAdminGuildFarm, SEC_ADMINISTRATOR, Console::Yes },
             { "quests",  HandleAdminQuests,  SEC_ADMINISTRATOR, Console::Yes },
             { "path",    HandleAdminPath,    SEC_ADMINISTRATOR, Console::Yes },
+            { "slime",   HandleAdminSlime,   SEC_ADMINISTRATOR, Console::Yes },
             { "navway",  HandleAdminNavWay,  SEC_ADMINISTRATOR, Console::Yes },
             { "walk",    HandleAdminWalk,    SEC_ADMINISTRATOR, Console::Yes },
             { "route",   HandleAdminRoute,   SEC_ADMINISTRATOR, Console::Yes },
@@ -836,6 +839,32 @@ public:
             player->GetMapId());
         for (std::string const& line : Describe(ProbePath(player, startX, startY, startZ, x, y, z)))
             handler->SendSysMessage(line);
+        return true;
+    }
+
+    // .ga admin slime <character> <x> <y> <z> [yards]: where slime stands on the floor round a place of the character's map, a letter
+    // per yard (S slime, 0 dry, C a crack of the floor, . no floor), north (x) to the right, west (y) down.
+    static bool HandleAdminSlime(ChatHandler* handler, PlayerIdentifier target, float x, float y, float z, Optional<float> yards)
+    {
+        Player* player = target.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage(Acore::StringFormat("{} is not in the world.", target.GetName()), false);
+            return false;
+        }
+        float const half = std::clamp(yards.value_or(12.0f), 2.0f, 30.0f);
+        for (float py = y + half; py >= y - half; py -= 1.0f)
+        {
+            std::string line = Acore::StringFormat("{:.0f} ", py);
+            for (float px = x - half; px <= x + half; px += 1.0f)
+            {
+                float const pz = player->GetMap()->GetHeight(player->GetPhaseMask(), px, py, z + 3.0f, true, 8.0f);
+                float cx = px, cy = py, cz = pz;
+                line += pz <= INVALID_HEIGHT || std::fabs(pz - z) > 4.0f ? '.' : GroundGuard::InCrack(player, cx, cy, cz) ? 'C' :
+                    Escape::SlimeNear(player, px, py, pz, 0.0f) ? 'S' : '0';
+            }
+            handler->SendSysMessage(line);
+        }
         return true;
     }
 

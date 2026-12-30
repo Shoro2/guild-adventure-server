@@ -122,6 +122,7 @@ namespace GuildAdventure
         StorageSupplyScrolls = 420,
         StorageSupplyElixirs = 421,
         ProvisionsConjureBelow = 422,
+        AmmoHunterStockRaid = 423,
         // Gear and the guild's gold (500s)
         StorageSupplyGear = 501,
         GearBuyEnable = 502,
@@ -185,6 +186,7 @@ namespace GuildAdventure
         // Guild chat (700s)
         BotGuildChatMinSeconds = 701,
         BotGuildChatMaxSeconds = 702,
+        BotWhispersEnable = 703,
         // Grinding (800s)
         GrindEnable = 801,
         GrindLevelsBelow = 802,
@@ -227,6 +229,7 @@ namespace GuildAdventure
         DungeonsGateHealth = 1203,
         DungeonsGateHealerMana = 1204,
         DungeonsGateDamageMana = 1205,
+        DungeonsRaidStartReady = 1206,
     };
 
     enum class SettingType : uint8

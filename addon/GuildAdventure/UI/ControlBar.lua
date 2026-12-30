@@ -16,7 +16,8 @@ local bar
 local details -- the Details window under the bar (UI.ToggleControlDetails)
 
 UI.CONTROL_BAR_WIDTH = 440
-UI.DETAILS_REFRESH = 5 -- seconds between two asks for the plan while the Details window is open
+local DETAILS_MAX_HEIGHT = 520
+UI.DETAILS_REFRESH = 2 -- seconds between two asks for the plan while the Details window is open
 
 -- A swap request refused with IN_COMBAT. Tank view also remembers the run that requested it.
 local pending = nil
@@ -56,6 +57,9 @@ local function Create()
     bar:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
         SavePosition(self)
+        if details and details:IsShown() then
+            details:Raise() -- it hangs on the bar and may lie over another dialog now
+        end
     end)
 
     bar.icon = W.ClassIcon(bar, 28)
@@ -106,8 +110,8 @@ local function Create()
         UI.ToggleControlDetails()
     end)
     bar.details:SetPoint("RIGHT", bar.open, "LEFT", -4, 0)
-    W.SetTooltip(bar.details, "Details", { "What the bot does now and what comes next:",
-        "its task, its quest log in the planner's eyes, upkeep, places it keeps away from." })
+    W.SetTooltip(bar.details, "Details", { "What the bot does right now, what it waits for",
+        "and which steps come next. Updated while it is open." })
     bar:Hide()
 end
 
@@ -124,15 +128,21 @@ end
 -- Details: what the bot does now and next (GET what=plan, docs/protocol.md "The plan of a guild character")
 -------------------------------------------------------------------------------
 
-local KIND_COLOR = {
-    now = "|cffffffff", task = "|cffffd100", squad = "|cff66ccff", wait = "|cffff9933", run = "|cff66ccff", errand = "|cffffd100",
-    hand = "|cff40ff40", quest = "|cffe0e0e0", upkeep = "|cff99bbdd", aside = "|cff999999",
+-- The kinds of a plan's lines: the section each stands in and its colour.
+local KINDS = {
+    now = { "Now", "|cffffffff" },   -- what it does this moment
+    lead = { "Now", "|cff66ccff" },  -- a squad member: what its leader does
+    wait = { "Now", "|cffff9933" },  -- what it waits for
+    goal = { "Goal", "|cffe0e0e0" }, -- what this is for and how far it is
+    next = { "Next", "|cffe0e0e0" }, -- the planned steps, numbered
+    open = { "Next", "|cff999999" }, -- what is not decided yet
+    -- Servers up to 0.3.2: what still fits. Their quest log, squad list and upkeep lines are left out.
+    task = { "Goal", "|cffe0e0e0" },
+    run = { "Goal", "|cffe0e0e0" },
+    errand = { "Next", "|cffe0e0e0" },
 }
-local KIND_SECTION = {
-    now = "Now", task = "Now", squad = "Now", wait = "Now", run = "Now", errand = "Now",
-    hand = "Quest log", quest = "Quest log", upkeep = "Upkeep", aside = "Upkeep",
-}
-UI.DETAILS_MAX_LINES = 40
+local LEFT_OUT = { squad = true, hand = true, quest = true, upkeep = true, aside = true }
+local OTHER = { "More", "|cffe0e0e0" }
 
 local function DetailsName()
     local g = State.control.g
@@ -143,30 +153,53 @@ local function DetailsName()
     return State.control.cn or "?"
 end
 
+-- The plan the window shows. It stays until the next one of the same character is here: the addon's state holds only the
+-- plan asked for last and forgets it with every new sync, and the window must not go empty in between.
+local shownPlan
+
 -- The window's text, also for the tests.
 function UI.ControlDetailsText()
     local plan = State.PlanOf(State.control.g)
-    if not plan then
+    if plan then
+        shownPlan = plan
+    elseif shownPlan and shownPlan.g == State.control.g then
+        plan = shownPlan
+    else
         return "|cff999999Asking the server...|r"
     end
-    local out, section, shown = {}, nil, 0
+    local out, section, step = {}, nil, 0
     for _, line in ipairs(plan.lines) do
-        if shown >= UI.DETAILS_MAX_LINES then
-            out[#out + 1] = "|cff999999... and " .. (#plan.lines - shown) .. " more|r"
-            break
+        if not LEFT_OUT[line.k] then
+            local kind = KINDS[line.k] or OTHER
+            if kind[1] ~= section then
+                section = kind[1]
+                out[#out + 1] = (#out > 0 and "\n" or "") .. "|cffffd100" .. section .. "|r"
+            end
+            local number = ""
+            if line.k == "next" then
+                step = step + 1
+                number = step .. ". "
+            end
+            out[#out + 1] = "  " .. kind[2] .. number .. (line.t or "") .. "|r"
         end
-        local s = KIND_SECTION[line.k] or "More"
-        if s ~= section then
-            section = s
-            out[#out + 1] = "|cffffd100" .. s .. "|r"
-        end
-        out[#out + 1] = "  " .. (KIND_COLOR[line.k] or "|cffe0e0e0") .. (line.t or "") .. "|r"
-        shown = shown + 1
     end
-    if #plan.lines == 0 then
-        out[#out + 1] = "|cff999999Nothing planned.|r"
+    if #out == 0 then
+        out[1] = "|cff999999Nothing planned.|r"
     end
     return table.concat(out, "\n")
+end
+
+-- Raise compares only with the windows a frame touches at that moment, so the Details window, which grows with its
+-- text, can end up on the level of a dialog it did not touch before: both then draw through each other.
+local function SharesLevel()
+    local level = details:GetFrameLevel()
+    for _, other in ipairs({ UIParent:GetChildren() }) do
+        if other ~= details and other:IsVisible() and other:GetFrameStrata() == "DIALOG" and
+            math.abs(other:GetFrameLevel() - level) <= 1 then
+            return true
+        end
+    end
+    return false
 end
 
 local function RefreshDetails()
@@ -175,7 +208,11 @@ local function RefreshDetails()
     end
     details.title:SetText("Now and next: " .. DetailsName())
     details.text:SetText(UI.ControlDetailsText())
-    details:SetHeight(math.min(520, (details.text:GetStringHeight() or 14) + 40))
+    local height = math.min(DETAILS_MAX_HEIGHT, (details.text:GetStringHeight() or 14) + 40)
+    details:SetHeight(height)
+    if SharesLevel() then
+        details:Raise()
+    end
 end
 
 local function AskPlan()
@@ -190,9 +227,11 @@ local function CreateDetails()
     details:SetHeight(80)
     details:SetPoint("TOP", bar, "BOTTOM", 0, -2)
     details:SetFrameStrata("DIALOG") -- above the main window (HIGH), which it would hide under otherwise
+    details:SetToplevel(true) -- Raise and a click put it above another open dialog
     details:SetClampedToScreen(true)
     details:SetBackdrop(W.BACKDROP_PANEL)
-    details:SetBackdropColor(0, 0, 0, 0.96) -- the main window shows through a lighter one
+    details:SetBackdropColor(0, 0, 0, 0.96)
+    W.DarkenBackground(details, 1, 3) -- the panel's own background lets the text of a window behind it through
     details:SetBackdropBorderColor(0.25, 0.75, 1, 1)
     details:EnableMouse(true)
     details.title = W.Label(details, "", "GameFontNormal")
@@ -219,6 +258,8 @@ function UI.ToggleControlDetails(show)
     end
     if show then
         details:Show()
+        details:SetHeight(DETAILS_MAX_HEIGHT) -- so that Raise counts every dialog its text can grow over
+        details:Raise() -- above another open dialog ("While you were away"), not in between its parts
         RefreshDetails()
         AskPlan()
     else

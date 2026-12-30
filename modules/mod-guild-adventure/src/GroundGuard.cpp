@@ -92,6 +92,34 @@ namespace
     // Light's Hope whose top the navmesh does not cover; for a character the core turns every walk to it into a straight
     // line, which from the hill above or the rock's foot runs on the ground and so passed the other rules: bots stood on
     // the rock and were rescued from it again and again, rounds 151 to 153.)
+    // At the edge of its floor's mesh, on a ledge, the path finder takes the polygon right below a character for the one it
+    // stands on, and the path's first steps lead over the edge: a "normal" path all the same. (Naxxramas, 2026-12-27: two
+    // mages stood at the edge of the way to the Four Horsemen, their walk to their tank 24 yd away began on the floor 11 yd
+    // below, 383 yd round, and one of them stood down there through the fight until it died.) Only where the mesh of its own
+    // floor is beside it. The drops a dungeon needs are straight lines (DungeonNav), not paths.
+    bool StartsOnFloorBelow(Player* player, PathGenerator const& path)
+    {
+        constexpr float NearStart = 8.0f, DropYards = 4.0f, DropSlope = 1.8f, Across = 4.0f, UpDown = 1.9f;
+        Movement::PointsArray const& line = path.GetPath();
+        G3D::Vector3 last(player->GetPositionX(), player->GetPositionY(), player->GetPositionZ());
+        float gone = 0.0f;
+        for (std::size_t i = 1; i < line.size() && gone < NearStart; ++i)
+        {
+            float const drop = last.z - line[i].z, flat = std::hypot(line[i].x - last.x, line[i].y - last.y);
+            if (drop >= DropYards && drop > flat * DropSlope)
+            {
+                // (The nearest point of a polygon whose box touches may lie far below: characters thrown onto a ledge without a
+                // mesh of its own were refused the way off it, Temple of Ahn'Qiraj, 2026-12-27.)
+                float x = 0.0f, y = 0.0f, z = 0.0f;
+                return NavmeshGroundNear(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), Across, UpDown, x, y, z) &&
+                    std::fabs(z - player->GetPositionZ()) <= UpDown && player->GetExactDist2d(x, y) <= Across;
+            }
+            gone += (line[i] - last).length();
+            last = line[i];
+        }
+        return false;
+    }
+
     // Whether a straight line runs through a wall: the map's static models (a building's walls are WMOs) block the line
     // between the two places at chest height. The checks below sample the ground under a line and see a floor on both
     // sides of a wall; a bot of a player's guild walked through a wall of Stormwind's Trade District, where the navmesh
@@ -353,6 +381,47 @@ GroundGuard& GroundGuard::Instance()
     return instance;
 }
 
+// (Loatheb's room, 2026-12-30: the lid of the pit at (2882, -3969) is no wider than a hand from its rim, and there the model has no
+// floor. A tank's next step to him, 1.3 yd, ended in that gap, the core put it on the pit's floor three yards below, and it stood in
+// the slime under the lid, with no way up, until it was dead.)
+bool GroundGuard::InCrack(Player* player, float& x, float& y, float& z)
+{
+    constexpr float DeepYards = 1.5f;  // below the floor on both sides
+    constexpr float BesideYards = 1.0f;
+    constexpr float SearchUp = 4.0f;
+    Map* map = player->GetMap();
+    uint32 const phase = player->GetPhaseMask();
+    auto floorAt = [&](float px, float py) { return map->GetHeight(phase, px, py, z + SearchUp, true, SearchUp + 2.0f); };
+    // (A floor over the point itself: it lies under a bridge or a lid, not in a gap of one.)
+    if (floorAt(x, y) > z + 1.0f)
+        return false;
+    uint32 across = 0;
+    float bestX = 0.0f, bestY = 0.0f, bestZ = 0.0f, best = 0.0f;
+    for (uint32 step = 0; step < 4; ++step)
+    {
+        float const angle = float(step) * float(M_PI) / 4.0f;
+        float const dx = BesideYards * std::cos(angle), dy = BesideYards * std::sin(angle);
+        float const one = floorAt(x + dx, y + dy), other = floorAt(x - dx, y - dy);
+        if (one < z + DeepYards || other < z + DeepYards || std::fabs(one - other) > 1.0f)
+            continue;
+        ++across;
+        for (float const side : { 1.0f, -1.0f })
+            if (float const yards = player->GetExactDist2d(x + side * dx, y + side * dy); !best || yards < best)
+            {
+                best = yards;
+                bestX = x + side * dx;
+                bestY = y + side * dy;
+                bestZ = side > 0.0f ? one : other;
+            }
+    }
+    if (!across)
+        return false;
+    x = bestX;
+    y = bestY;
+    z = bestZ;
+    return true;
+}
+
 bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPath, float x, float y, float z)
 {
     if (!GetSettings().pathsStayOnGround || !player || !player->IsInWorld())
@@ -389,6 +458,40 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
         if (float const deep = UnderTheGround(player, end.x, end.y, end.z);
             deep > 0.0f && deep > UnderTheGround(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ()) - 0.25f)
             underFloor = deep;
+    }
+    // Nobody steps into a crack of the floor: beside it instead.
+    if (!swimming && player->GetMap()->IsDungeon())
+    {
+        G3D::Vector3 end(x, y, z);
+        if (usesPath && path.GetPath().size() >= 2)
+            end = path.GetPath().back();
+        float const from = player->GetPositionZ();
+        if (end.z < from - 1.5f && InCrack(player, end.x, end.y, end.z) && end.z > from - 1.5f)
+        {
+            constexpr uint32 AgainMs = 1000;
+            uint32 const at = std::max<uint32>(getMSTime(), 1);
+            bool again = false;
+            {
+                std::lock_guard lock(_lock);
+                uint32& last = _crackAt[player->GetGUID()];
+                again = last && getMSTimeDiff(last, at) < AgainMs;
+                if (!again)
+                    last = at;
+            }
+            if (!again)
+            {
+                LOG_INFO(ActivityLog, "activity: {} steps beside a crack of the floor at ({:.1f}, {:.1f}, {:.1f}) on map {}, not into it",
+                    player->GetName(), x, y, z, player->GetMapId());
+                // (Not from within the start of the movement it takes the place of.)
+                player->m_Events.AddEventAtOffset([player, end]()
+                {
+                    if (player->IsAlive() && player->IsInWorld() && !player->isMoving() && !player->HasUnitState(UNIT_STATE_NOT_MOVE | UNIT_STATE_CONTROLLED) &&
+                        player->GetExactDist2d(end.x, end.y) > 0.3f)
+                        player->GetMotionMaster()->MovePoint(0, end.x, end.y, end.z, FORCED_MOVEMENT_NONE, 0.0f, 0.0f, false);
+                }, 1ms);
+            }
+            return false;
+        }
     }
     // Even on PATHFIND_NORMAL, broken cave/mine navmesh seams (e.g. Drywhisker Gorge, Westfall/Duskwood mines) can
     // step off a solid cave floor into void beneath the WMO floor. Refuse stepping from solid ground down into void
@@ -478,6 +581,36 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
     }
 
     ++_checked;
+    if (!swimming && !pass && usesPath && player->GetMap()->IsDungeon() && StartsOnFloorBelow(player, path))
+    {
+        ++_refused;
+        bool log = false;
+        {
+            std::lock_guard lock(_lock);
+            GroundRefusals& refusals = _refusals[player->GetGUID()];
+            if (!refusals.count || getMSTimeDiff(refusals.firstAt, now) > RefusalWindowMs)
+            {
+                refusals.count = 0;
+                refusals.firstAt = now;
+            }
+            log = !refusals.loggedAt || getMSTimeDiff(refusals.loggedAt, now) > LogGapMs;
+            if (log)
+                refusals.loggedAt = now;
+            ++refusals.count;
+            refusals.lastAt = now;
+            refusals.mapId = player->GetMapId();
+            refusals.x = x;
+            refusals.y = y;
+            refusals.z = z;
+            refusals.solid = refusals.air = 0.0f;
+            refusals.otherFloor = true;
+        }
+        if (log)
+            LOG_INFO(ActivityLog, "activity: {} does not walk from ({:.0f}, {:.0f}, {:.0f}) to ({:.0f}, {:.0f}, {:.0f}): it stands at the edge of its "
+                "floor, and the way begins on the floor below", player->GetName(), player->GetPositionX(), player->GetPositionY(),
+                player->GetPositionZ(), x, y, z);
+        return false;
+    }
     PathReport const report = ProbeMovement(player, path, usesPath, x, y, z);
     // The last stretch of a path whose end the core forced: the path finder's way ended short of the destination, and the
     // core put the destination in place of its last point (PathGenerator::BuildPointPath with MovePoint's
@@ -639,6 +772,7 @@ bool GroundGuard::MayMove(Player* player, PathGenerator const& path, bool usesPa
         refusals.z = z;
         refusals.solid = report.throughSolid;
         refusals.air = report.offGround - report.throughSolid;
+        refusals.otherFloor = false;
     }
     // NewRpg walking to a quest giver it passes would try again for ever: it gives that giver up now. (Not for a
     // fight's chase, which asks the same hook since core patch CP-13.)
@@ -1105,6 +1239,7 @@ void GroundGuard::Forget(ObjectGuid guid)
     _noHealUntil.erase(guid);
     _healConserve.erase(guid);
     _healLoggedAt.erase(guid);
+    _crackAt.erase(guid);
 }
 
 void GroundGuard::FreeFor(ObjectGuid guid, uint32 durationMs)

@@ -19,6 +19,7 @@
 #include "Map.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "RaidPreparation.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
@@ -77,6 +78,7 @@ namespace
                 return proto->RequiredLevel * 1000 + proto->ItemLevel + 1;
             case Kind::HealingPotion:
             case Kind::ManaPotion:
+            case Kind::ArmorPotion:
             {
                 if (proto->SubClass != ITEM_SUBCLASS_POTION)
                     return 0;
@@ -90,6 +92,13 @@ namespace
                 bot->GetZoneAndAreaId(zone, area);
                 if (info->CheckLocation(bot->GetMapId(), zone, area, bot) != SPELL_CAST_OK)
                     return 0;
+                if (kind == Kind::ArmorPotion)
+                {
+                    for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+                        if (info->Effects[i].ApplyAuraName == SPELL_AURA_MOD_RESISTANCE && info->Effects[i].MiscValue == SPELL_SCHOOL_MASK_NORMAL)
+                            return uint32(std::max(0, info->Effects[i].BasePoints + 1));
+                    return 0;
+                }
                 for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
                     if (kind == Kind::HealingPotion ? info->Effects[i].Effect == SPELL_EFFECT_HEAL :
                         (info->Effects[i].Effect == SPELL_EFFECT_ENERGIZE && info->Effects[i].MiscValue == POWER_MANA))
@@ -173,7 +182,8 @@ namespace
             case Kind::Food:
             case Kind::Drink: return settings.storageSupplyProvisions;
             case Kind::HealingPotion:
-            case Kind::ManaPotion: return settings.storageSupplyPotions;
+            case Kind::ManaPotion:
+            case Kind::ArmorPotion: return settings.storageSupplyPotions;
             case Kind::Bandage: return settings.storageSupplyBandages;
         }
         return false;
@@ -772,7 +782,9 @@ std::string StorageSupply::UseBuffs(Player* bot)
     if (!settings.storageEnable || !settings.storageAccess || (!settings.storageSupplyScrolls && !settings.storageSupplyElixirs))
         return "";
     uint32 const owner = sStorageService.GetOwnerOf(bot);
-    if (!owner)
+    // While the guild prepares for a raid its scrolls and elixirs stay in the storage. (Forty members used them up in the
+    // open world as fast as they were made, and the preparation never came to its end, 2026-12-30.)
+    if (!owner || sRaidPreparation.IsActive(owner))
         return "";
 
     // The best of each: the scroll of the bot's main stat, a battle elixir, a guardian elixir, an elixir of neither

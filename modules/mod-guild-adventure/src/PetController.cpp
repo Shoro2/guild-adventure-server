@@ -108,7 +108,11 @@ namespace GuildAdventure::PetController
         struct PetState
         {
             uint64 autocastPetGuid = 0;
+            bool calledBack = false;                // it had nearly the threat of whom its foe strikes
+            ObjectGuid calledFrom;
+            ReactStates reactBefore = REACT_DEFENSIVE;
             bool autocastInGroup = false;
+            bool autocastNoArea = false;
             uint32 nextAutocastAt = 0;
 
             uint32 lastAttackSwitchAt = 0;
@@ -349,6 +353,67 @@ namespace GuildAdventure::PetController
             }
         }
 
+        // In a raid a pet strikes a boss without a look at the tank's threat, and its owner's bursts are its own: a
+        // hunter's wolf took Grobbulus off the tank, he turned round, and his spray made seven slimes in the middle of the raid,
+        // 2026-12-27. Its owner calls it back in time, until the tank is well ahead again. True while it is kept back.
+        bool StepPetThreat(Player* owner, Pet* pet, PetState& st)
+        {
+            // (Until a boss's tank has some threat no pet touches it: a Devilsaur had Grobbulus three seconds after the pull, he turned to
+            // it and sprayed fourteen of the raid, which wiped, 2026-12-28.)
+            constexpr float CallAt = 0.85f, SendAt = 0.70f, LeastThreat = 1500.0f, TankThreat = 2500.0f;
+            auto release = [&]()
+            {
+                st.calledBack = false;
+                st.calledFrom.Clear();
+                if (pet->GetReactState() == REACT_PASSIVE)
+                    pet->SetReactState(st.reactBefore);
+            };
+            auto fresh = [&](Creature* foe)
+            {
+                Unit* const struck = foe->GetVictim();
+                return struck && struck->IsPlayer() && struck != owner && foe->GetHealthPct() > 95.0f && foe->GetThreatMgr().GetThreat(struck) < TankThreat;
+            };
+            auto share = [&](Creature* foe)
+            {
+                if (fresh(foe))
+                    return 1.0f;
+                Unit* const struck = foe->GetVictim();
+                if (!struck || struck == pet)
+                    return struck ? 1.0f : 0.0f;
+                float const has = foe->GetThreatMgr().GetThreat(struck), own = foe->GetThreatMgr().GetThreat(pet);
+                return own > LeastThreat ? own / std::max(has, 1.0f) : 0.0f;
+            };
+            if (st.calledBack)
+            {
+                Creature* const foe = ObjectAccessor::GetCreature(*owner, st.calledFrom);
+                if (foe && foe->IsAlive() && foe->IsInCombat() && (owner->GetVictim() == foe || fresh(foe)) && share(foe) > SendAt)
+                    return true;
+                release();
+                return false;
+            }
+            Creature* const foe = pet->GetVictim() ? pet->GetVictim()->ToCreature() : nullptr;
+            if (!foe || !foe->isWorldBoss() || pet->GetReactState() == REACT_PASSIVE || share(foe) < CallAt)
+                return false;
+            st.calledBack = true;
+            st.calledFrom = foe->GetGUID();
+            st.reactBefore = pet->GetReactState();
+            pet->SetReactState(REACT_PASSIVE);
+            pet->AttackStop();
+            pet->InterruptNonMeleeSpells(false);
+            if (CharmInfo* charm = pet->GetCharmInfo())
+            {
+                charm->SetCommandState(COMMAND_FOLLOW);
+                charm->SetIsCommandAttack(false);
+                charm->SetIsCommandFollow(true);
+                charm->SetIsAtStay(false);
+                charm->SetIsReturning(true);
+                charm->SetIsFollowing(false);
+            }
+            pet->GetMotionMaster()->MoveFollow(owner, PET_FOLLOW_DIST, pet->GetFollowAngle());
+            LOG_INFO(ActivityLog, "activity: {} calls {} back from {}: it has nearly the tank's threat", owner->GetName(), pet->GetName(), foe->GetName());
+            return true;
+        }
+
         void StepPetTarget(Player* owner, Pet* pet, bool inGroup, PetState& st, std::vector<Unit*> const& hostiles, uint32 now)
         {
             if (pet->GetReactState() == REACT_PASSIVE)
@@ -360,8 +425,17 @@ namespace GuildAdventure::PetController
             if (inGroup)
             {
                 BotDriver::DungeonCombatHold hold;
-                if (BotDriver::GetDungeonCombatHold(owner, hold) && hold.holdDps)
-                    return;
+                if (BotDriver::GetDungeonCombatHold(owner, hold))
+                {
+                    if (hold.holdDps)
+                        return;
+                    // (A Felguard's Cleave strikes a mind-controlled member beside its target.)
+                    if (hold.avoidFriendlyFire && pet->GetEntry() == 17252)
+                    {
+                        pet->AttackStop();
+                        return;
+                    }
+                }
             }
 
             Unit* desired = nullptr;
@@ -851,7 +925,11 @@ namespace GuildAdventure::PetController
         uint32 const now = getMSTime();
         PetState& st = States()[owner->GetGUID().GetRawValue()];
         uint64 const petGuid = pet->GetGUID().GetRawValue();
-        if (!force && st.autocastPetGuid == petGuid && st.autocastInGroup == inGroup &&
+        // (Where its owner strikes no area, the Felguard does not cleave: it killed a member whose mind The Prophet Skeram had
+        // taken, 2026-12-26.)
+        BotDriver::DungeonCombatHold hold;
+        bool const noArea = BotDriver::GetDungeonCombatHold(owner, hold) && hold.holdPackAoe;
+        if (!force && st.autocastPetGuid == petGuid && st.autocastInGroup == inGroup && st.autocastNoArea == noArea &&
             st.nextAutocastAt && int32(now - st.nextAutocastAt) < 0)
             return false;
 
@@ -871,7 +949,7 @@ namespace GuildAdventure::PetController
             SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
             if (!info || !info->IsAutocastable())
                 continue;
-            int const want = DesiredAutocast(FirstRank(spellId), inGroup);
+            int const want = noArea && FirstRank(spellId) == PetCleave ? -1 : DesiredAutocast(FirstRank(spellId), inGroup);
             if (want == 0)
                 continue;
             bool const shouldOn = want > 0;
@@ -884,6 +962,7 @@ namespace GuildAdventure::PetController
 
         st.autocastPetGuid = petGuid;
         st.autocastInGroup = inGroup;
+        st.autocastNoArea = noArea;
         st.nextAutocastAt = now + AutocastRecheckMs;
         return changed;
     }
@@ -908,6 +987,8 @@ namespace GuildAdventure::PetController
 
         if (pet && pet->IsAlive())
             SyncAutocast(owner, pet, inGroup, false);
+        if (pet && pet->IsAlive() && (st.calledBack || (owner->FindMap() && owner->FindMap()->IsRaid())) && StepPetThreat(owner, pet, st))
+            return;
 
         if (owner->IsInCombat())
         {

@@ -73,8 +73,8 @@ namespace GuildAdventure
         bool auctionSellUnsold = true;          // the storage's unsold auctions are sold at the vendor price when they come back (AH2)
         uint32 storageLockboxMinutes = 2;       // a rogue or blacksmith opens one lockbox of the storage per this many minutes
         bool shoppingEnable = true;             // bots buy what the guild storage lacks of its shopping list (ShoppingList.h)
-        uint32 shoppingMaxPerVisit = 50000;     // ... at most this much copper of the guild bank per vendor visit
-        uint32 shoppingMaxPerDay = 500000;      // ... and per day
+        uint32 shoppingMaxPerVisit = 500000;    // ... at most this much copper of the guild bank per vendor visit
+        uint32 shoppingMaxPerDay = 5000000;     // ... and per day
         bool shoppingFromPurse = false;         // ... and what the guild bank lacks from the bot's own gold
         bool storageReserveForDungeons = false; // what a dungeon run uses may take into the reserves (off: the reserves hold for runs too)
         bool autoLootEnable = true;             // guild characters loot, skin and gather within autoLootRange
@@ -160,7 +160,7 @@ namespace GuildAdventure
         uint32 professionsProcessAbove = 1000;  // raw materials above this many in the storage are processed (ore into bars; 0: never)
         uint32 professionsProcessStock = 200;   // ... up to this stock of a processed material (bars out of ore: no cap; 0: no cap)
         bool professionsBuyRecipes = true;      // bots buy recipes of their professions that they can learn now at vendors in reach
-        uint32 professionsRecipeMaxPrice = 10000; // ... when one costs no more than this (copper)
+        uint32 professionsRecipeMaxPrice = 100000; // ... when one costs no more than this (copper)
         float professionsRecipeYards = 300.0f;  // ... and walk to a vendor this near for one (0: only at vendors they visit anyway)
         bool professionsDisenchantSurplus = true; // an enchanter disenchants surplus crafted gear of the guild storage
         bool professionsCraftAtHub = true;      // at a hub after a hand-in the bot crafts what gives it skill
@@ -174,6 +174,7 @@ namespace GuildAdventure
                                                 // urgent (full bags, gear breaking, no ammunition); 2 any: whenever due
         uint32 botGuildChatMinSeconds = 30;     // pause after a guild chat line of an AI-played character (0 = no limit)
         uint32 botGuildChatMaxSeconds = 60;     // the pause is random between min and max
+        bool botWhispersEnable = false;         // the client shows whispers of AI-played characters nobody asked for
         // Rest between fights and provisions (docs/orders.md "Rest and provisions")
         bool restEnable = true;                 // AI-played guild characters rest before they go on with low health or mana
         uint8 restBelowHealth = 65;             // rest starts below this health percentage ...
@@ -201,6 +202,7 @@ namespace GuildAdventure
         uint32 ammoHunterStock = 2000;          // rounds a hunter stocks up to and carries at most (from level 20)
         uint32 ammoHunterStockBelow20 = 1000;   // ... below level 20
         uint32 ammoHunterStockBelow5 = 200;     // ... below level 5
+        uint32 ammoHunterStockRaid = 8000;      // ... while its guild prepares for a raid and on a raid run
         uint32 ammoRestockBelow = 100;          // a hunter with fewer rounds walks to a vendor that sells some, from wherever it is
         uint32 ammoOthersStacks = 1;            // stacks of ammunition any other class with a bow, crossbow or gun carries at most
         float ammoTopUpYards = 200.0f;          // a vendor this near tops a hunter's ammunition up when it has come to a hub
@@ -263,6 +265,7 @@ namespace GuildAdventure
         uint32 dungeonsGateHealth = 90;         // before a boss or a big pull: health of everybody
         uint32 dungeonsGateHealerMana = 80;     // ... the healer's mana
         uint32 dungeonsGateDamageMana = 60;     // ... a damage dealer's mana
+        uint32 dungeonsRaidStartReady = 80;     // percent of a raid that is ready when it goes in; the rest follows (100: everybody first)
         // Dungeon roles (DungeonRoles.h).
         bool rolesEnable = true;                // the dungeon role of a bot: second talent spec, dungeon set, role store
         bool statWeightsEnable = true;          // items are judged by the wowbot335 stat weights (ga_stat_weight, patch 0002)

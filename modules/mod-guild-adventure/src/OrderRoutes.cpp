@@ -239,6 +239,13 @@ void OrderService::LoadPathBridges()
 // leaves the ground"), gave up, sailed back, and set out again, three times in an evening.
 // (A search for such gaps by the path finder alone was tried: the two grounds are nearest to each other through a
 // wall, and nothing tells the doorway from the wall but a look at the place. So the crossings are hand-listed.)
+bool OrderService::IsBesideGap(Player const* player, float yards)
+{
+    return std::any_of(sPathBridges.begin(), sPathBridges.end(), [player, yards](PathBridge const& gap)
+        { return gap.mapId == player->GetMapId() && std::min(player->GetExactDist2d(gap.a.x, gap.a.y),
+            player->GetExactDist2d(gap.b.x, gap.b.y)) <= yards; });
+}
+
 bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, float z)
 {
     constexpr float BridgeReach = 400.0f;    // nearer side of the crossing must lie within this distance
@@ -495,6 +502,61 @@ bool OrderService::BridgeGap(Player* player, BotTask& task, float x, float y, fl
     task.ownStepZ = beyond.z;
     MoveStraightTo(player, beyond.x, beyond.y, beyond.z);
     return true;
+}
+
+// The steps at Naxxramas' entrance: the navmesh of the platform and of the stairs lie two yards apart. A tank's walk and
+// whoever follows at its heels run over it; four of forty that stopped at the edge were refused every further step and
+// were put beside the tank a minute later (2026-12-27).
+bool OrderService::BridgeDungeonGap(Player* member, Player const* leader)
+{
+    constexpr float EdgeYards = 8.0f;   // this near to an end of the crossing it is the member's way on
+    constexpr float AtEdgeYards = 1.5f;
+    if (sPathBridges.empty() || member->IsFalling() || member->GetTransport() || member->IsCharmed() ||
+        member->HasUnitState(UNIT_STATE_CONTROLLED) || member->IsNonMeleeSpellCast(false))
+        return false;
+    auto leads = [&](float x, float y, float z)
+    {
+        return sDungeonNav.FindWay(member->GetMapId(), x, y, z, leader->GetPositionX(), leader->GetPositionY(),
+            leader->GetPositionZ(), nullptr, nullptr, member->GetMap());
+    };
+    // (The path finder's own word, as the ground guard asks it: the dungeon's navmesh snaps from the platform onto the stairs
+    // and called that a way, and four members stood there for their minute again, 2026-12-27.)
+    auto walks = [&](RoutePoint const& to)
+    {
+        PathReport const check = ProbePath(member, member->GetPositionX(), member->GetPositionY(), member->GetPositionZ(), to.x, to.y, to.z);
+        return check.valid && check.type == PATHFIND_NORMAL && !check.straightLine && !check.LeavesTheGround() &&
+            std::hypot(check.endX - to.x, check.endY - to.y) < 1.0f;
+    };
+    uint32 const now = getMSTime();
+    if (auto const step = sBridgeCrossing.find(member->GetGUID()); step != sBridgeCrossing.end() &&
+        step->second.mapId == member->GetMapId() && int32(step->second.untilMs - now) > 0 && member->isMoving())
+        return true;
+    for (PathBridge const& bridge : sPathBridges)
+    {
+        if (bridge.mapId != member->GetMapId())
+            continue;
+        for (bool const forward : { true, false })
+        {
+            RoutePoint const& edge = forward ? bridge.a : bridge.b;
+            RoutePoint const& beyond = forward ? bridge.b : bridge.a;
+            float const off = member->GetExactDist(edge.x, edge.y, edge.z);
+            if (off > EdgeYards || member->GetExactDist(beyond.x, beyond.y, beyond.z) < off || walks(beyond) ||
+                !leads(beyond.x, beyond.y, beyond.z))
+                continue;
+            BotDriver::PauseAI(member, 1500);
+            sGroundGuard.AllowFor(member->GetGUID(), 2 * IN_MILLISECONDS);
+            RoutePoint const& next = off > AtEdgeYards ? edge : beyond;
+            if (off <= AtEdgeYards)
+            {
+                sBridgeCrossing[member->GetGUID()] = BridgeStepState{ member->GetMapId(), beyond, now + 2 * IN_MILLISECONDS };
+                LOG_INFO(ActivityLog, "activity: {} steps across the gap in the path finder's ground after {} ({})", member->GetName(),
+                    leader->GetName(), bridge.comment);
+            }
+            MoveStraightTo(member, next.x, next.y, next.z);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool OrderService::ChainReaches(Player* player, float x, float y, float z, float& length) const
@@ -2690,6 +2752,7 @@ bool OrderService::WalkDungeonWay(Player* player, float x, float y, float z, boo
         float lastX = 0.0f, lastY = 0.0f, lastZ = 0.0f;
         uint32 progressAt = 0;
         uint32 stalledUntil = 0;
+        uint32 askedAt = 0;
     };
     static std::unordered_map<ObjectGuid, WalkWayProgress> sWalkWayProgress;
     WalkWayProgress& prog = sWalkWayProgress[player->GetGUID()];
@@ -2702,7 +2765,11 @@ bool OrderService::WalkDungeonWay(Player* player, float x, float y, float z, boo
         return false;
     prog.stalledUntil = 0;
     float const curX = player->GetPositionX(), curY = player->GetPositionY(), curZ = player->GetPositionZ();
-    if (!prog.progressAt || getMSTimeDiff(prog.progressAt, now) > 60 * IN_MILLISECONDS ||
+    // (Only while it is sent on without a break. Whoever had stood in a fight for ten seconds counted as stuck when it was sent
+    // away, and stood for fifteen more: twenty members took the fifth mark of Lady Blaumeux that way, 2026-12-29.)
+    bool const anew = !prog.askedAt || getMSTimeDiff(prog.askedAt, now) > 5 * IN_MILLISECONDS;
+    prog.askedAt = now;
+    if (!prog.progressAt || anew ||
         Dist2d(curX, curY, prog.lastX, prog.lastY) >= 1.5f || std::fabs(curZ - prog.lastZ) >= 1.5f)
     {
         prog.lastX = curX;

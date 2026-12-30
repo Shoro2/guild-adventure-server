@@ -30,8 +30,11 @@
 
 class Creature;
 class GameObject;
+class Item;
 class Map;
 class Player;
+class Quest;
+class SpellInfo;
 struct ItemTemplate;
 struct VendorItemData;
 
@@ -164,6 +167,9 @@ public:
     bool AmmoForGuild(Player* player, std::vector<Player*> const& shooters, uint32 stock, uint32 batch, std::string& text,
         uint32* focus = nullptr, bool start = true) const;
 
+    // Whether the character carries the tools the recipe asks for (an engineer's Gyromatic Micro-Adjustor, an enchanter's rod).
+    [[nodiscard]] static bool CarriesToolsOf(Player const* player, SpellInfo const* recipe);
+
     // Endgame consumables for the guild's dungeon runs (the owner, 2026-11-25: [quote left out]): of each kind its recipes make that a run uses (an
     // elixir or flask, a scroll, a weapon's stone, weightstone or oil, a scope: DungeonSupplies::Classify; a healing or
     // mana potion), the kind being the effect, the best it can make for `topLevel` (the guild's highest), nothing more
@@ -192,6 +198,9 @@ public:
     // the recipe asks for in its bags). False when none can be cast; with `need`, what the best one lacks.
     bool EnchantForSkill(GuildAdventure::GuildBot const& bot, Player* player, uint32 batch, std::string& text,
         GuildAdventure::CraftNeed* need = nullptr);
+    // The dust, essences, shards and crystals of the best enchantment each worthy piece of `wearers` lacks, of those the
+    // enchanters among them know (whose other materials lie in the guild storage): item -> how many in all.
+    [[nodiscard]] std::map<uint32, uint32> EnchantMaterials(uint32 owner, std::vector<Player*> const& wearers) const;
     // Enchantments for the guild's gear (the owner, 2026-11-25: [quote left out]). The core puts an enchantment on another player's item
     // only through a trade window; the game's other way is a scroll: the enchanter writes its recipe on a vellum, and
     // whoever holds the scroll puts it on its own piece.
@@ -203,11 +212,22 @@ public:
     // With `start` it takes a vellum out of the guild storage and begins the cast (StepEnchanting); the scroll goes into
     // the guild storage. `lackVellum`: the vellum the best such enchantment lacks, when neither its bags nor the storage
     // hold one (0 = none lacks). True when there is one to make.
-    bool EnchantScrollForGuild(Player* player, std::vector<Player*> const& wearers, std::string& text, uint32& lackVellum, bool start);
+    // An enchantment that lacks nothing but dust, essences, shards or crystals counts too when the guild storage holds
+    // pieces that give them and nobody would wear: with `start` the enchanter disenchants up to three of them, the
+    // result is false, and `disenchanted` says how many (its next look goes on from there).
+    bool EnchantScrollForGuild(Player* player, std::vector<Player*> const& wearers, std::string& text, uint32& lackVellum, bool start,
+        uint32* disenchanted = nullptr);
     // The wearer's part: a scroll of the guild storage on a piece it wears (blue or better, item level 60 or more) when
     // its enchantment is better for its role than the one on the piece, the best such scroll first; the cast is queued
     // (StepEnchanting). True when one was taken.
     bool UseEnchantScroll(Player* player, std::string& text);
+    // The same for an enchantment that is bound to it and lies in its bags (a signet for the shoulders).
+    bool UseBoundEnchant(Player* player, std::string& text);
+    // What an item that puts an enchantment on gear (a scroll, a signet) would improve on the best piece the character
+    // wears for it, by the stat weights of its role; 0: nothing it wears takes it or gains by it.
+    float EnchantItemGain(Player* player, uint32 entry, Item** piece = nullptr, SpellInfo const** spell = nullptr) const;
+    // Of a quest's rewards to choose from the enchantment that improves its gear most, -1: none does.
+    int32 EnchantChoice(Player* player, Quest const* quest) const;
     // The queue of those casts: true while the character is at it (the planner leaves it alone until then).
     bool StepEnchanting(Player* player);
     // An enchantment of the character is under way (its scroll or vellum lies in its bags until the cast). World thread.
@@ -329,6 +349,15 @@ public:
     };
     bool LackedTool(GuildAdventure::GuildBot const& bot, Player* player, uint32 skill, std::vector<ToolNeed>& needs) const;
 
+    // The rods an enchanter lacks for enchantments it knows and could write on a vellum (EnchantScrollForGuild leaves those
+    // out). `known`: it knows the rod's recipe; else `formula` is the item that teaches it and that it can learn now.
+    struct RodNeed
+    {
+        uint32 tool = 0, formula = 0, enchantments = 0;
+        bool known = false;
+    };
+    [[nodiscard]] std::vector<RodNeed> LackedRods(Player* player) const;
+
     // For .ga reload and the startup line.
     [[nodiscard]] std::size_t GetTeacherCount() const { return _teachers.size(); }
 
@@ -342,6 +371,7 @@ private:
     std::unordered_map<uint32, std::vector<Trainer::Trainer const*>> _recipeTeachers;
     std::unordered_map<uint32, std::vector<uint32>> _recipes;       // item -> profession spells that create it
     std::unordered_map<uint32, std::vector<uint32>> _toolsMade;     // tool category -> items of it profession spells create
+    std::unordered_map<uint32, uint32> _toolFormulas;               // a recipe that creates such a tool -> the item that teaches it
     std::unordered_map<uint32, std::vector<GuildAdventure::NodeSpawn>> _nodes; // map -> gathering node places
     std::unordered_map<uint32, std::vector<GuildAdventure::FocusSpawn>> _focus; // map -> anvils, forges, fires ...
     std::unordered_set<uint32> _nodeEntries;                                    // game objects that are nodes
@@ -377,6 +407,9 @@ private:
     std::unordered_map<ObjectGuid, EnchantJob> _enchanting;                     // by character (world thread)
     // A piece a scroll is being written for: (wearer, place on the body) -> (the enchanter, until when; getMSTime).
     std::map<std::pair<ObjectGuid, uint8>, std::pair<ObjectGuid, uint32>> _scrollClaims;
+    // Whether the guild storage of an owner holds pieces that give a material when disenchanted, and until when that
+    // answer holds (getMSTime()): EnchantScrollForGuild.
+    std::map<std::pair<uint32, uint32>, std::pair<bool, uint32>> _disenchantable;
 };
 
 #define sProfessions Professions::Instance()

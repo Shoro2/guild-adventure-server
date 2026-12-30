@@ -422,9 +422,9 @@ bool GuildBotHolder::TakeFromAI(Player* player, WorldSession* to)
 
     LOG_INFO("module", "mod-guild-adventure: {} taken from the AI by account {}", player->GetName(), to->GetAccountId());
 
-    // A member of a dungeon group: before the next map update (the bots of its party would take a party member
-    // without an AI for their master) it gets its placeholder.
-    if (_placeholderPolicy && _placeholderPolicy(guid))
+    // A member of a party of bots: before the next map update (the bots would take a party member without an AI for
+    // their master) it gets its placeholder.
+    if (NeedsPlaceholder(player))
         StartPlaceholder(player);
     return true;
 }
@@ -553,8 +553,8 @@ void GuildBotHolder::EndWatch(Player* player, Entry& entry, bool restoreClientCo
     if (restoreClientControl && player->IsInWorld() && !player->IsBeingTeleported() && !IsCrowdControlled(player))
         SetClientMovement(player, true);
 
-    // Still a member of a dungeon group: the owner's hands again, behind a placeholder AI, in this same call.
-    if (restoreClientControl && _placeholderPolicy && _placeholderPolicy(player->GetGUID()))
+    // Still a member of a party of bots: the owner's hands again, behind a placeholder AI, in this same call.
+    if (restoreClientControl && NeedsPlaceholder(player))
         StartPlaceholder(player);
 }
 
@@ -603,6 +603,7 @@ bool GuildBotHolder::StartPlaceholder(Player* player)
     }
     botAI->SetMaster(nullptr);
     entry.placeholder = true;
+    entry.placeholderForRun = _placeholderPolicy && _placeholderPolicy(guid);
 
     LOG_INFO("module", "mod-guild-adventure: {} is played by hand inside a group of bots: it carries a placeholder AI that "
         "never runs, so the bots keep their own leader", player->GetName());
@@ -625,6 +626,7 @@ bool GuildBotHolder::StopPlaceholder(Player* player)
 void GuildBotHolder::EndPlaceholder(ObjectGuid guid, Player* player, Entry& entry)
 {
     entry.placeholder = false;
+    entry.placeholderForRun = false;
     if (player)
         if (PlayerbotAI* botAI = GET_PLAYERBOT_AI(player))
             delete botAI; // unregisters itself from PlayerbotsMgr
@@ -637,16 +639,60 @@ bool GuildBotHolder::HasPlaceholder(ObjectGuid guid) const
     return itr != _entries.end() && itr->second.placeholder;
 }
 
+// The character stands in a party that a guild bot leads (or whose leader is away): a levelling squad, or what a run
+// left behind. A party the character leads itself, or another person, is no such party.
+bool GuildBotHolder::IsInPartyOfBots(Player const* player) const
+{
+    Group const* group = player ? player->GetGroup() : nullptr;
+    if (!group || group->GetLeaderGUID() == player->GetGUID())
+        return false;
+    if (!IsAIDriven(group->GetLeaderGUID()) && ObjectAccessor::FindConnectedPlayer(group->GetLeaderGUID()))
+        return false;
+    for (Group::MemberSlot const& slot : group->GetMemberSlots())
+        if (slot.guid != player->GetGUID() && IsAIDriven(slot.guid))
+            return true;
+    return false;
+}
+
+bool GuildBotHolder::NeedsPlaceholder(Player const* player) const
+{
+    return player && ((_placeholderPolicy && _placeholderPolicy(player->GetGUID())) || IsInPartyOfBots(player));
+}
+
+void GuildBotHolder::StartPlaceholderInPartyOfBots(Player* player)
+{
+    if (player && !IsAIPlayed(player->GetGUID()) && !HasPlaceholder(player->GetGUID()) && !GET_PLAYERBOT_AI(player) &&
+        IsInPartyOfBots(player))
+        StartPlaceholder(player);
+}
+
 void GuildBotHolder::UpdatePlaceholders()
 {
     for (auto& [guid, entry] : _entries)
     {
-        if (!entry.placeholder)
+        if (entry.state != ManagedState::Controlled && !entry.placeholder)
             continue;
 
         Player* player = ObjectAccessor::FindConnectedPlayer(guid);
-        if (player && entry.state == ManagedState::Controlled && _placeholderPolicy && _placeholderPolicy(guid))
+        if (!entry.placeholder)
+        {
+            // (Its party came to be while its owner played it, or a bot leads it since then.)
+            if (player && player->IsInWorld() && !entry.watched)
+                StartPlaceholderInPartyOfBots(player);
             continue;
+        }
+
+        if (player && entry.state == ManagedState::Controlled)
+        {
+            if (_placeholderPolicy && _placeholderPolicy(guid))
+            {
+                entry.placeholderForRun = true;
+                continue;
+            }
+            // (After a dungeon run the character leaves the bots' party, below.)
+            if (!entry.placeholderForRun && IsInPartyOfBots(player))
+                continue;
+        }
 
         // Nobody needs it any more (the dungeon group is over, the character left it). Out of the bots' party first:
         // a party member without an AI is the master of every bot in it for playerbots.

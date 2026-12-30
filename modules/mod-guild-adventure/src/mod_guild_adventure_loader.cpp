@@ -28,6 +28,7 @@ void AddGuildAdventurePoisonsScripts();
 void AddGuildAdventurePerfScripts();
 void AddGuildAdventureRaidScripts();
 void AddGuildAdventureRaidTraceScripts();
+void AddGuildAdventureRaidPreparationScripts();
 void AddGuildAdventureFightProfileScripts();
 void AddGuildAdventureStatWeightsScripts();
 void AddGuildAdventureGlyphScripts();
@@ -82,6 +83,7 @@ void Addmod_guild_adventureScripts()
     // Raid mechanics the core leaves out (Poisonous Blood of Hakkar's Sons; OrderDungeons.cpp).
     AddGuildAdventureRaidScripts();
     AddGuildAdventureRaidTraceScripts();
+    AddGuildAdventureRaidPreparationScripts();
     // Fight profiles: the bots' combat logic as profiles (FightProfiles.h, docs/fight-profiles.md).
     AddGuildAdventureFightProfileScripts();
     // Configurable gear stat weights (.ga statweights, StatWeights.h).

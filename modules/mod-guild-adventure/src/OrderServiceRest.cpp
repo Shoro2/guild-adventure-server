@@ -560,7 +560,9 @@ void OrderService::TrackFight(Player* player, BotRuntime& rt)
     constexpr uint32 MeleeNudgeCooldownMs = 3 * IN_MILLISECONDS;
     static std::unordered_map<ObjectGuid, uint32> sMeleeNudgeAt;
     bool unreachableMelee = false;
-    if (held && !foeHurt && !rt.escape.active && !player->IsInFlight() && !player->IsNonMeleeSpellCast(false) &&
+    // (Not who stands where a raid's own step holds it: this sent the melee out from behind Sapphiron's ice block every three
+    // seconds, and a tank was on its way back when his breath came, 2026-12-29.)
+    if (held && !foeHurt && !rt.escape.active && !BotDriver::IsAIPaused(player) && !player->IsInFlight() && !player->IsNonMeleeSpellCast(false) &&
         !player->isMoving() && !player->HasUnitState(UNIT_STATE_ROOT | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED |
             UNIT_STATE_FLEEING | UNIT_STATE_CONTROLLED) &&
         BotDriver::FightsInMelee(player) && !held->IsInEvadeMode() && player->IsValidAttackTarget(held))
@@ -923,7 +925,10 @@ void OrderService::StepPotion(Player* player, BotRuntime& rt, bool raidManaWindo
     Settings const settings = sBotSettings.For(player);
     uint8 const health = HealthPercent(player);
     uint8 const mana = ManaPercent(player);
-    bool const forHealth = settings.potionBelowHealth && health < settings.potionBelowHealth;
+    // (Patchwerk's tanks keep their one potion for the armor: 1500 health once against 1000 off every strike for two minutes.)
+    BotDriver::DungeonCombatHold hold;
+    bool const forArmor = BotDriver::GetDungeonCombatHold(player, hold) && hold.keepShieldWall && sRoleService.GetRole(player->GetGUID()) == DungeonRole::Tank;
+    bool const forHealth = settings.potionBelowHealth && (health < settings.potionBelowHealth || player->GetHealth() < rt.drinkBelow) && !forArmor;
     // Mana: only while the fight still needs it (the rest's drink does the rest), and not into a running cast.
     // Healers and dungeon/raid bots rarely hold a hostile victim directly, so check engaged foes on group members too.
     auto fightStillLive = [&]() -> bool
@@ -1089,6 +1094,45 @@ void OrderService::StepPotion(Player* player, BotRuntime& rt, bool raidManaWindo
         LOG_INFO(ActivityLog, "activity: {} drank {} in its fight ({} at {}%)", rt.name, name, forHealth ? "health" : "mana",
             uint32(forHealth ? health : mana));
     }
+}
+
+void OrderService::StepTankPotion(Player* player, BotRuntime& rt)
+{
+    // The one potion of the fight goes into armour: of a boss's blows the healers cannot answer two in one second. (Emperor
+    // Vek'nilash took 11387 from a tank of 7719 health in 1.1 s, its own cooldowns all spent, 2026-12-26.)
+    constexpr uint32 LookMs = 1000;
+    constexpr uint32 NoneMs = 60 * IN_MILLISECONDS;
+    constexpr float BossAbovePct = 20.0f;
+    uint32 const now = getMSTime();
+    if (now < rt.nextTankPotion || !player->IsInCombat() || !player->IsAlive() || !player->FindMap() || !player->GetMap()->IsRaid())
+        return;
+    rt.nextTankPotion = now + LookMs;
+    // (Not while the last one works: one drunk a minute before the pull ran out for good halfway through Patchwerk.)
+    constexpr uint32 GreaterStoneshield = 17540;
+    if (player->GetLastPotionId() || player->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING) ||
+        player->HasAura(GreaterStoneshield) || sRoleService.GetRole(player->GetGUID()) != DungeonRole::Tank)
+        return;
+    bool const holds = std::any_of(player->getAttackers().begin(), player->getAttackers().end(), [&](Unit* attacker)
+    {
+        Creature* boss = attacker ? attacker->ToCreature() : nullptr;
+        return boss && (boss->IsDungeonBoss() || boss->isWorldBoss()) && boss->GetVictim() == player && boss->GetHealthPct() > BossAbovePct;
+    });
+    if (!holds)
+        return;
+    Item* const potion = StorageSupply::TakeOne(player, StorageSupply::Kind::ArmorPotion, "for the boss it tanks");
+    if (!potion)
+    {
+        rt.nextTankPotion = now + NoneMs;
+        return;
+    }
+    std::string const name = potion->GetTemplate()->Name1;
+    uint32 const entry = potion->GetEntry(), before = player->GetItemCount(entry);
+    UseOnSelf(player, potion, false, 0);
+    if (player->GetItemCount(entry) >= before)
+        return;
+    if (rt.fight.active)
+        rt.fight.potion = name;
+    LOG_INFO(ActivityLog, "activity: {} drank {} for the boss it tanks", rt.name, name);
 }
 
 void OrderService::StepSelfBuff(Player* player, BotRuntime& rt)

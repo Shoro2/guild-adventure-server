@@ -16,6 +16,7 @@
 #define MOD_GUILD_ADVENTURE_BOT_DRIVER_H
 
 #include "ObjectGuid.h"
+#include <initializer_list>
 #include <list>
 #include <memory>
 #include <source_location>
@@ -87,6 +88,11 @@ namespace GuildAdventure
         std::string ComplementTotems(Player* first, Player* second);
         // The spell mod-playerbots knows by a name for this bot ("throw", "shoot bow"), 0: none.
         uint32 SpellIdByName(Player* bot, std::string const& name);
+        // It knows that spell and could cast it at the target now, once its own cast under way is broken off: ready, in its
+        // range and sight, with the mana for it. (To ask before a heal is broken off for it.)
+        bool CouldCast(Player* bot, Unit* target, std::string const& name);
+        // Casts the first of these it knows, that is ready and that reaches the target. True when one was cast.
+        bool CastFirst(Player* bot, Unit* target, std::initializer_list<char const*> names);
 
         // True if the bot's non-combat engine matches the profile (cheap; checked every planner tick).
         bool HasProfile(Player* bot, StrategyProfile profile);
@@ -231,6 +237,9 @@ namespace GuildAdventure
         // state changes).
         // (The caller's place is kept for a pause of 3 s or more, so AIState can name who holds the AI.)
         void PauseAI(Player* bot, uint32 ms, std::source_location where = std::source_location::current());
+        // The bot's own rotation spends no stun for a while: its raid needs them at a moment of its own.
+        void HoldStuns(Player const* bot, uint32 durationMs);
+        bool StunsHeld(Player const* bot);
         // True while the module itself holds this bot's AI paused (PauseAI).
         bool IsAIPaused(Player const* bot);
         // True while Bloodlord Mandokir (11382, Zul'Gurub) is actively watching this bot with Threatening Gaze (24314),
@@ -259,6 +268,14 @@ namespace GuildAdventure
 
         // Unified combat ground-hazard descriptor (hostile DynamicObjects, damage Traps, pulsing trigger NPCs like
         // Viscidus's Toxic Slime, active channeled self-AoEs, plus short-term 2.5 s memory across repulse gaps).
+        // An exploding Anubisath (Defender, Guardian): its fire reaches 20 yd and the target's own reach, its Shadow Storm
+        // whoever is 25 yd off or more.
+        constexpr float ExplodeYards = 21.3f;
+        constexpr float ShadowStormFrom = 25.0f;
+        // How far a member still gets before that burst (6 s into an aura of 7 s that everybody sees), a second kept in
+        // hand.
+        float ExplodeRunYards(Player* member, Unit* burster);
+
         struct CombatHazard
         {
             float x = 0.0f;
@@ -267,6 +284,7 @@ namespace GuildAdventure
             float radius = 0.0f;
             bool persistent = false; // persistent ground AoE / trap / pulsing slime (tank should drag boss away)
             bool fromPlayer = false; // cast by a player / MC'd raid member (step out personally, never drag a boss for it)
+            float outer = 0.0f;              // > 0: farther off than this something else reaches (an Anubisath's Shadow Storm)
         };
         bool CrossesLiveHazard(Player* bot, PathGenerator const& path, bool usesPath, float x, float y, float z);
         std::vector<CombatHazard> CollectCombatHazards(Player* bot, float range = 35.0f);
@@ -274,6 +292,9 @@ namespace GuildAdventure
         bool IsPointInCombatHazard(float x, float y, float z, std::vector<CombatHazard> const& hazards, float margin = 1.5f);
         bool FindSafeSpotFromHazards(Player* bot, std::vector<CombatHazard> const& hazards,
             float& outX, float& outY, float& outZ, float margin = 2.0f, bool tankDrag = false, Unit const* dragTarget = nullptr);
+        // For who is cornered (FindSafeSpotFromHazards finds no clean way): the free spot with the fewest yards through the
+        // hazards on the way to it.
+        bool FindWayThroughHazards(Player* bot, std::vector<CombatHazard> const& hazards, float& outX, float& outY, float& outZ);
         bool FindSafeMeleeSpot(Player* bot, Unit const* target, std::vector<CombatHazard> const& hazards,
             float& outX, float& outY, float& outZ, float margin = 1.5f);
         void SetTankHazardDrag(ObjectGuid botGuid, uint32 durationMs);
@@ -420,6 +441,16 @@ namespace GuildAdventure
             bool holdBreathPosition = false;
             bool holdLabDoor = false;
             bool holdLabRamp = false;
+            bool keepsWarder = false;        // a tank with one foe of its own (an Anubisath Warder, one of the Skerams) and nothing else
+            bool holdLine = false;           // a raid line (the Qiraji packs): the member keeps the place it is given
+            bool standClose = false;         // its place is within its foe's reach: it does not back away
+            bool givenPlace = false;         // the raid's step has a place for everybody, out of every ground effect
+            bool givenTarget = false;        // and says whom everybody fights
+            bool keepTaunt = false;          // Gothik: this tank takes him the moment he comes down, its taunt is for him
+            bool noSacrifice = false;        // Gluth: no share of the tank's Decimate for a paladin
+            bool keepShieldWall = false;     // Patchwerk: the tanks need it in his frenzy, the step casts it
+            bool noAreaTaunt = false;        // a Qiraji pack is dealt to the raid's tanks: none of them takes all of it
+            bool keepInterrupts = false;     // C'Thun's second phase: the long interrupts are for the Giant Eye Tentacles
             bool holdRaidFlank = false;
             bool leadSuppression = false;
             bool holdBroodlordGate = false;
@@ -432,6 +463,7 @@ namespace GuildAdventure
             bool avoidFriendlyFire = false;
             bool avoidOhgan = false;
             bool holdPackAoe = false;
+            bool mindTaker = false;          // a foe of the fight takes minds: no Immolation Aura, nobody can break it off
             // Immutable across the world planner and the map AI. A new
             // attacker can require a hold even after the initial pull.
             bool waitForPack = false;

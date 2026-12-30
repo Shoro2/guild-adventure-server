@@ -68,7 +68,9 @@ leader and on every bot.
   their skill, zone, order, state, XP) with **View** and **Play** buttons per bot, free slots and the next locked slot step. The
   role is bright when you gave the bot a dungeon role and grey when it comes from its levelling talents; a benched bot
   shows its gear level of when it was last seen, in grey; the row's tooltip lists every profession with skill and cap;
-  the search also finds professions and roles ("mining", "tank").
+  the search also finds professions and roles ("mining", "tank"). **Order several...** (`UI/BulkOrders.lua`) ticks bots
+  and sends them one `ORDER_SET` after the other, the next one when the server has answered; bots on a dungeon run or a
+  dungeon, farm or follow order are left out unless ticked by hand.
 - **Bot detail** (click a roster row) — header with the bot's "why" line, Take control /
   Return, Bench / Activate; sub-tabs **Orders** (Autopilot, Idle, Follow, Level in zone with a
   level-aware zone picker, auto-advance, Autopilot limits), **Professions** (two primaries with

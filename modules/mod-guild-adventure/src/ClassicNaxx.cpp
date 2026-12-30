@@ -11,6 +11,7 @@
 #include "DBCStores.h"
 #include "GameObject.h"
 #include "GameObjectAI.h"
+#include "GameTime.h"
 #include "GuildAdventureConfig.h"
 #include "GuildAdventureSettings.h"
 #include "Log.h"
@@ -19,7 +20,11 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "ScriptMgr.h"
+#include "Spell.h"
 #include "SpellInfo.h"
+#include "SpellScript.h"
+#include "SpellScriptLoader.h"
+#include "ThreatManager.h"
 #include "World.h"
 #include <algorithm>
 #include <array>
@@ -191,6 +196,23 @@ namespace
         }
     }
 
+    // What a boss makes a raider do to itself or to the raid: the caster is a player, the spell is the boss's, and it is
+    // scaled like the others. (Maexxna's Web Wrap is cast by its victim: 2700 to 3100 a tick at level 60, a healer dead at
+    // the second, 2026-12-27.)
+    bool IsBossSpellOfPlayer(SpellInfo const* spellInfo)
+    {
+        switch (spellInfo ? spellInfo->Id : 0)
+        {
+            case 28622: // Maexxna Web Wrap
+            case 28206: // Grobbulus Mutagen Explosion
+            case 28062: // Thaddius Positive Charge
+            case 28085: // Thaddius Negative Charge
+                return true;
+            default:
+                return false;
+        }
+    }
+
     // Spell.dbc-verified Level-60 multipliers for WotLK-inflated Naxxramas spells on map 533.
     float ClassicNaxxSpellMultiplier(SpellInfo const* spellInfo, int32 rawDamage)
     {
@@ -218,10 +240,13 @@ namespace
 
             // Plague Quarter
             case 29214: return 0.40f; // Noth Wrath of the Plaguebringer (3.7k-4.3k -> ~1.5k-1.7k)
-            case 29998: return 0.40f; // Heigan Decrepit Fever (3.0k -> ~1.2k/tick)
+            case 29998: return 0.17f; // Heigan Decrepit Fever (3.0k -> ~510/tick, 500 at level 60)
             case 29371: return 0.55f; // Heigan Eruption (6.65k-7.35k -> ~3.65k-4.04k)
             case 30122: return 0.50f; // Heigan Plague Cloud (7.5k -> ~3.75k)
-            case 55594: return 0.67f; // Loatheb Deathbloom final tick (1.2k -> ~800)
+            // (Both together what his Poison Aura did at level 60, about 800 in half a minute. With 200 a second, a third of a
+            // raider's health each time, the raid had half its health left when the first Doom came, 2026-12-27.)
+            case 29865: return 0.40f; // Loatheb Deathbloom (200 -> 80/s)
+            case 55594: return 0.27f; // Loatheb Deathbloom final tick (1.2k -> ~320)
             case 29204: return 0.64f; // Loatheb Inevitable Doom (4.0k -> ~2.56k)
 
             // Military Quarter
@@ -249,7 +274,7 @@ namespace
             case 28241: return 0.40f; // Grobbulus Poison Cloud (2.8k-3.2k -> ~1.1k-1.3k)
             case 28137: return 0.40f; // Grobbulus Slime Stream (2.0k -> ~800)
             case 28099: return 0.40f; // Thaddius Tesla Shock (6.6k-8.4k -> ~2.6k-3.4k)
-            case 28135: return 0.45f; // Feugen Static Field (2.5k -> ~1.1k)
+            case 28135: return 0.10f; // Feugen Static Field (2.5k every 3 s; at level 60 500 every 6 s -> 250)
             case 28299: return 0.43f; // Thaddius Ball Lightning (17.5k-22.5k -> ~7.5k-9.7k)
             case 28167: return 0.46f; // Thaddius Chain Lightning (4.2k-4.8k -> ~1.9k-2.2k)
             case 28062: // Thaddius Positive Charge (4.5k -> ~2.0k)
@@ -257,7 +282,9 @@ namespace
             case 28433: return 0.22f; // Living Poison Explode (28.1k-31.9k -> ~6.2k-7.0k)
 
             // Frostwyrm Lair
-            case 28531: return 0.50f; // Sapphiron Frost Aura (1.2k -> ~600/2s)
+            // (At level 60 it was 600 every 2 s, and every raid stood there in frost resistance gear that took half of it. This
+            // raid has none and plays without: 600 would ask 12 000 healing a second for seven minutes.)
+            case 28531: return 0.25f; // Sapphiron Frost Aura (1.2k -> ~300/2s)
             case 55697: return 0.58f; // Sapphiron Tail Sweep (1.5k-2.5k -> ~870-1450)
             case 28547: return 0.40f; // Sapphiron Chill / Blizzard (3.5k-4.5k -> ~1.4k-1.8k)
             case 28542: return 0.50f; // Sapphiron Life Drain (2.2k-2.8k -> ~1.1k-1.4k)
@@ -384,7 +411,7 @@ namespace
         {
             if (!target || !target->FindMap() || target->GetMapId() != ClassicNaxxMapId || !IsClassicNaxxActive())
                 return;
-            if (attacker && attacker->IsPlayer())
+            if (attacker && attacker->IsPlayer() && !IsBossSpellOfPlayer(spellInfo))
                 return;
             if (damage <= 0)
                 return;
@@ -398,7 +425,7 @@ namespace
         {
             if (!target || !target->FindMap() || target->GetMapId() != ClassicNaxxMapId || !IsClassicNaxxActive())
                 return;
-            if (attacker && attacker->IsPlayer())
+            if (attacker && attacker->IsPlayer() && !IsBossSpellOfPlayer(spellInfo))
                 return;
             if (damage == 0)
                 return;
@@ -529,6 +556,105 @@ uint32 GuildAdventure::ClassicNaxxGameObjectLootId(uint32 goEntry, uint32 defaul
     return defaultLootId;
 }
 
+// 29371 Eruption (Heigan's floor) is cast by the fissures themselves, game objects without an owner: the core deals such
+// damage without asking ModifySpellDamageTaken, and at level 60 it killed at the first one (2026-12-27).
+class spell_ga_classic_naxx_eruption : public SpellScript
+{
+    PrepareSpellScript(spell_ga_classic_naxx_eruption);
+
+    void Scale()
+    {
+        Unit const* target = GetHitUnit();
+        if (target && target->GetMapId() == ClassicNaxxMapId && IsClassicNaxxActive() && GetHitDamage() > 0)
+            SetHitDamage(std::max(1, int32(GetHitDamage() * ClassicNaxxSpellMultiplier(GetSpellInfo(), GetHitDamage()))));
+    }
+
+    void Register() override
+    {
+        OnHit += SpellHitFn(spell_ga_classic_naxx_eruption::Scale);
+    }
+};
+
+// 41926 Hateful Strike (Patchwerk): at level 60 it goes to the one with the most health among the three highest on his threat
+// list, besides his victim, that stand within his reach, and comes every 1.2 s. The script of the later version, with ten
+// players' numbers, hit the second on the list every second, and nobody else as long as that one lived.
+class spell_ga_classic_naxx_hateful_strike : public SpellScript
+{
+    PrepareSpellScript(spell_ga_classic_naxx_hateful_strike);
+
+    static bool Active(Unit const* caster)
+    {
+        return caster && caster->GetMapId() == ClassicNaxxMapId && IsClassicNaxxActive() && caster->ToCreature();
+    }
+
+    SpellCastResult Skip()
+    {
+        // (Five of six.)
+        Unit* caster = GetCaster();
+        if (Active(caster) && caster->GetVictim() && GameTime::GetGameTime().count() % 6 == 0)
+            return SPELL_FAILED_DONT_REPORT;
+        return SPELL_CAST_OK;
+    }
+
+    void Choose(WorldObject*& target)
+    {
+        Unit* caster = GetCaster();
+        if (!Active(caster))
+            return;
+        constexpr uint32 Among = 3;
+        constexpr float ReachYards = 5.0f;
+        Unit* chosen = nullptr;
+        uint32 seen = 0;
+        for (ThreatReference const* ref : caster->GetThreatMgr().GetSortedThreatList())
+        {
+            Unit* one = ref->IsOffline() ? nullptr : ref->GetVictim();
+            if (!one || !one->IsPlayer() || !one->IsAlive() || one == caster->GetVictim() || !caster->IsWithinCombatRange(one, ReachYards))
+                continue;
+            if (!chosen || one->GetHealth() > chosen->GetHealth())
+                chosen = one;
+            if (++seen >= Among)
+                break;
+        }
+        if (chosen)
+            target = chosen;
+    }
+
+    void Register() override
+    {
+        OnCheckCast += SpellCheckCastFn(spell_ga_classic_naxx_hateful_strike::Skip);
+        OnObjectTargetSelect += SpellObjectTargetSelectFn(spell_ga_classic_naxx_hateful_strike::Choose, EFFECT_0, TARGET_UNIT_TARGET_ENEMY);
+    }
+};
+
+// 29234 Summon Spore (Loatheb): for forty players one every twelve seconds. The later version's script, made for ten, casts it
+// every 35 s: two more follow each of its casts.
+class spell_ga_classic_naxx_spores : public SpellScript
+{
+    PrepareSpellScript(spell_ga_classic_naxx_spores);
+
+    void More()
+    {
+        Creature* caster = GetCaster() ? GetCaster()->ToCreature() : nullptr;
+        // (Not after one of ours: these are cast without this flag.)
+        if (!caster || caster->GetMapId() != ClassicNaxxMapId || !IsClassicNaxxActive() ||
+            !GetSpell()->HasTriggeredCastFlag(TRIGGERED_IGNORE_SET_FACING))
+            return;
+        for (Milliseconds const after : { 11700ms, 23400ms })
+            caster->m_Events.AddEventAtOffset([caster]()
+            {
+                if (caster->IsAlive() && caster->IsInCombat())
+                    caster->CastSpell(caster, SummonSpore, TriggerCastFlags(TRIGGERED_FULL_MASK & ~TRIGGERED_IGNORE_SET_FACING));
+            }, after);
+    }
+
+    void Register() override
+    {
+        AfterCast += SpellCastFn(spell_ga_classic_naxx_spores::More);
+    }
+
+    static constexpr uint32 SummonSpore = 29234;
+};
+
 void AddGuildAdventureClassicNaxxScripts()
 {
     new ClassicNaxxWorldScript();
@@ -537,4 +663,7 @@ void AddGuildAdventureClassicNaxxScripts()
     new ClassicNaxxUnitScript();
     new ClassicNaxxLootScript();
     new ClassicNaxxPortalScript();
+    RegisterSpellScript(spell_ga_classic_naxx_eruption);
+    RegisterSpellScript(spell_ga_classic_naxx_hateful_strike);
+    RegisterSpellScript(spell_ga_classic_naxx_spores);
 }

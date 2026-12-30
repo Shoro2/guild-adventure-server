@@ -47,6 +47,7 @@
 #include "PathProbe.h"
 #include "Pet.h"
 #include "Player.h"
+#include "Professions.h"
 #include "QuestDef.h"
 #include "QuestPartners.h"
 #include "RiskModel.h"
@@ -226,6 +227,9 @@ namespace
     // The reward a member picks: the item playerbots rates best for it, else the one that sells for most.
     uint32 RewardChoice(Player* player, Quest const* quest)
     {
+        // Enchantments for its gear (a signet for the shoulders): the best for its role.
+        if (int32 const enchant = sProfessions.EnchantChoice(player, quest); enchant >= 0)
+            return uint32(enchant);
         // A tank or healer by its dungeon role: when no choice is an upgrade for levelling, the one that improves its
         // dungeon set most (levelling comes first).
         if (int32 const forRole = sRoleService.RewardChoice(player, quest); forRole >= 0)
@@ -355,12 +359,13 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
     // wherever it stands. Evaluated BEFORE the meeting/rejoining block so members already in rejoinFar drop their
     // cross-continent voyage/flight immediately instead of hitting the early `if (meeting) return;` and chaining new
     // ships and multi-hop flights after the raid starts (2026-12-13 BWL prep).
-    bool const leaderTakesItIn = following && GetSettings().dungeonsTeleport && !leader->GetMap()->IsDungeon() &&
+    // (Nor for one whose raid went in before it: it is taken in when it is free, StepRaidLatecomers.)
+    bool const leaderTakesItIn = following && GetSettings().dungeonsTeleport && (IsRaidLatecomer(bot.guid) || (!leader->GetMap()->IsDungeon() &&
         [&guild, leader]()
         {
             GuildBot const* leaderBot = guild.FindMember(leader->GetGUID());
             return leaderBot && leaderBot->order.type == OrderType::Dungeon;
-        }();
+        }()));
     squad.dungeonTeleportHold = leaderTakesItIn;
 
     // Quest partners (QuestPartners.h) and guild farm groups (Farming.h): a member that has not met its leader yet
@@ -580,7 +585,19 @@ void OrderService::UpdateSquad(AdventureGuild& guild, GuildBot& bot, Player* pla
             {
                 GuildAdventure::BotRuntime const* leaderRt = GetRuntime(leader->GetGUID());
                 return leaderRt && (leaderRt->dungeon.twinPlacesSince || leaderRt->dungeon.twinPulledAt ||
-                    !leaderRt->dungeon.twinSide.empty() || !leaderRt->dungeon.cthunSlot.empty());
+                    !leaderRt->dungeon.twinSide.empty() || !leaderRt->dungeon.cthunSlot.empty() || leaderRt->dungeon.qiraji.since ||
+                    // (A raid's tank out alone for its pull: the raid waits at the camp. From 35 yd on every member ran
+                    // after it once a second, and the pack came back among them, the Temple, 2026-12-26.)
+                    (leaderRt->pull.active && player->GetMap()->IsRaid()) ||
+                    // (And a raid's own step has sent everybody to a place: the half for Feugen's ramp turned round to the
+                    // leader on Stalagg's once a second, walked to and fro between the two, and forty died, 2026-12-27.)
+                    leaderRt->dungeon.thaddius.goAt || leaderRt->dungeon.horsemen.goAt || leaderRt->dungeon.gothik.goAt ||
+                    leaderRt->dungeon.patchwerk.crossAt || leaderRt->dungeon.patchwerk.since || leaderRt->dungeon.heigan.since ||
+                    leaderRt->dungeon.embalming.since || leaderRt->dungeon.slimeFight.stand || leaderRt->dungeon.poisonLanes.since ||
+                    leaderRt->dungeon.grobbulus.since || leaderRt->dungeon.gluth.since || leaderRt->dungeon.sapphiron.since ||
+                    leaderRt->dungeon.sapphironGround.since ||
+                    leaderRt->dungeon.kelthuzad.since || leaderRt->dungeon.anub.since || leaderRt->dungeon.loatheb.since ||
+                    leaderRt->dungeon.qirajiHold.returning);
             })();
         if (raidSplitFormation)
         {
@@ -1207,6 +1224,13 @@ void OrderService::RunSquadMember(AdventureGuild& /*guild*/, GuildBot& bot, Play
         player->StopMoving();
         player->GetMotionMaster()->Clear();
     }
+    if (IsRaidLatecomer(bot.guid))
+    {
+        DungeonPlan const* plan = leaderItr != _runtime.end() ? sDungeons.GetPlan(leaderItr->second.dungeon.id) : nullptr;
+        rt.why = Acore::StringFormat("Squad: its raid is in {} already, it follows {}", plan ? plan->name : "the raid",
+            player->IsInFlight() ? "after its flight" : "as soon as it is ready");
+        return;
+    }
     std::string const with = rt.squad.farmOrder ? Acore::StringFormat("{}, farm group for \"{}\"", leader->GetName(),
         FarmItemName(rt.squad.farmOrder)) :
         rt.squad.partnerQuest ? Acore::StringFormat("{}, its quest partner for \"{}\"", leader->GetName(),
@@ -1356,6 +1380,34 @@ void OrderService::KeepSquadGroup(Player* player, BotRuntime const& rt, Player* 
             "a bot rolls for what is an upgrade for it, the rest goes the loot filter's way)", master->GetName());
     }
     group->SendUpdate();
+}
+
+// A squad leader keeps its group for its squad, but only its own. After a raid it could still stand in the raid's group:
+// its members followed it there, the next raid took all of them along as members that play elsewhere, and the core gives
+// a character in a raid group no credit for the kills of a normal quest (Quests.IgnoreRaid = 0).
+bool OrderService::LeadsSquadInOldGroup(GuildBot const& bot, Player* player) const
+{
+    Group const* group = player->GetGroup();
+    if (!group || group->isBGGroup() || group->isBFGroup() || group->isLFGGroup())
+        return false;
+    ObjectGuid const head = group->GetLeaderGUID();
+    // A raid group without a raid run is what a run left behind, also when the squad leads it itself: the core cannot
+    // make a party of it again, so the squad forms a new one. (Not inside an instance: leaving the group there ends in
+    // the core's way out a minute later.)
+    if (Player* leader = ObjectAccessor::FindConnectedPlayer(head); leader && group->isRaidGroup() &&
+        sGuildBotHolder.IsAIPlayed(head) && !LeadsRaidRun(leader) && !player->GetMap()->IsDungeon())
+        return true;
+    // Its own group, one that a member of its squad leads, or the group of a run it belongs to.
+    if (head == bot.guid || sSquadService.GetLeader(head) == bot.guid || sSquadService.GetLeader(bot.guid) == head)
+        return false;
+    if (!ObjectAccessor::FindConnectedPlayer(head))
+        return false; // the core hands the lead on when its leader stays away
+    if (sGuildBotHolder.IsAIPlayed(head))
+        return true;
+    // The party of the character its owner plays by hand: only FOLLOW sits in it (Reconcile does not ask then). There
+    // mod-playerbots took the owner's character for the squad leader's master at every AI update, with a greeting.
+    AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(head);
+    return guild && guild->FindMember(bot.guid);
 }
 
 void OrderService::StepRejoinTravel(AdventureGuild& guild, GuildBot& bot, Player* player, BotRuntime& rt)
@@ -1527,6 +1579,16 @@ void OrderService::StepPartnerMeet(AdventureGuild& guild, GuildBot& bot, Player*
     Player* leader = ObjectAccessor::FindConnectedPlayer(rt.squad.leader);
     if (!leader || !leader->IsInWorld())
         return;
+    // A meeting point on a map the member has left (its leader sailed on, and it followed) is none any more. (The travel below
+    // does not use it there and hands the last stretch back here, which handed it to the travel again for its sake: the two
+    // called each other until the stack was full, and the server went down, 2026-12-27.)
+    if (rt.squad.meetAt && rt.squad.meetMap != player->GetMapId())
+    {
+        rt.squad.meetAt = false;
+        rt.squad.meetWaiting = false;
+        LOG_INFO(ActivityLog, "activity: {} gives up its meeting point at {}: it has left that map after its squad leader {}", bot.name,
+            rt.squad.meetName, leader->GetName());
+    }
     // A member far behind (or a farm-group member far from its leader) travels after its leader (ships, flights);
     // the last stretch comes back here.
     if (((rt.squad.rejoining && rt.squad.rejoinFar) || rt.squad.farmOrder) && (leader->GetMapId() != player->GetMapId() ||

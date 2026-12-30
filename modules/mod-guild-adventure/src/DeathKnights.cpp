@@ -387,7 +387,12 @@ std::string DeathKnights::Runeforge(Player* player)
     for (uint8 slot : { uint8(EQUIPMENT_SLOT_MAINHAND), uint8(EQUIPMENT_SLOT_OFFHAND) })
     {
         Item* weapon = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-        if (!weapon || weapon->GetTemplate()->Class != ITEM_CLASS_WEAPON || weapon->GetEnchantmentId(PERM_ENCHANTMENT_SLOT))
+        if (!weapon || weapon->GetTemplate()->Class != ITEM_CLASS_WEAPON)
+            continue;
+        // A rune stays. What an enchanter put on in its place does not.
+        if (uint32 const has = weapon->GetEnchantmentId(PERM_ENCHANTMENT_SLOT);
+            has && std::any_of(std::begin(RuneOrder), std::end(RuneOrder), [has](RuneSpell const& rune)
+                { SpellInfo const* info = sSpellMgr->GetSpellInfo(rune.spell); return info && EnchantOf(info) == has; }))
             continue;
 
         for (bool tankRunes : { true, false })

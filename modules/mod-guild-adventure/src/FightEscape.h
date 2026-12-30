@@ -51,6 +51,7 @@ namespace G3D
 }
 
 class Creature;
+class CreatureGroup;
 class Player;
 class Unit;
 struct CreatureTemplate;
@@ -78,6 +79,8 @@ namespace GuildAdventure
         // Whether a creature answers the call for help of ally against enemy: the core's Creature::CanAssistTo without
         // its look whether the creature sees the enemy, which a bot in stealth fails until its attack breaks the stealth.
         bool WouldAssist(Creature const* creature, Unit const* ally, Unit const* enemy);
+        // The formation called into combat when this particular creature engages, if any.
+        CreatureGroup const* AssistingFormation(Creature const* creature);
         // The level a creature of that kind and level is worth by its health and damage (an elite's strength for the
         // look-outs; the risk model weighs elites near a spot by it too).
         uint32 ThreatLevelOfKind(CreatureTemplate const* info, uint32 level);
@@ -205,6 +208,8 @@ namespace GuildAdventure
         // Water deeper than a character can sit down in to eat, drink or bandage itself.
         inline constexpr float RestWaterYards = 0.6f;
         bool TooWetToRest(Player const* player, float x, float y, float z);
+        // Whether slime (a liquid that hurts) lies at the place or, with `yards`, on a ring of that radius about it.
+        bool SlimeNear(Player const* player, float x, float y, float z, float yards = 0.0f);
 
         // A fight ended: foes = most attackers at once, foeLevel = the strongest, health and mana in percent.
         // What a fight against one ordinary foe that many levels above the bot (below it: negative) costs the bot, as
@@ -289,6 +294,9 @@ namespace GuildAdventure
         // calls it four times a second for every bot with a pull). CancelPull hands the bot back at once.
         // With stagingMs the tank is already forward. Require a ranged opener and a path back to camp.
         bool BeginPull(Player* player, BotRuntime& rt, Creature* target, float const* fightAt = nullptr, uint32 stagingMs = 0);
+        // A pull somebody else walks (a pack drawn round a bend to a raid): it only holds the group back.
+        bool BeginDraw(Player* player, BotRuntime& rt, Creature* target, float const* fightAt);
+        bool Drawing(BotRuntime const& rt);
         bool StepPull(Player* player, BotRuntime& rt);
         void CancelPull(Player* player, BotRuntime& rt, char const* why);
 

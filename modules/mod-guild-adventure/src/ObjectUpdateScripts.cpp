@@ -19,7 +19,7 @@
  *
  * The same stand-in for a second hook, PlayerScript::OnPlayerAfterUpdate: playerbots updates the AI of every player
  * that has one there. A placeholder AI (GuildBotHolder::StartPlaceholder: the owner plays a character by hand inside
- * a dungeon group of bots) must exist and never run: playerbots makes a party member without an AI the master of
+ * a party of bots) must exist and never run: playerbots makes a party member without an AI the master of
  * every bot in that party (PlayerbotAI::UpdateAIGroupMaster / FindNewMaster), which would take the group from its
  * tank. With the AI object there the owner's character counts as a bot for that rule; this file keeps its update
  * away, so nothing of the AI ever acts (GuildAdventure::IdleAI).
@@ -181,7 +181,7 @@ public:
 
         if (_afterUpdate->TakeOver())
             LOG_INFO("module", "mod-guild-adventure: playerbots' AI update runs through the module (a character its owner "
-                "plays by hand inside a dungeon group keeps a placeholder AI that never runs)");
+                "plays by hand inside a party of bots keeps a placeholder AI that never runs)");
         else
             LOG_ERROR("module", "mod-guild-adventure: playerbots' player script ({}) not found; a character its owner plays "
                 "by hand cannot be in a dungeon group of bots", PlayerbotsPlayerScriptName);

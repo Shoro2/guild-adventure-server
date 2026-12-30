@@ -11,10 +11,11 @@
  * only watches (its movement controls are locked, as under a fear effect), and the owner takes the controls back at
  * any time. No session changes and the client sees no loading screen either way.
  *
- * Placeholder AI (docs/take-control.md §5.14): a controlled character its owner plays by hand inside a dungeon group
- * of bots carries a PlayerbotAI that never runs. playerbots makes a party member without an AI the master of every
- * bot in the party; with the placeholder the owner's character counts as a bot for that rule and the group keeps
- * following its tank. For the module such a character is not AI-played (BotDriver::GetAI returns nullptr).
+ * Placeholder AI (docs/take-control.md §5.14): a controlled character its owner plays by hand inside a party of bots
+ * (a dungeon group, a levelling squad) carries a PlayerbotAI that never runs. playerbots makes a party member without
+ * an AI the master of every bot in the party; with the placeholder the owner's character counts as a bot for that rule
+ * and the group keeps following its own leader. For the module such a character is not AI-played (BotDriver::GetAI
+ * returns nullptr).
  *
  * Design: docs/take-control.md §4.2 (home sessions), §5.1 (primitives), invariants I1-I5.
  * Everything here runs on the world thread, outside map updates (I5).
@@ -137,11 +138,17 @@ public:
     // client session that is played by hand (not watched; the leader the owner logged into gets its entry here, as in
     // StartWatch); it gets a PlayerbotAI that playerbots never updates. Nothing changes for the client. Call it before
     // the character joins a party of bots. StopPlaceholder removes it (the character must be out of that party).
-    // The policy says which controlled characters need one (OrderService: a member of a dungeon group); the holder
-    // asks it when a character comes into its owner's hands (TakeFromAI, the end of watch mode) and, every tick, for
-    // the characters that have one: without the need the character leaves the bots' party and the placeholder goes.
+    // Two kinds of characters need one: a member of a dungeon group (the policy, OrderService), and a character in a
+    // party that a guild bot leads (IsInPartyOfBots: a levelling squad, or what a run left behind). The holder looks
+    // when a character comes into its owner's hands (TakeFromAI, the end of watch mode) and every tick: without the
+    // need the character leaves the bots' party and the placeholder goes.
+    // Without it the bots of a squad took the owner's character for their master at every AI update, greeted it ("Hi")
+    // and lost their strategies, and the order planner set them back to their squad leader each time.
     bool StartPlaceholder(Player* player);
     bool StopPlaceholder(Player* player);
+    // For the leader its owner logged into from the character screen: it may have no entry yet, so the tick does not see
+    // it (OrderService::StepGuild asks for it).
+    void StartPlaceholderInPartyOfBots(Player* player);
     [[nodiscard]] bool HasPlaceholder(ObjectGuid guid) const;
     void SetPlaceholderPolicy(std::function<bool(ObjectGuid)> wants) { _placeholderPolicy = std::move(wants); }
 
@@ -224,6 +231,7 @@ private:
 
         // Placeholder AI (state Controlled only, never together with watched)
         bool placeholder = false;
+        bool placeholderForRun = false;      // for a dungeon run: at its end the character leaves the bots' party
     };
 
     static WorldSession* CreateHomeSession(uint32 accountId);
@@ -238,8 +246,10 @@ private:
     void UpdateWatchLocks();
     // Removes the placeholder AI of 'player' (nullptr: the character is gone, only the mark goes).
     void EndPlaceholder(ObjectGuid guid, Player* player, Entry& entry);
-    // Placeholders nobody needs any more: out of the bots' party, then the AI goes.
+    // Starts the placeholders that are missing. Those nobody needs any more: out of the bots' party, then the AI goes.
     void UpdatePlaceholders();
+    [[nodiscard]] bool IsInPartyOfBots(Player const* player) const;
+    [[nodiscard]] bool NeedsPlaceholder(Player const* player) const;
     [[nodiscard]] bool WantsMaster(ObjectGuid guid, Entry const& entry) const;
 
     std::unordered_map<ObjectGuid, Entry> _entries;

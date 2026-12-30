@@ -40,6 +40,24 @@ index 29f03f033..a4ed80ae5 100644
  #
  #    MoveMaps.Enable
  #        Description: Enable/Disable pathfinding using mmaps - recommended.
+diff --git a/src/server/game/Entities/Creature/Creature.cpp b/src/server/game/Entities/Creature/Creature.cpp
+index ce0dc8401..210e07289 100644
+--- a/src/server/game/Entities/Creature/Creature.cpp
++++ b/src/server/game/Entities/Creature/Creature.cpp
+@@ -3718,6 +3718,13 @@ void Creature::SetCannotReachTarget(ObjectGuid const& cannotReach)
+     if (cannotReach == m_cannotReachTarget)
+         return;
+ 
++    // GuildAdventure: CP-21 - a creature that has its target within melee range and in sight has reached it, whatever the path
++    // finder says about the last yard. Heigan the Unclean stood 1.6 yards from a tank that had just stopped, could not be hurt
++    // for ten seconds and got all his health back (Creature::Update regenerates who cannot reach its target).
++    if (cannotReach)
++        if (Unit* target = ObjectAccessor::GetUnit(*this, cannotReach); target && IsWithinMeleeRange(target) && IsWithinLOSInMap(target))
++            return;
++
+     m_cannotReachTarget = cannotReach;
+ 
+     if (cannotReach)
 diff --git a/src/server/game/Entities/Object/Object.cpp b/src/server/game/Entities/Object/Object.cpp
 index 89c9cf410..00cf06459 100644
 --- a/src/server/game/Entities/Object/Object.cpp
@@ -301,7 +319,7 @@ index 000000000..ba4ea78d1
 +}
 +#endif
 diff --git a/src/server/game/Entities/Unit/Unit.cpp b/src/server/game/Entities/Unit/Unit.cpp
-index f65662ac9..b65f88515 100644
+index f65662ac9..e9d170527 100644
 --- a/src/server/game/Entities/Unit/Unit.cpp
 +++ b/src/server/game/Entities/Unit/Unit.cpp
 @@ -16,6 +16,7 @@
@@ -382,6 +400,34 @@ index f65662ac9..b65f88515 100644
      SetSpeed(mtype, speed, forced);
  }
  
+@@ -12716,6 +12738,10 @@ void Unit::StopMoving()
+     if (movespline->Finalized())
+         return;
+ 
++    // GuildAdventure: see MoveSplineInit::Stop
++    if (movespline->IsThrown() && IsPlayer() && ToPlayer()->GetSession() && ToPlayer()->GetSession()->IsHeadless())
++        return;
++
+     // Update position now since Stop does not start a new movement that can be updated later
+     if (movespline->HasStarted())
+         UpdateSplinePosition();
+@@ -15065,6 +15091,16 @@ void Unit::UpdateObjectVisibility(bool forced, bool /*fromUpdate*/)
+ 
+ void Unit::KnockbackFrom(float x, float y, float speedXY, float speedZ)
+ {
++    // GuildAdventure: CP-20 - a negative speed throws towards the point (Maexxna's Web Wrap throws onto the wall of her
++    // cave). A client reads it that way, the server's own flight and a bot's took it for no speed at all: the webbed raider
++    // came down in the middle of its raid.
++    if (speedXY < 0.0f)
++    {
++        x = 2.0f * GetPositionX() - x;
++        y = 2.0f * GetPositionY() - y;
++        speedXY = -speedXY;
++    }
++
+     Player* player = ToPlayer();
+     if (!player)
+     {
 diff --git a/src/server/game/Handlers/CharacterHandler.cpp b/src/server/game/Handlers/CharacterHandler.cpp
 index 7763ac8d2..c228633ac 100644
 --- a/src/server/game/Handlers/CharacterHandler.cpp
@@ -442,26 +488,279 @@ index ba4c57ed8..9d0fa1896 100644
          if (_updatableObjectListRecheckTimer.Passed())
          {
 diff --git a/src/server/game/Movement/MotionMaster.cpp b/src/server/game/Movement/MotionMaster.cpp
-index 5ac302288..230f20ba5 100644
+index 5ac302288..e9f103a48 100644
 --- a/src/server/game/Movement/MotionMaster.cpp
 +++ b/src/server/game/Movement/MotionMaster.cpp
-@@ -26,6 +26,7 @@
+@@ -16,6 +16,8 @@
+  */
+ 
+ #include "MotionMaster.h"
++#include "DetourNavMeshQuery.h"
++#include "MapCollisionData.h"
+ #include "ConfusedMovementGenerator.h"
+ #include "Creature.h"
+ #include "CreatureAISelector.h"
+@@ -26,8 +28,10 @@
  #include "HomeMovementGenerator.h"
  #include "IdleMovementGenerator.h"
  #include "Log.h"
 +#include "Map.h"
  #include "MoveSpline.h"
  #include "MoveSplineInit.h"
++#include "PathGenerator.h"
  #include "Player.h"
-@@ -35,6 +36,7 @@
+ #include "PointMovementGenerator.h"
+ #include "RandomMovementGenerator.h"
+@@ -35,6 +39,11 @@
  #include "WaypointMgr.h"
  #include "WaypointMovementGenerator.h"
  #include "SmartScriptMgr.h"
 +#include "WorldSession.h"
++#include <algorithm>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
  
  inline MovementGenerator* GetIdleMovementGenerator()
  {
-@@ -627,7 +629,7 @@ void MotionMaster::MoveKnockbackFrom(float srcX, float srcY, float speedXY, floa
+@@ -617,6 +626,236 @@ void MotionMaster::MoveTakeoff(uint32 id, float x, float y, float z, float speed
+     MoveTakeoff(id, pos, speed, skipAnimation);
+ }
+ 
++namespace
++{
++    // GuildAdventure: whether one can walk from there. (Without a navmesh everywhere counts. The slope of a cave's wall is on
++    // the navmesh as steep ground, on which nobody stands: thrown raiders stuck there, 25 yd over their raid.)
++    bool OnNavMesh(Player const* player, float x, float y, float z)
++    {
++        dtNavMeshQuery const* query = const_cast<Map*>(player->GetMap())->GetMapCollisionData().GetMMapData().GetNavMeshQuery();
++        if (!query)
++            return true;
++        float const point[3] = { y, z, x };
++        float const extents[3] = { 1.5f, 3.0f, 1.5f };
++        dtQueryFilter filter;
++        filter.setIncludeFlags(NAV_GROUND | NAV_WATER);
++        filter.setExcludeFlags(0);
++        dtPolyRef poly = 0;
++        float nearest[3];
++        // (It finds polygons by their bounding box: the nearest point of one may lie far beside or below.)
++        return dtStatusSucceed(query->findNearestPoly(point, extents, &filter, &poly, nearest)) && poly &&
++            std::fabs(nearest[0] - point[0]) <= extents[0] && std::fabs(nearest[1] - point[1]) <= extents[1] &&
++            std::fabs(nearest[2] - point[2]) <= extents[2];
++    }
++
++    // GuildAdventure: the way a thrown player really flies. The server moves it along one parabola over the straight line to where
++    // it lands, and that line can lead through the rock. Thrown again in the middle of it, the next flight began inside the rock
++    // and went on through it: two tanks were impaled twice within 0.3 seconds and ended 66 yd away in another cave (2026-12-27).
++    // So the next flight begins where the first one really was at that moment.
++    struct HeadlessFlight
++    {
++        uint32 since = 0;
++        std::vector<std::pair<float, Position>> way; // the second of the flight, and where it is then
++        Position home;                               // the last place on the ground one can walk from
++    };
++    std::mutex headlessFlightsLock;
++    std::unordered_map<ObjectGuid, HeadlessFlight> headlessFlights;
++
++    // GuildAdventure: where a player whose client nobody runs comes down. A client flies the knockback against walls,
++    // ceilings and floors; the server's one ray along the ground knows none of them and, where it left the navmesh, took
++    // the terrain above a cave: an Impale in the tunnels of the Temple of Ahn'Qiraj (25 yd/s, 50 yd/s up) threw raiders
++    // 137 yd through the rock onto another floor. Gives the place, the time in the air and the height above the straight
++    // line to that place, and the highest point; false without a floor to come down on.
++    bool FlyHeadlessKnockback(Player const* player, float angle, float speedXY, float speedZ, Position& dest, float& seconds, float& apex, float& top)
++    {
++        constexpr float Step = 0.08f;
++        constexpr float MaxSeconds = 8.0f;
++        constexpr float Body = 0.5f;       // half the width of who flies
++        constexpr float FloorBelow = 80.0f;
++        constexpr float Climb = 1.0f;      // a floor so far above the feet is a slope, a higher one is a ledge over the head
++        Map const* map = player->GetMap();
++        auto const& tree = map->GetMapCollisionData().GetStaticTree();
++        float const height = player->GetCollisionHeight();
++        float const dirX = std::cos(angle), dirY = std::sin(angle);
++        Position const start = player->GetPosition();
++        Position from = start, home = start;
++        if (player->movespline->IsThrown() && !player->movespline->Finalized())
++        {
++            std::lock_guard<std::mutex> guard(headlessFlightsLock);
++            if (auto const flight = headlessFlights.find(player->GetGUID()); flight != headlessFlights.end() && !flight->second.way.empty())
++            {
++                float const second = float(getMSTimeDiff(flight->second.since, getMSTime())) / 1000.0f;
++                auto const& way = flight->second.way;
++                auto const at = std::find_if(way.begin(), way.end(), [second](auto const& point) { return point.first >= second; });
++                from = at == way.end() ? way.back().second : at->second;
++                home = flight->second.home;
++            }
++        }
++        float x = from.GetPositionX(), y = from.GetPositionY(), z = from.GetPositionZ() + 0.1f;
++        float hx, hy, hz;
++        float along = speedXY;
++        std::vector<Position> flown;
++        std::vector<std::pair<float, Position>> way;
++        for (seconds = 0.0f; seconds < MaxSeconds; seconds += Step)
++        {
++            float nextX = x + dirX * along * Step, nextY = y + dirY * along * Step;
++            if (along > 0.0f)
++                for (float const at : { 0.7f, height * 0.9f })
++                    if (tree.GetObjectHitPos(x, y, z + at, nextX + dirX * Body, nextY + dirY * Body, z + at, hx, hy, hz, 0.0f))
++                    {
++                        along = 0.0f;
++                        break;
++                    }
++            float floor = along > 0.0f ? map->GetHeight(player->GetPhaseMask(), nextX, nextY, z + Climb, true, FloorBelow) : INVALID_HEIGHT;
++            if (floor <= INVALID_HEIGHT)
++            {
++                along = 0.0f; // against a wall, or into the rock beside the cave: straight down from here
++                nextX = x;
++                nextY = y;
++                floor = map->GetHeight(player->GetPhaseMask(), x, y, z + Climb, true, FloorBelow);
++                if (floor <= INVALID_HEIGHT)
++                    return false;
++            }
++            float nextZ = z + speedZ * Step;
++            speedZ -= Movement::gravity * Step;
++            if (nextZ > z && tree.GetObjectHitPos(nextX, nextY, z + Climb, nextX, nextY, nextZ + height, hx, hy, hz, 0.0f))
++            {
++                nextZ = std::max(z, hz - height - 0.1f);
++                speedZ = 0.0f;
++            }
++            x = nextX;
++            y = nextY;
++            z = nextZ;
++            if (z <= floor && speedZ < 0.0f)
++            {
++                z = floor;
++                seconds += Step;
++                break;
++            }
++            z = std::max(z, floor);
++            flown.emplace_back(x, y, z);
++            way.emplace_back(seconds + Step, flown.back());
++        }
++        // Too steep to stand on: it slides down, a yard at a time to the lowest ground beside it, until it can walk.
++        for (uint8 slid = 0; slid < 40 && !OnNavMesh(player, x, y, z); ++slid)
++        {
++            float lowX = x, lowY = y, lowZ = z - 0.1f;
++            for (uint8 side = 0; side < 16; ++side)
++            {
++                float const towards = float(side) * float(M_PI) / 8.0f;
++                float const px = x + std::cos(towards), py = y + std::sin(towards);
++                if (tree.GetObjectHitPos(x, y, z + Climb, px, py, z + Climb, hx, hy, hz, 0.0f))
++                    continue;
++                float const floor = map->GetHeight(player->GetPhaseMask(), px, py, z + Climb, true, FloorBelow);
++                if (floor > INVALID_HEIGHT && floor < lowZ)
++                {
++                    lowX = px;
++                    lowY = py;
++                    lowZ = floor;
++                }
++            }
++            if (lowX == x && lowY == y)
++                break;
++            flown.emplace_back(x, y, z);
++            way.emplace_back(seconds, flown.back());
++            seconds += std::max(0.06f, (z - lowZ) / 15.0f);
++            x = lowX;
++            y = lowY;
++            z = lowZ;
++        }
++        // A ledge without a short way back: a player jumps down from there. (One tank stood ninety seconds on a ledge 25 yd
++        // over its raid until what had followed it up the ramp killed it.)
++        constexpr float WayBack = 60.0f;
++        constexpr uint8 WaysTried = 24;
++        constexpr float Jump = 2.6f;       // the feet at a jump's height, and a step
++        // (Thrown again in the air, the way back is the one to where it last stood: any ledge was good enough otherwise. A tank and a
++        // death knight ended on one 54 yd over their raid, 2026-12-27.)
++        bool const walkedBefore = OnNavMesh(player, home.GetPositionX(), home.GetPositionY(), home.GetPositionZ());
++        auto wayBack = [&](float fromX, float fromY, float fromZ)
++        {
++            if (!walkedBefore)
++                return true;
++            PathGenerator path(player);
++            return path.CalculatePath(fromX, fromY, fromZ, home.GetPositionX(), home.GetPositionY(), home.GetPositionZ(), false) &&
++                path.GetPathType() == PATHFIND_NORMAL && path.getPathLength() < WayBack;
++        };
++        bool const slope = !OnNavMesh(player, x, y, z);
++        if (slope || (z > home.GetPositionZ() + 2.0f && !wayBack(x, y, z)))
++        {
++            bool off = false;
++            uint8 tried = 0;
++            for (float yards = 2.0f; yards < 24.0f && !off && tried < WaysTried; yards += 2.0f)
++                for (uint8 side = 0; side < 16 && !off && tried < WaysTried; ++side)
++                {
++                    float const towards = angle + (side % 2 ? 1.0f : -1.0f) * float((side + 1) / 2) * float(M_PI) / 8.0f;
++                    float const px = x + std::cos(towards) * yards, py = y + std::sin(towards) * yards;
++                    // (Out of a hollow in the rock it jumps.)
++                    float over = z + Climb;
++                    if (tree.GetObjectHitPos(x, y, over, px, py, over, hx, hy, hz, 0.0f))
++                    {
++                        over = z + Jump;
++                        if (!slope || tree.GetObjectHitPos(x, y, z + Climb, x, y, over + height, hx, hy, hz, 0.0f) ||
++                            tree.GetObjectHitPos(x, y, over, px, py, over, hx, hy, hz, 0.0f))
++                            continue;
++                    }
++                    float const floor = map->GetHeight(player->GetPhaseMask(), px, py, over, true, FloorBelow);
++                    if (floor <= INVALID_HEIGHT || floor > z - (slope ? 0.0f : 1.5f) || !OnNavMesh(player, px, py, floor))
++                        continue;
++                    ++tried;
++                    if (!wayBack(px, py, floor))
++                        continue;
++                    flown.emplace_back(x, y, z);
++                    way.emplace_back(seconds, flown.back());
++                    seconds += 0.4f + std::sqrt(2.0f * std::max(z - floor, 0.0f) / float(Movement::gravity));
++                    x = px;
++                    y = py;
++                    z = floor;
++                    off = true;
++                }
++        }
++        dest.Relocate(x, y, z);
++        way.emplace_back(seconds, dest);
++        {
++            std::lock_guard<std::mutex> guard(headlessFlightsLock);
++            HeadlessFlight& flight = headlessFlights[player->GetGUID()];
++            flight.since = getMSTime();
++            flight.way = std::move(way);
++            flight.home = home;
++        }
++        apex = 0.0f;
++        top = start.GetPositionZ();
++        for (std::size_t i = 0; i < flown.size(); ++i)
++        {
++            top = std::max(top, flown[i].GetPositionZ());
++            float const t = float(i + 1) / float(flown.size() + 1);
++            apex = std::max(apex, flown[i].GetPositionZ() - (start.GetPositionZ() + t * (z - start.GetPositionZ())));
++        }
++        // What the server moves is one parabola over the straight line, not the way flown above: beside a wall or under a low
++        // ceiling it can lead through the rock, and a second knockback in the middle of it then began above the cave (a tank
++        // and a second one in the hall before Sartura landed 85 yd higher, 2026-12-27). It is lowered until it touches nothing.
++        for (uint8 tries = 0; tries < 12 && apex > 0.5f; ++tries, apex *= 0.75f)
++        {
++            constexpr uint8 Pieces = 16;
++            bool clear = true;
++            float fromX = start.GetPositionX(), fromY = start.GetPositionY(), fromZ = start.GetPositionZ() + height;
++            for (uint8 i = 1; i < Pieces && clear; ++i)
++            {
++                float const t = float(i) / float(Pieces);
++                float const toX = start.GetPositionX() + t * (x - start.GetPositionX());
++                float const toY = start.GetPositionY() + t * (y - start.GetPositionY());
++                float const toZ = start.GetPositionZ() + t * (z - start.GetPositionZ()) + 4.0f * t * (1.0f - t) * apex + height;
++                clear = !tree.GetObjectHitPos(fromX, fromY, fromZ, toX, toY, toZ, hx, hy, hz, 0.0f);
++                fromX = toX;
++                fromY = toY;
++                fromZ = toZ;
++            }
++            if (clear)
++                break;
++        }
++        return true;
++    }
++}
++
+ void MotionMaster::MoveKnockbackFrom(float srcX, float srcY, float speedXY, float speedZ,
+     bool allowClientControlled /*= false*/)
+ {
+@@ -627,19 +866,83 @@ void MotionMaster::MoveKnockbackFrom(float srcX, float srcY, float speedXY, floa
      if (speedXY <= 0.1f)
          return;
  
@@ -470,10 +769,47 @@ index 5ac302288..230f20ba5 100644
      float moveTimeHalf = speedZ / Movement::gravity;
      float dist = 2 * moveTimeHalf * speedXY;
      float max_height = -Movement::computeFallElevation(moveTimeHalf, false, -speedZ);
-@@ -635,6 +637,35 @@ void MotionMaster::MoveKnockbackFrom(float srcX, float srcY, float speedXY, floa
-     // Use a mmap raycast to get a valid destination.
-     _owner->MovePositionToFirstCollision(dest, dist, _owner->GetRelativeAngle(srcX, srcY) + float(M_PI));
  
+-    // Use a mmap raycast to get a valid destination.
+-    _owner->MovePositionToFirstCollision(dest, dist, _owner->GetRelativeAngle(srcX, srcY) + float(M_PI));
++    float velocity = speedXY;
++    float const away = _owner->GetRelativeAngle(srcX, srcY) + float(M_PI);
++    float seconds = 0.0f, top = 0.0f;
++    Player* flier = _owner->ToPlayer();
++    // GuildAdventure: see FlyHeadlessKnockback.
++    bool const headless = flier && speedZ > 0.0f && flier->IsInWorld() && flier->GetSession() && flier->GetSession()->IsHeadless() && !flier->GetTransport();
++    if (headless && FlyHeadlessKnockback(flier, away + flier->GetOrientation(), speedXY, speedZ, dest, seconds, max_height, top))
++    {
++        float const way = flier->GetExactDist(&dest);
++        // It falls like anybody else: a client's own report of its landing does this for a played character.
++        // (Thrown again in the air: only the last landing is one.)
++        constexpr uint8 LandingGroup = 0xCA;
++        flier->m_Events.CancelEventGroup(LandingGroup);
++        flier->m_Events.AddEventAtOffset([flier, top, dest, map = flier->GetMapId()]()
++        {
++            if (!flier->IsAlive() || !flier->IsInWorld() || flier->GetMapId() != map || flier->GetExactDist2d(&dest) > 12.0f ||
++                !flier->GetSession() || !flier->GetSession()->IsHeadless())
++                return;
++            MovementInfo landing;
++            landing.pos.Relocate(dest);
++            flier->SetFallInformation(0, top);
++            flier->HandleFall(landing);
++            flier->SetFallInformation(0, dest.GetPositionZ());
++            std::lock_guard<std::mutex> guard(headlessFlightsLock);
++            headlessFlights.erase(flier->GetGUID());
++        }, Milliseconds(uint32(std::max(seconds, 0.2f) * 1000.0f)), LandingGroup);
++        if (way < 0.3f)
++            return; // a wall at its back
++        velocity = std::max(way / std::max(seconds, 0.2f), 1.0f);
++        LOG_DEBUG("movement", "Knockback of {} on map {}: {:.0f} yd to ({:.1f}, {:.1f}, {:.1f}) in {:.1f} s, apex {:.1f}", flier->GetName(),
++            flier->GetMapId(), way, dest.GetPositionX(), dest.GetPositionY(), dest.GetPositionZ(), seconds, max_height);
++    }
++    else if (headless && flier->GetMap()->IsDungeon())
++        return; // GuildAdventure: nothing to come down on: the ray along the ground would lead through the rock
++    else
++        // Use a mmap raycast to get a valid destination.
++        _owner->MovePositionToFirstCollision(dest, dist, away);
++
 +    // GuildAdventure: a headless client cannot collide with ceilings locally.
 +    // The ground ray only checks the landing. Fit the spline's 4t(1-t)
 +    // elevation to the actual static headroom along that same segment.
@@ -502,10 +838,16 @@ index 5ac302288..230f20ba5 100644
 +            LOG_DEBUG("movement", "Knockback ceiling on map {} for {}: apex {} -> {}, distance {}",
 +                player->GetMapId(), player->GetName(), original, max_height, start.GetExactDist2d(&dest));
 +    }
-+
+ 
      Movement::MoveSplineInit init(_owner);
      init.MoveTo(dest.GetPositionX(), dest.GetPositionY(), dest.GetPositionZ());
      init.SetParabolic(max_height, 0);
+     init.SetOrientationFixed(true);
+-    init.SetVelocity(speedXY);
++    init.SetVelocity(velocity);
+ 
+     // Do not mutate an active fleeing/confused movement generator,
+     // doing so breaks the movement upon landing from the knockback
 diff --git a/src/server/game/Movement/MovementGenerators/PathGenerator.cpp b/src/server/game/Movement/MovementGenerators/PathGenerator.cpp
 index c2332e914..1a9e3e43b 100644
 --- a/src/server/game/Movement/MovementGenerators/PathGenerator.cpp
@@ -573,7 +915,7 @@ index 994babe1e..44e5d827d 100644
          {
              if (!unit->movespline->Finalized())
 diff --git a/src/server/game/Movement/MovementGenerators/TargetedMovementGenerator.cpp b/src/server/game/Movement/MovementGenerators/TargetedMovementGenerator.cpp
-index 2c9f30957..82e28c9bd 100644
+index 2c9f30957..045e01e80 100644
 --- a/src/server/game/Movement/MovementGenerators/TargetedMovementGenerator.cpp
 +++ b/src/server/game/Movement/MovementGenerators/TargetedMovementGenerator.cpp
 @@ -21,6 +21,7 @@
@@ -607,6 +949,83 @@ index 2c9f30957..82e28c9bd 100644
      if (cOwner)
      {
          cOwner->SetCannotReachTarget();
+@@ -317,6 +334,12 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
+             i_leashExtensionTimer.Reset(cOwner->GetAttackTime(BASE_ATTACK));
+     }
+ 
++    // GuildAdventure: CP-21 - nor does a creature stay out of reach once its target has come up to it. The path had failed while the
++    // target was away, then it stood in melee range, so no new path was asked for: Princess Huhuran struck her tank for twenty
++    // seconds and evaded everything the raid did.
++    if (cOwner && cOwner->CanNotReachTarget() && cOwner->IsWithinMeleeRange(target) && cOwner->IsWithinLOSInMap(target))
++        cOwner->SetCannotReachTarget();
++
+     if (m_currentMode == CHASE_MODE_DISTANCING)
+         return true;
+ 
+diff --git a/src/server/game/Movement/Spline/MoveSpline.h b/src/server/game/Movement/Spline/MoveSpline.h
+index 2261f47f7..2bae51d93 100644
+--- a/src/server/game/Movement/Spline/MoveSpline.h
++++ b/src/server/game/Movement/Spline/MoveSpline.h
+@@ -118,6 +118,7 @@ namespace Movement
+         [[nodiscard]] bool Finalized() const { return splineflags.done; }
+         [[nodiscard]] bool isCyclic() const { return splineflags.cyclic; }
+         [[nodiscard]] bool isFalling() const { return splineflags.falling; }
++        [[nodiscard]] bool IsThrown() const { return splineflags.parabolic && !splineflags.done; } // GuildAdventure: in the air
+         [[nodiscard]] bool isBoarding() const { return splineflags.transportEnter || splineflags.transportExit; }
+         [[nodiscard]] Vector3 FinalDestination() const { return Initialized() ? spline.getPoint(spline.last()) : Vector3(); }
+         [[nodiscard]] Vector3 CurrentDestination() const { return Initialized() ? spline.getPoint(point_Idx + 1) : Vector3(); }
+diff --git a/src/server/game/Movement/Spline/MoveSplineInit.cpp b/src/server/game/Movement/Spline/MoveSplineInit.cpp
+index d28b07425..961411d15 100644
+--- a/src/server/game/Movement/Spline/MoveSplineInit.cpp
++++ b/src/server/game/Movement/Spline/MoveSplineInit.cpp
+@@ -19,10 +19,12 @@
+ #include "MoveSpline.h"
+ #include "MovementPacketBuilder.h"
+ #include "Opcodes.h"
++#include "Player.h"
+ #include "Transport.h"
+ #include "Unit.h"
+ #include "Vehicle.h"
+ #include "WorldPacket.h"
++#include "WorldSession.h"
+ #include "Log.h"
+ 
+ namespace Movement
+@@ -32,6 +34,14 @@ namespace Movement
+         return MovementInfo::GetSpeedType(moveFlags);
+     }
+ 
++    // GuildAdventure: who is thrown into the air comes down before it stops or goes anywhere, as with a client. (Raiders whose
++    // client nobody runs stopped wherever an order met them and hung there, up to 30 yd over their raid.)
++    static bool InTheAir(Unit const* unit)
++    {
++        Player const* player = unit->ToPlayer();
++        return player && unit->movespline->IsThrown() && player->GetSession() && player->GetSession()->IsHeadless();
++    }
++
+     int32 MoveSplineInit::Launch()
+     {
+         MoveSpline& move_spline = *unit->movespline;
+@@ -61,6 +71,9 @@ namespace Movement
+         if (args.path.empty())
+             return 0;
+ 
++        if (InTheAir(unit) && !args.flags.parabolic)
++            return 0;
++
+         // corrent first vertex
+         args.path[0] = real_position;
+         args.initialOrientation = real_position.orientation;
+@@ -134,6 +147,9 @@ namespace Movement
+         if (move_spline.Finalized())
+             return;
+ 
++        if (InTheAir(unit))
++            return;
++
+         bool transport = unit->HasUnitMovementFlag(MOVEMENTFLAG_ONTRANSPORT) && unit->GetTransGUID();
+         Location loc;
+         if (move_spline.onTransport == transport)
 diff --git a/src/server/game/Scripting/ScriptDefines/PlayerScript.cpp b/src/server/game/Scripting/ScriptDefines/PlayerScript.cpp
 index 4ac4571a3..6d3bba26b 100644
 --- a/src/server/game/Scripting/ScriptDefines/PlayerScript.cpp
@@ -1023,7 +1442,7 @@ index fdedd02b6..e80259562 100644
      // played time
      void HandlePlayedTime(WorldPackets::Character::PlayedTimeClient& packet);
 diff --git a/src/server/game/Spells/Auras/SpellAuraEffects.cpp b/src/server/game/Spells/Auras/SpellAuraEffects.cpp
-index 24e2d29e6..e671db5a0 100644
+index 24e2d29e6..63321e93d 100644
 --- a/src/server/game/Spells/Auras/SpellAuraEffects.cpp
 +++ b/src/server/game/Spells/Auras/SpellAuraEffects.cpp
 @@ -36,6 +36,7 @@
@@ -1034,7 +1453,33 @@ index 24e2d29e6..e671db5a0 100644
  #include "Util.h"
  #include "Vehicle.h"
  #include "WorldPacket.h"
-@@ -6451,6 +6452,8 @@ void AuraEffect::HandlePeriodicDamageAurasTick(Unit* target, Unit* caster) const
+@@ -1756,7 +1757,11 @@ void AuraEffect::HandleModInvisibility(AuraApplication const* aurApp, uint8 mode
+         target->RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_IMMUNE_OR_LOST_SELECTION);
+     }
+ 
+-    target->UpdateObjectVisibility(target->IsPlayer() || target->GetOwnerGUID().IsPlayer() || target->GetMap()->Instanceable(), true);
++    // GuildAdventure: CP-18 - a creature that loses its last concealment is announced at once, outside instances too.
++    // The delayed notice is dropped when the creature has moved less than a yard since its last one, so a stealthed
++    // creature that struck a standing player from where it stood stayed invisible to him for the whole fight.
++    bool const revealed = !apply && !target->HasInvisibilityAura() && target->IsInWorld() && !target->IsDuringRemoveFromWorld();
++    target->UpdateObjectVisibility(revealed || target->IsPlayer() || target->GetOwnerGUID().IsPlayer() || target->GetMap()->Instanceable(), true);
+     target->bRequestForcedVisibilityUpdate = false;
+ }
+ 
+@@ -1830,7 +1835,11 @@ void AuraEffect::HandleModStealth(AuraApplication const* aurApp, uint8 mode, boo
+         target->RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_IMMUNE_OR_LOST_SELECTION);
+     }
+ 
+-    target->UpdateObjectVisibility(target->IsPlayer() || target->GetOwnerGUID().IsPlayer() || target->GetMap()->Instanceable(), true);
++    // GuildAdventure: CP-18 - a creature that loses its last concealment is announced at once, outside instances too.
++    // The delayed notice is dropped when the creature has moved less than a yard since its last one, so a stealthed
++    // creature that struck a standing player from where it stood stayed invisible to him for the whole fight.
++    bool const revealed = !apply && !target->HasStealthAura() && target->IsInWorld() && !target->IsDuringRemoveFromWorld();
++    target->UpdateObjectVisibility(revealed || target->IsPlayer() || target->GetOwnerGUID().IsPlayer() || target->GetMap()->Instanceable(), true);
+     target->bRequestForcedVisibilityUpdate = false;
+ }
+ 
+@@ -6451,6 +6460,8 @@ void AuraEffect::HandlePeriodicDamageAurasTick(Unit* target, Unit* caster) const
      SpellPeriodicAuraLogInfo pInfo(this, damage, overkill, absorb, resist, 0.0f, crit);
      target->SendPeriodicAuraLog(&pInfo);
  
@@ -1043,7 +1488,7 @@ index 24e2d29e6..e671db5a0 100644
      Unit::DealDamage(caster, target, damage, &cleanDamage, DOT, GetSpellInfo()->GetSchoolMask(), GetSpellInfo(), true);
  
      Unit::ProcSkillsAndAuras(caster, target, caster ? procAttacker : 0, procVictim, procEx, damage, BASE_ATTACK, GetSpellInfo(), nullptr, GetEffIndex(), nullptr, &dmgInfo);
-@@ -6547,6 +6550,8 @@ void AuraEffect::HandlePeriodicHealthLeechAuraTick(Unit* target, Unit* caster) c
+@@ -6547,6 +6558,8 @@ void AuraEffect::HandlePeriodicHealthLeechAuraTick(Unit* target, Unit* caster) c
  
      int32 new_damage;
  
@@ -1052,7 +1497,7 @@ index 24e2d29e6..e671db5a0 100644
      new_damage = Unit::DealDamage(caster, target, damage, &cleanDamage, DOT, GetSpellInfo()->GetSchoolMask(), GetSpellInfo(), false);
  
      Unit::ProcSkillsAndAuras(caster, target, caster ? procAttacker : 0, procVictim, procEx, damage, BASE_ATTACK, GetSpellInfo(), nullptr, GetEffIndex(), nullptr, &dmgInfo);
-@@ -6693,6 +6698,7 @@ void AuraEffect::HandlePeriodicHealAurasTick(Unit* target, Unit* caster) const
+@@ -6693,6 +6706,7 @@ void AuraEffect::HandlePeriodicHealAurasTick(Unit* target, Unit* caster) const
      Unit::CalcHealAbsorb(healInfo);
      int32 gain = Unit::DealHeal(caster, target, healInfo.GetHeal());
      healInfo.SetEffectiveHeal(gain);
@@ -1211,6 +1656,20 @@ index 4b6bf0075..492c4f597 100644
      MAX_NUM_SERVER_CONFIGS
  };
  
+diff --git a/src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_ouro.cpp b/src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_ouro.cpp
+index 5f75366d8..bb94847a3 100644
+--- a/src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_ouro.cpp
++++ b/src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_ouro.cpp
+@@ -249,6 +249,9 @@ struct boss_ouro : public BossAI
+                     if (Unit* target = SelectTarget(SelectTargetMethod::MaxThreat, 0, 0.0f, true))
+                     {
+                         me->SetTarget(target->GetGUID());
++                        // GuildAdventure: CP-19 - he is rooted, and a rooted creature never turns on the server: his blast went
++                        // where he looked as he came out, whoever held him.
++                        me->SetOrientation(me->GetAngle(target));
+                     }
+ 
+                     DoCastAOE(SPELL_SAND_BLAST);
 diff --git a/src/tools/mmaps_generator/mmaps-config.yaml b/src/tools/mmaps_generator/mmaps-config.yaml
 index e6d82ebb8..e66fa19d7 100644
 --- a/src/tools/mmaps_generator/mmaps-config.yaml

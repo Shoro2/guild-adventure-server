@@ -135,9 +135,15 @@ stands on or under, and the next seconds of the take-over are logged with positi
 
 ### 5.14 Placeholder AI
 
-A character the owner plays by hand inside a party of bots (the guild leader in a dungeon run) carries a playerbots AI
-that never runs. mod-playerbots then treats the party as bots only and does not make the owner's character the bots'
-master; the module stands in for mod-playerbots' AI update hook for such a character (`GuildBotHolder::StartPlaceholder`).
+A character the owner plays by hand inside a party of bots (the guild leader in a dungeon run, a member of a levelling
+squad) carries a playerbots AI that never runs. mod-playerbots then treats the party as bots only and does not make the
+owner's character the bots' master; the module stands in for mod-playerbots' AI update hook for such a character
+(`GuildBotHolder::StartPlaceholder`).
+
+Two rules say who needs one: the character's squad leader is on a dungeon run (`OrderService::IsDungeonGuest`), or the
+character stands in a party that a guild bot leads (`GuildBotHolder::IsInPartyOfBots`). The bots of such a party take
+chat commands from their own leader only. After a dungeon run the character leaves the bots' party; in a levelling
+squad it stays. In a party the owner's character leads itself there is no placeholder: there the bots follow the owner.
 
 ## 6. State that moves with the character
 

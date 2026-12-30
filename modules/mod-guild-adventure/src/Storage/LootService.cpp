@@ -710,7 +710,9 @@ uint32 LootService::StoreDarkmoonCards(Player* player)
 
 uint32 LootService::StoreReputationTurnIns(Player* player)
 {
-    if (!sStorageService.HasAccess(player) || !sBotSettings.IsOn(player, Setting::StorageReputationTurnIns))
+    // (The coins it carries to Yojamba Isle for its signet stay: OrderEnchants.cpp.)
+    if (!sStorageService.HasAccess(player) || !sBotSettings.IsOn(player, Setting::StorageReputationTurnIns) ||
+        sOrderService.IsOnSignetTrip(player->GetGUID()))
         return 0;
     return StoreCarried(player, &StorageService::IsReputationTurnIn, "the reputation turn-ins")
         + StoreCarried(player, &StorageService::IsSetToken, "the set tokens");

@@ -1,25 +1,16 @@
 # Talent templates (specs)
 
-the owner, 2026-11-12 (DQ4): the guild leader assigns the specs; specs can be taken from the wowbot repository; every class
-has a default when nothing is chosen; templates per class (levelling, dungeon, raid ...) can be created and assigned to
-bots. `SpecService.h/.cpp`, built 2026-11-12 on branch `claude/project-thread-xovemk`.
-
 ## Why
 
 mod-playerbots chose the talents of the guild bots with its premade specs (`AutoPickTalentsForPlayerControlledBots`),
-by its default tree per class: holy for priests. Over 1050 fights against one foe on the dev instance the holy priests
-spent 66 % of their mana per foe of their level and lost 13 of 114 such fights; the rogue lost 44 % of its health per
-foe. mod-playerbots also chooses its combat strategies (damage, tank, healer: its rotation) from the tree with the most
-talent points, so the talents decide how a bot fights.
+by its default tree per class: holy for priests.
 
 ## Stored strategies
 
-mod-playerbots chooses a bot's combat strategies (its rotation) from the tree with the most talent points when the
-bot logs in, and then loads what it stored for that bot at an earlier logout (`playerbots_db_store`, keys `co` / `nc`)
-over them. The module stores at every clean logout too. So a bot kept the combat strategies of the day they were
-first stored: on the integration server of 2026-11-12 a priest with Shadow talents fought with `holy heal, healer dps,
-save mana`, and a Feral druid with `balance` (stored before its first talent point; it cast Wrath in every fight). A
-server that stops without logging the bots out never corrected it.
+mod-playerbots chooses a bot's combat strategies (its rotation) from the tree with the most talent points when the bot
+logs in, and then loads what it stored for that bot at an earlier logout (`playerbots_db_store`, keys `co` / `nc`)
+over them. The module stores at every clean logout too. A server that stops without logging the bots out never
+corrected it.
 
 `BotDriver::SyncStrategies` ends that: when an AI-played guild character enters the world, and after a level-up
 once its fight is over, the strategies are taken from the talents again and stored, and the activity log says what
@@ -103,14 +94,3 @@ at startup otherwise): with 1 mod-playerbots spends the points first.
 | `.ga bot plan <bot>` | ends with the talents and the template |
 
 Activity log: `<bot> (level 12) talents reset, 3 talent points spent by "Leveling: Shadow": 0/0/3`.
-
-## Limits and open points
-
-- The rotations stay mod-playerbots' own (its strategies per tree); the wowbot335 fight classes are written for another
-  engine and are not ported.
-- Below level 10 a bot has no talents and mod-playerbots plays its default tree for the class.
-- Only the active talent group is handled (no dual spec), no glyphs, no pet talents.
-- A raid purpose of its own has no built-in templates yet (the `group` profiles serve dungeons and raids).
-- The hunter's good pet at level 60 and the beast master's exotic one use the template (docs/orders.md "Class
-  abilities").
-- Protocol and addon: see docs/protocol.md "Talent templates" once the Talents sub-tab is built.

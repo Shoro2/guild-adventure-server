@@ -15,7 +15,7 @@ Features your guild has not unlocked yet are greyed out and say what unlocks the
 | **Achievements** | The guild's tiered achievements: every series with its value, the next tier and its reward |
 | **Perks** | Guild points and the perks they buy for every member of the guild |
 | **Storage** | The guild storage, the loot filter, recent loot, craft orders and the shopping list ([Storage and gold](storage-and-gold.md)) |
-| **Dungeons** | The dungeon run window: send a group or a raid into an instance and follow its runs ([Dungeons and raids](dungeons-and-raids.md)) |
+| **Dungeons** | The dungeon run window: send a group or a raid into an instance and follow its runs; **Prepare the guild** has it gather and craft for a raid ([Dungeons and raids](dungeons-and-raids.md)) |
 | **Map** | Not built yet; it stays locked |
 | **Settings** | **Bot behaviour** (how your bots behave, [Bot behaviour](bot-behaviour.md)) and **Addon** (scale, minimap button, chat output, the away popup, the connection) |
 
@@ -26,6 +26,9 @@ Features your guild has not unlocked yet are greyed out and say what unlocks the
 - The gear level turns yellow when it lies three levels below the bot's level and red at eight.
 - The role is bright when you gave the bot a dungeon role, grey when it only comes from its levelling talents.
 - A benched bot shows the values of when it was last seen, in grey.
+- **Order several...** gives many bots the same order at once: tick them in the list, or **All shown** for everything the
+  search and the state filter leave ("mining"), choose the order and press **Give order**
+  ([Orders](orders.md#one-order-for-several-bots)).
 
 ## The bot's details
 
@@ -65,8 +68,13 @@ While you play a bot, a bar at the top of the screen shows "Playing: *bot*" and 
 - **Return to leader** and a quick switch to another bot;
 - **Watch / Take over**: let the AI play the bot while you watch, or take the controls back
   ([Taking control](taking-control.md#watch-mode));
-- **Details**: a window with what the bot does now and next (its task, its quests with their progress and what they
-  wait for, its squad, its upkeep). It refreshes every few seconds while it is open.
+- **Details**: a window that says what is going on, updated every two seconds while it is open:
+  - **Now**: what the bot does this moment, and what it waits for with the value that ends the wait ("Mira drinks: mana 40%,
+    goes on at 95%"). For a member of a squad or a dungeon group also what its leader does.
+  - **Goal**: what this is for and how far it is: the quest with its open objectives, the dungeon run with its bosses, the
+    order.
+  - **Next**: the planned steps in their order, such as the next pull, the next bosses, a flight, or where a quest is handed
+    in. A grey line says what the bot has not decided yet. The plan can change after every step.
 
 ## Reporting a bug
 

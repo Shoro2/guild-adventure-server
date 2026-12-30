@@ -37,6 +37,7 @@ namespace GuildAdventure
         float x = 0.0f, y = 0.0f, z = 0.0f; // destination of the last one
         float solid = 0.0f;            // yards of the last one through solid ground ...
         float air = 0.0f;              // ... and through the air
+        bool otherFloor = false;       // the path began on the floor below the character's (StartsOnFloorBelow)
     };
 }
 
@@ -62,6 +63,9 @@ public:
     // Whether a point is walkable ground for the path finder (a navmesh polygon at its surface), or water a bot swims in:
     // a walk to a point without either is refused (EndsOffTheNavmesh), so no task should lead there.
     static bool HasGroundAt(Player* player, float x, float y, float z);
+    // Whether a point lies in a crack of the floor: the collision model has a gap there no wider than a step, and the core takes
+    // what lies under it for the floor. (`x`, `y`, `z`: then the nearest place beside it on the floor, seen from the character.)
+    static bool InCrack(Player* player, float& x, float& y, float& z);
     // Map thread (the spell check): a charge or leap of an AI-played character (Charge, Intercept, Feral Charge) moves
     // it too, and the core starts it with no point movement the guard is asked about. False refuses the spell when it
     // would end off walkable navmesh or land inside unengaged open-world packmates.
@@ -102,6 +106,7 @@ private:
     std::unordered_map<ObjectGuid, uint32> _passUntil; // getMSTime()
     std::unordered_map<ObjectGuid, uint32> _freeUntil; // getMSTime()
     std::unordered_map<ObjectGuid, uint32> _leapLoggedAt; // getMSTime()
+    std::unordered_map<ObjectGuid, uint32> _crackAt; // getMSTime()
     std::unordered_map<ObjectGuid, uint32> _aoeLoggedAt; // getMSTime()
     std::unordered_map<ObjectGuid, uint32> _noHealUntil; // getMSTime()
     std::unordered_map<ObjectGuid, std::pair<uint32, float>> _healConserve; // getMSTime() until, non-tank HP% threshold

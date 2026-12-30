@@ -324,6 +324,10 @@ namespace
             GA_INT(dungeonsGateDamageMana),
             "Before a boss: a damage dealer's mana",
             "... and a damage dealer that uses mana this much (one with nothing to drink anywhere does not hold the group)." },
+        { Setting::DungeonsRaidStartReady, "Dungeons.RaidStartReady", "dungeons", SettingType::Int, 50, 100, 5, 1, "%", false, false, "",
+            GA_INT(dungeonsRaidStartReady),
+            "A raid goes in when this many are ready",
+            "A raid goes in as soon as its leader, its tanks, its healers and this share of all its members are ready. The others (on a flight, in a fight, dead) follow when they are free, and the bosses wait for them. 100: the raid waits outside until everybody is ready." },
 
         // --- Vendors and provisions ------------------------------------------------------------------------------
         { Setting::VendorTrips, "Vendor.Trips", "upkeep", SettingType::Enum, 0, 2, 1, 1, "", true, false,
@@ -527,6 +531,11 @@ namespace
             "... below level 5",
             "The stock of a hunter below level 5." ,
             "Hunter" },
+        { Setting::AmmoHunterStockRaid, "Ammo.HunterStockRaid", "class", SettingType::Int, 200, 20000, 200, 1, "rounds", true, false, "",
+            GA_INT(ammoHunterStockRaid),
+            "... for a raid",
+            "The stock of a hunter while its guild prepares for a raid and on a raid run. What it has left after the raid it keeps." ,
+            "Hunter" },
         { Setting::AmmoRestockBelow, "Ammo.RestockBelow", "class", SettingType::Int, 0, 5000, 50, 1, "rounds", true, false, "",
             GA_INT(ammoRestockBelow),
             "Walk to a vendor for ammunition below",
@@ -697,6 +706,10 @@ namespace
             GA_INT(botGuildChatMaxSeconds),
             "... up to",
             "The longest pause between two guild chat lines of the bots." },
+        { Setting::BotWhispersEnable, "BotWhispers.Enable", "chat", SettingType::Bool, 0, 1, 1, 1, "", false, false, "",
+            GA_BOOL(botWhispersEnable),
+            "Status whispers of the bots",
+            "Bots whisper what they do by themselves (equipping, looting, quests) to the character that leads their group, also while you watch it. Off: your client shows only their answers to what you tell them in a whisper, group or guild chat." },
 
         // --- Loot ------------------------------------------------------------------------------------------------
         { Setting::StorageAccess, "Storage.Access", "loot", SettingType::Bool, 0, 1, 1, 1, "", true, false, "",

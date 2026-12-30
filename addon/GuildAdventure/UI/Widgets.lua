@@ -40,13 +40,13 @@ W.COLORS = {
     orange = "|cffff8000",
 }
 
--- Extra opaque layer inside a dialog backdrop's insets.
-function W.DarkenBackground(frame, alpha)
+-- Extra opaque layer inside a dialog backdrop's insets (`inset` for a backdrop with a thinner border).
+function W.DarkenBackground(frame, alpha, inset)
     local tex = frame:CreateTexture(nil, "BACKGROUND")
     tex:SetTexture("Interface\\Buttons\\WHITE8X8")
     tex:SetVertexColor(0, 0, 0, alpha or 0.6)
-    tex:SetPoint("TOPLEFT", frame, "TOPLEFT", 11, -12)
-    tex:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -12, 11)
+    tex:SetPoint("TOPLEFT", frame, "TOPLEFT", inset or 11, -(inset or 12))
+    tex:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -(inset or 12), inset or 11)
     return tex
 end
 

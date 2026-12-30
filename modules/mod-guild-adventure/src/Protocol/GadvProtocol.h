@@ -64,6 +64,8 @@ public:
     void PushPerks(GuildAdventure::AdventureGuild const& guild);
     // Craft orders of the guild (GadvCraftOrders.cpp): the CRAFT_ORDERS block after a change.
     void PushCraftOrders(GuildAdventure::AdventureGuild const& guild);
+    // The raid preparation (GadvRaidPrep.cpp): the RPREP block when something in it changed.
+    void PushRaidPreparation(GuildAdventure::AdventureGuild const& guild);
     // Guild-wide farm orders (GadvFarm.cpp): the FARM_ORDERS block after a change.
     void PushFarmOrders(GuildAdventure::AdventureGuild const& guild);
     // Tiered guild achievements (GadvMilestones.cpp): the MILESTONES block after the guild reached a tier.
@@ -123,6 +125,7 @@ private:
         FieldMap sentLeader;                        // the last LEADER record (docs/protocol.md section 7.15)
         int64 helloSettingsVersion = 0;             // HELLO^sv: the settings schema the addon has cached
         std::string sentDungeonRuns;                // the last DRUNS block, as text (sent again when it changes)
+        std::string sentRaidPreparation;            // the last RPREP block, as text (sent again when it changes)
         uint32 sentDungeonProgress = 0;             // OrderService::GetDungeonProgressVersion when DUNGEONS last went out
         std::string sentInboxSig;                   // last INBOX signature pushed on delta ticks
     };
@@ -165,6 +168,10 @@ private:
     void OnDungeonStop(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
     // Block DRUNS: the guild's dungeon runs. `force`: also when nothing changed since the last one.
     void SendDungeonRuns(uint32 accountId, GuildAdventure::AdventureGuild& guild, bool force);
+    // The raid preparation (GadvRaidPrep.cpp, docs/protocol.md "Raid preparation"): block RPREP.
+    void OnRaidPrepStart(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void OnRaidPrepStop(uint32 accountId, GuildAdventure::AdventureGuild& guild, Message const& message);
+    void SendRaidPreparation(uint32 accountId, GuildAdventure::AdventureGuild const& guild, uint32 dungeon, uint32 runs, bool force);
     // Block DPREP: what the run window's preparation step offers (the storage's items a run can use, the fight rules).
     void SendDungeonPrep(uint32 accountId, GuildAdventure::AdventureGuild& guild);
     // Blocks DHIST / DRDET: persistent dungeon & raid run chronicle (live + past runs, loot, boss markers, deaths/wipes).

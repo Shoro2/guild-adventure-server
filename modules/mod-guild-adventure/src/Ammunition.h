@@ -82,7 +82,13 @@ namespace GuildAdventure::Ammo
     // Keep a working bow or gun during a raid until the other ammunition is in the bags.
     bool CanSwitchWeapon(Player const* player, ItemTemplate const* weapon);
 
-    // The rounds the character carries at most. `proto` (ammunition) gives the stack size for the classes that carry
+    // A hunter whose guild prepares for a raid, or who is on a raid run.
+    bool ForRaid(Player const* player);
+
+    // Whether a hunter carries three quarters of its stock for a raid: then it makes no trip of its own for the rest.
+    bool EnoughForRaid(Player const* player);
+
+    // The rounds the character stocks up to. `proto` (ammunition) gives the stack size for the classes that carry
     // stacks; without it a stack is 1000.
     uint32 Stock(Player const* player, ItemTemplate const* proto = nullptr);
 

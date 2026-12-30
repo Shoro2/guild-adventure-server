@@ -22,8 +22,11 @@ namespace GuildAdventure
 
     // A squad can span maps or still be forming its party. Include the order's
     // members as well as the live party, its pets and a hand-played guest.
-    template <class Character>
-    bool CatchUpInCombat(Character* leader, std::vector<Character*> const& members, Character* extra = nullptr)
+    // Of the party only who is on the leader's map: a latecomer that fights in
+    // the open world does not hold the raid inside. `skip`: party members left out.
+    template <class Character, class Skip = bool (*)(Character*)>
+    bool CatchUpInCombat(Character* leader, std::vector<Character*> const& members, Character* extra = nullptr,
+        Skip skip = [](Character*) { return false; })
     {
         auto fighting = [](Character* player)
         {
@@ -38,7 +41,8 @@ namespace GuildAdventure
             return true;
         if (auto* party = leader->GetGroup())
             for (auto* ref = party->GetFirstMember(); ref; ref = ref->next())
-                if (fighting(ref->GetSource()))
+                if (auto* member = ref->GetSource(); member && member->GetMapId() == leader->GetMapId() && !skip(member) &&
+                    fighting(member))
                     return true;
         return false;
     }

@@ -3,8 +3,8 @@ Create a dedicated LOADADMIN account on the disposable instance with tools/creat
 # Load test and profiling harness
 
 Measures how the worldserver behaves with hundreds to thousands of guild bots, and where its CPU
-time goes. It is the harness of the capacity test of 2026-11-21 (the design log §0 "Server capacity")
-and of the profiling behind the optimisation plan ([docs/performance.md](../../docs/performance.md)).
+time goes. It is the harness of the capacity test of 2026-11-21 and of the profiling
+behind the optimisations ([docs/performance.md](../../docs/performance.md)).
 
 Everything runs on a **throwaway instance** beside the integration server: copied binaries (no
 build), cloned databases, own ports. The owner's characters never log in there, and the integration

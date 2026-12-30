@@ -51,9 +51,16 @@ namespace GuildAdventure
         // `role` (0 damage, 1 tank, 2 healer; -1 = no choice): for a dungeon run the character uses only what fits it
         // best: of the elixirs one battle and one guardian elixir (or a flask), of the scrolls one, each rated by the
         // stat weights of its role, as its gear is; stones, oils and scopes by its weapons, the strongest first.
-        std::string Use(Player* bot, std::vector<uint32> const& allowed, char const* purpose = "for its dungeon run", int8 role = -1);
+        // `renewBelowMs`: only elixirs and flasks, and one on the bot that ends sooner than this counts as gone.
+        std::string Use(Player* bot, std::vector<uint32> const& allowed, char const* purpose = "for its dungeon run", int8 role = -1,
+            uint32 renewBelowMs = 0);
+        // What is on the bot when an elixir or flask is renewed before a raid's hard boss (the owner, 2026-12-30: when it has
+        // less than 15 minutes left).
+        constexpr uint32 RenewBelowMs = 15 * 60 * 1000;
         // Whether the buff of an elixir or scroll does something for the way the bot fights.
         bool Helps(Player* bot, SpellInfo const* spell);
+        // Whether a weapon coat is one the bot uses: stones for those who strike, poisons for rogues, oils for casters.
+        bool CoatHelps(Player* bot, SpellInfo const* spell);
     }
 }
 

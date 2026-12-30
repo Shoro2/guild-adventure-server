@@ -177,7 +177,10 @@ local function build()
     f:SetMovable(true)
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", function(self) self:StartMoving() end)
-    f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
+    f:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        self:Raise() -- it may lie over another dialog now
+    end)
     tinsert(UISpecialFrames, "GuildAdventureGearPlan")
     f.title = label(f, "Gear plan", 24, 21, 336, "GameFontNormalLarge")
     f.main = button(f, "Main gear", 382, 18, 110, function() open(f.guid,0) end)
@@ -496,6 +499,7 @@ open = function(guid,profile)
     end
     f:SetScale(scale)
     f:Show()
+    f:Raise() -- above another open dialog ("While you were away"), not in between its parts
     request(f,"read")
     return f
 end

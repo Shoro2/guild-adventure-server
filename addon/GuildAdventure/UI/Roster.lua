@@ -1,12 +1,14 @@
 -- Roster tab: sortable, filterable table of guild bots with a Play button per row, plus
 -- free and locked slots so progression stays visible. Columns: name, level, gear level, dungeon role, the primary
--- professions with their skill, zone, order, state, XP.
+-- professions with their skill, zone, order, state, XP. "Order several..." puts a check box in place of the class icon
+-- and the bar of UI/BulkOrders.lua below the list.
 
 local GA = GuildAdventure
 local UI = GA.UI
 local W = UI.W
 local Data = GA.Data
 local State = GA.State
+local Bulk = UI.BulkOrders
 
 local ROW_HEIGHT = 22
 
@@ -193,6 +195,11 @@ local function OnPlayClick(self)
     end
 end
 
+-- The guild leader's own character takes no part in an order for several bots.
+local function CanPick(item)
+    return Bulk.IsActive() and item.kind == "bot" and not item.bot.ldr
+end
+
 local function CreateRow(list, index)
     local row = CreateFrame("Button", nil, list)
     row:RegisterForClicks("LeftButtonUp")
@@ -210,6 +217,13 @@ local function CreateRow(list, index)
 
     row.icon = W.ClassIcon(row, WIDTH.icon)
     row.icon:SetPoint("LEFT", row, "LEFT", 4, 0)
+    row.pick = W.CheckBox(row, "", function(self)
+        Bulk.Toggle(self:GetParent().bot)
+    end)
+    row.pick:SetWidth(20)
+    row.pick:SetHeight(20)
+    row.pick:SetPoint("CENTER", row.icon, "CENTER", 0, 0)
+    row.pick:Hide()
     local cells = {
         name = W.Label(row, "", "GameFontHighlightSmall"),
         lvl = W.Label(row, "", "GameFontHighlightSmall", "CENTER"),
@@ -239,7 +253,9 @@ local function CreateRow(list, index)
     row.wide:SetPoint("RIGHT", row, "RIGHT", -4, 0)
 
     row:SetScript("OnClick", function(self)
-        if self.item.kind == "bot" then
+        if CanPick(self.item) then
+            Bulk.Toggle(self.item.bot)
+        elseif self.item.kind == "bot" then
             UI.ShowBot(self.item.bot.g)
         elseif self.item.kind == "free" then
             UI.ShowPage("recruitment")
@@ -276,7 +292,13 @@ local function CreateRow(list, index)
             string.format("Health %d%%   Gold %s", bot.hp or 100, Data.FormatMoney(bot.gold or 0)),
         }
         DetailLines(bot, lines)
-        lines[#lines + 1] = "Click for details."
+        if not CanPick(item) then
+            lines[#lines + 1] = "Click for details."
+        elseif Bulk.IsProtected(bot) and not Bulk.IsPicked(bot.g) then
+            lines[#lines + 1] = "|cffff8040Click to tick it although a new order ends its dungeon run, farm or follow order.|r"
+        else
+            lines[#lines + 1] = "Click to tick it or take the tick away."
+        end
         return lines
     end)
     return row
@@ -293,6 +315,12 @@ local function UpdateRow(row, item)
             cell:Hide()
         end
     end
+    if CanPick(item) then
+        row.pick:SetChecked(Bulk.IsPicked(item.bot.g))
+        row.pick:Show()
+    else
+        row.pick:Hide()
+    end
     if not isBot then
         row.bot = nil
         row.icon:Hide()
@@ -307,8 +335,12 @@ local function UpdateRow(row, item)
     row.wide:Hide()
     local bot = item.bot
     row.bot = bot
-    row.icon:Show()
     row.icon:SetClass(bot.class)
+    if CanPick(item) then
+        row.icon:Hide()
+    else
+        row.icon:Show()
+    end
     cells.name:SetText(Data.ClassColorCode(bot.class) .. (bot.n or "?") .. "|r")
     cells.lvl:SetText(bot.lvl or "")
     cells.ilvl:SetText(GearText(bot))
@@ -486,9 +518,20 @@ local function Create(parent)
     end)
     f.recruit:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, -6)
     f.count = W.Label(f, "", "GameFontHighlightSmall", "RIGHT")
-    f.count:SetPoint("RIGHT", f.recruit, "LEFT", -10, 0)
+    f.several = W.Button(f, "Order several...", 110, 22, function()
+        Bulk.SetActive(not Bulk.IsActive())
+    end)
+    f.several:SetPoint("RIGHT", f.recruit, "LEFT", -4, 0)
+    W.SetTooltip(f.several, "Order several bots", { "Tick bots in the list and give them all the same order." })
+    f.count:SetPoint("RIGHT", f.several, "LEFT", -10, 0)
+
+    f.bar = Bulk.CreateBar(f)
+    f.bar:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 0, 0)
+    f.bar:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0)
+    f.bar:Hide()
 
     local panel = W.Panel(f)
+    f.panel = panel
     panel:SetPoint("TOPLEFT", f, "TOPLEFT", 0, -36)
     panel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0)
 
@@ -511,6 +554,20 @@ local function Refresh(f)
     W.SetEnabled(f.recruit, State.HasFeature("recruit") and State.FreeSlots() > 0)
     UpdateHeader(f.header)
     local items = BuildItems()
+    f.several:SetText(Bulk.IsActive() and "Done" or "Order several...")
+    f.panel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, Bulk.IsActive() and Bulk.BAR_HEIGHT + 4 or 0)
+    if Bulk.IsActive() then
+        local shown = {}
+        for _, item in ipairs(items) do
+            if CanPick(item) then
+                shown[#shown + 1] = item.bot
+            end
+        end
+        Bulk.UpdateBar(f.bar, shown)
+        f.bar:Show()
+    else
+        f.bar:Hide()
+    end
     f.list:SetItems(items)
     if #items == 0 then
         f.empty:Show()

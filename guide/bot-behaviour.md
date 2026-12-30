@@ -24,7 +24,8 @@ Your bots look after themselves. This page says what they do on their own and ho
 - **Upkeep:** they repair and sell at a hub after handing in quests, or at once when their bags are full or their gear is
   breaking; they put on better gear and upgrade smaller bags from inventory, the guild storage and nearby vendors (the
   guild bank helps pay); they learn their class spells in place at every level.
-- **Guild chat:** at most one line of the bots' guild chat reaches you every 30 to 60 seconds.
+- **Guild chat:** at most one line of the bots' guild chat reaches you every 30 to 60 seconds. The bots whisper to you
+  only when you spoke to them; *Status whispers of the bots* brings the reports of what they equip and loot back.
 
 ## Bot settings
 
@@ -41,7 +42,7 @@ Your bots look after themselves. This page says what they do on their own and ho
 | Gear and guild gold | Where bots get gear, how much of the guild's gold they may spend, the guild tax, who pays for unlocks |
 | Professions | Gathering, crafting at hubs, what crafters make for the guild (including authentic Inscription research and bot glyphs) |
 | Class specific | Spells, abilities, pets, poisons, ammunition and runes the bots get on their own |
-| Guild chat | How often the bots' guild chat reaches you |
+| Guild chat | How often the bots' guild chat reaches you, and whether they whisper what they do |
 | Loot and storage | Per-bot guild storage access (`Access to the guild storage`), junk, worn gear, spare quest items, containers, what goes into the storage |
 | Dungeon runs | How a dungeon group goes its way, pulls and waits before a boss |
 

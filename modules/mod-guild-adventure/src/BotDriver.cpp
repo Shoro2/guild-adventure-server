@@ -1017,6 +1017,29 @@ uint32 BotDriver::SpellIdByName(Player* bot, std::string const& name)
     return id ? id->Get() : 0;
 }
 
+bool BotDriver::CouldCast(Player* bot, Unit* target, std::string const& name)
+{
+    uint32 const spell = SpellIdByName(bot, name);
+    SpellInfo const* info = spell ? sSpellMgr->GetSpellInfo(spell) : nullptr;
+    return info && !bot->HasSpellCooldown(spell) && !bot->GetGlobalCooldownMgr().HasGlobalCooldown(info) &&
+        int32(bot->GetPower(Powers(info->PowerType))) >= info->CalcPowerCost(bot, info->GetSchoolMask()) &&
+        (target == bot || (bot->IsWithinCombatRange(target, info->GetMaxRange(info->IsPositive())) && bot->IsWithinLOSInMap(target)));
+}
+
+bool BotDriver::CastFirst(Player* bot, Unit* target, std::initializer_list<char const*> names)
+{
+    for (char const* name : names)
+    {
+        if (!CouldCast(bot, target, name))
+            continue;
+        if (bot != target && !bot->isMoving() && !bot->HasInArc(float(M_PI) * 0.9f, target))
+            bot->SetFacingToObject(target);
+        if (bot->CastSpell(target, SpellIdByName(bot, name), false) == SPELL_CAST_OK)
+            return true;
+    }
+    return false;
+}
+
 Unit* BotDriver::IntendedTarget(Player* bot)
 {
     PlayerbotAI* ai = GetAI(bot);
@@ -1364,6 +1387,8 @@ namespace
     std::mutex sHazardMemoryLock;
     std::unordered_map<HazardMemoryKey, HazardMemoryEntry, HazardMemoryKeyHash> sHazardMemory;
     std::unordered_map<ObjectGuid, uint32> sTankDragUntil;
+    std::mutex sStunHoldLock;
+    std::unordered_map<ObjectGuid, uint32> sStunHoldUntil;
     constexpr uint32 HazardMemoryTtlMs = 2500;
 
     float ExtractSpellHazardRadius(SpellInfo const* info)
@@ -1380,6 +1405,26 @@ namespace
                 maxRadius = r;
         }
         return maxRadius;
+    }
+
+    // Fire Shield and Disease Cloud pulse for most or all of a fight. Use the full duration so
+    // the last few seconds of a shield do not suddenly force the tank out of melee.
+    constexpr bool IsSustainedMeleePulse(float radius, int32 durationMs, uint32 periodMs)
+    {
+        return radius <= NOMINAL_MELEE_RANGE && (durationMs == -1 || durationMs >= 30 * IN_MILLISECONDS) &&
+            periodMs >= 3 * IN_MILLISECONDS;
+    }
+
+    static_assert(IsSustainedMeleePulse(5.0f, 30000, 3000));  // Fire Shield III
+    static_assert(IsSustainedMeleePulse(5.0f, -1, 3000));     // Disease Cloud
+    static_assert(!IsSustainedMeleePulse(5.0f, 6000, 3000));  // Short burst
+    static_assert(!IsSustainedMeleePulse(5.0f, -1, 1000));    // Rapid pulses
+    static_assert(!IsSustainedMeleePulse(10.0f, -1, 3000));   // Wide area
+
+    // The slime of Naxxramas takes 3000 health at the first touch and 500 a second: no step out of anything leads into it.
+    bool IsSlimeSpot(Player* bot, float x, float y, float z)
+    {
+        return bot->GetMapId() == 533 && Escape::SlimeNear(bot, x, y, z, 1.5f);
     }
 
     bool IsHarmfulTrapSpell(SpellInfo const* info)
@@ -1418,6 +1463,35 @@ namespace
         float const cx = x1 + t * dx;
         float const cy = y1 + t * dy;
         return std::hypot(cx - h.x, cy - h.y) <= h.radius + margin;
+    }
+
+    // The Qiraji and Vekniss of the Temple of Ahn'Qiraj whose blows hit everybody round them (a Slayer's Whirlwind, a
+    // Champion's Knock Away, a Stinger's charge): only who has one of them on it stands beside them (HoldQirajiLine).
+    float SplashYards(uint32 entry)
+    {
+        return entry == 15235 ? 21.5f : 14.0f;
+    }
+
+    std::vector<Creature*> SplashersNear(Player* bot, float range)
+    {
+        std::vector<Creature*> found;
+        if (!bot || !bot->GetMap() || bot->GetMapId() != 531 || !bot->IsInCombat() || !bot->getAttackers().empty())
+            return found;
+        for (uint32 const entry : { 15250u, 15252u, 15249u, 15230u, 15235u })
+        {
+            std::list<Creature*> some;
+            bot->GetCreatureListWithEntryInGrid(some, entry, range);
+            for (Creature* creature : some)
+                if (creature->IsAlive() && creature->IsInCombat() && creature->IsHostileTo(bot))
+                    found.push_back(creature);
+        }
+        return found;
+    }
+
+    bool IsBesideSplasher(std::vector<Creature*> const& splashers, float x, float y, float less = 0.0f)
+    {
+        return std::any_of(splashers.begin(), splashers.end(), [&](Creature* creature)
+            { return creature->GetExactDist2d(x, y) < SplashYards(creature->GetEntry()) - less; });
     }
 
     bool HasIdleHostileNearSpot(Player* bot, float x, float y, float z, bool wideForTankDrag = false)
@@ -1537,6 +1611,14 @@ bool BotDriver::StepOutOfGroundEffect(Player* bot)
 
 // A mover can be restarted by the rotation, a formation, a chase or an encounter order.
 // Test the actual path against live ground spells. Always allow escape from an existing pool.
+float BotDriver::ExplodeRunYards(Player* member, Unit* burster)
+{
+    Aura const* fuse = burster ? burster->GetAura(25698) : nullptr;
+    if (!member || !fuse || fuse->GetDuration() <= 0)
+        return 0.0f;
+    return std::max(0.0f, float(fuse->GetDuration()) / 1000.0f - 2.0f) * member->GetSpeed(MOVE_RUN);
+}
+
 bool BotDriver::CrossesLiveHazard(Player* bot, PathGenerator const& path, bool usesPath, float x, float y, float z)
 {
     // The party drops combat on the kill, but Vek'lor's last Blizzard
@@ -1647,6 +1729,8 @@ bool BotDriver::CrossesLiveHazard(Player* bot, PathGenerator const& path, bool u
         if (LabNorthPatrol.Blocks(from, {x, y}, 19.0f))
             return true;
     }
+    std::vector<Creature*> const splashers = SplashersNear(bot, 25.0f);
+    bool const besideSplasher = IsBesideSplasher(splashers, bot->GetPositionX(), bot->GetPositionY(), 0.5f) && !IsBesideSplasher(splashers, x, y, 0.5f);
     for (WorldObject* obj : objects)
     {
         float r;
@@ -1660,6 +1744,14 @@ bool BotDriver::CrossesLiveHazard(Player* bot, PathGenerator const& path, bool u
                 continue;
             SpellInfo const* info = sSpellMgr->GetSpellInfo(dyn->GetSpellId());
             if (!info || info->IsPositive())
+                continue;
+            // (StepRaidSapphiron leads everybody round his blizzards and out of them. A veto here held four members three seconds
+            // where they stood, with the breath to come, and a shaman ten seconds in one, down to 8 %.)
+            if (info->Id == 28547)
+                if (Creature* dragon = bot->FindNearestCreature(15989, 120.0f, true); dragon && dragon->IsInCombat())
+                    continue;
+            // (Away from a Slayer's Whirlwind it goes through a friend's Consecration, a hundred a second.)
+            if (besideSplasher && dyn->GetCaster() && dyn->GetCaster()->IsPlayer())
                 continue;
             // AnyAoETargetUnitInObjectRangeCheck includes the target's combat reach.
             r = dyn->GetRadius() + bot->GetObjectSize() + 0.75f;
@@ -1701,7 +1793,7 @@ bool BotDriver::CrossesLiveHazard(Player* bot, PathGenerator const& path, bool u
                 r = 11.25f;
             else if ((boss->GetEntry() == 15355 || boss->GetEntry() == 15277) && boss->HasAura(25698))
             {
-                r = 22.0f + bot->GetObjectSize();
+                r = ExplodeYards + bot->GetObjectSize();
                 exploding = true;
             }
             else if (boss->GetEntry() == 12056 && (boss->HasAura(19695) || boss->FindCurrentSpellBySpellId(19695)))
@@ -1726,6 +1818,14 @@ bool BotDriver::CrossesLiveHazard(Player* bot, PathGenerator const& path, bool u
             return std::abs(obj->GetPositionZ() - p.z) < 6.0f && obj->GetExactDist2d(p.x, p.y) <= r;
         };
         bool escaping = inside(a);
+        bool inTime = false;
+        if (exploding && escaping)
+        {
+            float length = usesPath && path.GetPath().size() >= 2 ? 0.0f : bot->GetExactDist(x, y, z);
+            for (size_t i = 1; usesPath && i < path.GetPath().size(); ++i)
+                length += (path.GetPath()[i] - path.GetPath()[i - 1]).length();
+            inTime = length <= ExplodeRunYards(bot, obj->ToUnit());
+        }
         auto crosses = [&](G3D::Vector3 const& b)
         {
             if (patrol && std::abs(a.z - 465.0f) < 6.0f && std::abs(b.z - 465.0f) < 6.0f &&
@@ -1735,8 +1835,10 @@ bool BotDriver::CrossesLiveHazard(Player* bot, PathGenerator const& path, bool u
             float const len2 = delta.x * delta.x + delta.y * delta.y;
             float const t = std::clamp(((obj->GetPositionX() - a.x) * delta.x + (obj->GetPositionY() - a.y) * delta.y)
                 / std::max(len2, 0.0001f), 0.0f, 1.0f);
-            // A safe endpoint across an exploding Guardian is not an escape.
-            if (exploding && escaping && obj->GetExactDist2d(a.x + delta.x * t, a.y + delta.y * t)
+            // A safe endpoint across an exploding Guardian is not an escape. (Unless there is time for all of it: eight
+            // members stood on the rocks beside a Defender, every way down led a yard or two nearer to it, and they waited
+            // there for the six seconds until it burst, 2026-12-26.)
+            if (exploding && escaping && !inTime && obj->GetExactDist2d(a.x + delta.x * t, a.y + delta.y * t)
                 + 0.5f < obj->GetExactDist2d(a.x, a.y))
                 return true;
             if (!escaping && (inside(a + delta * t) || inside(b)))
@@ -1840,13 +1942,20 @@ std::vector<BotDriver::CombatHazard> BotDriver::CollectCombatHazards(Player* bot
         else if (Creature* creature = obj->ToCreature())
         {
             uint32 const ce = creature->GetEntry();
-            bool const passiveHazardSummon = ce == 15925 || ce == 15933 || ce == 15712;
+            // (Ouro's Dirt Mounds run faster than anybody: where one is now says nothing. StepRaidOuro leads the raid.)
+            if (ce == 15712)
+                continue;
+            // (A Qiraji Lasher or Slayer whirls after its tank: one that stepped out of the Whirlwind led the Lasher into the raid,
+            // which hit thirty members four times for 800, 2026-12-28.)
+            if ((ce == 15249 || ce == 15250) && creature->GetVictim() == bot)
+                continue;
+            bool const passiveHazardSummon = ce == 15925 || ce == 15933;
             if (!creature->IsAlive() || (!passiveHazardSummon && !creature->IsInCombat()) || !creature->IsHostileTo(bot))
                 continue;
             if ((ce == 15355 || ce == 15277) && creature->HasAura(25698))
             {
                 hazards.push_back({ creature->GetPositionX(), creature->GetPositionY(), creature->GetPositionZ(),
-                    22.0f + bot->GetObjectSize(), false, false });
+                    ExplodeYards + bot->GetObjectSize(), false, false, ShadowStormFrom - 0.2f });
                 continue;
             }
             // A second rider can begin casting while the raid is leaving the
@@ -1940,7 +2049,7 @@ std::vector<BotDriver::CombatHazard> BotDriver::CollectCombatHazards(Player* bot
                     }
                     else if (!auraInfo->IsPassive())
                     {
-                        // Active temporary self-AoE on a combat creature (e.g. Geddon Inferno, Whirlwinds).
+                        // Temporary self-AoEs (e.g. Inferno) can be waited out.
                         bool selfAreaDmg = false;
                         for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
                         {
@@ -1953,6 +2062,19 @@ std::vector<BotDriver::CombatHazard> BotDriver::CollectCombatHazards(Player* bot
                         if (selfAreaDmg)
                         {
                             float const r = ExtractSpellHazardRadius(trig);
+                            // Running just pulls the aura along and blocks every route back into melee.
+                            // Ranged allies can still stand clear while someone else holds the creature.
+                            // (Naxxramas, 2026-12-28: the cloud of a Sludge Belcher reaches 10 yd. Its tank ran from it, the Belcher
+                            // after it, thirty yards back into the slime with twelve members, two of them at 4 and 15 % health.)
+                            bool const holds = creature->GetVictim() == bot || (ce == 16029 && FightsInMelee(bot));
+                            if (IsSustainedMeleePulse(holds ? std::min(r, NOMINAL_MELEE_RANGE) : r, aura->GetMaxDuration(),
+                                    auraInfo->Effects[i].Amplitude) &&
+                                !auraInfo->IsChanneled() &&
+                                aura->GetCasterGUID() == creature->GetGUID() && !creature->IsTrigger() &&
+                                bot->IsValidAttackTarget(creature) &&
+                                (creature->GetVictim() == bot || FightsInMelee(bot) || IsTank(bot)))
+                                continue;
+
                             if (r >= 5.0f && r <= 22.0f && r > detectedRadius)
                             {
                                 detectedRadius = r;
@@ -1964,7 +2086,7 @@ std::vector<BotDriver::CombatHazard> BotDriver::CollectCombatHazards(Player* bot
             }
             // Enforce true damage radii for persistent passive AQ40 hazard summons even when aura detection returned a
             // smaller radius or ran between periodic ticks: Viscidus Toxic Slime (15925, Toxin 25989 ~10 yd), Lord Kri
-            // Poison Cloud (15933, 10 yd), and Ouro Dirt Mound (15712, Quake 10 yd).
+            // Poison Cloud (15933, 10 yd).
             if (ce == 15925)
             {
                 detectedRadius = std::max(detectedRadius, 11.0f);
@@ -1976,13 +2098,6 @@ std::vector<BotDriver::CombatHazard> BotDriver::CollectCombatHazards(Player* bot
             {
                 detectedRadius = std::max(detectedRadius, 10.0f);
                 detectedPersistent = true;
-            }
-            else if (ce == 15712)
-            {
-                detectedRadius = std::max(detectedRadius, 11.0f);
-                detectedPersistent = true;
-                if (!detectedSpell)
-                    detectedSpell = 26093;
             }
             if (detectedRadius > 0.0f)
             {
@@ -2075,6 +2190,37 @@ bool BotDriver::IsPointInCombatHazard(float x, float y, float z, std::vector<Com
     return false;
 }
 
+bool BotDriver::FindWayThroughHazards(Player* bot, std::vector<CombatHazard> const& hazards, float& outX, float& outY, float& outZ)
+{
+    if (!bot || !bot->GetMap() || hazards.empty())
+        return false;
+    float const px = bot->GetPositionX(), py = bot->GetPositionY(), pz = bot->GetPositionZ();
+    float best = 1.0e9f;
+    for (float const yards : { 6.0f, 9.0f, 12.0f, 16.0f, 20.0f, 25.0f })
+        for (uint8 step = 0; step < 16; ++step)
+        {
+            float const angle = float(step) * (float(M_PI) / 8.0f);
+            float const x = px + std::cos(angle) * yards, y = py + std::sin(angle) * yards;
+            float const z = bot->GetMapHeight(x, y, pz + 3.0f);
+            if (z <= INVALID_HEIGHT || std::fabs(z - pz) > 4.0f || IsPointInCombatHazard(x, y, z, hazards, 1.5f))
+                continue;
+            float cost = yards * 0.3f;
+            for (float at = 1.0f; at < yards; at += 1.0f)
+                for (CombatHazard const& h : hazards)
+                    if (std::fabs(pz - h.z) <= 6.0f &&
+                        std::hypot(px + std::cos(angle) * at - h.x, py + std::sin(angle) * at - h.y) <= h.radius + 0.5f)
+                        cost += 1.0f;
+            if (cost >= best || !bot->GetMap()->isInLineOfSight(px, py, pz + 1.5f, x, y, z + 1.5f, bot->GetPhaseMask(),
+                    LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing) || HasIdleHostileNearSpot(bot, x, y, z, false) || IsSlimeSpot(bot, x, y, z))
+                continue;
+            best = cost;
+            outX = x;
+            outY = y;
+            outZ = z;
+        }
+    return best < 1.0e9f;
+}
+
 bool BotDriver::FindSafeSpotFromHazards(Player* bot, std::vector<CombatHazard> const& hazards,
     float& outX, float& outY, float& outZ, float margin, bool tankDrag, Unit const* dragTarget)
 {
@@ -2091,11 +2237,32 @@ bool BotDriver::FindSafeSpotFromHazards(Player* bot, std::vector<CombatHazard> c
     bool const victimEngulfed = victim && IsPointInCombatHazard(victim->GetPositionX(), victim->GetPositionY(),
         victim->GetPositionZ(), hazards, 1.0f);
 
+    // An exploding Anubisath leaves a ring: its Shadow Storm still hits whoever is more than 25 yd off, 1600 to 3100 each.
+    // The raid left the explosion for 26 to 34 yd and had two dead (Temple of Ahn'Qiraj, 2026-12-26). Who is on its way
+    // into that ring goes on.
+    auto const beyond = [&hazards](float x, float y)
+    {
+        return std::any_of(hazards.begin(), hazards.end(), [x, y](CombatHazard const& h)
+            { return h.outer > 0.0f && std::hypot(x - h.x, y - h.y) > h.outer; });
+    };
+    if (bot->isMoving() && !bot->movespline->Finalized() &&
+        std::any_of(hazards.begin(), hazards.end(), [](CombatHazard const& h) { return h.outer > 0.0f; }))
+        if (auto const to = bot->movespline->FinalDestination(); !beyond(to.x, to.y) && !IsPointInCombatHazard(to.x, to.y, to.z, hazards, 0.3f))
+        {
+            outX = to.x;
+            outY = to.y;
+            outZ = to.z;
+            return true;
+        }
+
     // Tank drag searches farther first so the boss walks completely out of persistent clouds.
     std::initializer_list<float> const radii = tankDrag
         ? std::initializer_list<float>{ 14.0f, 18.0f, 10.0f, 22.0f }
         : std::initializer_list<float>{ 5.0f, 8.0f, 11.0f, 15.0f, 19.0f };
 
+    // (Not to the feet of a Slayer: a paladin whose mind a Mindslayer had consecrated the ground under the raid, ten melee
+    // members stepped out of it to their target, and a Knock Away and a Whirlwind at once killed two, 2026-12-27.)
+    std::vector<Creature*> const splashers = tankDrag ? std::vector<Creature*>() : SplashersNear(bot, 45.0f);
     float bestScore = -1e9f;
     bool found = false;
     for (float const yards : radii)
@@ -2108,12 +2275,12 @@ bool BotDriver::FindSafeSpotFromHazards(Player* bot, std::vector<CombatHazard> c
             float const z = bot->GetMapHeight(x, y, pz + 3.0f);
             if (z <= INVALID_HEIGHT || std::fabs(z - pz) > 4.0f)
                 continue;
-            if (IsPointInCombatHazard(x, y, z, hazards, margin) || CrossesCombatHazard(bot, x, y, hazards))
+            if (IsPointInCombatHazard(x, y, z, hazards, margin) || CrossesCombatHazard(bot, x, y, hazards) || beyond(x, y))
                 continue;
             if (!map->isInLineOfSight(px, py, pz + 1.5f, x, y, z + 1.5f, bot->GetPhaseMask(),
                     LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
                 continue;
-            if (HasIdleHostileNearSpot(bot, x, y, z, tankDrag))
+            if (IsBesideSplasher(splashers, x, y) || HasIdleHostileNearSpot(bot, x, y, z, tankDrag))
                 continue;
             if (tankDrag)
             {
@@ -2133,6 +2300,8 @@ bool BotDriver::FindSafeSpotFromHazards(Player* bot, std::vector<CombatHazard> c
             if (tankDrag && victim && !map->isInLineOfSight(victim->GetPositionX(), victim->GetPositionY(),
                     victim->GetPositionZ() + 1.5f, x, y, z + 1.5f, bot->GetPhaseMask(),
                     LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                continue;
+            if (IsSlimeSpot(bot, x, y, z))
                 continue;
 
             // Minimum clearance from all nearby hazards (rewards spots cleanly away from clusters).
@@ -2257,6 +2426,19 @@ void BotDriver::SetTankHazardDrag(ObjectGuid botGuid, uint32 durationMs)
 {
     std::lock_guard<std::mutex> lock(sHazardMemoryLock);
     sTankDragUntil[botGuid] = std::max<uint32>(getMSTime(), 1) + durationMs;
+}
+
+void BotDriver::HoldStuns(Player const* bot, uint32 durationMs)
+{
+    std::lock_guard<std::mutex> lock(sStunHoldLock);
+    sStunHoldUntil[bot->GetGUID()] = std::max<uint32>(getMSTime(), 1) + durationMs;
+}
+
+bool BotDriver::StunsHeld(Player const* bot)
+{
+    std::lock_guard<std::mutex> lock(sStunHoldLock);
+    auto const it = sStunHoldUntil.find(bot->GetGUID());
+    return it != sStunHoldUntil.end() && int32(it->second - getMSTime()) > 0;
 }
 
 bool BotDriver::IsTankHazardDragging(ObjectGuid botGuid)
@@ -3227,6 +3409,14 @@ float BotDriver::EnchantScore(Player* bot, int8 role, uint32 enchantId, Item con
     SpellItemEnchantmentEntry const* enchant = enchantId ? sSpellItemEnchantmentStore.LookupEntry(enchantId) : nullptr;
     if (!bot || !enchant)
         return 0.0f;
+    // What works against one kind of creature only (Demonslaying, Beastslaying, Elemental Slayer) counts nothing: two
+    // death knights had their runes replaced with Demonslaying for the Temple of Ahn'Qiraj (2026-12-26).
+    for (uint32 const spell : enchant->spellid)
+        if (SpellInfo const* info = spell ? sSpellMgr->GetSpellInfo(spell) : nullptr)
+            if (info->TargetCreatureType || info->HasAura(SPELL_AURA_MOD_DAMAGE_DONE_CREATURE) ||
+                info->HasAura(SPELL_AURA_MOD_FLAT_SPELL_DAMAGE_VERSUS) || info->HasAura(SPELL_AURA_MOD_MELEE_ATTACK_POWER_VERSUS) ||
+                info->HasAura(SPELL_AURA_MOD_RANGED_ATTACK_POWER_VERSUS))
+                return 0.0f;
     ItemTemplate const* proto = item ? item->GetTemplate() : nullptr;
     bool const weapon = proto && proto->Class == ITEM_CLASS_WEAPON;
     bool const ranged = weapon && (proto->InventoryType == INVTYPE_RANGED || proto->InventoryType == INVTYPE_RANGEDRIGHT ||
@@ -4038,6 +4228,11 @@ namespace
                 c->GetReactState() == REACT_PASSIVE ||
                 (c->GetEntry() == 11671 && (c->HasAura(19822) || c->HasUnitFlag2(UNIT_FLAG2_FEIGN_DEATH))))
                 continue;
+            // The Vekniss Drones round Fankriss come back every 25 seconds. While he fights they hold no area spell: twelve
+            // Hatchlings killed a healer in two seconds while all casters kept theirs because of a Drone 17 yd away.
+            if (c->GetEntry() == 15300)
+                if (Creature* fankriss = c->FindNearestCreature(15510, 120.0f, true); fankriss && fankriss->IsInCombat())
+                    continue;
             if (std::fabs(c->GetPositionZ() - cz) > 10.0f)
                 continue;
             float const d = c->GetExactDist2d(cx, cy);
@@ -4384,6 +4579,8 @@ namespace
                         if (bot->GetMap() && bot->GetMap()->IsDungeon())
                             continue;
                     }
+                    if (IsSlimeSpot(bot, x, y, z))
+                        continue;
                     Creature* wakes = nullptr;
                     if (Escape::StepWakes(bot, x, y, &wakes))
                     {
@@ -5059,6 +5256,9 @@ namespace
             if (!bot || !bot->IsAlive() || bot->HasSpiritOfRedemptionAura() || bot->IsInFlight() ||
                 bot->GetTransport() || bot->HasUnitState(UNIT_STATE_ROOT | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
                 return false;
+            // (Where a raid's step has a place for everybody, that step knows the clouds as well.)
+            if (BotDriver::DungeonCombatHold hold; BotDriver::GetDungeonCombatHold(bot, hold) && hold.givenPlace)
+                return false;
             uint32 const now = getMSTime();
             if (_lastMoveAt && getMSTimeDiff(_lastMoveAt, now) < 800)
                 return false;
@@ -5214,6 +5414,8 @@ namespace
                 bot->GetMotionMaster()->MovePoint(0, _safeX, _safeY, _safeZ, FORCED_MOVEMENT_RUN);
                 return true;
             }
+            if (int const leg = ChaseLeg())
+                return leg > 0;
             if (ReachMeleeAction::Execute(event))
                 return true;
 
@@ -5253,6 +5455,50 @@ namespace
         }
 
     private:
+        // To a foe far off in a raid it runs in legs of 15 yd, each to where the foe is now. (Mod-playerbots runs to where it was:
+        // a warrior ran past a Death Knight that came to meet it, thirty yards on, and stood there alone when the next five
+        // came, Naxxramas 2026-12-28.) 1: it runs, 0: not such a foe or no way.
+        int ChaseLeg()
+        {
+            constexpr float FarYards = 25.0f, LegYards = 15.0f;
+            constexpr uint32 LegMs = 1200;
+            if (!bot || !bot->GetMap() || !bot->GetMap()->IsRaid() || bot->IsNonMeleeSpellCast(false) ||
+                bot->HasUnitState(UNIT_STATE_ROOT | UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING | UNIT_STATE_CONTROLLED))
+                return 0;
+            Unit* target = AI_VALUE(Unit*, "current target");
+            if (!target || !target->IsAlive() || target->GetMap() != bot->GetMap() || bot->GetExactDist(target) < FarYards)
+                return 0;
+            uint32 const now = std::max<uint32>(getMSTime(), 1);
+            if (_legAt && bot->isMoving() && getMSTimeDiff(_legAt, now) < LegMs)
+                return 1;
+            PathGenerator path(bot);
+            if (!path.CalculatePath(target->GetPositionX(), target->GetPositionY(), target->GetPositionZ(), false) ||
+                path.GetPathType() != PATHFIND_NORMAL)
+                return 0;
+            float left = LegYards;
+            Movement::PointsArray const& points = path.GetPath();
+            for (std::size_t i = 1; i < points.size(); ++i)
+            {
+                float const yards = (points[i] - points[i - 1]).length();
+                if (yards < left)
+                {
+                    left -= yards;
+                    continue;
+                }
+                G3D::Vector3 const to = points[i - 1] + (points[i] - points[i - 1]) * (left / std::max(yards, 0.01f));
+                float const z = bot->GetMap()->GetHeight(bot->GetPhaseMask(), to.x, to.y, to.z + 2.0f, true, 6.0f);
+                float const ground = z > INVALID_HEIGHT ? z : to.z;
+                if (sGroundGuard.WouldCancel(bot, to.x, to.y, ground))
+                    return 0;
+                _legAt = now;
+                bot->GetMotionMaster()->Clear();
+                bot->GetMotionMaster()->MovePoint(0, to.x, to.y, ground, FORCED_MOVEMENT_RUN);
+                return 1;
+            }
+            return 0;
+        }
+
+        uint32 _legAt = 0;
         bool _hasSafeSpot = false;
         float _safeX = 0.0f;
         float _safeY = 0.0f;
@@ -5495,6 +5741,9 @@ namespace
     std::mutex coordClaimLock;
     std::unordered_map<CoordClaimKey, CoordClaimEntry, CoordClaimKeyHash> coordClaims;
 
+    // The Mutagen Explosion of an injection (Grobbulus, Naxxramas) costs up to 2600; and some of the injected are struck meanwhile.
+    constexpr uint32 BurstHealth = 3400;
+
     // Classic-60 / WotLK raid debuffs that must never be dispelled by bots (removing them breaks boss mechanics or
     // punishes the dispeller): Delusions of Jin'do (ZG shade-vision curse), Unstable Affliction, Vampiric Touch.
     bool IsNeverDispelSpell(uint32 spellId)
@@ -5508,6 +5757,21 @@ namespace
             default:
                 return false;
         }
+    }
+
+    // A dispel that does harm. Princess Huhuran's Wyvern Sting: taken off, it costs 3000 nature damage. Two of her melee died of that under the bolts
+    // of her last phase, 2026-12-26. So only from who can take it, before that phase; else it sleeps its twelve seconds.
+    bool DispelHurts(uint32 spellId, Player const* victim)
+    {
+        // Whose mind is taken: the sheep that keeps it off the others is all a dispel would find. (The priests freed three
+        // members the Prophet Skeram had taken within a second of each Polymorph, 2026-12-26.)
+        if (victim->IsCharmed())
+            return true;
+        constexpr uint32 WyvernSting = 26180, HuhuranEntry = 15509, TakenOff = 3000;
+        if (spellId != WyvernSting)
+            return false;
+        Creature const* huhuran = victim->FindNearestCreature(HuhuranEntry, 150.0f, true);
+        return !huhuran || huhuran->GetHealthPct() < 40.0f || victim->GetHealth() < TakenOff + 1000;
     }
 
     bool IsHardCrowdControlAura(Aura const* aura)
@@ -5591,21 +5855,23 @@ namespace
                     // Never dispel this dispelType on a member carrying a protected debuff of the same type
                     // (WoW dispels remove a random aura of that type, so even alongside another curse/magic/disease
                     // it could strip Delusions of Jin'do 24306 or pop UA/VT/Mutating Injection).
-                    if (IsNeverDispelSpell(spellId))
+                    if (IsNeverDispelSpell(spellId) || DispelHurts(spellId, member))
                     {
                         blockedByProtected = true;
                         break;
                     }
                     // Grobbulus (Naxxramas) Mutating Injection (28169): explodes immediately into a slime cloud on
-                    // dispel (boss_grobbulus.cpp:253). Never dispel while another alive ally stands within 15 yd.
+                    // dispel (boss_grobbulus.cpp:253). Never dispel while another alive ally stands within 22 yd, nor who does
+                    // not have the health for it. (A mage burst, was injected anew in the same moment and cured a second later:
+                    // 2500 and 2140 of 4340, 2026-12-30.)
                     if (spellId == 28169)
                     {
-                        bool allyTooClose = false;
+                        bool allyTooClose = member->GetHealth() < BurstHealth;
                         for (GroupReference* oref = group->GetFirstMember(); oref; oref = oref->next())
                         {
                             Player* other = oref->GetSource();
                             if (other && other != member && other->IsAlive() && other->GetMap() == member->GetMap() &&
-                                member->GetExactDist2d(other) < 15.0f)
+                                member->GetExactDist2d(other) < 22.5f)
                             {
                                 allyTooClose = true;
                                 break;
@@ -5619,7 +5885,7 @@ namespace
                     }
                     hasEligible = true;
                     int32 s = 100;
-                    if (spellId == 25187) // Hive'Zara Catalyst (AQ20): lethal 4k+ Stinger Charge (25191) trigger
+                    if (spellId == 25187 || spellId == 26078) // Hive'Zara and Vekniss Catalyst (AQ20, AQ40): lethal Stinger Charge (25191, 26082) trigger
                         s += 1200;
                     if (IsHardCrowdControlAura(aura))
                         s += (PlayerbotAI::IsTank(member) || PlayerbotAI::IsHeal(member)) ? 1000 : 700;
@@ -5721,6 +5987,19 @@ namespace
                 resolvedSpellId = AI_VALUE2(uint32, "spell id", spellAct->getSpell());
             uint32 const firstSpellId = resolvedSpellId ? sSpellMgr->GetFirstSpellInChain(resolvedSpellId) : 0;
             SpellInfo const* spellInfo = resolvedSpellId ? sSpellMgr->GetSpellInfo(resolvedSpellId) : nullptr;
+
+            // The raid keeps its stuns for a moment of its own (Battleguard Sartura's whirlwinds).
+            if ((firstSpellId == 853 || firstSpellId == 408 || firstSpellId == 1833 || firstSpellId == 5211 || firstSpellId == 12809 ||
+                    firstSpellId == 46968) && BotDriver::StunsHeld(bot))
+                return veto();
+
+            // Aspect of the Pack stays on while Anub'Rekhan's Locust Swarm is out (StepRaidAnubrekhan).
+            if (bot->GetMapId() == 533 && bot->getClass() == CLASS_HUNTER && bot->HasAura(13159, bot->GetGUID()) &&
+                (firstSpellId == 13165 || firstSpellId == 61846 || firstSpellId == 34074 || firstSpellId == 13163 ||
+                    (name != "aspect of the pack" && name.starts_with("aspect of the "))))
+                if (Creature* anub = bot->FindNearestCreature(15956, 150.0f, true); anub && anub->IsInCombat())
+                    if (Spell const* cast = anub->GetCurrentSpell(CURRENT_GENERIC_SPELL); anub->HasAura(28785) || (cast && cast->GetSpellInfo()->Id == 28785))
+                        return veto();
 
             // A stationary elemental can draw the next pack onto a
             // caster who is still in range of the first pack.
@@ -5998,6 +6277,11 @@ namespace
                         return veto(); // Keep a taunt for the next patrol crossing the healers.
                     if (target && bossHeldByOtherTank(target->ToCreature()))
                         return veto();
+                    // (Nor any other foe of a raid: three tanks taunted the same one of four Anubisath Sentinels off the fourth
+                    // tank, and the other three went for a mage, 2026-12-27. OrderService::StepRaidAddTanks deals them out.)
+                    if (Player* const holder = target && target->IsCreature() && target->GetVictim() ? target->GetVictim()->ToPlayer() : nullptr;
+                        holder && holder != bot && firstSpellId != 1161 && firstSpellId != 5209 && isRaidTankPlayer(holder))
+                        return veto();
                     if (firstSpellId == 1161 || firstSpellId == 5209 ||
                         name == "challenging shout" || name == "challenging roar")
                     {
@@ -6094,7 +6378,7 @@ namespace
 
             // 0d. Universal raid dispel safety + Naxxramas healer window:
             //   - Loatheb Necrotic Aura (55593, map 533): blocks all healing for 17 s with a 3 s heal window. Veto
-            //     healing casts (keeping pure absorb shields like Power Word: Shield allowed) until <= 1.5 s remain so
+            //     healing casts (keeping pure absorb shields like Power Word: Shield allowed) until their cast time is left, so
             //     healers conserve mana and land pre-casts cleanly as the heal window opens.
             //   - Never-dispel raid debuffs (Delusions of Jin'do 24306, Unstable Affliction, Vampiric Touch) and
             //     Grobbulus Mutating Injection (28169 within 15 yd of an ally): enforce across ALL dispel paths
@@ -6102,7 +6386,10 @@ namespace
             //     for any spell whose SPELL_EFFECT_DISPEL covers the protected debuff's DispelType.
             if (bot->GetMapId() == 533)
             {
-                if (Aura const* necrotic = bot->GetAura(55593); necrotic && necrotic->GetDuration() > 1500)
+                // (Begun so that it lands when the aura has just ended: two heals fit in the three seconds then.)
+                Aura const* necrotic = bot->GetAura(55593);
+                int32 const castMs = necrotic && spellInfo ? int32(spellInfo->CalcCastTime(bot)) : 0;
+                if (necrotic && necrotic->GetDuration() > (castMs > 0 ? castMs - 100 : 150))
                 {
                     bool pureAbsorb = false;
                     if (spellInfo && spellInfo->HasAura(SPELL_AURA_SCHOOL_ABSORB))
@@ -6188,15 +6475,17 @@ namespace
                                 continue;
                             if (!(dispelMask & (1u << auraInfo->Dispel)))
                                 continue;
-                            if (IsNeverDispelSpell(auraId))
+                            if (IsNeverDispelSpell(auraId) || DispelHurts(auraId, targetPlayer))
                                 return veto();
                             if (auraId == 28169 && bot->GetMapId() == 533)
                             {
+                                if (targetPlayer->GetHealth() < BurstHealth)
+                                    return veto();
                                 if (Group* grp = bot->GetGroup())
                                     for (GroupReference* ref = grp->GetFirstMember(); ref; ref = ref->next())
                                         if (Player* other = ref->GetSource(); other && other != targetPlayer &&
                                             other->IsAlive() && other->GetMap() == targetPlayer->GetMap() &&
-                                            targetPlayer->GetExactDist2d(other) < 15.0f)
+                                            targetPlayer->GetExactDist2d(other) < 22.5f)
                                             return veto();
                             }
                         }
@@ -6470,6 +6759,10 @@ namespace
 
             if (hold.holdDeepFreeze && (firstSpellId == 44572 || name == "deep freeze"))
                 return veto();
+            if (hold.givenTarget && (name == "dps assist" || name == "dps aoe" || name == "tank assist" || name == "attack least hp target" ||
+                name == "aggressive target" || name == "attack anything"))
+                if (Unit* target = AI_VALUE(Unit*, "current target"); target && target->IsAlive() && target->IsInWorld())
+                    return veto();
             if (hold.holdRaidFlank && (name == "set behind" || name == "rear flank" ||
                 name == "combat formation move" || GuildAdventure::IsDrakeFlank(name)))
                 return veto();
@@ -6545,6 +6838,47 @@ namespace
                 name == "set behind" || name == "bwl death talon wyrmguard ranged move away" ||
                 (spellInfo && spellInfo->HasEffect(SPELL_EFFECT_CHARGE))))
                 return veto();
+            // (Behind the line of the Qiraji packs: "follow" and "reach spell" took casters whose foe stood round a corner
+            // to the tank, into the Whirlwind, the Cleave and the Knock Away there: three dead in a second, 2026-12-26.)
+            if (hold.holdLine && (name == "follow" || name == "combat formation move" || name == "reach spell" ||
+                name == "reach melee" || name == "reach party member to heal" || name == "rear flank" || name == "set behind" ||
+                (spellInfo && spellInfo->HasEffect(SPELL_EFFECT_CHARGE))))
+                return veto();
+            if (hold.standClose && name == "flee")
+                return veto();
+            // (The keeper of a Warder changed to a Nullifier and charged it, off its place: the Warder went for its healer,
+            // 2026-12-26.)
+            // (Nor does it taunt by its profile: it took a Nullifier back from the raid's tank, and with both beside it, out of
+            // reach of who drains their mana, they nullified the raid, 2026-12-26. StepQiraji's KeepWarder taunts the Warder.)
+            if (hold.keepsWarder && (name == "tank assist" || name == "taunt" || name == "mocking blow" || name == "challenging shout" ||
+                (spellInfo && (spellInfo->HasAura(SPELL_AURA_MOD_TAUNT) || spellInfo->HasEffect(SPELL_EFFECT_ATTACK_ME))) || name == "dps assist" || name == "follow" || name == "combat formation move" ||
+                name == "tank face" || name == "rear flank" || name == "set behind" ||
+                (spellInfo && spellInfo->HasEffect(SPELL_EFFECT_CHARGE))))
+                return veto();
+            if (hold.keepTaunt && (name == "taunt" || name == "mocking blow" || name == "growl" || name == "hand of reckoning" || name == "dark command" ||
+                (spellInfo && (spellInfo->HasAura(SPELL_AURA_MOD_TAUNT) || spellInfo->HasEffect(SPELL_EFFECT_ATTACK_ME)))))
+                return veto();
+            // (A tank's own Challenging Shout took a Champion, two Slayers and a Mindslayer off the other three: from full
+            // health to a tenth in five seconds, 2026-12-26.)
+            if (hold.noAreaTaunt && (firstSpellId == 1161 || firstSpellId == 5209 || name == "challenging shout" || name == "challenging roar"))
+                return veto();
+            // (Nor does one take a foe off another tank: three tanks taunted one Nullifier to and fro, and the other, with no
+            // blow of theirs, went for the mages, 2026-12-26. HoldQirajiLine says who takes which.)
+            if (hold.noAreaTaunt && (firstSpellId == 355 || firstSpellId == 694 || firstSpellId == 6795 || firstSpellId == 62124 || firstSpellId == 56222 ||
+                name == "taunt" || name == "mocking blow" || name == "growl" || name == "hand of reckoning" || name == "dark command"))
+            {
+                Unit* foe = action->GetTarget();
+                if (!foe || foe == bot)
+                    foe = AI_VALUE(Unit*, "current target");
+                Player* const by = foe && foe->GetVictim() ? foe->GetVictim()->ToPlayer() : nullptr;
+                if (by && by != bot && by->IsAlive() && by->GetHealthPct() > 25.0f && sRoleService.GetRole(by->GetGUID()) == GuildAdventure::DungeonRole::Tank)
+                    return veto();
+            }
+            // (Four mages had spent Counterspell on Eye Tentacles seconds before a Giant Eye Tentacle came up: its first beam
+            // killed a healer, 2026-12-26. StepRaidCthun casts these itself.)
+            if (hold.keepInterrupts && (firstSpellId == 2139 || firstSpellId == 57994 || name == "counterspell" || name == "wind shear" ||
+                name == "counterspell on enemy healer" || name == "wind shear on enemy healer"))
+                return veto();
             // Leave room for the pack to pass the healers. They may
             // still reach an injured ally and dodge a real ground effect.
             if (hold.holdLabRamp && (name == "follow" || name == "reach melee" || name == "combat formation move") &&
@@ -6569,13 +6903,15 @@ namespace
             // still out of combat. Ice Barrier alone drew nine Flame Imps.
             // Delay maintenance during the pull, keeping reactive shields,
             // dispels and direct heals available.
-            if (bot->GetMap()->IsRaid() && (hold.holdDps || hold.holdHeals || hold.holdBossAdds) &&
+            // (Also in combat while the pack is still on its way to the tanks: with nobody else on their lists yet, three
+            // Anubisath Sentinels went for the mage whose barrier they saw, 2026-12-26.)
+            if (bot->GetMap()->IsRaid() && (hold.holdDps || hold.holdHeals || hold.holdBossAdds || hold.waitForPack) &&
                 (firstSpellId == 11426 || IsGroupOrRaidBuffSpell(firstSpellId)) &&
                 bot->GetHealthPct() >= 90.0f && bot->getAttackers().empty() && !PlayerbotAI::IsTank(bot))
             {
                 Unit* target = action->GetTarget();
                 if ((!target || target->GetHealthPct() >= 90.0f) &&
-                    (firstSpellId != 11426 || !bot->IsInCombat()))
+                    (firstSpellId != 11426 || !bot->IsInCombat() || hold.waitForPack))
                     return veto();
             }
 
@@ -6596,6 +6932,39 @@ namespace
             // after the planner checked the skull. Leave support and kicks free.
             bool const utility = spellInfo && (spellInfo->HasEffect(SPELL_EFFECT_INTERRUPT_CAST) ||
                 spellInfo->HasEffect(SPELL_EFFECT_DISPEL) || IsHealingSpellInfo(spellInfo));
+            if (hold.mindTaker && firstSpellId == 50589)
+                return veto();
+            // (Killing Spree jumps behind its victim: at Thaddius that is among the other charge. Three rogues used it one after
+            // the other when he had turned their charge round, and each was dead within the second, 2026-12-27.)
+            if (hold.givenPlace && firstSpellId == 51690)
+                return veto();
+            // (And it strikes whoever stands near, as Blade Flurry does: an Anubisath Sentinel's Thorns took a rogue from full
+            // health to 20 % in two seconds while it fought another of the pack, 2026-12-28.)
+            if ((firstSpellId == 51690 || firstSpellId == 13877) && bot->GetMap()->IsRaid())
+            {
+                constexpr float SpreeYards = 14.0f;
+                constexpr int32 Hurts = 250;
+                std::list<Unit*> foes;
+                Acore::AnyUnfriendlyUnitInObjectRangeCheck check(bot, bot, SpreeYards);
+                Acore::UnitListSearcher<Acore::AnyUnfriendlyUnitInObjectRangeCheck> searcher(bot, foes, check);
+                Cell::VisitObjects(bot, searcher, SpreeYards);
+                if (std::any_of(foes.begin(), foes.end(), [](Unit* foe)
+                    { return foe->IsAlive() && foe->GetTotalAuraModifier(SPELL_AURA_DAMAGE_SHIELD) >= Hurts; }))
+                    return veto();
+            }
+            // (Nor do they drink their one potion of the fight for health: it is the armor's.)
+            if (hold.keepShieldWall && name == "healing potion" && PlayerbotAI::IsTank(bot))
+                return veto();
+            if (hold.keepShieldWall && firstSpellId == 871)
+                return veto();
+            // (Three tenths of his strikes, one every 1.2 s: three of them killed the paladin whose Hand of Sacrifice was
+            // on the tank, 5833 of 4961 health in 3.3 s, while every healer healed the tanks. Naxxramas, 2026-12-28)
+            if (hold.keepShieldWall && firstSpellId == 6940)
+                return veto();
+            // (Nor at Gluth: his Decimate leaves everybody a twentieth, and three tenths of the tank's came on top of the
+            // paladin's own, 229 health and 2141 damage. Naxxramas, 2026-12-29)
+            if (hold.noSacrifice && (firstSpellId == 6940 || firstSpellId == 64205))
+                return veto();
             if (!utility && hold.holdPackAoe && ClassifyDungeonAoe(bot, firstSpellId, spellInfo, spellAct, name).isAoe)
                 return veto();
             if (hold.unsafeTargets && (fpSpellId || fpBasicAttack || fpItem || spellAct ||
@@ -6617,8 +6986,9 @@ namespace
             }
             if (hold.avoidFriendlyFire)
             {
+                // (Revenge with its talent strikes a second foe.)
                 if (IsOffensiveAoeSpellInfo(spellInfo) || firstSpellId == 2643 || firstSpellId == 845 ||
-                    firstSpellId == 50842 || firstSpellId == 53385)
+                    firstSpellId == 50842 || firstSpellId == 53385 || firstSpellId == 6572)
                     return veto();
             }
             // Even Beacon and blessings put the caster ahead of a body pull on untouched Firesworn or Core Ragers.

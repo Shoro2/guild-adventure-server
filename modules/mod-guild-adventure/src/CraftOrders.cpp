@@ -263,6 +263,17 @@ float CraftOrders::DisenchantChance(uint32 item, uint32 material) const
     return chance != itr->second.end() ? chance->second : 0.0f;
 }
 
+bool CraftOrders::IsDisenchantBeyondCap(uint32 material)
+{
+    // Outland: Arcane Dust, the Planar Essences, the Prismatic Shards, Void Crystal; Northrend: Infinite Dust, the Cosmic
+    // Essences, the Dream Shards, Abyss Crystal.
+    if (material >= 22445 && material <= 22450)
+        return sWorldIndex.IsRegionBeyondCap(Region::Outland);
+    if (material >= 34052 && material <= 34057)
+        return sWorldIndex.IsRegionBeyondCap(Region::Northrend);
+    return false;
+}
+
 void CraftOrders::Save(uint32 owner, CraftOrder const& order) const
 {
     CharacterDatabase.Execute("REPLACE INTO ga_craft_order (id, owner_account, item_entry, amount, made, created_at) VALUES ({}, {}, {}, {}, {}, {})",
@@ -444,6 +455,70 @@ bool CraftOrders::AddAutoQuestOrder(AdventureGuild& guild, uint32 item, uint32 c
     return true;
 }
 
+bool CraftOrders::AddForPreparation(AdventureGuild& guild, uint32 item, uint32 count)
+{
+    if (!GetSettings().professionsCraftOrders || !item || !count || WasDismissed(guild.ownerAccount, item))
+        return false;
+    std::string code, text;
+    if (!AddInternal(guild, item, std::min(count, MaxAmount), false, code, text))
+    {
+        LOG_DEBUG(ActivityLog, "The raid preparation got no craft order for {}: {}", ItemName(item), text);
+        return false;
+    }
+    // (The supply resolver had ordered it for something else: it no longer takes the order back when that is done.)
+    if (auto supply = _supplyCraft.find(guild.ownerAccount); supply != _supplyCraft.end())
+        for (CraftOrder const& order : _orders[guild.ownerAccount])
+            if (order.item == item && supply->second.count(order.id))
+            {
+                UnmarkSupply(guild.ownerAccount, 1, order.id);
+                break;
+            }
+    return true;
+}
+
+bool CraftOrders::CanSupply(AdventureGuild const& guild, uint32 item) const
+{
+    constexpr uint8 MaxDepth = 4;
+    constexpr uint32 EnoughCasts = 20; // so many casts' worth in the storage is a supply for now
+    uint32 const owner = guild.ownerAccount;
+    std::vector<Player*> const members = Members(guild);
+    float const minChance = float(std::clamp(sBotSettings.GetForGuild(owner, Setting::FarmMinDropChance), 0, 100)) / 100.0f;
+    std::map<uint32, bool> known;
+    std::function<bool(uint32, uint8)> made, supplied;
+    supplied = [&](uint32 entry, uint8 depth)
+    {
+        if (auto const itr = known.find(entry); itr != known.end())
+            return itr->second;
+        known[entry] = false; // (a cycle is no supply)
+        FarmItem const source = sFarming.InspectItem(entry, guild.team, minChance);
+        bool const farmed = ((source.hasNormal || source.hasSkin || source.hasElite) && source.bestYield >= minChance) ||
+            (source.hasFish && source.fishYield >= minChance) ||
+            (source.hasNode && source.nodeYield >= minChance && std::any_of(members.begin(), members.end(), [&](Player* member)
+                { return member->HasSkill(source.nodeSkill) && member->GetSkillValue(source.nodeSkill) >= source.nodeRequired; }));
+        return known[entry] = source.hasVendor || farmed || (IsDisenchantProduct(entry) && !IsDisenchantBeyondCap(entry)) || sProfessions.IsPigment(entry) ||
+            (depth < MaxDepth && made(entry, uint8(depth + 1)));
+    };
+    made = [&](uint32 product, uint8 depth)
+    {
+        for (uint32 spellId : sProfessions.RecipesFor(product))
+        {
+            SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId);
+            if (!spell || !CraftService::IsCraftRecipe(spell) ||
+                std::none_of(members.begin(), members.end(), [spellId](Player* member) { return member->HasSpell(spellId); }))
+                continue;
+            bool all = true;
+            for (uint8 r = 0; r < MAX_SPELL_REAGENTS && all; ++r)
+                if (spell->Reagent[r] > 0 && spell->ReagentCount[r])
+                    all = sStorageService.GetAmount(owner, uint32(spell->Reagent[r]), 0) >= spell->ReagentCount[r] * EnoughCasts ||
+                        supplied(uint32(spell->Reagent[r]), depth);
+            if (all)
+                return true;
+        }
+        return false;
+    };
+    return made(item, 0);
+}
+
 bool CraftOrders::AddInternal(AdventureGuild const& guild, uint32 item, uint32 count, bool userInitiated,
     std::string& code, std::string& text)
 {
@@ -509,6 +584,14 @@ void CraftOrders::NoteDismissedFarm(uint32 owner, uint32 item)
         _dismissedFarm[owner].insert(item);
 }
 
+bool CraftOrders::WasDismissed(uint32 owner, uint32 item) const
+{
+    for (auto const* dismissed : { &_dismissedCraft, &_dismissedFarm })
+        if (auto const itr = dismissed->find(owner); itr != dismissed->end() && itr->second.count(item))
+            return true;
+    return false;
+}
+
 bool CraftOrders::HasOpen(uint32 owner, uint32 item) const
 {
     auto itr = _orders.find(owner);
@@ -517,6 +600,15 @@ bool CraftOrders::HasOpen(uint32 owner, uint32 item) const
             if (order.item == item && order.made < order.amount)
                 return true;
     return false;
+}
+
+uint32 CraftOrders::OpenNeed(uint32 owner, uint32 item) const
+{
+    auto const guild = _openNeed.find(owner);
+    if (guild == _openNeed.end())
+        return 0;
+    auto const need = guild->second.find(item);
+    return need == guild->second.end() ? 0 : need->second;
 }
 
 bool CraftOrders::Remove(AdventureGuild const& guild, uint32 id, std::string& text)
@@ -1045,7 +1137,7 @@ void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
     std::set<uint32> const dismissedCraft = _dismissedCraft[owner];
     std::set<uint32> const dismissedFarm = _dismissedFarm[owner];
 
-    std::function<void(uint32, SpellInfo const*, uint32, std::vector<uint32>&, uint8, std::string const&)> expand;
+    std::function<void(uint32, SpellInfo const*, uint32, std::vector<uint32>&, uint8, std::string const&, Player*)> expand;
     auto classify = [&](uint32 entry, uint32 shortfall, std::vector<uint32>& path, uint8 depth, std::string const& root)
     {
         needFor.try_emplace(entry, root);
@@ -1123,7 +1215,7 @@ void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
                 return;
             craftNeed[entry] += shortfall;
             makerOf.try_emplace(entry, maker->GetName());
-            expand(entry, sub, shortfall, path, depth, root);
+            expand(entry, sub, shortfall, path, depth, root, maker);
             return;
         }
         if (farmInfo.hasVendor && !hasWorldFarm)
@@ -1135,7 +1227,7 @@ void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
             farmNeed[entry] += shortfall;
         // (Nothing makes, sells or drops it in reach: the order that needs it waits.)
     };
-    expand = [&](uint32 item, SpellInfo const* spell, uint32 produce, std::vector<uint32>& path, uint8 depth, std::string const& root)
+    expand = [&](uint32 item, SpellInfo const* spell, uint32 produce, std::vector<uint32>& path, uint8 depth, std::string const& root, Player* crafter)
     {
         uint32 const perCast = std::max<uint32>(1, CreatedPerCast(spell, item));
         uint32 const casts = (produce + perCast - 1) / perCast;
@@ -1145,7 +1237,13 @@ void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
             if (spell->Reagent[r] <= 0 || !spell->ReagentCount[r])
                 continue;
             uint32 const entry = uint32(spell->Reagent[r]);
-            uint32 const need = spell->ReagentCount[r] * casts;
+            uint32 need = spell->ReagentCount[r] * casts;
+            // (What binds to who makes it is in that one's bags, not in the storage: an enchanter with the Runed Truesilver
+            // Rod was to make the Runed Arcanite one, and orders for five lesser rods went out, 2026-12-26.)
+            if (ItemTemplate const* reagent = sObjectMgr->GetItemTemplate(entry); reagent && reagent->Bonding == BIND_WHEN_PICKED_UP && crafter)
+                need -= std::min(need, crafter->GetItemCount(entry));
+            if (!need)
+                continue;
             totalNeed[entry] += need;
             uint32& have = stockOf(entry);
             uint32 const used = std::min<uint32>(have, need);
@@ -1191,8 +1289,15 @@ void CraftOrders::ResolveSupply(AdventureGuild& guild, bool force)
                 continue;
             }
             std::vector<uint32> path;
-            expand(order.item, spell, order.amount - order.made, path, 0, ItemName(order.item));
+            expand(order.item, spell, order.amount - order.made, path, 0, ItemName(order.item), crafter);
         }
+
+    // What the auction house leaves in the storage. (While a crafter is away its order's need is not known: the old one stays.)
+    std::map<uint32, uint32>& openNeed = _openNeed[owner];
+    if (!partial)
+        openNeed.clear();
+    for (auto const& [entry, need] : totalNeed)
+        openNeed[entry] = std::max(openNeed[entry], need);
 
     bool changedCraft = false;
     bool changedFarm = false;

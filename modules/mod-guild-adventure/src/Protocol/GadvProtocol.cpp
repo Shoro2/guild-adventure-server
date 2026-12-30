@@ -441,6 +441,10 @@ void GadvProtocol::HandleMessage(uint32 accountId, Player* player, Message const
         OnDungeonStart(accountId, *guild, message);
     else if (op == "DUNGEON_STOP")
         OnDungeonStop(accountId, *guild, message);
+    else if (op == "RAID_PREP_START")
+        OnRaidPrepStart(accountId, *guild, message);
+    else if (op == "RAID_PREP_STOP")
+        OnRaidPrepStop(accountId, *guild, message);
     else if (op == "SPEC_SAVE")
         OnSpecSave(accountId, player, *guild, message);
     else if (op == "SPEC_DEL")
@@ -546,6 +550,7 @@ void GadvProtocol::OnHello(uint32 accountId, Player* player, AdventureGuild* gui
     // while the client sat in a loading screen never reached it: after the owner's first finished run the Dungeons tab
     // still showed the next dungeon as locked, the list had gone out while he was taken out of the dungeon.)
     link.sentDungeonRuns.clear();
+    link.sentRaidPreparation.clear();
     link.sentDungeonProgress = std::numeric_limits<uint32>::max();
     link.sentInboxSig.clear();
 
@@ -645,6 +650,9 @@ void GadvProtocol::OnGet(uint32 accountId, Player* player, AdventureGuild& guild
         SendDungeonRuns(accountId, guild, true);
     else if (what == "dungeonprep")
         SendDungeonPrep(accountId, guild);
+    else if (what == "raidprep")
+        SendRaidPreparation(accountId, guild, uint32(std::clamp<int64>(message.GetInt("d").value_or(0), 0, 100000)),
+            uint32(std::clamp<int64>(message.GetInt("runs").value_or(1), 1, 20)), true);
     else if (what == "drunhist")
         SendDungeonHistory(accountId, guild, uint32(std::max<int64>(0, message.GetInt("d").value_or(0))));
     else if (what == "drundetail")
@@ -762,7 +770,7 @@ void GadvProtocol::OnGet(uint32 accountId, Player* player, AdventureGuild& guild
 }
 
 // GET what=plan g: block PLAN, what a guild character does now and what comes next (OrderService::DescribeNext). One
-// record PL per line: k the kind (now, task, squad, wait, run, errand, hand, quest, upkeep, aside), t the text.
+// record PL per line: k the kind (now, lead, wait, goal, next, open), t the text.
 void GadvProtocol::SendPlan(uint32 accountId, ObjectGuid guid)
 {
     std::vector<Message> records;

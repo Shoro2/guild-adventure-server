@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS `ga_path_bridge` (
     PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Guild Adventure: crossings of gaps in the path finder''s ground';
 
-DELETE FROM `ga_path_bridge` WHERE `id` IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+DELETE FROM `ga_path_bridge` WHERE `id` IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
 INSERT INTO `ga_path_bridge` (`id`, `map`, `x1`, `y1`, `z1`, `x2`, `y2`, `z2`, `comment`) VALUES
 -- Stormwind Keep: where the corridor to the Royal Library leaves the entrance ramp. The hall's ground ends at the
 -- first point, the library wing's begins at the second (probed with .ga admin path); a guard's patrol walks across
@@ -88,4 +88,7 @@ INSERT INTO `ga_path_bridge` (`id`, `map`, `x1`, `y1`, `z1`, `x2`, `y2`, `z2`, `
 -- both ways with navpath: exterior side reaches the mailbox in 2.6 yd and east street in 19.5 yd; interior side at
 -- x=6700.5 sits >3 yd clear of PathGenerator's exterior nearest-poly search box and reaches Storm Shadowhoof in
 -- 15.1 yd, Gregor in 16.7 yd, and Jessica in 18.8 yd).
-(12, 1, 6705.5, -4670.0, 721.8, 6700.5, -4670.0, 722.2, 'Winterspring, Everlook: Goblin Inn front doorway');
+(12, 1, 6705.5, -4670.0, 721.8, 6700.5, -4670.0, 722.2, 'Winterspring, Everlook: Goblin Inn front doorway'),
+-- Naxxramas, the entrance: the platform's ground ends at the first point, the stairs' begins at the second (probed with
+-- navpath from both sides). A raid's tank walks across; members that stopped at the edge stayed there (2026-12-27).
+(13, 533, 3012.0, -3444.6, 294.0, 3010.3, -3449.3, 295.2, 'Naxxramas: the stairs at the entrance');

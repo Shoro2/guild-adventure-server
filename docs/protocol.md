@@ -6,8 +6,8 @@ The server is authoritative for everything; the addon only renders state and sen
 
 | Side | Status |
 |---|---|
-| Addon | Implemented against this spec, including a built-in mock server (`MockServer.lua`) that speaks the same wire format. Evidence: see the design log §10. |
-| Server | Implemented in PR #5 (`modules/mod-guild-adventure/src/Protocol/`; T1, codec checked against `protocol-vectors.txt`, not run with the addon yet). The transport assumptions in §1 are confirmed only once the two run together (spike **S3**). Until later milestones the server sends `role=none` and an empty `spec`, sends `sk` only while the bot is in the world. Since 2026-11-14 `UNLOCK_BUY` buys gold unlocks (it answered `NOT_AVAILABLE` before). Since M4 the orders have behaviour, `why` is the order planner's live line and `xph`/`gph` are rolling one-hour rates ([orders.md](orders.md)). |
+| Addon | Implemented against this spec, including a built-in mock server (`MockServer.lua`) that speaks the same wire format. |
+| Server | The transport assumptions in §1 are confirmed only once the two run together (spike **S3**). Until later milestones the server sends `role=none` and an empty `spec`, sends `sk` only while the bot is in the world. Since 2026-11-14 `UNLOCK_BUY` buys gold unlocks (it answered `NOT_AVAILABLE` before). Since M4 the orders have behaviour, `why` is the order planner's live line and `xph`/`gph` are rolling one-hour rates ([orders.md](orders.md)). |
 
 Contents: [1 Transport](#1-transport) · [2 Chunk layer](#2-chunk-layer) ·
 [3 Message layer](#3-message-layer) · [4 Semantics](#4-semantics) ·
@@ -26,17 +26,15 @@ Addon messages, prefix **`GADV`**, sent as a *whisper to the player's own charac
 The client sends `CMSG_MESSAGECHAT` with type `CHAT_MSG_WHISPER`, language `LANG_ADDON`,
 target = own name, text = `"GADV\t" .. chunk`.
 
-*Own name* is the name of the character the client plays, resolved through
-`UnitGUID("player")`: the server's `CONTROL_STATE` (`cn` when `g` is our GUID, `ln` when
-`leader` is), else the roster entry for our GUID, else `UnitName("player")`. Measured on the
-real client (2026-11-09, take-control T2): after a world-reload swap (Path W, §9)
-`UnitGUID("player")` is the new character's, but `UnitName("player")` and `UnitClass` still
-report the login character, also after `/reload`. Whispering `UnitName("player")` would then
-address the old, now AI-driven character. The module additionally treats an addon whisper
-to any guild character owned by the sender's account as the sender's own traffic (PR #5).
-Addon whispers to a guild character the AI drives are not delivered (nobody reads them there);
-a guild character its owner plays right now gets them like any other player. Text that starts
-with `GADV\t` is never delivered to another player, whoever the receiver is.
+*Own name* is the name of the character the client plays, resolved through `UnitGUID("player")`: the server's
+`CONTROL_STATE` (`cn` when `g` is our GUID, `ln` when `leader` is), else the roster entry for our GUID, else
+`UnitName("player")`. Measured on the real client: after a world-reload swap (Path W, §9) `UnitGUID("player")` is the
+new character's, but `UnitName("player")` and `UnitClass` still report the login character, also after `/reload`.
+Whispering `UnitName("player")` would then address the old, now AI-driven character. The module additionally treats an
+addon whisper to any guild character owned by the sender's account as the sender's own traffic. Addon whispers to a
+guild character the AI drives are not delivered (nobody reads them there); a guild character its owner plays right now
+gets them like any other player. Text that starts with `GADV\t` is never delivered to another player, whoever the
+receiver is.
 
 Server side (checked against AzerothCore `Handlers/ChatHandler.cpp` and
 `Player::Whisper` in a current AzerothCore checkout; re-verify on the Playerbot branch in S3):
@@ -62,13 +60,10 @@ ChatHandler::BuildChatPacket(data, CHAT_MSG_WHISPER, LANG_ADDON, player, player,
 player->SendDirectMessage(&data);
 ```
 
-The client fires `CHAT_MSG_ADDON(prefix = "GADV", message = chunk, distribution = "WHISPER",
-sender = <own name>)`. The addon accepts a chunk only if the prefix is `GADV`, the distribution
-is `WHISPER` and the sender (realm suffix stripped) is one of the owner's own characters: the
-own name above, `UnitName("player")`, the leader (`CONTROL_STATE^ln`) or a roster bot. Right
-after a swap the client may not yet know which of them it plays, and the server always speaks
-as the character the session plays now. After a control swap the active character changes,
-so the server must use the **currently controlled** player as sender and receiver.
+The client fires `CHAT_MSG_ADDON(prefix = "GADV", message = chunk, distribution = "WHISPER", sender = <own name>)`.
+Right after a swap the client may not yet know which of them it plays, and the server always speaks as the character
+the session plays now. After a control swap the active character changes, so the server must use the **currently
+controlled** player as sender and receiver.
 
 **Echo detection.** If the module is not installed, the core delivers the client's own whisper
 back to it. Every chunk carries a direction marker (§2), so the addon ignores its own `C` chunks;
@@ -305,7 +300,7 @@ ignores them and keeps the defaults. Reserved for later orders: `skill` (`GATHER
 | `owmax` | int | largest offline window that can be unlocked, minutes |
 | `bank` | int | guild bank money in copper (pays gold-cost unlocks; since 2026-11-13 fed by the guild tax, the storage's sales and auctions, and it pays the guild's part of the bots' vendor purchases: docs/storage.md §10) |
 | `tax` | int | the guild tax in percent (bot setting `Guild.TaxPercent`): that share of every gain of the roster bots goes into the guild bank, each gain booked at once (`bank` follows a moment later) |
-| `ulgold` | int | what the guild can pay for a gold unlock right now, in copper (2026-11-14): the guild bank, the guild leader's purse (only while the leader is in the world), or both, by `ulfrom` |
+| `ulgold` | int | what the guild can pay for a gold unlock right now, in copper: the guild bank, the guild leader's purse (only while the leader is in the world), or both, by `ulfrom` |
 | `ulfrom` | `bank` \| `bankleader` \| `leader` | who pays for a gold unlock (bot setting `Unlocks.PayFrom`): the guild bank; the guild bank and what it lacks from the leader's purse; the leader's purse |
 | `feat` | list | unlocked feature keys (§8.4) |
 | `orders` | list | order types the server accepts right now (§8.1) |
@@ -444,27 +439,26 @@ STORAGE_DELTA^it=<entry>:<rp>:<amount>:<class>:<subclass>:<sell>:<ds>:<inv>:<res
 STORAGE_ENCH^ench=<skill>^enchn=<name>
 ```
 
-`rp` is the random property (`ItemRandomPropertyId`: > 0 a property, < 0 a suffix, 0 none); `class` and `subclass`
-are `item_template`'s, so the addon can sort a kind into its category without knowing the item yet. The block
-replaces the client's list; a `STORAGE_DELTA` (at most one burst per second) sets the amounts of the kinds it names
-(`amount` 0 = gone); `kinds` and `items` (the totals) come on the last record of a burst. `STATE` carries the same
-totals as `stk` / `sti`. `sell` is the vendor price of one (copper, 0 = no vendor buys it), `ds` the Enchanting skill
-needed to disenchant one from the storage (-1 = it cannot be: only green and blue weapons and armour with a disenchant
-table can; an older server sends five fields, the addon takes 0 and -1 then). `inv` (2026-11-13) is the item's
-`InventoryType` (1 head, 5 chest, 20 robe, 13 one-hand, ...), for the Storage tab's slot filter; an older server
-sends seven fields and the addon takes the slot from the client's item cache then. `res` (2026-11-13) is the kind's
-reserve: how many the bots leave in the storage (docs/storage.md "Reserves"; 0 none, also from an older server).
-`cat` (2026-11-25, only when it is there) names the kind's category where its class does not say it: `darkmoon` for
-the Darkmoon Faire cards and decks (class 12, quest; docs/storage.md "Darkmoon cards"), `tokens` (2026-12-13) for
-raid and tier set tokens (AQ bindings/scarabs/idols/Qiraji tokens, ZG Primal Hakkari armour tokens, Naxx40 T3 tokens,
-TBC/WotLK Tier 4–10 vendor tokens; docs/storage.md "Reputation turn-ins and set tokens"), `reputation` for the
-reputation turn-ins (docs/storage.md "Reputation turn-ins and set tokens"), `collection` (2026-12-08) for the pages of a collection
-such as the Green Hills of Stranglethorn (docs/storage.md "Collection pages"). `qi` (2026-11-25) holds one
-`quality:itemLevel` per tuple of `it`, in the same order (a list beside the tuples, so an older addon, which reads the
-tenth field of a tuple as its category, is not disturbed); the Storage tab filters by quality and sorts by both, and
-takes them from the client's item cache when an older server sends no `qi`. `ench` / `enchn` on `STORAGE_BEGIN` and
-the record `STORAGE_ENCH` (sent when it changes) name the guild's character in the world with the most Enchanting and
-its skill (-1 and empty: none), so the addon greys Disenchant with the reason.
+`rp` is the random property (`ItemRandomPropertyId`: > 0 a property, < 0 a suffix, 0 none); `class` and `subclass` are
+`item_template`'s, so the addon can sort a kind into its category without knowing the item yet. The block replaces the
+client's list; a `STORAGE_DELTA` (at most one burst per second) sets the amounts of the kinds it names (`amount` 0 =
+gone); `kinds` and `items` (the totals) come on the last record of a burst. `STATE` carries the same totals as `stk` /
+`sti`. `sell` is the vendor price of one (copper, 0 = no vendor buys it), `ds` the Enchanting skill needed to
+disenchant one from the storage (-1 = it cannot be: only green and blue weapons and armour with a disenchant table
+can; an older server sends five fields, the addon takes 0 and -1 then). `inv` is the item's `InventoryType` (1 head, 5
+chest, 20 robe, 13 one-hand, ...), for the Storage tab's slot filter; an older server sends seven fields and the addon
+takes the slot from the client's item cache then. `res` is the kind's reserve: how many the bots leave in the storage
+(docs/storage.md "Reserves"; 0 none, also from an older server). `cat` (2026-11-25, only when it is there) names the
+kind's category where its class does not say it: `darkmoon` for the Darkmoon Faire cards and decks (class 12, quest;
+docs/storage.md "Darkmoon cards"), `tokens` for raid and tier set tokens (AQ bindings/scarabs/idols/Qiraji tokens, ZG
+Primal Hakkari armour tokens, Naxx40 T3 tokens, TBC/WotLK Tier 4–10 vendor tokens; docs/storage.md "Reputation
+turn-ins and set tokens"), `reputation` for the reputation turn-ins (docs/storage.md "Reputation turn-ins and set
+tokens"), `collection` for the pages of a collection such as the Green Hills of Stranglethorn (docs/storage.md
+"Collection pages"). `qi` holds one `quality:itemLevel` per tuple of `it`, in the same order (a list beside the
+tuples, so an older addon, which reads the tenth field of a tuple as its category, is not disturbed); the Storage tab
+filters by quality and sorts by both, and takes them from the client's item cache when an older server sends no `qi`.
+`ench` / `enchn` on `STORAGE_BEGIN` and the record `STORAGE_ENCH` (sent when it changes) name the guild's character in
+the world with the most Enchanting and its skill (-1 and empty: none), so the addon greys Disenchant with the reason.
 
 ```
 STORAGE_JUNK^kinds^items^money^to^sold^cap
@@ -540,13 +534,13 @@ AUCTION_LISTED^e^rp^n
 AUCTION_LISTINGS_END
 ```
 
-`srv` bool the server posts surpluses · `hours` int auction duration · `every` int seconds between the passes; per rule:
-`e`, `rp` the kind · `keep` int · `stack` int · `price` int copper per item (0 = default) · `on` bool · `auto` int the
-default price per item · `listed` int items of this kind in the auction house now. The block is sent with the sync, after
-every change and after every pass that posted something (docs/storage.md §8). Right after it come (2026-11-13) the
-rules for whole storage categories (`AUCTION_CAT`: `cat` the category, `keep` per kind, `stack`, `on`; a kind's own rule
-comes first) and the items of each kind in the auction house now (`AUCTION_LISTED`: `e`, `rp`, `n`; also for kinds a
-category rule posted). The gold of a sale goes into the guild bank (`STATE^bank`), not by mail to the leader.
+`srv` bool the server posts surpluses · `hours` int auction duration · `every` int seconds between the passes; per
+rule: `e`, `rp` the kind · `keep` int · `stack` int · `price` int copper per item (0 = default) · `on` bool · `auto`
+int the default price per item · `listed` int items of this kind in the auction house now. The block is sent with the
+sync, after every change and after every pass that posted something (docs/storage.md §8). Right after it come the
+rules for whole storage categories (`AUCTION_CAT`: `cat` the category, `keep` per kind, `stack`, `on`; a kind's own
+rule comes first) and the items of each kind in the auction house now (`AUCTION_LISTED`: `e`, `rp`, `n`; also for
+kinds a category rule posted). The gold of a sale goes into the guild bank (`STATE^bank`), not by mail to the leader.
 
 ### 7.15 Guild perks
 
@@ -566,7 +560,7 @@ crafting, gathering, breathing and falling perks need core patch CP-8). Sent wit
 what a GM granted, `STATE^achp` what its achievements earned and `STATE^msp` what its tiered achievements earned
 (docs/guild-management.md "Guild perks").
 
-### 7.18 Tiered guild achievements (2026-11-12)
+### 7.18 Tiered guild achievements
 
 ```
 MILESTONES_BEGIN^n
@@ -585,7 +579,7 @@ level cap allows (the rest wait for 70 / 80) · `got` int how many tiers the gui
 faction's races are sent too (they cannot be reached; the addon hides them). Sent with the sync (after `PERKS`), on
 `GET^what=milestones` (the Achievements tab asks every 30 s while it is open) and whenever the guild reaches a tier.
 
-### 7.20 Dungeons (readiness; 2026-11-12)
+### 7.20 Dungeons
 
 ```
 DUNGEONS_BEGIN^n
@@ -600,7 +594,7 @@ client's LFG dungeon id · `map` int · `n` str its name · `min`, `max`, `tgt` 
 `GET^what=dungeons` (the bot detail's Character sub-tab asks once per connection). A `rdy` entry whose dungeon the
 client does not know is not shown.
 
-### 7.21 Craft orders (2026-11-13)
+### 7.21 Craft orders
 
 ```
 CRAFT_ORDERS_BEGIN^n
@@ -624,8 +618,8 @@ characters in the world can make: `item` · `n` · `il` int item level · `cls`,
 | `CRAFT_ORDER_DEL` | `id` int | `CRAFT_ORDERS` block, `ACK`; `ERROR CRAFT_ORDER_INVALID` |
 
 `BOT` records of characters in the world carry `nw` bool (a mage, priest or warlock with nothing in its ranged slot)
-and `wm` str (who of the guild could make the best wand it can use, "Priestholy can make Lesser Magic Wand"; empty
-when nobody can). Event type `CRAFT`: an order is done.
+and `wm` str (who of the guild could make the best wand it can use, "a bot can make Lesser Magic Wand"; empty when
+nobody can). Event type `CRAFT`: an order is done.
 
 ### 7.16 Talent templates (docs/specs.md)
 
@@ -641,7 +635,7 @@ the most points · `d` bool the default of the class · `own` bool saved by this
 points per tree at level 60 (`0/0/51`). The block replaces the list; it is sent with the sync and after `SPEC_SAVE` /
 `SPEC_DEL`.
 
-### 7.23 Farm orders: the item picker (docs/orders.md "Farm orders"; 2026-11-13)
+### 7.23 Farm orders: the item picker
 
 The order itself is an `ORDER_SET` with `o = FARM`, `zone` = the item and optionally `n` = a target stock (§6); the
 `BOT` record names it (`o`, `oz`, `ozn`) and carries `ofn` int the target stock (0 = none) and `ofs` int what the guild
@@ -654,25 +648,24 @@ FARM_ITEMS_END
 ```
 
 One record per matching item across open-world creature drops, skinning drops, open-world elites, mining veins and
-herbs, fishing waters, containers, faction-friendly vendors, and dungeon/raid drops (prefix matches first, at most 30):
-`item` int · `n` str · `q` int quality · `il` int
-item level · `cls` int item class · `ms` int max stack size · `k` int open-world creature kinds · `lv` int lowest
-open-world creature level · `need` int level needed solo (`1` for items with no creature source) · `ok` bool ready for
-bot `g` (its level for creature sources; for veins, herbs and fishing the profession and skill it has, never taught) ·
-`src` str comma-separated source tags (`mob`, `skin`, `elite`, `ore`, `herb`, `fish`, `container`, `vendor`, `dungeon`,
-`raid`) · `mb` bool normal open-world
-mob drop · `el` bool elite source · `sk` bool skinning source · `vn` bool vendor source · `vp` int vendor price
-(copper) · `vb` int vendor bundle size · `vu` bool unlimited vendor stock (`maxcount == 0`) · `vs` int live available
-stock across friendly vendors when limited · `vm` int max stock capacity when limited · `vl` str vendor name/zone label ·
-`di` int best dungeon/raid plan id (0 = none) · `dn` str dungeon/raid name · `dr` bool raid · `ds` bool dungeon run
-supported · `sb` int suggested bot count (`3` for elite-only open-world items, else `1`) · `farm` bool open-world
-farmable/buyable (`false` for dungeon/raid-only drops) · `nd` bool gathered from a node (2026-12-11) · `nsk` int the
-node's skill line (186 Mining, 182 Herbalism) · `nrq` int the lowest skill a node of it needs · `fi` bool fished ·
-`fsk` int the lowest Fishing skill a water of it needs · `ct` str the container it comes out of, empty when none · `low`
-bool every source gives it rarely (no source at or above the guild's `Farm.MinDropChance`, the yield is estimated).
-A creature source below `Farm.MinDropChance` (1 %) is left out when a better source of the item exists (FQ3).
+herbs, fishing waters, containers, faction-friendly vendors, and dungeon/raid drops (prefix matches first, at most
+30): `item` int · `n` str · `q` int quality · `il` int item level · `cls` int item class · `ms` int max stack size ·
+`k` int open-world creature kinds · `lv` int lowest open-world creature level · `need` int level needed solo (`1` for
+items with no creature source) · `ok` bool ready for bot `g` (its level for creature sources; for veins, herbs and
+fishing the profession and skill it has, never taught) · `src` str comma-separated source tags (`mob`, `skin`,
+`elite`, `ore`, `herb`, `fish`, `container`, `vendor`, `dungeon`, `raid`) · `mb` bool normal open-world mob drop ·
+`el` bool elite source · `sk` bool skinning source · `vn` bool vendor source · `vp` int vendor price (copper) · `vb`
+int vendor bundle size · `vu` bool unlimited vendor stock (`maxcount == 0`) · `vs` int live available stock across
+friendly vendors when limited · `vm` int max stock capacity when limited · `vl` str vendor name/zone label · `di` int
+best dungeon/raid plan id (0 = none) · `dn` str dungeon/raid name · `dr` bool raid · `ds` bool dungeon run supported ·
+`sb` int suggested bot count (`3` for elite-only open-world items, else `1`) · `farm` bool open-world farmable/buyable
+(`false` for dungeon/raid-only drops) · `nd` bool gathered from a node · `nsk` int the node's skill line (186 Mining,
+182 Herbalism) · `nrq` int the lowest skill a node of it needs · `fi` bool fished · `fsk` int the lowest Fishing skill
+a water of it needs · `ct` str the container it comes out of, empty when none · `low` bool every source gives it
+rarely (no source at or above the guild's `Farm.MinDropChance`, the yield is estimated). A creature source below
+`Farm.MinDropChance` (1 %) is left out when a better source of the item exists.
 
-#### Guild-wide farm orders (2026-11-29)
+#### Guild-wide farm orders
 
 - `GET^what=farmorders` → `FARM_ORDERS` block:
   ```
@@ -697,7 +690,7 @@ When a bot with the order has nothing it can farm the item from, the leader gets
 and the bot's `why` says so. The same event type tells him that a target stock is reached (the bot's order is `AUTO`
 again).
 
-### 7.22 Dungeon roles (docs/dungeon-roles.md; 2026-11-13)
+### 7.22 Dungeon roles
 
 The role itself travels in the `BOT` record (`dr`, `drs`, `drt`, `drn`, `drw`, `drp`, `drgl`, `drrdy`, §7.4) and is
 set with `ROLE_SET` (§6). The role store of a bot comes on request, `GET^what=rolegear^g=<bot>`:
@@ -716,13 +709,13 @@ inventory type. The block replaces what the addon knows of that bot's store.
 
 ---
 
-### 7.24 Dungeon runs (the run window; docs/orders.md "The dungeon run window"; 2026-11-13)
+### 7.24 Dungeon runs
 
 Intents:
 
 | Intent | Fields | Reply |
 |---|---|---|
-| `DUNGEON_START` | `d` int the dungeon (section 7.20) · `bots` intlist the bots of the group (1 to the dungeon's size; the guild leader's own character, `LEADER^g`, may be one of them beside at least one bot: it comes along and never leads, docs/orders.md "The guild leader in a dungeon run") · `runs` int how often (1 to `GuildAdventure.Dungeons.MaxRuns`; 0 = until it is stopped; default 1) · `lead` int the bot that leads (optional: else the first tank, else the first bot) · `fi` int optional target item id for targeted dungeon item farming (kills only the bosses and/or trash mobs in that dungeon/wing that drop or skin `fi`, then exits and resets for the next run) · the preparation step, all optional: `ia` bool with `noitems` intlist: every kind of item of the guild storage that a run uses is used, but the kinds of `noitems` (what the leader took out in the preparation step; item ids of the block `DPREP`, others are dropped); without `ia`, `items` intlist lists the only kinds the group may use (an addon from before 2026-11-14); with neither every kind is used · `tl` int seconds the others wait for the tank (0 = off, at most 30) · `em` int the healer's emergency limit in percent · `cpon` bool careful pulls · `cp` int from how many creatures (2 to 10) · `ff` bool creatures that run away are focused · `md` int how much the group fights on its way: 0 the bosses (what would attack it on its way), 1 every room on the way, 2 every room on the way in big pulls (2026-11-19) · `gr` int a big pull's yards around its first creature (10 to 40) · `gc` int a big pull's most creatures (2 to 15) (rules that are not sent are the server's; when one is sent, the others count with their defaults) | the `BOT` deltas of the group, block `DRUNS`, `ACK`; `ERROR DUNGEON_INVALID` with the reason (the dungeon cannot be run, a bot is not in the world, played by the owner, on a run already or below 50 % readiness, a squad that cannot be formed, or `fi` does not drop/skin in this dungeon) |
+| `DUNGEON_START` | `d` int the dungeon (section 7.20) · `bots` intlist the bots of the group (1 to the dungeon's size; the guild leader's own character, `LEADER^g`, may be one of them beside at least one bot: it comes along and never leads, docs/orders.md "The guild leader in a dungeon run") · `runs` int how often (1 to `GuildAdventure.Dungeons.MaxRuns`; 0 = until it is stopped; default 1) · `lead` int the bot that leads (optional: else the first tank, else the first bot) · `fi` int optional target item id for targeted dungeon item farming (kills only the bosses and/or trash mobs in that dungeon/wing that drop or skin `fi`, then exits and resets for the next run) · the preparation step, all optional: `ia` bool with `noitems` intlist: every kind of item of the guild storage that a run uses is used, but the kinds of `noitems` (what the leader took out in the preparation step; item ids of the block `DPREP`, others are dropped); without `ia`, `items` intlist lists the only kinds the group may use (an addon from before 2026-11-14); with neither every kind is used · `tl` int seconds the others wait for the tank (0 = off, at most 30) · `em` int the healer's emergency limit in percent · `cpon` bool careful pulls · `cp` int from how many creatures (2 to 10) · `ff` bool creatures that run away are focused · `md` int how much the group fights on its way: 0 the bosses (what would attack it on its way), 1 every room on the way, 2 every room on the way in big pulls · `gr` int a big pull's yards around its first creature (10 to 40) · `gc` int a big pull's most creatures (2 to 15) (rules that are not sent are the server's; when one is sent, the others count with their defaults) | the `BOT` deltas of the group, block `DRUNS`, `ACK`; `ERROR DUNGEON_INVALID` with the reason (the dungeon cannot be run, a bot is not in the world, played by the owner, on a run already or below 50 % readiness, a squad that cannot be formed, or `fi` does not drop/skin in this dungeon) |
 | `DUNGEON_STOP` | `g` int the bot that leads the run · `now` bool: the run ends at once and the group leaves; else the run that is going is the order's last | block `DRUNS`, `ACK`; `ERROR DUNGEON_INVALID` |
 | `GET` with `what` = `dungeonruns` | | block `DRUNS` |
 | `GET` with `what` = `dungeonprep` | | block `DPREP` |
@@ -785,9 +778,35 @@ DPREP_END
 
 The talents of the preparation step are the dungeon role of each bot (`ROLE_SET`, section 7.22).
 
-#### Dungeon & raid run history (`DHIST`, `DRDET`)
+#### Raid preparation (`RPREP`)
 
-Block `DHIST` (replaces; on `GET^what=drunhist`): live runs first, then recent completed/wiped/stopped runs (up to 50):
+The guild gets ready for a raid by itself (docs/orders.md "Prepare a raid").
+
+| Intent | Fields | Reply |
+|---|---|---|
+| `RAID_PREP_START` | `d` int the dungeon or raid (section 7.20) · `runs` int for how many runs (1-5, default 1). Starts the preparation, or changes the one that is going | block `RPREP`, `ACK`; `ERROR DUNGEON_INVALID` |
+| `RAID_PREP_STOP` | | block `RPREP`, `ACK`; `ERROR DUNGEON_INVALID` when nothing is prepared |
+| `GET` with `what` = `raidprep` | `d` int, `runs` int: what to look ahead at while nothing is prepared (0 = nothing) | block `RPREP` |
+
+Block `RPREP` (replaces; after the intents, on `GET`, and pushed about once a minute while the guild prepares, when
+something in it changed, and when the preparation has ended):
+
+```
+RPREP_BEGIN^n^on^d^dn^runs
+RPNEED^e^n^q^want^have^ord^note
+RPREP_END
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `on` | bool | the guild prepares now; false: a look ahead (or, with `d` = 0, nothing) |
+| `d`, `dn`, `runs` | int, str, int | the dungeon, its name, the number of runs |
+| `e`, `n`, `q` | int, str, int | the item, its name, its quality |
+| `want`, `have` | int, int | what the group uses in these runs; what the guild storage holds |
+| `ord` | int | still to be made for the guild's craft orders |
+| `note` | str | why it stays short (nobody knows its recipe, its order was taken back); empty otherwise |
+
+#### Dungeon & raid run history (`DHIST`, `DRDET`)
 
 ```
 DHIST_BEGIN^n^d
@@ -810,7 +829,7 @@ Block `DRDET` (replaces; on `GET^what=drundetail^id=<runId>`): summary fields + 
 - `DRLOOT`: `t` int offset seconds, `e` int item entry, `n` str item name, `q` int quality, `c` int count, `dp` int disposition (`0` won, `1` guild storage, `2` disenchanted, `3` sold, `4` deleted), `rt` int roll kind (`0` loot, `1` need, `2` greed, `3` disenchant), `wg`/`wn`/`wc` winner guid/name/class, `src` str source mob/boss/chest name.
 - `DRDEATH`: `t` int offset seconds, `w` bool (`true` = group/raid wipe, `false` = single death), `vn`/`vc` victim name/class, `ke`/`kn` killer creature entry/name, `sp` str killing spell or `Melee`.
 
-### 7.25 The shopping list (docs/storage.md section 12; 2026-11-14)
+### 7.25 The shopping list
 
 Block `SHOPPING` (replaces; part of the sync after the storage, on `GET^what=shopping`, after `SHOP_SET` / `SHOP_DEL`,
 and pushed after a bot bought for the list):
@@ -844,7 +863,7 @@ SHOP_ITEMS_END
 
 ---
 
-### 7.27 The plan of a guild character (the control bar's Details; 2026-11-25)
+### 7.27 The plan of a guild character
 
 ```
 GET^what=plan^g=<character>
@@ -853,18 +872,35 @@ PL^k=<kind>^t=<text>
 PLAN_END
 ```
 
-the owner (2026-11-25): [quote left out]. The control
-bar's *Details* asks for it every 5 s while its window is open; `g` is a roster bot or the guild leader with an order.
-`PLAN` replaces what the addon had for that character (`OrderService::DescribeNext`): one `PL` per line, `k` one of
-`now` (its why line), `task` (the task it works on: kind, quest, target, distance, how long), `squad` (its squad or quest
-partner), `wait` (for a squad member: what its leader does now and why it waits, for example "Wartank: waiting for its squad (Priestyo rests)" or "Wartank: the group rests (Owldudu mana 31%)"; since 2026-11-27, the owner: [quote left out]; an addon before it shows the line under "More"), `run` (the dungeon run it is on, for a member "..., led by <leader>"), `errand` (a hand-in it travels to), `hand` (a finished quest to hand in),
-`quest` (a quest of its log with its progress and what keeps it waiting: a level, a quest partner, or "now"), `upkeep`
-(bags, gear, quest log, money) and `aside` (zones and places it keeps away from); `at` is the server's time. A
-character the owner plays by hand gets the line `now` "You play it yourself" and its quest log and upkeep. An unknown character is `ERROR UNKNOWN_BOT`.
+The control bar's *Details* asks for it every 2 s while its window is open and never otherwise; `g` is a roster bot or the
+guild leader with an order. `PLAN` replaces what the addon had for that character: one `PL` per line, in the order of the
+window (`OrderService::DescribeNext`, `OrderPlanView.cpp`).
+
+| `k` | Section | Lines | Meaning |
+|---|---|---|---|
+| `now` | Now | 1 | what it does this moment: the fight with the creature's health, a careful pull and its step, a rest with the value and the value it goes on at, a flight with its goal, the way to a quest's place with the distance, being dead and who or what brings it back; else its why line |
+| `lead` | Now | 0-1 | a squad or group member: "<leader>: <what the leader does>" |
+| `wait` | Now | 0-4 | what it (or its leader) waits for, one reason per line with the value that ends the wait: "Mira drinks: mana 40%, goes on at 95%"; more than four become "and N more" |
+| `goal` | Goal | 0-4 | what this is for and how far it is: the quest with its open objectives, the dungeon run with bosses done, wipes and the number of the run, the farm order with its stock, the professions with their skill, the order |
+| `next` | Next | 0-6 | the planned steps in their order, numbered by the addon |
+| `open` | Next | 0-1 | what is not decided yet |
+
+A `next` line is sent only for a step the server's planner holds: the target of a pull, the bosses in the order of the run,
+"Leave <dungeon>" and the next run, the flight, ship or portal of a journey, the open objectives of the quest it works on and
+where it is handed in, the quests its last look at the zone ranked behind that one, and the first order of its queue. A
+member's `goal`, `next` and `open` are its leader's. Where the planner decides step by step, the `open` line says so instead.
+
+A character the owner plays by hand gets the `now` line "You play it yourself: the AI plans nothing meanwhile" and as `next`
+the order it goes back to. A character without an order gets a `now` and an `open` line. An unknown character is
+`ERROR UNKNOWN_BOT`.
+
+Servers up to 0.3.2 send other kinds: `now`, `task`, `squad`, `wait`, `run`, `errand`, `hand`, `quest`, `upkeep` and `aside`.
+The addon still shows their `task`, `run` and `errand` lines and leaves the quest log, squad and upkeep lines out. A kind it
+does not know stands under "More".
 
 ---
 
-### 7.26 Fight profiles (docs/fight-profiles.md; 2026-11-25)
+### 7.26 Fight profiles
 
 What a bot fights by travels in the `BOT` record (§7.4): `fp` int the profile of its solo slot, `fpg` int the
 profile of its group slot (a dungeon or raid map, a dungeon run), `0` = the default of mod-playerbots · `fpn` str the
@@ -1011,7 +1047,7 @@ the profile is saved or assigned again, docs/fight-profiles.md §8; `lvl` = the 
 `orders` · `recruit` · `auto_limits` · `professions` · `talents` · `gear` · `groups` ·
 `dungeons` · `raids` · `map` · `stats` · `guild_bank`.
 
-### 7.17 `LEADER` — the guild leader's order (record; 2026-11-12)
+### 7.17 `LEADER` — the guild leader's order
 
 The leader is no roster bot (no `BOT` record, no slot), but it takes an order like one (docs/orders.md "The leader").
 Sent in the sync right after the roster, after an `ORDER_SET` for the leader, on watch-mode changes and as a delta with
@@ -1022,12 +1058,12 @@ the bot deltas. `GET^what=leader` asks for it.
 | `g`, `n`, `race`, `class`, `gender` | | the leader |
 | `s` | `active` \| `controlled` \| `offline` | `active` = the AI holds it (you play a bot, or it plays the offline window), `controlled` = your client plays it (also in watch mode), `offline` |
 | `lvl`, `xp`, `xpmax`, `zone`, `zn`, `hp`, `dead`, `combat` | | as in `BOT` |
-| `o` | `HOLD` \| order token | `HOLD`: no order, the default: the AI keeps the leader where it stands while you play a bot, and it logs out with you (D12) |
+| `o` | `HOLD` \| order token | `HOLD`: no order, the default: the AI keeps the leader where it stands while you play a bot, and it logs out with you |
 | `oz`, `ozn`, `lc`, `cont`, `nd`, `gcap` | | the order's zone and AUTO limits, as in `BOT` |
 | `why` | str | what it does: "Holding position (no order)", "Played by you", "Watch mode: <planner>", the planner's why line, "Offline" |
 | `xph`, `gph` | int | rates, as in `BOT` |
 
-### 7.19 Bot behaviour settings (docs/bot-settings.md; 2026-11-12)
+### 7.19 Bot behaviour settings
 
 What the guild leader sets for how the bots play. The server owns the list; the addon draws whatever it is sent.
 
@@ -1143,19 +1179,17 @@ docs/storage.md "Containers") · `8` bought at a vendor for the shopping list (`
 - **Never trust the client.** Validate every field: enum tokens, integer ranges, name rules
   (`ObjectMgr::CheckPlayerName`), race/class/faction (the client's tables are only a
   convenience).
-- **Ownership.** Only the owner's session may command the owner's bots. Messages from bot
-  sessions are ignored. Every `g` must be a bot of the sender's guild (`NOT_OWNER` otherwise).
+- **Ownership.** Messages from bot sessions are ignored. Every `g` must be a bot of the sender's guild (`NOT_OWNER`
+  otherwise).
 - **Rate limit.** At most `GuildAdventure.Protocol.MaxMsgPerSecond` logical messages per session
   and second; drop the rest and answer at most one `ERROR RATE_LIMIT` per second. The addon
   sends at most **10 chunks per second** on its own (well below `ChatFlood.AddonMessageCount`).
 - **Reassembly.** Per session at most 4 partial messages; drop the oldest beyond that.
 - **No side effects before validation.** A rejected intent changes nothing and produces exactly
   one `ERROR`.
-- **Swaps.** `CONTROL_TAKE` / `CONTROL_RETURN` run the guards from the design log §2.8 and answer
-  `SWAP_REFUSED` with a `reason`. An accepted swap is answered in this order: push
-  `CONTROL_STATE^busy=1`, send the `ACK` **before** the client is moved, then run the swap.
-  Further control requests get `BUSY` until it ends. The result is the next `CONTROL_STATE`
-  with the new `g` and `busy=0`, plus `BOT` deltas for the two characters and `EVENT CONTROL`:
+- **Swaps.** An accepted swap is answered in this order: push `CONTROL_STATE^busy=1`, send the `ACK` **before** the
+  client is moved, then run the swap. Further control requests get `BUSY` until it ends. The result is the next
+  `CONTROL_STATE` with the new `g` and `busy=0`, plus `BOT` deltas for the two characters and `EVENT CONTROL`:
   - in-world switch (Path S, `docs/take-control.md` §5.11; as built 2026-11-11): the world
     reload of Path W without its loading screen (the client DLL keeps the map). For the addon it
     is the same as Path W below: the addon stays loaded, receives that `CONTROL_STATE`, sends a
@@ -1207,21 +1241,15 @@ docs/storage.md "Containers") · `8` bought at a vendor for the shopping list (`
   - Up to two current bosses use `boss1,hp1,boss2,hp2`. Active run fields are
     `run,zone,down,total,deaths,wipes`. Up to three drops have `itemN,lootN,qN,whoN` for item entry,
     name, quality and winner in reverse chronological order.
-- **Watch mode** (`docs/take-control.md` §5.12; as built 2026-11-12). `CONTROL_WATCH^on=1` while
-  the client plays one of the owner's guild bots, or the leader once it has an order (2026-11-12,
-  docs/orders.md "The leader"): the server gives that character a bot AI that
-  plays its order, locks the client's movement keys (as under a fear effect) and keeps the
-  character on the client — no swap, no loading screen, the addon stays as it is. `on=0` takes the
-  controls back and is always accepted. Answer order: `CONTROL_STATE` (with `watch`), the bot's
-  `BOT` delta (its `why` reads `Watch mode: <the planner's why line>`), then `ACK`; a request for
-  the state the character already has is answered with the same `CONTROL_STATE` and `ACK`.
-  Refused with `WATCH_REFUSED` and a `reason`: `NO_ORDER` (the leader without an order),
-  `NOT_GUILD_BOT` (a test character),
-  `BUSY` (a swap runs), `LOADING`, `GM_MODE`, `VEHICLE`, `CHARMED`, `CONTROLS_UNIT`, `DUEL`,
-  `TRADE`, `BATTLEGROUND`, `LFG`, `SELF_BOT`, `SHUTDOWN`. Combat, death and flight paths do not
-  refuse it. A swap requested while watching ends watch mode first (`CONTROL_STATE^watch=0`); so do
-  a logout and a lost connection (the bot plays on as an ordinary guild bot). The server may also
-  change it on its own (`.ga watch`); every change is pushed as `CONTROL_STATE`.
+- **Watch mode** (`docs/take-control.md` §5.12; as built 2026-11-12). `on=0` takes the controls back and is always
+  accepted. Answer order: `CONTROL_STATE` (with `watch`), the bot's `BOT` delta (its `why` reads `Watch mode: <the
+  planner's why line>`), then `ACK`; a request for the state the character already has is answered with the same
+  `CONTROL_STATE` and `ACK`. Refused with `WATCH_REFUSED` and a `reason`: `NO_ORDER` (the leader without an order),
+  `NOT_GUILD_BOT` (a test character), `BUSY` (a swap runs), `LOADING`, `GM_MODE`, `VEHICLE`, `CHARMED`,
+  `CONTROLS_UNIT`, `DUEL`, `TRADE`, `BATTLEGROUND`, `LFG`, `SELF_BOT`, `SHUTDOWN`. Combat, death and flight paths do
+  not refuse it. A swap requested while watching ends watch mode first (`CONTROL_STATE^watch=0`); so do a logout and a
+  lost connection (the bot plays on as an ordinary guild bot). The server may also change it on its own (`.ga watch`);
+  every change is pushed as `CONTROL_STATE`.
 
 ---
 
@@ -1291,12 +1319,11 @@ The addon renders a persistent `"Report a Bug"` button at the top of the screen 
    - `ACK^r=<r>` (or `ERROR^code=BUG_DISABLED`).
 2. **Submit (`BUG_REPORT`):** `sid` (snapshot id, 0 = fresh), `cat` (category: `bot`, `npc`, `item`, `quest`, `guild`, `dungeon`, `ui`, `control`, `perf`, `other`), `sub` (subcategory), `when` (`now` | `past`), `day` (`YYYY-MM-DD` for `past`), `slot` (`all` | `morning` | `afternoon` | `evening` | `night` | `HH:MM`), `inc` (optional `ga_bot_incident.id`), `bot`, `q` (quest id), `it` (item entry), `d` (dungeon id), `freq` (`once` | `sometimes` | `always`), `tags` (csv), `desc` (required), `exp` (optional expected behavior), `shot` (optional screenshot note), `incshot` (bool: whether to include the automatic screenshot), `delshot` (bool: delete the automatic screenshot when unchecked), `shotAt` (unix epoch when the auto-screenshot was taken), plus client telemetry (`cb` build/locale, `ui`, `addons`, `tinfo`, `errs` captured Lua errors, `msgs` recent UI/system messages).
    - The server validates rate limits (`GuildAdventure.BugReport.CooldownSeconds`) and sends `ACK^r=<r>` immediately (or `ERROR^code=BUG_REFUSED`).
-   - A background worker thread slices the server logs (last `GuildAdventure.BugReport.RecentMinutes` minutes for `now`, or the chosen date/time window for `past`), redacts OS user home paths and secrets, on localhost with `GuildAdventure.BugReport.ScreenshotsDir` either packs the matching `WoWScrnShot_*` file as `screenshot.<ext>` (when `incshot=1`) or deletes it (when `incshot=0` & `delshot=1`), writes a single compressed `.zip` (`SUMMARY.md`, `report.json`, optional `screenshot.<ext>`, `logs/*.log`) into `GuildAdventure.BugReport.Dir` (default `<LogsDir>/../bugreports`), prunes old archives beyond `GuildAdventure.BugReport.MaxFiles`, and pushes `BUG_SAVED` (`ok`, `id`, `file`, `path`, `kb`, `logs`, `local`, `shotInc`, `shotDel`, `err`).
 3. **Discard screenshot (`BUG_DISCARD_SHOT`):** `shotAt` (unix epoch). Sent if the player unchecked `"Include screenshot"` and closed the dialog without submitting; deletes the matching local auto-screenshot when `GuildAdventure.BugReport.ScreenshotsDir` is configured on localhost, replies `ACK^r=<r>`.
 
 ---
 
-## 11d. Configurable gear stat weights and glyph storage category (2026-12-13)
+## 11d. Configurable gear stat weights and glyph storage category
 
 - **Configurable stat weights (`StatWeights.h`, `Protocol/GadvStatWeights.cpp`, `UI/StatWeights.lua`):**
   - `GET^what=swsummary` -> block `SWSUM` (`SWSUM_BEGIN^n=<count>`, records `SWSUM^cls=<1..11>^tab=<0..2>^var=<0|1>^ph=<0|1>^cnt=<guildOverrides>`, `SWSUM_END`).
@@ -1337,13 +1364,11 @@ Only the matching request updates the open editor. See the [player guide](../gui
 
 ## 12. Mock server
 
-`addon/GuildAdventure/MockServer.lua` implements the server side of this spec inside the client
-so the UI can be developed and demonstrated before the module exists. It receives the encoded
-client chunks, answers with encoded server chunks and feeds them through the same receive path
-as `CHAT_MSG_ADDON` (direction, sender, chunking and decoding are all exercised). It also
-simulates progress (XP, levels, quests, deaths, renown, profession skill-ups) every few
-seconds. Its zone list is a realistic sample of what `ga_zone_template` should contain; its
-unlock list mirrors the example curve in the design log §2.2.
+`addon/GuildAdventure/MockServer.lua` implements the server side of this spec inside the client so the UI can be
+developed and demonstrated before the module exists. It receives the encoded client chunks, answers with encoded
+server chunks and feeds them through the same receive path as `CHAT_MSG_ADDON` (direction, sender, chunking and
+decoding are all exercised). It also simulates progress (XP, levels, quests, deaths, renown, profession skill-ups)
+every few seconds.
 
 `/ga mock on|off|reset|renown <n>|away` controls it (see [addon/README.md](../addon/README.md)).
 When the real server answers a `HELLO`, demo mode is not needed and stays off.

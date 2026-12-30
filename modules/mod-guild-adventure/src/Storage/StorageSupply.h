@@ -36,7 +36,8 @@ namespace GuildAdventure::StorageSupply
         Drink,
         HealingPotion,
         ManaPotion,
-        Bandage
+        Bandage,
+        ArmorPotion     // a tank's Stoneshield
     };
 
     // Takes equipment upgrades and a hunter's ammunition for the character out of its guild's storage (about once a

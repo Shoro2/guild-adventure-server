@@ -13,7 +13,7 @@ local Codec, Transport, Data = GA.Codec, GA.Transport, GA.Data
 Mock.TICK = 4            -- seconds between simulation steps
 Mock.LATENCY = 0.1       -- simulated round trip
 Mock.ZONE_VERSION = 1
-Mock.SERVER_VERSION = "mock-0.3.2"
+Mock.SERVER_VERSION = "mock-0.3.3"
 Mock.LEADER_GUID = 1
 Mock.MAX_SLOTS = 39
 Mock.MAX_LEVEL = 80
@@ -1038,6 +1038,34 @@ Mock.DUNGEON_ITEMS = {
     { e = 4405, n = "Crude Scope", q = 1, k = 4, amt = 2, lvl = 5 },
 }
 
+-- The raid preparation: what is needed for a run; the mock guild has half of it.
+Mock.RAID_NEEDS = {
+    { e = 13446, n = "Major Healing Potion", q = 1, want = 200, have = 100 },
+    { e = 13452, n = "Elixir of the Mongoose", q = 1, want = 24, have = 24 },
+    { e = 12404, n = "Dense Sharpening Stone", q = 1, want = 38, have = 60 },
+    { e = 13461, n = "Greater Arcane Protection Potion", q = 1, want = 40, have = 0,
+        note = "nobody of the guild in the world knows its recipe" },
+}
+
+local function SendRaidPreparation(d, runs)
+    local prep = S.raidPrep
+    d, runs = prep and prep.d or d or 0, prep and prep.runs or runs or 1
+    local dungeon
+    for _, entry in ipairs(Mock.DUNGEONS) do
+        if entry.id == d then
+            dungeon = entry
+        end
+    end
+    local needs = dungeon and Mock.RAID_NEEDS or {}
+    Reply("RPREP_BEGIN", { n = #needs, on = prep ~= nil, d = dungeon and d or 0, dn = dungeon and dungeon.n or "", runs = runs })
+    for _, need in ipairs(needs) do
+        local want = need.want * runs
+        Reply("RPNEED", { e = need.e, n = need.n, q = need.q, want = want, have = need.have, note = need.note or "",
+            ord = prep and not need.note and math.max(0, want - need.have) or 0 })
+    end
+    Reply("RPREP_END", {})
+end
+
 local function SendDungeonPrep()
     Reply("DPREP_BEGIN", { n = #Mock.DUNGEON_ITEMS, tl = 4, em = 50, cp = 3, cpon = true, ff = true, md = 0, gr = 25, gc = 6 })
     for _, item in ipairs(Mock.DUNGEON_ITEMS) do
@@ -1220,6 +1248,8 @@ Mock.SETTING_DEFS = {
         n = "Paladin: Consecration from foes", h = "A paladin casts Consecration only with this many foes around it." },
     { id = 701, k = "BotGuildChat.MinSeconds", cat = "chat", t = "int", min = 0, max = 3600, st = 5, u = "s", def = 30, pc = false,
         n = "Bots in guild chat at most every", h = "Your client shows one guild chat line of the bots per pause." },
+    { id = 703, k = "BotWhispers.Enable", cat = "chat", t = "bool", min = 0, max = 1, def = 0, pc = false,
+        n = "Status whispers of the bots", h = "Off: your client shows only the bots' answers to what you tell them." },
     { id = 1021, k = "Storage.Access", cat = "loot", t = "bool", min = 0, max = 1, def = 1, pc = true,
         n = "Access to the guild storage", h = "Allows this character to deposit into and draw/craft from the guild storage." },
 }
@@ -1394,6 +1424,8 @@ INTENTS.GET = function(f)
         SendCraftables()
     elseif what == "dungeonruns" then
         SendDungeonRuns()
+    elseif what == "raidprep" then
+        SendRaidPreparation(Codec.Int(f.d, 0), Codec.Int(f.runs, 1))
     elseif what == "dungeonprep" then
         SendDungeonPrep()
     elseif what == "drunhist" then
@@ -1535,6 +1567,28 @@ INTENTS.DUNGEON_START = function(f)
     Reply("BOT", BotFields(bot))
     SendDungeonRuns()
     Ack(r)
+end
+
+INTENTS.RAID_PREP_START = function(f)
+    local d = Codec.Int(f.d, 0)
+    for _, dungeon in ipairs(Mock.DUNGEONS) do
+        if dungeon.id == d then
+            S.raidPrep = { d = d, runs = Codec.Int(f.runs, 1) }
+            SendRaidPreparation()
+            return Ack(f.r)
+        end
+    end
+    ReplyError(f.r, "DUNGEON_INVALID", "Unknown dungeon.")
+end
+
+INTENTS.RAID_PREP_STOP = function(f)
+    local prep = S.raidPrep
+    if not prep then
+        return ReplyError(f.r, "DUNGEON_INVALID", "The guild prepares for nothing.")
+    end
+    S.raidPrep = nil
+    SendRaidPreparation(prep.d, prep.runs)
+    Ack(f.r)
 end
 
 INTENTS.DUNGEON_STOP = function(f)
@@ -2112,17 +2166,20 @@ end
 -- What a guild character does now and next (GET what=plan): the control bar's Details window.
 SendPlan = function(g)
     local bot = S.bots[g]
-    local why = bot and bot.why or (g == Mock.LEADER_GUID and "Questing in its zone") or "Thinking about its next step."
     local lines = {
-        { k = "now", t = why },
-        { k = "task", t = "Objective: \"Wolves Across the Border\", Young Wolf, 42 yd away, for 1:12" },
-        -- a squad member: what its leader does and why it waits (the owner: [quote left out])
-        { k = "wait", t = "Wartank: waiting for its squad (Priestyo rests)" },
-        { k = "hand", t = "Hand in \"Kobold Camp Cleanup\" (level 4)" },
-        { k = "quest", t = "\"Wolves Across the Border\" (level 4): 5/8 - now" },
-        { k = "quest", t = "\"Brotherhood of Thieves\" (level 7): 0/12 - waits until level 7 or 12:00" },
-        { k = "upkeep", t = "Bags 12 free, gear at 87%, quest log 22 free, money 1g 20s" },
+        { k = "now", t = "Follows Wartank" },
+        -- a squad member: what its leader does and what the group waits for
+        { k = "lead", t = "Wartank: Waiting for its squad" },
+        { k = "wait", t = "Priestyo drinks: mana 40%, goes on at 95%" },
+        { k = "goal", t = "Quest \"Wolves Across the Border\": Young Wolf 5 of 8" },
+        { k = "goal", t = "Order: Autopilot, levelling in Elwynn Forest" },
+        { k = "next", t = "Hand in \"Wolves Across the Border\" at Eagan Peltskinner in Elwynn Forest" },
+        { k = "next", t = "Pick up \"Kobold Camp Cleanup\" from Marshal McBride" },
+        { k = "open", t = "What comes after that is decided on the way" },
     }
+    if not bot and g ~= Mock.LEADER_GUID then
+        lines = { { k = "now", t = "Not a guild character" } }
+    end
     Reply("PLAN_BEGIN", { g = g, n = #lines, at = time() })
     for _, line in ipairs(lines) do
         Reply("PL", line)

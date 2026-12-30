@@ -19,6 +19,20 @@ in its header says what the order makes it do at the moment.
 
 Orders shown greyed out (Grind, Quest, Gather, Train, Vendor) are not available yet.
 
+## One order for several bots
+
+On the **Roster** tab, **Order several...** puts a check box in front of every bot. Tick the bots (a click on the row does
+it too), choose Autopilot, Professions, Level in zone, Idle or Follow in the bar below the list and press **Give order**.
+**All shown** ticks every bot the search and the state filter leave in the list.
+
+- A new order ends the old one. Bots on a dungeon run, on a dungeon, dungeon quests or farm order, and bots that follow
+  you are therefore left out by **All shown**. Tick one by hand to take it along; the bar warns you first.
+- A bot that already has the order is skipped, so its work is not interrupted.
+- The orders go out one bot after the other, and **Stop** ends the rest. A line at the end says how many bots got the order;
+  a bot that did not get it keeps its tick.
+- Autopilot limits, the order queue and the profession plan of each bot stay as they are. Your guild leader is not part of it.
+- **Professions** takes a bot out of its squad and works on all professions of its plan, then it goes back to the Autopilot.
+
 ## The Autopilot
 
 A bot on the Autopilot:

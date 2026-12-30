@@ -1435,41 +1435,101 @@ bool OrderService::AidFollower(GuildBot const& bot, Player* player, BotRuntime& 
 // A creature that is released by an object (InteractionPlan::beatEntries, "The Stones That Bind Us"): in the fight with
 // it, once it is at its line (invincible at 1 HP, it stuns itself) the bot lets go of it, walks to the nearest of the plan's
 // objects within 40 yd of it (the object's spell reaches that far) and uses it; the creature dies of the object's spell
-// and the bot that fought it gets the credit. Above the line the AI fights as it likes.
+// and the bot that fought it gets the credit. The object answers a creature within those 40 yd only, and only the first time it
+// is at its line: a fight that began too far from every object (a shot from the outside, the creature came to the hunter) goes on at
+// the nearest one, the bot walks there and the creature follows. (A hunter stood six hours before a Servant of Grol that was
+// stunned at 1 HP, the nearest stone 58 yd away, 2026-12-27.) Above the line and near an object the AI fights as it likes.
 static bool StepReleaseObject(Player* player, BotRuntime& rt)
 {
     BotTask& task = rt.task;
     InteractionPlan const& plan = task.plan;
     uint32 const now = std::max<uint32>(getMSTime(), 1);
-    constexpr float ReleaseReach = 40.0f;
+    constexpr float ReleaseReach = 40.0f, BringFrom = 28.0f, Brought = 15.0f, ObjectSight = 120.0f, LeaveYards = 100.0f;
     std::list<Creature*> foes;
-    player->GetCreatureListWithEntryInGrid(foes, plan.beatEntries, ReleaseReach);
+    player->GetCreatureListWithEntryInGrid(foes, plan.beatEntries, LeaveYards);
     Creature* low = nullptr;
+    Creature* fought = nullptr;
     for (Creature* foe : foes)
-        if (foe->IsAlive() && foe->IsInCombat() && foe->GetHealthPct() <= float(plan.beatBelow) + 0.5f &&
-            (!low || player->GetDistance(foe) < player->GetDistance(low)))
+    {
+        if (!foe->IsAlive() || !foe->IsInCombatWith(player))
+            continue;
+        if (foe->GetHealthPct() <= float(plan.beatBelow) + 0.5f && (!low || player->GetDistance(foe) < player->GetDistance(low)))
             low = foe;
+        if (!fought || player->GetDistance(foe) < player->GetDistance(fought))
+            fought = foe;
+    }
+    auto nearestObject = [&](Creature* foe, float reach)
+    {
+        std::list<GameObject*> objects;
+        foe->GetGameObjectListWithEntryInGrid(objects, plan.targetEntries, reach);
+        GameObject* nearest = nullptr;
+        for (GameObject* candidate : objects)
+            if (candidate->isSpawned() && (!nearest || foe->GetDistance(candidate) < foe->GetDistance(nearest)))
+                nearest = candidate;
+        return nearest;
+    };
     if (!low)
-        return false;
-    BotDriver::PauseAI(player, 2 * IN_MILLISECONDS);
-    if (player->GetVictim())
-        player->AttackStop();
-    std::list<GameObject*> objects;
-    low->GetGameObjectListWithEntryInGrid(objects, plan.targetEntries, ReleaseReach);
-    GameObject* object = nullptr;
-    for (GameObject* candidate : objects)
-        if (candidate->isSpawned() && (!object || low->GetDistance(candidate) < low->GetDistance(object)))
-            object = candidate;
+    {
+        GameObject* place = fought && fought->GetVictim() ? nearestObject(fought, ObjectSight) : nullptr;
+        bool const isFar = place && fought->GetDistance2d(place) > (task.bringing ? Brought : BringFrom);
+        if (!isFar || player->GetDistance2d(place) < 5.0f)
+        {
+            task.bringing = false;
+            return false;
+        }
+        if (!task.bringing)
+        {
+            task.bringing = true;
+            LOG_INFO(ActivityLog, "activity: {} quest {}: {} is {:.0f} yd from the nearest {}, the fight goes on there", player->GetName(),
+                task.questId, fought->GetName(), fought->GetDistance2d(place), place->GetName());
+        }
+        BotDriver::PauseAI(player, 1500);
+        if (Pet* pet = player->GetPet(); pet && pet->IsAlive() && pet->GetVictim())
+        {
+            // (What the pet holds does not follow.)
+            pet->AttackStop();
+            pet->GetMotionMaster()->MoveFollow(player, PET_FOLLOW_DIST, pet->GetFollowAngle());
+        }
+        if (now - task.lastAssert >= IN_MILLISECONDS)
+        {
+            player->GetMotionMaster()->MovePoint(0, place->GetPositionX(), place->GetPositionY(), place->GetPositionZ());
+            task.lastAssert = now;
+        }
+        return true;
+    }
+    GameObject* object = nearestObject(low, ReleaseReach);
     if (!object)
     {
+        // At its line too far from every object: nothing ends this fight but its end. It is stunned for half a minute, the bot
+        // walks away until it lets go, and the task begins again.
         if (task.approachTarget != low->GetGUID())
         {
             task.approachTarget = low->GetGUID();
-            LOG_INFO(ActivityLog, "activity: {} quest {}: no {} within {:.0f} yd of {} at {:.0f}% health", player->GetName(),
+            LOG_INFO(ActivityLog, "activity: {} quest {}: no {} within {:.0f} yd of {} at {:.0f}% health, leaves the fight", player->GetName(),
                 task.questId, plan.describe, ReleaseReach, low->GetName(), low->GetHealthPct());
         }
-        return false;
+        BotDriver::PauseAI(player, 2 * IN_MILLISECONDS);
+        if (player->GetVictim())
+            player->AttackStop();
+        if (Pet* pet = player->GetPet(); pet && pet->GetVictim())
+        {
+            pet->AttackStop();
+            pet->GetMotionMaster()->MoveFollow(player, PET_FOLLOW_DIST, pet->GetFollowAngle());
+        }
+        if (player->GetDistance2d(low) < LeaveYards - 10.0f && now - task.lastAssert >= 3 * IN_MILLISECONDS)
+        {
+            float const angle = low->GetAngle(player);
+            float const x = player->GetPositionX() + 25.0f * std::cos(angle), y = player->GetPositionY() + 25.0f * std::sin(angle);
+            float const z = player->GetMap()->GetHeight(player->GetPhaseMask(), x, y, player->GetPositionZ() + 10.0f, true, 40.0f);
+            if (z > INVALID_HEIGHT)
+                player->GetMotionMaster()->MovePoint(0, x, y, z);
+            task.lastAssert = now;
+        }
+        return true;
     }
+    BotDriver::PauseAI(player, 2 * IN_MILLISECONDS);
+    if (player->GetVictim())
+        player->AttackStop();
     if (!object->IsAtInteractDistance(player))
     {
         if (now - task.lastAssert >= IN_MILLISECONDS)

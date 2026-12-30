@@ -93,13 +93,28 @@ namespace
         return !any;
     }
 
+    // Whether an effect is one of an elixir or flask that ends within `renewBelowMs` (0: never).
+    bool ElixirEndsSoon(Aura const* aura, uint32 renewBelowMs)
+    {
+        return renewBelowMs && aura->GetDuration() >= 0 && uint32(aura->GetDuration()) < renewBelowMs &&
+            (sSpellMgr->IsSpellMemberOfSpellGroup(aura->GetId(), SPELL_GROUP_ELIXIR_BATTLE) ||
+                sSpellMgr->IsSpellMemberOfSpellGroup(aura->GetId(), SPELL_GROUP_ELIXIR_GUARDIAN));
+    }
+
     // Whether a battle or guardian elixir is on the bot already (an elixir of the same kind would replace it).
-    bool HasElixirOfGroup(Player* bot, SpellGroup group)
+    bool HasElixirOfGroup(Player* bot, SpellGroup group, uint32 renewBelowMs = 0)
     {
         for (auto const& [spellId, application] : bot->GetAppliedAuras())
-            if (sSpellMgr->IsSpellMemberOfSpellGroup(spellId, group))
+            if (sSpellMgr->IsSpellMemberOfSpellGroup(spellId, group) && !ElixirEndsSoon(application->GetBase(), renewBelowMs))
                 return true;
         return false;
+    }
+
+    // Whether the effect of a piece is on the bot, and not about to end.
+    bool HasEffectOf(Player* bot, SpellInfo const* info, uint32 renewBelowMs = 0)
+    {
+        Aura const* aura = bot->GetAura(info->Id);
+        return aura && !ElixirEndsSoon(aura, renewBelowMs);
     }
 
     // What a stone or oil does to a weapon: more weapon damage (stones, for those who strike) or something for spells
@@ -136,6 +151,19 @@ namespace
             targets.SetUnitTarget(bot);
         spell->prepare(&targets);
     }
+}
+
+bool DungeonSupplies::CoatHelps(Player* bot, SpellInfo const* spell)
+{
+    if (!bot || !spell)
+        return false;
+    uint32 const coat = CoatKind(spell);
+    bool const melee = BotDriver::FightsInMelee(bot);
+    if (coat == ITEM_ENCHANTMENT_TYPE_DAMAGE)
+        return melee;
+    if (coat == ITEM_ENCHANTMENT_TYPE_COMBAT_SPELL)
+        return bot->getClass() == CLASS_ROGUE;
+    return !melee && bot->getPowerType() == POWER_MANA && bot->getClass() != CLASS_HUNTER;
 }
 
 bool DungeonSupplies::Helps(Player* bot, SpellInfo const* spell)
@@ -213,12 +241,12 @@ namespace
     }
 
     // Something on the bot does not stack with the buff: the piece would do nothing, or take the other effect off.
-    bool ConflictsWithAuras(Player const* bot, SpellInfo const* info)
+    bool ConflictsWithAuras(Player const* bot, SpellInfo const* info, uint32 renewBelowMs)
     {
         for (auto const& [spellId, application] : bot->GetAppliedAuras())
         {
             SpellInfo const* existing = application->GetBase()->GetSpellInfo();
-            if (!existing || existing->Id == info->Id)
+            if (!existing || existing->Id == info->Id || ElixirEndsSoon(application->GetBase(), renewBelowMs))
                 continue;
             // Another rank of the same buff (the spell groups say nothing about two ranks of one chain): a weaker
             // scroll would take the stronger one's place (a tank with Scroll of Stamina III on it from the run before
@@ -235,7 +263,7 @@ namespace
         return false;
     }
 
-    std::vector<uint32> ChooseFor(Player* bot, int8 role, std::vector<uint32> const& allowed, uint32 owner)
+    std::vector<uint32> ChooseFor(Player* bot, int8 role, std::vector<uint32> const& allowed, uint32 owner, uint32 renewBelowMs)
     {
         struct Rated
         {
@@ -256,14 +284,15 @@ namespace
             Rated candidate;
             candidate.entry = entry;
             candidate.kind = DungeonSupplies::Classify(proto, &info);
-            if (candidate.kind == SupplyKind::None || !info || bot->CanUseItem(proto) != EQUIP_ERR_OK)
+            if (candidate.kind == SupplyKind::None || !info || bot->CanUseItem(proto) != EQUIP_ERR_OK ||
+                (renewBelowMs && candidate.kind != SupplyKind::Elixir))
                 continue;
             if (candidate.kind == SupplyKind::Elixir || candidate.kind == SupplyKind::Scroll)
             {
                 // (Not a piece whose effect is on the bot, and none that something on it would keep from working: a
                 // scroll of spirit under Divine Spirit "did nothing" and went back while the next best scroll stayed
                 // unused.)
-                if (bot->HasAura(info->Id) || !HelpsBot(bot, info) || ConflictsWithAuras(bot, info))
+                if (HasEffectOf(bot, info, renewBelowMs) || !HelpsBot(bot, info) || ConflictsWithAuras(bot, info, renewBelowMs))
                     continue;
                 candidate.spell = info;
                 candidate.score = BotDriver::BuffScore(bot, role, entry, info);
@@ -279,8 +308,8 @@ namespace
         std::stable_sort(rated.begin(), rated.end(), [](Rated const& a, Rated const& b) { return a.score > b.score; });
 
         std::vector<uint32> chosen;
-        bool battle = HasElixirOfGroup(bot, SPELL_GROUP_ELIXIR_BATTLE);
-        bool guardian = HasElixirOfGroup(bot, SPELL_GROUP_ELIXIR_GUARDIAN);
+        bool battle = HasElixirOfGroup(bot, SPELL_GROUP_ELIXIR_BATTLE, renewBelowMs);
+        bool guardian = HasElixirOfGroup(bot, SPELL_GROUP_ELIXIR_GUARDIAN, renewBelowMs);
         bool other = false, scroll = false;
         std::vector<SpellInfo const*> buffs;
         for (Rated const& candidate : rated)
@@ -311,7 +340,7 @@ namespace
     }
 }
 
-std::string DungeonSupplies::Use(Player* bot, std::vector<uint32> const& allowed, char const* purpose, int8 role)
+std::string DungeonSupplies::Use(Player* bot, std::vector<uint32> const& allowed, char const* purpose, int8 role, uint32 renewBelowMs)
 {
     if (!bot || allowed.empty() || !bot->IsAlive() || bot->IsInCombat() || bot->IsMounted() || bot->IsBeingTeleported())
         return "";
@@ -325,7 +354,7 @@ std::string DungeonSupplies::Use(Player* bot, std::vector<uint32> const& allowed
         intoReserve.emplace();
     uint32 const now = std::max<uint32>(getMSTime(), 1);
     std::string used;
-    std::vector<uint32> const pool = role >= 0 ? ChooseFor(bot, role, allowed, owner) : allowed;
+    std::vector<uint32> const pool = role >= 0 ? ChooseFor(bot, role, allowed, owner, renewBelowMs) : allowed;
     for (uint32 entry : pool)
     {
         if (!sStorageService.GetAmount(owner, entry, 0))
@@ -333,7 +362,7 @@ std::string DungeonSupplies::Use(Player* bot, std::vector<uint32> const& allowed
         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(entry);
         SpellInfo const* info = nullptr;
         SupplyKind const kind = Classify(proto, &info);
-        if (kind == SupplyKind::None || !info || bot->CanUseItem(proto) != EQUIP_ERR_OK)
+        if (kind == SupplyKind::None || !info || bot->CanUseItem(proto) != EQUIP_ERR_OK || (renewBelowMs && kind != SupplyKind::Elixir))
             continue;
         auto const key = std::make_pair(bot->GetGUID().GetCounter(), entry);
         if (auto failed = failedUntil.find(key); failed != failedUntil.end() && now < failed->second)
@@ -347,21 +376,18 @@ std::string DungeonSupplies::Use(Player* bot, std::vector<uint32> const& allowed
             case SupplyKind::Elixir:
             case SupplyKind::Scroll:
             {
-                if (bot->HasAura(info->Id) || !HelpsBot(bot, info))
+                if (HasEffectOf(bot, info, renewBelowMs) || !HelpsBot(bot, info))
                     continue;
                 bool const battle = sSpellMgr->IsSpellMemberOfSpellGroup(info->Id, SPELL_GROUP_ELIXIR_BATTLE);
                 bool const guardian = sSpellMgr->IsSpellMemberOfSpellGroup(info->Id, SPELL_GROUP_ELIXIR_GUARDIAN);
-                if ((battle && HasElixirOfGroup(bot, SPELL_GROUP_ELIXIR_BATTLE)) || (guardian && HasElixirOfGroup(bot, SPELL_GROUP_ELIXIR_GUARDIAN)))
+                if ((battle && HasElixirOfGroup(bot, SPELL_GROUP_ELIXIR_BATTLE, renewBelowMs)) ||
+                    (guardian && HasElixirOfGroup(bot, SPELL_GROUP_ELIXIR_GUARDIAN, renewBelowMs)))
                     continue;
                 break;
             }
             case SupplyKind::WeaponCoat:
             {
-                uint32 const coat = CoatKind(info);
-                bool const melee = BotDriver::FightsInMelee(bot);
-                // Stones for those who strike, poisons for rogues, oils for casters.
-                if (coat == ITEM_ENCHANTMENT_TYPE_DAMAGE ? !melee : coat == ITEM_ENCHANTMENT_TYPE_COMBAT_SPELL ?
-                    bot->getClass() != CLASS_ROGUE : (melee || bot->getPowerType() != POWER_MANA || bot->getClass() == CLASS_HUNTER))
+                if (!CoatHelps(bot, info))
                     continue;
                 for (uint8 hand : { uint8(EQUIPMENT_SLOT_MAINHAND), uint8(EQUIPMENT_SLOT_OFFHAND) })
                 {
@@ -394,7 +420,7 @@ std::string DungeonSupplies::Use(Player* bot, std::vector<uint32> const& allowed
         if (!sStorageService.Withdraw(bot, entry, 0, 1, error))
             continue;
         CastOn(bot, info, weapon);
-        bool const worked = weapon ? weapon->GetEnchantmentId(slot) != 0 : bot->HasAura(info->Id);
+        bool const worked = weapon ? weapon->GetEnchantmentId(slot) != 0 : HasEffectOf(bot, info, renewBelowMs);
         Item* piece = bot->GetItemByEntry(entry);
         if (worked)
         {

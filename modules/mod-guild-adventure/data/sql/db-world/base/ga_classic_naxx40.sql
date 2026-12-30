@@ -501,3 +501,20 @@ WHERE q.`ID` IN (
     9103, 9104, 9105, 9106, 9107, 9108, 9109, 9110,
     9111, 9112, 9113, 9114, 9115, 9116, 9117, 9118
 ) AND q.`RequiredItemId1` BETWEEN 22349 AND 22372;
+
+-- Maexxna: "Web Wrap - Kill Webs" (52512) is an instant kill on the nearest unit by entry, and without a condition that was
+-- the nearest player: six raiders beside a web died at once when its victim died. It kills Web Wraps (16486).
+DELETE FROM `conditions` WHERE `SourceTypeOrReferenceId` = 13 AND `SourceEntry` = 52512;
+INSERT INTO `conditions` (`SourceTypeOrReferenceId`, `SourceGroup`, `SourceEntry`, `SourceId`, `ElseGroup`, `ConditionTypeOrReference`, `ConditionTarget`, `ConditionValue1`, `ConditionValue2`, `ConditionValue3`, `NegativeCondition`, `ErrorType`, `ErrorTextId`, `ScriptName`, `Comment`)
+VALUES (13, 1, 52512, 0, 0, 31, 0, 3, 16486, 0, 0, 0, 0, '', 'Web Wrap - Kill Webs targets Web Wrap');
+
+-- Heigan's Eruption (29371) comes from the fissures themselves: its damage is scaled to level 60 by a spell script.
+DELETE FROM `spell_script_names` WHERE `spell_id` = 29371 AND `ScriptName` = 'spell_ga_classic_naxx_eruption';
+INSERT INTO `spell_script_names` (`spell_id`, `ScriptName`) VALUES (29371, 'spell_ga_classic_naxx_eruption');
+-- Patchwerk's Hateful Strike goes to the one with the most health of three (ClassicNaxx.cpp).
+DELETE FROM `spell_script_names` WHERE `spell_id` = 41926 AND `ScriptName` = 'spell_ga_classic_naxx_hateful_strike';
+INSERT INTO `spell_script_names` (`spell_id`, `ScriptName`) VALUES (41926, 'spell_ga_classic_naxx_hateful_strike');
+
+-- Loatheb's spores (29234) come every twelve seconds for forty players.
+DELETE FROM `spell_script_names` WHERE `spell_id` = 29234 AND `ScriptName` = 'spell_ga_classic_naxx_spores';
+INSERT INTO `spell_script_names` (`spell_id`, `ScriptName`) VALUES (29234, 'spell_ga_classic_naxx_spores');

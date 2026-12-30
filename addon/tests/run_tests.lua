@@ -680,6 +680,237 @@ Test("roster: gear level, role and profession columns", function()
     Pump(0.2)
 end)
 
+-- "Order several...": one order for the ticked bots, sent to one bot after the other (UI/BulkOrders.lua).
+local function RosterPage()
+    for _, o in ipairs(Stub.Objects()) do
+        if rawget(o, "several") and rawget(o, "bar") then
+            return o
+        end
+    end
+end
+
+-- Runs fn with the roster in the mode "Order several...", three bots on AUTO and every sent order in a list; the
+-- answers come from the test (sent[i].cb) when "answer" is not given. Puts everything back.
+local function WithBulk(answer, fn)
+    local bots, saved = Bots(), {}
+    for _, bot in ipairs(bots) do
+        saved[bot.g] = { o = bot.o, oz = bot.oz }
+        bot.o, bot.oz = "AUTO", 0
+    end
+    local sent = {}
+    local oldSet, oldNotify = GA.Protocol.SetOrder, GA.UI.Notify
+    GA.Protocol.SetOrder = function(g, order, opts, cb)
+        sent[#sent + 1] = { g = g, o = order, opts = opts or {}, cb = cb }
+        if answer then
+            answer(sent[#sent])
+        end
+    end
+    GA.UI.Notify = function(text, isError) sent.text, sent.isError = text, isError end
+    GA.UI.ShowPage("roster")
+    local page = RosterPage()
+    page.several:Click()
+    Pump(0.2)
+    local ok, err = pcall(fn, page, bots, sent)
+    if GA.UI.BulkOrders.IsSending() then
+        GA.UI.BulkOrders.Stop()
+        sent[#sent].cb(true)
+    end
+    GA.Protocol.SetOrder, GA.UI.Notify = oldSet, oldNotify
+    GA.UI.BulkOrders.SetActive(false)
+    for _, bot in ipairs(bots) do
+        bot.o, bot.oz = saved[bot.g].o, saved[bot.g].oz
+    end
+    Pump(0.2)
+    if not ok then
+        error(err, 0)
+    end
+end
+
+local function BotRow(page, bot)
+    for _, row in ipairs(page.list.rows) do
+        if row.item and row.item.kind == "bot" and row.item.bot.g == bot.g then
+            return row
+        end
+    end
+end
+
+Test("order several: check boxes only in the mode, a row click ticks", function()
+    GA.UI.ShowPage("roster")
+    Pump(0.2)
+    local page = RosterPage()
+    Check(page ~= nil, "the roster has the button and the bar")
+    Check(not page.bar:IsShown(), "no bar outside the mode")
+    Check(not BotRow(page, Bots()[1]).pick:IsShown(), "no check box outside the mode")
+    WithBulk(nil, function(_, bots)
+        Check(page.bar:IsShown(), "the bar shows")
+        Equal(page.several:GetText(), "Done", "the button ends the mode")
+        local row = BotRow(page, bots[1])
+        Check(row.pick:IsShown() and not row.icon:IsShown(), "the check box takes the class icon's place")
+        Check(not page.bar.send:IsEnabled() or page.bar.send:IsEnabled() == 0, "nothing ticked: no order to give")
+        row:Click()
+        Pump(0.2)
+        Equal(GA.UI.CurrentPage(), "roster", "a row click stays on the roster")
+        Check(GA.UI.BulkOrders.IsPicked(bots[1].g), "a row click ticks the bot")
+        Check(string.find(page.bar.count:GetText(), "1 ticked", 1, true) ~= nil, "the bar counts it")
+        row.pick:Click()
+        Pump(0.2)
+        Check(not GA.UI.BulkOrders.IsPicked(bots[1].g), "the check box takes the tick away")
+    end)
+    Check(not page.bar:IsShown() and not BotRow(page, Bots()[1]).pick:IsShown(), "both are gone after Done")
+    Check(BotRow(page, Bots()[1]).icon:IsShown(), "the class icon is back")
+end)
+
+Test("order several: the guild leader's row has no check box", function()
+    local leader = GA.State.leader
+    local saved = {}
+    for k, v in pairs(leader) do saved[k] = v end
+    GA.State.MergeLeader({ g = 900001, ldr = true, n = "Testlead", class = 2, race = 1, s = "active", lvl = 60, o = "AUTO" })
+    WithBulk(nil, function(page)
+        local row = BotRow(page, leader)
+        Check(row and not row.pick:IsShown() and row.icon:IsShown(), "the leader keeps the class icon")
+        for _, bot in ipairs(page.bar.shown) do
+            Check(not bot.ldr, "\"All shown\" does not mean the leader")
+        end
+    end)
+    for k in pairs(leader) do leader[k] = nil end
+    for k, v in pairs(saved) do leader[k] = v end
+end)
+
+Test("order several: one bot after the other, each answer counts for its own bot", function()
+    WithBulk(nil, function(page, bots, sent)
+        local Bulk = GA.UI.BulkOrders
+        page.bar.all:Click()
+        Pump(0.2)
+        Equal(#Bulk.Picked(), 3, "All shown ticks the three bots")
+        local names = Bulk.Picked()
+        page.bar.orderDD.onSelect("CRAFT")
+        Pump(0.2)
+        page.bar.send:Click()
+        Equal(#sent, 1, "the second order waits for the first answer")
+        Equal(sent[1].g, names[1].g, "by name")
+        Equal(sent[1].o, "CRAFT", "the chosen order")
+        Check(sent[1].opts.lc == nil and sent[1].opts.aa == nil, "the bot's own limits are not touched")
+        Pump(0.2)
+        Equal(page.bar.count:GetText(), "Sending 1 of 3", "progress")
+        sent[1].cb(true)
+        Equal(#sent, 2, "the answer sends the next one")
+        sent[2].cb(false, "BOT_BUSY", "Not now.")
+        Equal(#sent, 3, "one refusal does not stop the others")
+        sent[3].cb(true)
+        Check(not Bulk.IsSending(), "done")
+        Check(string.find(sent.text, "sent to 2 bots", 1, true) and string.find(sent.text, "1 failed", 1, true)
+            and string.find(sent.text, names[2].n, 1, true), "the summary names the failure: " .. tostring(sent.text))
+        Check(sent.isError, "shown as an error")
+        Equal(#Bulk.Picked(), 1, "only the bot without the order keeps its tick")
+        Equal(Bulk.Picked()[1].g, names[2].g, "the refused one")
+        page.bar.orderDD.onSelect("FOLLOW")
+        Pump(0.2)
+        Check(not string.find(page.bar.note:GetText(), "party", 1, true), "three followers fit into a party")
+        page.bar.orderDD.onSelect("AUTO")
+    end)
+end)
+
+Test("order several: dungeon, farm and follow orders are protected", function()
+    WithBulk(function(s) s.cb(true) end, function(page, bots, sent)
+        local Bulk = GA.UI.BulkOrders
+        bots[1].o = "FARM"
+        GA.State.dungeonRuns, page.savedRuns = { { g = 1, d = 1, m = { 1, bots[2].g } } }, GA.State.dungeonRuns
+        local ok, err = pcall(function()
+            GA.UI.RequestRefresh()
+            Pump(0.2)
+            page.bar.all:Click()
+            Pump(0.2)
+            Equal(#Bulk.Picked(), 1, "All shown leaves the farmer and the member of a dungeon run out")
+            Check(GA.UI.W.IsChecked(page.bar.all), "All shown stays ticked")
+            Check(string.find(page.bar.note:GetText(), "2 bots", 1, true) ~= nil, "the bar says so")
+            BotRow(page, bots[1]):Click()
+            Pump(0.2)
+            Check(string.find(page.bar.note:GetText(), "Replaces", 1, true) ~= nil, "ticked by hand: a warning")
+            Bulk.Start("IDLE")
+            Equal(#sent, 2, "the farmer ticked by hand gets the order, the dungeon member does not")
+            for _, s in ipairs(sent) do
+                Check(s.g ~= bots[2].g, "no order for the dungeon member")
+            end
+            -- got a farm order after it was ticked
+            Bulk.Toggle(bots[3])
+            bots[3].o = "FARM"
+            Bulk.Start("IDLE")
+            Equal(#sent, 2, "a bot that became protected later is left out")
+            Check(string.find(sent.text, "1 left out", 1, true) ~= nil, "and the summary says so: " .. tostring(sent.text))
+        end)
+        GA.State.dungeonRuns, page.savedRuns = page.savedRuns, nil
+        if not ok then
+            error(err, 0)
+        end
+    end)
+end)
+
+Test("order several: no order twice, zone orders, stop and a lost server", function()
+    WithBulk(nil, function(page, bots, sent)
+        local Bulk = GA.UI.BulkOrders
+        -- the same order again would only interrupt the bot
+        Bulk.PickAll(bots, true)
+        Bulk.Start("AUTO")
+        Equal(#sent, 0, "nothing sent to bots on Autopilot already")
+        Check(string.find(sent.text, "3 had it already", 1, true) ~= nil, "summary: " .. tostring(sent.text))
+        -- a zone order needs its zone
+        Bulk.PickAll(bots, true)
+        page.bar.orderDD.onSelect("LEVEL_ZONE")
+        Pump(0.2)
+        Check(page.bar.zoneDD:IsShown(), "the zone picker shows")
+        page.bar.send:Click()
+        Equal(#sent, 0, "no order without a zone")
+        local zone
+        for _, item in ipairs(Stub.OpenDropDown(page.bar.zoneDD, 1)) do
+            zone = zone or (item.func and item)
+        end
+        Stub.ClickItem(zone)
+        Pump(0.2)
+        bots[1].o, bots[1].oz = "LEVEL_ZONE", zone.arg1
+        page.bar.send:Click()
+        Equal(sent[1] and sent[1].opts.zone, zone.arg1, "the zone goes along")
+        Check(sent[1].g ~= bots[1].g, "a bot that levels there already is skipped")
+        -- stop: the order on its way still counts
+        Pump(0.2)
+        Equal(page.bar.send:GetText(), "Stop", "the button stops the batch")
+        page.bar.send:Click()
+        sent[1].cb(true)
+        Equal(#sent, 1, "nothing after Stop")
+        Check(string.find(sent.text, "1 not sent", 1, true) ~= nil, "summary: " .. tostring(sent.text))
+        -- a server that does not answer ends the batch at once
+        Bulk.PickAll(bots, true)
+        Bulk.Start("IDLE")
+        sent[2].cb(false, "TIMEOUT", "No answer from the server.")
+        Equal(#sent, 2, "no second timeout")
+        Check(not Bulk.IsSending() and string.find(sent.text, "2 not sent", 1, true) ~= nil, "summary: " .. tostring(sent.text))
+        page.bar.orderDD.onSelect("AUTO")
+    end)
+end)
+
+Test("order several: through the demo server", function()
+    local saved = {}
+    for _, bot in ipairs(Bots()) do
+        saved[bot.g] = { o = bot.o, zone = bot.oz }
+    end
+    GA.UI.ShowPage("roster")
+    local Bulk = GA.UI.BulkOrders
+    Bulk.SetActive(true)
+    for _, bot in ipairs(Bots()) do
+        Bulk.Toggle(bot)
+    end
+    Bulk.Start("IDLE")
+    Pump(4)
+    Check(not Bulk.IsSending(), "every order answered")
+    for _, bot in ipairs(Bots()) do
+        Equal(bot.o, "IDLE", bot.n .. " has the order")
+    end
+    Bulk.SetActive(false)
+    for g, order in pairs(saved) do
+        GA.Protocol.SetOrder(g, order.o, { zone = order.zone ~= 0 and order.zone or nil })
+    end
+    Pump(2)
+end)
+
 Test("bot detail sub-tabs", function()
     local first = Bots()[1]
     GA.UI.ShowBot(first.g)
@@ -1111,6 +1342,49 @@ Test("the dungeon run window", function()
     Equal(GA.State.bots[run.g].o, "AUTO", "its leader has another order again")
     GA.UI.OpenDungeonRun(nil)
     Pump(0.5)
+end)
+
+Test("the raid preparation window", function()
+    local raid
+    for _, d in pairs(GA.State.dungeons) do
+        if d.raid then
+            raid = d
+        end
+    end
+    Check(raid ~= nil, "there is a raid to prepare for")
+    GA.UI.ShowRaidPreparation(raid.id)
+    Pump(1)
+    local frame = GA.UI.raidPreparation.GetFrame()
+    Check(frame:IsShown(), "the window opens")
+    local prep = GA.State.raidPrep
+    Equal(prep.on, false, "nothing is prepared yet")
+    Equal(prep.d, raid.id, "a look ahead at the chosen raid")
+    Check(#prep.items >= 3, "it lists what the group needs")
+    local states = {}
+    for _, need in ipairs(prep.items) do
+        states[GA.UI.RaidNeedState(need)] = true
+    end
+    Check(states.ready and states.open and states.stuck, "ready, open and impossible needs are told apart")
+    Equal(GA.UI.RaidNeedState(frame.list.items[1]), "stuck", "what nobody can make comes first")
+    local done
+    GA.Protocol.StartRaidPreparation(raid.id, 2, function(ok) done = ok end)
+    Pump(1)
+    Equal(done, true, "the guild prepares")
+    prep = GA.State.raidPrep
+    Check(prep.on and prep.runs == 2, "for two runs")
+    local ordered
+    for _, need in ipairs(prep.items) do
+        ordered = ordered or GA.UI.RaidNeedState(need) == "ordered"
+    end
+    Check(ordered, "what is missing is ordered")
+    GA.Protocol.StopRaidPreparation(function(ok) done = ok end)
+    Pump(1)
+    Equal(GA.State.raidPrep.on, false, "and it stops again")
+    local code
+    GA.Protocol.StopRaidPreparation(function(ok, c) done, code = ok, c end)
+    Pump(1)
+    Equal(code, "DUNGEON_INVALID", "a second stop is refused")
+    frame:Hide()
 end)
 
 Test("the guild leader in a dungeon group", function()
@@ -2245,17 +2519,56 @@ Test("take control and return", function()
     local plan = GA.State.PlanOf(bot.g)
     Check(plan ~= nil and #plan.lines >= 4, "the plan of the controlled bot arrived")
     local text = GA.UI.ControlDetailsText()
-    Check(text:find("Now", 1, true) ~= nil and text:find("Quest log", 1, true) ~= nil and text:find("Upkeep", 1, true) ~= nil,
-        "details are grouped: now, quest log, upkeep")
-    Check(text:find("Hand in", 1, true) ~= nil and text:find("waits until level", 1, true) ~= nil,
-        "details name what waits to be handed in and what waits")
-    -- why the squad's leader waits (a "wait" line) stands under Now, before the quest log, in its own colour
-    local waitAt, logAt = text:find("Wartank: waiting for its squad", 1, true), text:find("Quest log", 1, true)
-    Check(waitAt ~= nil and logAt ~= nil and waitAt < logAt, "details show why the squad's leader waits, under Now")
-    Check(text:find("|cffff9933Wartank: waiting", 1, true) ~= nil, "the leader's wait has its own colour")
+    local nowAt, goalAt, nextAt = text:find("Now|r", 1, true), text:find("Goal|r", 1, true), text:find("Next|r", 1, true)
+    Check(nowAt ~= nil and goalAt ~= nil and nextAt ~= nil and nowAt < goalAt and goalAt < nextAt,
+        "details are grouped: now, goal, next")
+    -- what a squad waits for stands under Now, in its own colour
+    local waitAt = text:find("|cffff9933Priestyo drinks: mana 40%, goes on at 95%", 1, true)
+    Check(waitAt ~= nil and waitAt < goalAt, "details say what the squad waits for, under Now")
+    Check(text:find("1. Hand in", 1, true) ~= nil and text:find("2. Pick up", 1, true) ~= nil, "the next steps are numbered")
+    Check(text:find("is decided on the way", 1, true) ~= nil, "details say what is not decided yet")
+    Check(text:find("Quest log", 1, true) == nil and text:find("Upkeep", 1, true) == nil, "no quest log and no upkeep")
+    -- a server up to 0.3.2 sends other kinds: its quest log and upkeep are left out, a kind nobody knows is not lost
+    GA.State.SetPlan(bot.g, { { k = "now", t = "Questing" }, { k = "quest", t = "\"Old Quest\": 0/8" },
+        { k = "upkeep", t = "Bags 12 free" }, { k = "run", t = "Dungeon run: The Deadmines" }, { k = "later", t = "Something new" } })
+    text = GA.UI.ControlDetailsText()
+    Check(text:find("Old Quest", 1, true) == nil and text:find("Bags 12", 1, true) == nil,
+        "an old server's quest log and upkeep are left out")
+    Check(text:find("The Deadmines", 1, true) ~= nil and text:find("More|r", 1, true) ~= nil and
+        text:find("Something new", 1, true) ~= nil, "an old server's run line and an unknown kind are shown")
+    -- the window keeps what it shows until the next plan is here: the state holds one plan only, and a sync drops it
+    local shown = GA.UI.ControlDetailsText()
+    GA.State.plan = nil
+    Equal(GA.UI.ControlDetailsText(), shown, "details keep their text while the server is asked again")
+    GA.State.SetPlan(bot.g + 100000, { { k = "now", t = "Another character's plan" } })
+    Equal(GA.UI.ControlDetailsText(), shown, "a plan of another character does not empty the window")
+    local controlled = GA.State.control.g
+    GA.State.control.g, GA.State.plan = bot.g + 1, nil
+    Check(GA.UI.ControlDetailsText():find("Asking the server", 1, true) ~= nil, "another character starts without the old text")
+    GA.State.control.g = controlled
+    GA.State.SetPlan(bot.g, {})
+    Check(GA.UI.ControlDetailsText():find("Nothing planned", 1, true) ~= nil, "an empty plan says so")
     GA.UI.ToggleControlDetails()
     Check(not GA.UI.ControlDetailsShown(), "details close again")
+    -- Raise only counts the windows it touches at that moment: the window is raised at its full height when it opens,
+    -- and later only when it shares its level with another open dialog (one brought to the front stays there)
+    local window, raisedAt = _G.GuildAdventureControlDetails, {}
+    window.Raise = function(self) table.insert(raisedAt, self:GetHeight()) end
     GA.UI.ToggleControlDetails(true)
+    Check(raisedAt[1] == 520 and window:GetHeight() < 520, "details are raised at their full height when they open")
+    local dialog = CreateFrame("Frame", nil, UIParent)
+    dialog:SetFrameStrata("DIALOG")
+    dialog:SetFrameLevel(window:GetFrameLevel() + 5)
+    raisedAt = {}
+    GA.State.SetPlan(bot.g, { { k = "now", t = "Questing" } })
+    Equal(#raisedAt, 0, "a dialog in front of details stays there")
+    dialog:SetFrameLevel(window:GetFrameLevel())
+    GA.State.SetPlan(bot.g, { { k = "now", t = "Questing" } })
+    Equal(#raisedAt, 1, "details are raised when they share their level with a dialog")
+    dialog:Hide()
+    GA.State.SetPlan(bot.g, { { k = "now", t = "Questing" } })
+    Equal(#raisedAt, 1, "a closed dialog does not count")
+    window.Raise = nil
     done = nil
     GA.Protocol.ReturnControl(function(ok) done = ok end)
     Pump(2)
@@ -2384,6 +2697,31 @@ Test("while you were away", function()
     Pump(1)
     Check(GA.State.away == nil, "summary acknowledged")
     Check(MockState().away == nil, "mock server cleared the pending summary")
+end)
+
+Test("a resurrection the AI accepted closes the client's dialog", function()
+    local isDead = UnitIsDeadOrGhost
+    local function Open(which)
+        for _, dialog in ipairs(Stub.popups) do
+            if dialog.which == which then
+                return true
+            end
+        end
+        return false
+    end
+    StaticPopupDialogs.RESURRECT_NO_TIMER = { text = "%s wants to resurrect you" }
+    StaticPopupDialogs.DEATH = { text = "You have died." }
+    StaticPopup_Show("RESURRECT_NO_TIMER", "Healer")
+    StaticPopup_Show("DEATH")
+    UnitIsDeadOrGhost = function() return 1 end
+    Stub.FireEvent("PLAYER_ALIVE")
+    Check(Open("RESURRECT_NO_TIMER"), "a released spirit keeps the offer")
+    UnitIsDeadOrGhost = isDead
+    Stub.FireEvent("PLAYER_ALIVE")
+    Check(not Open("RESURRECT_NO_TIMER"), "the offer closes once the character lives")
+    Check(Open("DEATH"), "other dialogs are left alone")
+    StaticPopup_Hide("DEATH")
+    StaticPopupDialogs.RESURRECT_NO_TIMER, StaticPopupDialogs.DEATH = nil, nil
 end)
 
 Test("watch mode", function()

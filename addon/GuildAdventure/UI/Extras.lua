@@ -599,7 +599,7 @@ local function CreateRunRow(list)
     row.title:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -5)
     row.title:SetPoint("RIGHT", row.log, "LEFT", -4, 0)
     row.detail = W.Label(row, "", "GameFontHighlightSmall")
-    row.detail:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -3)
+    row.detail:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -27) -- below the buttons, which reach down to -24
     row.detail:SetPoint("RIGHT", row, "RIGHT", -6, 0)
     row.detail:SetJustifyV("TOP")
     return row
@@ -1500,7 +1500,16 @@ local function CreateDungeons(parent)
 
     f.runsTitle = W.Label(right, "Runs that are going", "GameFontNormal")
     f.runsTitle:SetPoint("TOPLEFT", right, "TOPLEFT", 8, -8)
-    f.runs = W.ScrollList(right, { rowHeight = 46, createRow = CreateRunRow, updateRow = UpdateRunRow })
+    f.raidPrep = W.Button(right, "Prepare the guild", 124, 20, function()
+        UI.ShowRaidPreparation(wizard.dungeon and wizard.dungeon.id)
+    end)
+    f.raidPrep:SetPoint("TOPRIGHT", right, "TOPRIGHT", -8, -5)
+    W.SetTooltip(f.raidPrep, "Prepare the guild for a raid", {
+        "The guild works out what a raid needs (elixirs, potions, scrolls, stones, oils,",
+        "materials for enchantments), gathers and crafts what is missing, and keeps",
+        "at it until everything is there.",
+    })
+    f.runs = W.ScrollList(right, { rowHeight = 50, createRow = CreateRunRow, updateRow = UpdateRunRow })
     f.runs:SetPoint("TOPLEFT", right, "TOPLEFT", 6, -28)
     f.runs:SetPoint("BOTTOMRIGHT", right, "BOTTOMRIGHT", -6, 6)
     f.noRuns = W.Label(right, "No group is on a dungeon run.", "GameFontDisableSmall", "CENTER")
@@ -1513,6 +1522,7 @@ local function RefreshDungeons(f)
         f.asked, f.askAgain = true, nil
         GA.Protocol.Get("dungeons")
         GA.Protocol.Get("dungeonruns")
+        GA.Protocol.GetRaidPreparation(wizard.dungeon and wizard.dungeon.id)
         if historyView.mode == "history" then
             historyView.askHistory = true
         end
@@ -1709,6 +1719,7 @@ local function RefreshDungeons(f)
         end
     end
 
+    f.raidPrep:SetText(State.raidPrep.on and "|cff40ff40Preparing ...|r" or "Prepare the guild")
     f.runs:SetItems(State.dungeonRuns)
     if #State.dungeonRuns == 0 then
         f.noRuns:Show()

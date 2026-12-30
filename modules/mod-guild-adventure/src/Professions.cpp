@@ -144,11 +144,15 @@ namespace
     // How long a piece a scroll is being written for is left to that enchanter (the cast takes five seconds).
     constexpr uint32 ScrollClaimMs = 3 * MINUTE * IN_MILLISECONDS;
 
-    bool WorthAGuildEnchant(Item const* item, uint32 minItemLevel)
+    bool WorthAGuildEnchant(Player const* wearer, Item const* item, uint32 minItemLevel)
     {
         if (!item)
             return false;
         ItemTemplate const* proto = item->GetTemplate();
+        // A death knight's weapon has its rune, which costs nothing and which no scroll is worth.
+        constexpr uint32 Runeforging = 53428;
+        if (proto->Class == ITEM_CLASS_WEAPON && wearer->getClass() == CLASS_DEATH_KNIGHT && wearer->HasSpell(Runeforging))
+            return false;
         return proto->Quality >= GuildEnchantQuality && proto->ItemLevel >= minItemLevel;
     }
 
@@ -352,6 +356,7 @@ void Professions::Load()
     _recipes.clear();
     _toolsMade.clear();
     std::unordered_set<uint32> focusKinds; // the objects recipes are made at
+    uint32 const levelCap = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
     for (uint32 spellId = 1; spellId < sSpellMgr->GetSpellInfoStoreSize(); ++spellId)
     {
         SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
@@ -363,12 +368,26 @@ void Professions::Load()
             if (effect.IsEffect(SPELL_EFFECT_CREATE_ITEM) && effect.ItemType)
             {
                 std::vector<uint32>& recipes = _recipes[effect.ItemType];
+                // (Not a tool from beyond the level cap: an enchanter past 300 learns the Runed Fel Iron Rod from its trainer, and the
+                // orders for it waited for ore from Outland for ever, 2026-12-27.)
                 if (recipes.empty())
-                    if (ItemTemplate const* made = sObjectMgr->GetItemTemplate(effect.ItemType); made && made->TotemCategory)
+                    if (ItemTemplate const* made = sObjectMgr->GetItemTemplate(effect.ItemType); made && made->TotemCategory &&
+                        (levelCap >= DEFAULT_MAX_LEVEL || made->ItemLevel <= levelCap))
                         _toolsMade[made->TotemCategory].push_back(effect.ItemType);
                 recipes.push_back(spellId);
             }
     }
+    // Which item teaches the recipe of a tool (LackedRods).
+    _toolFormulas.clear();
+    std::unordered_set<uint32> toolRecipes;
+    for (auto const& [category, tools] : _toolsMade)
+        for (uint32 tool : tools)
+            toolRecipes.insert(_recipes[tool].begin(), _recipes[tool].end());
+    for (auto const& [entry, proto] : *sObjectMgr->GetItemTemplateStore())
+        if (proto.Class == ITEM_CLASS_RECIPE)
+            for (auto const& spell : proto.Spells)
+                if (spell.SpellId > 0 && spell.SpellTrigger == ITEM_SPELLTRIGGER_LEARN_SPELL_ID && toolRecipes.count(uint32(spell.SpellId)))
+                    _toolFormulas.emplace(uint32(spell.SpellId), entry);
     // The ammunition vendors sell for gold (what a hunter buys anyway: Ammo::BuyAt; AmmoForGuild makes nothing worse).
     _vendorAmmo.clear();
     if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT n.item FROM npc_vendor n JOIN item_template i ON i.entry = n.item "
@@ -1407,6 +1426,47 @@ bool Professions::LackedTool(GuildBot const& bot, Player* player, uint32 skill, 
     return !needs.empty();
 }
 
+std::vector<Professions::RodNeed> Professions::LackedRods(Player* player) const
+{
+    // Which kinds of rod, and how many enchantments wait for each.
+    std::map<uint32, uint32> lacked;
+    for (auto const& [spellId, state] : player->GetSpellMap())
+    {
+        if (!state || state->State == PLAYERSPELL_REMOVED || !state->Active || SkillOfSpell(spellId) != SKILL_ENCHANTING)
+            continue;
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+        if (!EnchantOf(info) || HasTools(player, info))
+            continue;
+        bool scroll = false;
+        for (SpellEffectInfo const& effect : info->GetEffects())
+            scroll = scroll || (effect.IsEffect(SPELL_EFFECT_ENCHANT_ITEM) && effect.ItemType && sObjectMgr->GetItemTemplate(effect.ItemType));
+        if (scroll)
+            for (uint32 category : info->TotemCategory)
+                if (category && !player->HasItemTotemCategory(category))
+                    ++lacked[category];
+    }
+    std::vector<RodNeed> needs;
+    for (auto const& [category, enchantments] : lacked)
+    {
+        auto const made = _toolsMade.find(category);
+        if (made == _toolsMade.end())
+            continue;
+        RodNeed need;
+        for (uint32 tool : made->second)
+            for (uint32 recipe : RecipesFor(tool))
+            {
+                if (player->HasSpell(recipe))
+                    need = { tool, 0, enchantments, true };
+                else if (auto const formula = _toolFormulas.find(recipe); !need.tool && formula != _toolFormulas.end())
+                    if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(formula->second); proto && player->CanUseItem(proto) == EQUIP_ERR_OK)
+                        need = { tool, formula->second, enchantments, false };
+            }
+        if (need.tool)
+            needs.push_back(need);
+    }
+    return needs;
+}
+
 bool Professions::CookForGuild(Player* player, std::vector<uint8> const& levels, uint32 stock, uint32 batch, std::string& text,
     uint32* focus) const
 {
@@ -1576,6 +1636,11 @@ bool Professions::AmmoForGuild(Player* player, std::vector<Player*> const& shoot
     return false;
 }
 
+bool Professions::CarriesToolsOf(Player const* player, SpellInfo const* recipe)
+{
+    return HasTools(player, recipe);
+}
+
 bool Professions::ConsumablesForGuild(Player* player, uint8 topLevel, uint32 stock, uint32 batch, std::string& text, GearStep& step,
     bool start, std::unordered_set<uint32> const* skip) const
 {
@@ -1674,6 +1739,8 @@ bool Professions::ConsumablesForGuild(Player* player, uint8 topLevel, uint32 sto
                     key = 1;
                 else if (drink->Effects[i].Effect == SPELL_EFFECT_ENERGIZE && drink->Effects[i].MiscValue == POWER_MANA)
                     key = 2;
+                else if (drink->Effects[i].ApplyAuraName == SPELL_AURA_MOD_RESISTANCE && drink->Effects[i].MiscValue == SPELL_SCHOOL_MASK_NORMAL)
+                    key = 3; // Stoneshield, for the tanks (OrderService::StepTankPotion)
             if (!key)
                 continue;
             group = 10;
@@ -2394,10 +2461,67 @@ bool Professions::EnchantForSkill(GuildBot const& bot, Player* player, uint32 ba
     return true;
 }
 
+std::map<uint32, uint32> Professions::EnchantMaterials(uint32 owner, std::vector<Player*> const& wearers) const
+{
+    std::map<uint32, uint32> materials;
+    std::map<uint32, SpellInfo const*> recipes; // enchantment -> the recipe
+    for (Player* enchanter : wearers)
+        for (auto const& [spellId, state] : enchanter->GetSpellMap())
+        {
+            if (!state || state->State == PLAYERSPELL_REMOVED || !state->Active || SkillOfSpell(spellId) != SKILL_ENCHANTING)
+                continue;
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+            uint32 const enchant = EnchantOf(info);
+            if (!enchant || recipes.count(enchant) || !HasTools(enchanter, info) || !VellumFor(enchanter, owner, info))
+                continue;
+            bool const scroll = std::any_of(info->GetEffects().begin(), info->GetEffects().end(), [](SpellEffectInfo const& effect)
+                { return effect.IsEffect(SPELL_EFFECT_ENCHANT_ITEM) && effect.ItemType && sObjectMgr->GetItemTemplate(effect.ItemType); });
+            bool possible = scroll;
+            for (uint8 r = 0; r < MAX_SPELL_REAGENTS && possible; ++r)
+                if (info->Reagent[r] > 0 && info->ReagentCount[r] && (!sCraftOrders.IsDisenchantProduct(uint32(info->Reagent[r])) ||
+                    CraftOrders::IsDisenchantBeyondCap(uint32(info->Reagent[r]))))
+                    possible = sStorageService.GetAmount(owner, uint32(info->Reagent[r]), 0) >= info->ReagentCount[r];
+            if (possible)
+                recipes[enchant] = info;
+        }
+    std::vector<std::pair<uint32, SpellInfo const*>> const stored = StoredScrolls(owner);
+    for (Player* wearer : wearers)
+    {
+        int8 const role = EnchantRoleOf(wearer);
+        uint32 const minItemLevel = uint32(sBotSettings.Get(wearer, Setting::ProfessionsEnchantMinItemLevel));
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        {
+            Item* item = wearer->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!WorthAGuildEnchant(wearer, item, minItemLevel))
+                continue;
+            float have = BotDriver::EnchantScore(wearer, role, item->GetEnchantmentId(PERM_ENCHANTMENT_SLOT), item);
+            for (auto const& [entry, info] : stored)
+                if (TakesEnchant(item, info))
+                    have = std::max(have, BotDriver::EnchantScore(wearer, role, EnchantOf(info), item));
+            SpellInfo const* best = nullptr;
+            for (auto const& [enchant, info] : recipes)
+                if (TakesEnchant(item, info))
+                    if (float const score = BotDriver::EnchantScore(wearer, role, enchant, item); EnchantBetter(score, have))
+                    {
+                        have = score;
+                        best = info;
+                    }
+            if (!best)
+                continue;
+            for (uint8 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+                if (best->Reagent[r] > 0 && best->ReagentCount[r] && sCraftOrders.IsDisenchantProduct(uint32(best->Reagent[r])))
+                    materials[uint32(best->Reagent[r])] += best->ReagentCount[r];
+        }
+    }
+    return materials;
+}
+
 bool Professions::EnchantScrollForGuild(Player* player, std::vector<Player*> const& wearers, std::string& text, uint32& lackVellum,
-    bool start)
+    bool start, uint32* disenchanted)
 {
     lackVellum = 0;
+    if (disenchanted)
+        *disenchanted = 0;
     uint32 const owner = sStorageService.GetStorageOwnerOf(player);
     if (!owner || !player->HasSkill(SKILL_ENCHANTING) || _enchanting.count(player->GetGUID()) ||
         player->IsInFlight() || !player->m_taxi.empty() || player->GetTransport() ||
@@ -2411,8 +2535,32 @@ bool Professions::EnchantScrollForGuild(Player* player, std::vector<Player*> con
         uint32 enchant;
         uint32 scroll;
         uint32 vellum;
+        std::map<uint32, uint32> lacks; // disenchanted materials the storage is short of -> the amount it needs there
     };
     std::vector<ScrollRecipe> recipes;
+    GuildAdventure::AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(player->GetGUID());
+    // What the pieces of the guild storage give when they are disenchanted (kept for a minute: a look goes over them all).
+    // `second` is until when the answer holds.
+    auto const canDisenchant = [&](uint32 material)
+    {
+        auto& known = _disenchantable[{ owner, material }];
+        uint32 const at = std::max<uint32>(getMSTime(), 1);
+        if (!known.second || static_cast<int32>(known.second - at) <= 0)
+        {
+            known.second = at + MINUTE * IN_MILLISECONDS;
+            known.first = false;
+            uint32 const skill = player->GetSkillValue(SKILL_ENCHANTING);
+            for (StorageItem const& stored : sStorageService.List(owner))
+                if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(stored.entry); proto &&
+                    (proto->Quality == ITEM_QUALITY_UNCOMMON || proto->Quality == ITEM_QUALITY_RARE) && CraftOrders::CanDisenchant(stored.entry) &&
+                    uint32(proto->RequiredDisenchantSkill) <= skill && sCraftOrders.DisenchantChance(stored.entry, material) >= 15.0f)
+                {
+                    known.first = true;
+                    break;
+                }
+        }
+        return known.first;
+    };
     for (auto const& [spellId, state] : player->GetSpellMap())
     {
         if (!state || state->State == PLAYERSPELL_REMOVED || !state->Active || SkillOfSpell(spellId) != SKILL_ENCHANTING)
@@ -2427,9 +2575,29 @@ bool Professions::EnchantScrollForGuild(Player* player, std::vector<Player*> con
                 scroll = effect.ItemType;
         uint32 const vellum = scroll ? VellumFor(player, owner, info) : 0;
         // (What it cannot make now is no enchantment it has to offer: the best one it can make is what the piece gets.)
-        if (!vellum || !CraftService::CraftableCount(player, info))
+        if (!vellum)
             continue;
-        recipes.push_back({ info, enchant, scroll, vellum });
+        std::map<uint32, uint32> lacks;
+        if (!CraftService::CraftableCount(player, info))
+        {
+            // (All it lacks is dust or a shard, and the storage is full of green and blue pieces nobody wears: 414 blue
+            // ones lay there, and 22 of the raid's 370 pieces had an enchantment, 2026-12-26.)
+            bool possible = disenchanted && guild;
+            for (uint8 r = 0; r < MAX_SPELL_REAGENTS && possible; ++r)
+            {
+                if (info->Reagent[r] <= 0 || !info->ReagentCount[r])
+                    continue;
+                uint32 const entry = uint32(info->Reagent[r]);
+                uint32 const inBags = player->GetItemCount(entry), inStorage = sStorageService.GetAmount(owner, entry, 0);
+                if (inBags + inStorage >= info->ReagentCount[r])
+                    continue;
+                possible = sCraftOrders.IsDisenchantProduct(entry) && canDisenchant(entry);
+                lacks[entry] = info->ReagentCount[r] - inBags;
+            }
+            if (!possible || lacks.empty())
+                continue;
+        }
+        recipes.push_back({ info, enchant, scroll, vellum, std::move(lacks) });
     }
     if (recipes.empty())
         return false;
@@ -2457,7 +2625,7 @@ bool Professions::EnchantScrollForGuild(Player* player, std::vector<Player*> con
         for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
         {
             Item* item = wearer->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-            if (!WorthAGuildEnchant(item, minItemLevel))
+            if (!WorthAGuildEnchant(wearer, item, minItemLevel))
                 continue;
             if (auto const claim = _scrollClaims.find({ wearer->GetGUID(), slot });
                 claim != _scrollClaims.end() && claim->second.first != player->GetGUID())
@@ -2492,6 +2660,16 @@ bool Professions::EnchantScrollForGuild(Player* player, std::vector<Player*> con
         best.item->GetTemplate()->Name1, EnchantName(best.recipe->enchant), EnchantName(before), EnchantRoleName(best.role));
     if (!start)
         return true;
+    if (!best.recipe->lacks.empty())
+    {
+        *disenchanted = sCraftOrders.DisenchantForMaterials(*guild, player, best.recipe->lacks, "for an enchantment of the guild's gear", 3);
+        // (Nothing left that somebody would not wear: not looked at again for ten minutes.)
+        if (!*disenchanted)
+            for (auto const& [material, amount] : best.recipe->lacks)
+                if (sStorageService.GetAmount(owner, material, 0) < amount)
+                    _disenchantable[{ owner, material }] = { false, now + 10 * MINUTE * IN_MILLISECONDS };
+        return false;
+    }
 
     // A vellum out of the guild storage into its bags, with a line (the storage match of round 232 found 14 Armor and 6
     // Weapon Vellums gone without one: the vellum is the spell's target, not a reagent, so no reagent line names it).
@@ -2544,7 +2722,7 @@ bool Professions::UseEnchantScroll(Player* player, std::string& text)
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
     {
         Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-        if (!WorthAGuildEnchant(item, minItemLevel))
+        if (!WorthAGuildEnchant(player, item, minItemLevel))
             continue;
         float const have = BotDriver::EnchantScore(player, role, item->GetEnchantmentId(PERM_ENCHANTMENT_SLOT), item);
         for (auto const& [entry, info] : stored)
@@ -2583,6 +2761,98 @@ bool Professions::UseEnchantScroll(Player* player, std::string& text)
     job.before = bestItem->GetEnchantmentId(PERM_ENCHANTMENT_SLOT);
     text = Acore::StringFormat("{} on its {} ({} instead of {}, for {})", scroll->GetTemplate()->Name1, bestItem->GetTemplate()->Name1,
         EnchantName(job.enchant), EnchantName(job.before), EnchantRoleName(role));
+    job.text = text;
+    _enchanting[player->GetGUID()] = job;
+    return true;
+}
+
+float Professions::EnchantItemGain(Player* player, uint32 entry, Item** piece, SpellInfo const** spell) const
+{
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(entry);
+    SpellInfo const* info = nullptr;
+    for (uint8 i = 0; proto && !info && i < MAX_ITEM_PROTO_SPELLS; ++i)
+        if (proto->Spells[i].SpellId > 0 && proto->Spells[i].SpellTrigger == ITEM_SPELLTRIGGER_ON_USE)
+            if (SpellInfo const* use = sSpellMgr->GetSpellInfo(uint32(proto->Spells[i].SpellId)); use && EnchantOf(use))
+                info = use;
+    if (!info || player->GetLevel() < proto->RequiredLevel || !(proto->AllowableClass & player->getClassMask()))
+        return 0.0f;
+    int8 const role = EnchantRoleOf(player);
+    uint32 const minItemLevel = uint32(sBotSettings.Get(player, Setting::ProfessionsEnchantMinItemLevel));
+    float best = 0.0f;
+    for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+    {
+        Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        if (!WorthAGuildEnchant(player, item, minItemLevel) || !TakesEnchant(item, info))
+            continue;
+        float const have = BotDriver::EnchantScore(player, role, item->GetEnchantmentId(PERM_ENCHANTMENT_SLOT), item);
+        float const score = BotDriver::EnchantScore(player, role, EnchantOf(info), item);
+        if (!EnchantBetter(score, have) || score - have <= best)
+            continue;
+        best = score - have;
+        if (piece)
+            *piece = item;
+        if (spell)
+            *spell = info;
+    }
+    return best;
+}
+
+int32 Professions::EnchantChoice(Player* player, Quest const* quest) const
+{
+    int32 choice = -1;
+    float best = 0.0f;
+    for (uint32 i = 0; i < QUEST_REWARD_CHOICES_COUNT; ++i)
+        if (uint32 const entry = quest->RewardChoiceItemId[i])
+            if (float const gain = EnchantItemGain(player, entry); gain > best)
+            {
+                best = gain;
+                choice = int32(i);
+            }
+    return choice;
+}
+
+bool Professions::UseBoundEnchant(Player* player, std::string& text)
+{
+    if (!BotDriver::GetAI(player) || _enchanting.count(player->GetGUID()) || !player->IsAlive() || player->IsInCombat() || player->IsInFlight() ||
+        !player->m_taxi.empty() || player->GetTransport() || player->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
+        return false;
+    Item* best = nullptr;
+    Item* piece = nullptr;
+    SpellInfo const* spell = nullptr;
+    float gain = 0.0f;
+    auto const look = [&](Item* item)
+    {
+        if (!item || !item->IsSoulBound())
+            return;
+        Item* on = nullptr;
+        SpellInfo const* use = nullptr;
+        if (float const next = EnchantItemGain(player, item->GetEntry(), &on, &use); next > gain)
+        {
+            gain = next;
+            best = item;
+            piece = on;
+            spell = use;
+        }
+    };
+    for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+        look(player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
+    for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END; ++bagSlot)
+        if (Bag* bag = player->GetBagByPos(bagSlot))
+            for (uint32 slot = 0; slot < bag->GetBagSize(); ++slot)
+                look(bag->GetItemByPos(uint8(slot)));
+    if (!best)
+        return false;
+    EnchantJob job;
+    job.spell = spell->Id;
+    job.item = piece->GetGUID();
+    job.left = 1;
+    job.apply = true;
+    job.castItem = best->GetGUID();
+    job.scroll = best->GetEntry();
+    job.enchant = EnchantOf(spell);
+    job.before = piece->GetEnchantmentId(PERM_ENCHANTMENT_SLOT);
+    text = Acore::StringFormat("{} on its {} ({} instead of {}, for {})", best->GetTemplate()->Name1, piece->GetTemplate()->Name1,
+        EnchantName(job.enchant), EnchantName(job.before), EnchantRoleName(EnchantRoleOf(player)));
     job.text = text;
     _enchanting[player->GetGUID()] = job;
     return true;

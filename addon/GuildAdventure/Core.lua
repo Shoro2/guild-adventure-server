@@ -6,7 +6,7 @@ GuildAdventure = GuildAdventure or {}
 local GA = GuildAdventure
 
 GA.ADDON_NAME = "GuildAdventure"
-GA.VERSION = "0.3.2"
+GA.VERSION = "0.3.3"
 GA.PREFIX = "GADV"
 GA.PROTOCOL_VERSION = 1
 
@@ -175,6 +175,20 @@ local function RunHooks(list)
     end
 end
 
+-- The AI accepts a resurrection on the server, so in watch mode nobody presses the button of the client's dialog.
+-- FrameXML closes that dialog for a ghost that comes back, but not for a character that still lay at its corpse:
+-- the offer stayed open until it timed out. A living character needs none of them.
+local RESURRECT_POPUPS = { "RESURRECT", "RESURRECT_NO_SICKNESS", "RESURRECT_NO_TIMER" }
+
+local function CloseResurrectOffers()
+    if UnitIsDeadOrGhost("player") then
+        return -- releasing the spirit fires PLAYER_ALIVE too: the offer still counts
+    end
+    for i = 1, #RESURRECT_POPUPS do
+        StaticPopup_Hide(RESURRECT_POPUPS[i])
+    end
+end
+
 local eventFrame = CreateFrame("Frame")
 GA.eventFrame = eventFrame
 eventFrame:RegisterEvent("ADDON_LOADED")
@@ -182,6 +196,7 @@ eventFrame:RegisterEvent("PLAYER_LOGIN")
 eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 eventFrame:RegisterEvent("CHAT_MSG_ADDON")
 eventFrame:RegisterEvent("DISPLAY_SIZE_CHANGED")
+eventFrame:RegisterEvent("PLAYER_ALIVE")
 eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
     if event == "ADDON_LOADED" then
         if arg1 == GA.ADDON_NAME then
@@ -198,6 +213,8 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         GA.Transport.OnAddonMessage(arg1, arg2, arg3, arg4)
     elseif event == "DISPLAY_SIZE_CHANGED" then
         GA.Fire("DISPLAY_SIZE_CHANGED")
+    elseif event == "PLAYER_ALIVE" then
+        CloseResurrectOffers()
     end
 end)
 

@@ -154,6 +154,41 @@ local function UsableZones(order)
     return list
 end
 
+-- The items of a zone dropdown (menuLevel 1: the zones that fit the bot level and the continents; 2: the zones of the
+-- continent in menuValue). The roster's order for several bots uses it too.
+function UI.ZoneMenu(order, botLevel, menuLevel, menuValue)
+    local zones = UsableZones(order)
+    local items = {}
+    if menuLevel == 1 then
+        items[#items + 1] = { text = "Recommended for level " .. botLevel, isTitle = true }
+        local count = 0
+        for _, zone in ipairs(zones) do
+            local fit = State.ZoneFit(zone, botLevel)
+            if (fit == "fit" or fit == "stretch") and count < 6 then
+                items[#items + 1] = { text = ZoneText(zone, botLevel), value = zone.id }
+                count = count + 1
+            end
+        end
+        if count == 0 then
+            items[#items + 1] = { text = "|cff808080No fitting zone|r", isTitle = true }
+        end
+        items[#items + 1] = { text = "All zones", isTitle = true }
+        for _, c in ipairs(Data.CONTINENTS) do
+            if c.id >= 0 then
+                items[#items + 1] = { text = c.name, value = "cont:" .. c.id, hasArrow = true }
+            end
+        end
+    else
+        local cont = tonumber(string.match(tostring(menuValue or ""), "^cont:(%-?%d+)$"))
+        for _, zone in ipairs(zones) do
+            if zone.cont == cont then
+                items[#items + 1] = { text = ZoneText(zone, botLevel), value = zone.id }
+            end
+        end
+    end
+    return items
+end
+
 local function RecommendedZone(bot, order)
     local best
     for _, zone in ipairs(UsableZones(order or "LEVEL_ZONE")) do
@@ -496,36 +531,7 @@ local function CreateOrders(parent)
             end
             return items
         end
-        local zones = UsableZones(order)
-        local items = {}
-        if level == 1 then
-            items[#items + 1] = { text = "Recommended for level " .. (bot.lvl or 1), isTitle = true }
-            local count = 0
-            for _, zone in ipairs(zones) do
-                local fit = State.ZoneFit(zone, bot.lvl)
-                if (fit == "fit" or fit == "stretch") and count < 6 then
-                    items[#items + 1] = { text = ZoneText(zone, bot.lvl), value = zone.id }
-                    count = count + 1
-                end
-            end
-            if count == 0 then
-                items[#items + 1] = { text = "|cff808080No fitting zone|r", isTitle = true }
-            end
-            items[#items + 1] = { text = "All zones", isTitle = true }
-            for _, c in ipairs(Data.CONTINENTS) do
-                if c.id >= 0 then
-                    items[#items + 1] = { text = c.name, value = "cont:" .. c.id, hasArrow = true }
-                end
-            end
-        else
-            local cont = tonumber(string.match(tostring(menuValue or ""), "^cont:(%-?%d+)$"))
-            for _, zone in ipairs(zones) do
-                if zone.cont == cont then
-                    items[#items + 1] = { text = ZoneText(zone, bot.lvl), value = zone.id }
-                end
-            end
-        end
-        return items
+        return UI.ZoneMenu(order, bot.lvl or 1, level, menuValue)
     end)
     f.zoneDD:SetPoint("TOPLEFT", f.zoneLabel, "BOTTOMLEFT", -16, -2)
     f.zoneDD.onSelect = function(value)

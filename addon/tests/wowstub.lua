@@ -394,6 +394,24 @@ function Impl.GetFrameLevel(self) return rawget(self, "__level") end
 
 function Impl.SetFrameStrata(self, s)
     if not STRATA[s] then error("invalid frame strata " .. tostring(s), 2) end
+    rawset(self, "__strata", s)
+end
+-- a frame without a strata of its own has its parent's
+function Impl.GetFrameStrata(self)
+    local o = self
+    while o do
+        if rawget(o, "__strata") then return rawget(o, "__strata") end
+        o = rawget(o, "__parent")
+    end
+    return "MEDIUM"
+end
+-- the child frames; textures and font strings are regions
+function Impl.GetChildren(self)
+    local frames = {}
+    for _, child in ipairs(rawget(self, "__children")) do
+        if TypeOf(child) ~= "Texture" and TypeOf(child) ~= "FontString" then frames[#frames + 1] = child end
+    end
+    return unpack(frames)
 end
 
 function Impl.SetScript(self, script, fn)
@@ -836,6 +854,14 @@ function StaticPopup_Show(which, a1, a2, data)
     local dialog = { which = which, text = string.format(info.text, a1 or "", a2 or ""), data = data, info = info }
     table.insert(Stub.popups, dialog)
     return dialog
+end
+
+function StaticPopup_Hide(which)
+    for i = #Stub.popups, 1, -1 do
+        if Stub.popups[i].which == which then
+            table.remove(Stub.popups, i)
+        end
+    end
 end
 
 function Stub.AcceptPopup()

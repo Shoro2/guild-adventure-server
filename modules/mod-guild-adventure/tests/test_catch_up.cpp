@@ -23,10 +23,12 @@ namespace
     {
         bool online = true;
         bool fighting = false;
+        std::uint32_t map = 0;
         Member* pet = nullptr;
         Party* party = nullptr;
         bool IsInWorld() const { return online; }
         bool IsInCombat() const { return fighting; }
+        std::uint32_t GetMapId() const { return map; }
         Member* GetGuardianPet() const { return pet; }
         Party* GetGroup() const { return party; }
     };
@@ -72,6 +74,12 @@ int main()
     partyOnly.online = false;
     assert(!blocked());
     partyOnly.online = true;
+    // One that comes after its raid fights in the open world, or is left out by name before the raid goes in.
+    partyOnly.map = 1;
+    assert(!blocked());
+    partyOnly.map = 0;
+    assert(!CatchUpInCombat(&leader, squad, &guest, [&](Member* member) { return member == &partyOnly; }));
+    assert(blocked());
     partyOnly.fighting = false;
     pet.fighting = true;
     for (Member* owner : { &leader, &follower, &guest, &partyOnly })

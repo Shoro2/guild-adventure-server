@@ -2,6 +2,62 @@
 
 All notable changes to Guild Adventure are documented here.
 
+## v0.3.3
+
+Version 0.3.2 has a crash of the world server that this release fixes. Updating is recommended for everybody.
+
+### Crash fix
+
+- The server no longer crashes when a bot that is far behind its squad has a meeting point on a continent it has left since. This could happen on any server with squads that travel by ship or zeppelin.
+
+### Orders
+
+- **Order several...** on the **Roster** tab gives many bots the same order at once: Autopilot, Professions, Level in zone, Idle or Follow. **All shown** ticks what the search and the filter leave in the list. Bots on a dungeon run and bots with a dungeon, farm or follow order are left out unless you tick them yourself.
+
+### Watching a bot
+
+- The **Details** window of the control bar now shows what the bot does this moment, what it waits for and at which value it goes on, what it works towards, and its next planned steps. The quest log, the squad's list of names and the upkeep line are gone. It updates every two seconds while it is open.
+
+### Preparing a raid
+
+- **Prepare the guild** on the Dungeons tab: choose a raid and the number of runs, and the guild works out what it needs (elixirs, potions, scrolls, stones, oils, materials for enchantments, ammunition), gathers, buys and crafts what is missing, and keeps at it until everything is in the guild storage. The window shows what is ready, what is ordered and what nobody can make.
+- Bots get enchantments for their shoulders (signets from Yojamba Isle, for coins of Zul'Gurub) and for head and legs (from Zanza the Restless at the end of a Zul'Gurub run), with what the guild storage holds.
+- The default limits for buying are higher: recipes up to 10 gold (before 1), 50 gold per shopping trip (before 5) and 500 gold per day (before 50). The one-click installer writes them into its configuration when it updates; a server you set up by hand keeps the values of its own configuration file.
+- Hunters stock 8000 rounds for a raid. They buy them while the guild prepares, and keep what is left afterwards. The setting is **... for a raid** under **Settings**, **Bot behaviour**, **Class specific** (`GuildAdventure.Ammo.HunterStockRaid`).
+- Farm orders no longer look for materials on continents beyond the server's level cap.
+
+### Raids
+
+- Bots have tactics of their own for the bosses and the hard packs of the Temple of Ahn'Qiraj and of the level 60 Naxxramas. A test guild of 40 cleared both completely, four times each, without a death. Expect some tries to go wrong: many of its runs did.
+- After a wipe a raid goes on from the last boss it defeated, not from the entrance.
+- Before a hard boss everybody whose elixir or flask ends within 15 minutes drinks a new one from the guild storage. These are all bosses of Blackwing Lair, the Temple of Ahn'Qiraj and Naxxramas, and Majordomo Executus, Ragnaros, Onyxia, Hakkar and Ossirian.
+- Some abilities of the level 60 Naxxramas do less damage than before, for example Hateful Strike, Frost Aura, Locust Swarm, Slime Spray and Poison Cloud.
+- A raid no longer waits outside for its last few members. It goes in once its leader, all tanks and healers and 80 % of its members are ready. Bots that are still on a flight, in a fight or dead follow on their own, and bosses wait for them. Change the share under **Settings**, **Dungeon runs**; at 100 % the raid waits for everybody, as before.
+
+### Professions
+
+- Bots fish with the best fishing pole they can use. A pole above their Fishing skill no longer stops them from fishing, and a better pole in the bags replaces the one in hand between two casts. Thanks to lshestov ([#2](https://github.com/Shoro2/guild-adventure-server/pull/2)).
+
+### Fixes
+
+- A hunter that is nearly out of ammunition goes for new rounds again after three minutes when something interrupts its way to the vendor. Before, it waited half an hour and went on with an empty quiver.
+- A bot that crafts travels across the sea when the vendor it needs is over there. Before, it could wait at the flight master for hours. The auction house no longer sells what the guild's open craft orders still need.
+- Bots find the road out of Booty Bay through the tunnel again.
+- A creature that stands beside its target no longer evades every attack and heals itself up because the path finder found no way over the last yard. This is a change of the core.
+- A bot that a boss throws back flies like a player does: it stops at walls and lands on the floor below, and the fall can hurt it. Before, it could end up in another part of the cave. This is a change of the core.
+- A stealthed creature that attacks from where it stands is now visible at once. Before, it could hit a character unseen for the whole fight in the open world. This is a change of the core.
+- Melee characters and tanks no longer run from an enemy whose fire shield or disease cloud moves along with it, such as a Searing Infernal, Firemane dragonkin or Glutton in Razorfen Downs. They stay and fight. Ground effects and short area attacks are still avoided.
+- In a five-player dungeon the tank leads the party up the stairs to enemies on a balcony. In the Emperor's room of Blackrock Depths the party turned back below the balcony, or fought everybody up there together with the Emperor.
+- Squads leave the raid group after a raid. Before, their members stayed in it, joined the next raid's group without taking part and got no credit for the kills of their normal quests.
+- The resurrection dialog closes by itself when the character you watch has been resurrected.
+- Your chat no longer fills with whispers about what your bots equip and loot while you watch or play the leader of a group. They still answer what you tell them. **Settings**, **Bot behaviour**, **Guild chat** brings the reports back.
+- When you play a member of a squad by hand, the squad keeps following its own leader. Before, the other bots took you for their leader many times a minute, whispered "Hi" or "Hello" each time and lost their combat setup for a moment. The same happened with a whole squad in your own party. A squad whose leader you no longer let follow you now leaves your party.
+- The buttons of a running raid no longer cover its status text, and **While you were away**, the gear plan and **Details** no longer mix their text when they lie over each other.
+
+### Updating
+
+Update the server and the addon together, and restart the game client: the addon has new files that a `/reload` does not load. Source builds need the updated core patch. The databases are updated at the first start; back them up before.
+
 ## v0.3.2
 
 ### Watching and managing a raid

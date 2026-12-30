@@ -384,10 +384,13 @@ void Farming::Load()
             _creaturesOfSkinLoot[cinfo.SkinLootId].push_back(entry);
     }
 
-    // Normal open-world creatures bots grind.
+    // Normal open-world creatures bots grind. (Not those of a continent beyond the level cap, as for the nodes below: at the
+    // cap of 60 an order for Felweed or Fel Scales waited for a bot that could hunt in Outland.)
     for (uint32 mapId : OpenWorldMaps)
         for (MobSpawn const& mob : sWorldIndex.GetMobSpawns(mapId))
         {
+            if (sWorldIndex.IsRegionBeyondCap(sWorldIndex.GetSpawnRegion(mob.spawn)))
+                continue;
             auto [itr, added] = _grindKinds.try_emplace(mob.spawn.entry);
             if (!added)
                 continue;
@@ -402,7 +405,7 @@ void Farming::Load()
     for (uint32 mapId : OpenWorldMaps)
         for (MobSpawn const& mob : sWorldIndex.GetStrongSpawns(mapId))
         {
-            if (mob.patrol || !mob.elite)
+            if (mob.patrol || !mob.elite || sWorldIndex.IsRegionBeyondCap(sWorldIndex.GetSpawnRegion(mob.spawn)))
                 continue;
             CreatureTemplate const* cinfo = sObjectMgr->GetCreatureTemplate(mob.spawn.entry);
             if (!cinfo || cinfo->npcflag != 0)
@@ -426,7 +429,7 @@ void Farming::Load()
     for (ServicePoint const& service : sWorldIndex.GetServices(ServiceType::Vendor))
     {
         VendorItemData const* items = sObjectMgr->GetNpcVendorItemList(service.spawn.entry);
-        if (!items || items->Empty())
+        if (!items || items->Empty() || sWorldIndex.IsRegionBeyondCap(sWorldIndex.GetSpawnRegion(service.spawn)))
             continue;
         FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(service.factionTemplate);
         bool const forAlliance = faction && alliance && !faction->IsHostileTo(*alliance);

@@ -32,7 +32,8 @@ Nothing here has to be changed.
 - **From the guild storage:** every elixir, flask, scroll, sharpening stone, oil, poison and scope the storage holds is
   ticked; click a kind to keep it out of the run. Each character uses only what fits it (one battle and one guardian
   elixir and one scroll, the best for its role; what its weapons take), once at the start of a run and once after a
-  wipe. Reserves you set in the storage are kept.
+  wipe. In a raid, whoever's elixir or flask ends within 15 minutes drinks a new one before a hard boss. Reserves you set in
+  the storage are kept.
 - **How it fights:** how long the others wait while the tank takes the creatures, below which health the healer breaks
   the pull wait to heal (**Pull heal below**, 30–100 %; out-of-combat top-off heals are controlled in the healer's Fight
   Profile **Between fights** tab), from how many creatures the tank pulls carefully, whether everybody turns to a creature
@@ -103,7 +104,8 @@ in storage stay there. Scarabs, idols and scraps are collected as usual.
 - The tank pulls carefully after a wipe and for big groups at its level; a member under attack gets help first.
 - The group rests together, buffs all party members (Fortitude, Arcane Intellect, Mark of the Wild, Thorns, Paladin
   blessings, Focus Magic, Vigilance and totems), and waits until everybody is ready before a boss or a big pull. A
-  boss's room is cleared before the boss.
+  boss's room is cleared before the boss. If the tank cannot pull a group down from a balcony,
+  it can lead the party up the stairs to fight there.
 - Bots automatically restore their combat weapons before entering a dungeon (never fighting with a fishing pole) and
   field-repair out of combat if durability drops low during long clears or after a wipe.
 - Bosses that an event or an object brings are played: talks, escorts, gongs, levers, altars (clearing nearby courtyard
@@ -111,11 +113,9 @@ in storage stay there. Scarabs, idols and scraps are collected as usual.
   and tanks drag bosses out of ground AoE onto clear floor so melee can fight safely.
 - The dead are brought back only after the fight has truly ended (never mid-fight on a priest's Spirit of Redemption or
   a feigned/vanished survivor). After deaths or a wipe, bots hold out-of-combat group and raid rebuffing until every
-  member is alive and regrouped so buffs are not cast multiple times. After a full raid wipe and boss reset,
-  the raid revives together on the last safe stretch it walked before the boss. If needed, the group can
-  also use the boss's gathering point after checking the route and nearby enemies. A wipe on guards
-  can return the raid to a safe stretch it already crossed before the fight. If no safe place is available,
-  it revives at the entrance. Two wipes end a dungeon run and five end a raid.
+  member is alive and regrouped so buffs are not cast multiple times. After a full wipe a raid goes on
+  from the boss it defeated last, a dungeon group from the entrance. While no boss has fallen, or when enemies stand near that
+  place, the raid starts at the entrance too. Two wipes end a dungeon run and five end a raid.
 - On long, clear stretches the group follows the tank's trail in tighter rows. The tank gives moving stragglers
   a little more room. Near enemies and at pull points it waits for the group as usual.
 - **Loot:** bots roll on what is an upgrade for them; everything else goes into the guild storage through the loot
@@ -151,12 +151,16 @@ Cap-60 servers), **Zul'Gurub**, the **Ruins of Ahn'Qiraj**, **Blackwing Lair** (
 
 - A raid group holds up to 40 characters (20 for Zul'Gurub and the Ruins of Ahn'Qiraj). It wants several tanks (the
   first leads) and a healer for every four or five others, by their dungeon roles, and the mode *Clear*.
+- A raid does not wait outside for its last few members. It goes in once its leader, all tanks and healers and 80 % of
+  its members are ready. Bots that are still on a flight, in a fight or dead follow on their own when they are ready. The
+  raid clears the way without them, but **bosses wait for them**. You can change the share under *Settings*, *Dungeon
+  runs*; at 100 % the raid waits for everybody. If you play a member yourself, the raid always waits for you.
 - **Onyxia's Lair before Blackwing Lair:** Level-60 Onyxia drops Tier 2 helms, Classic weapons and jewellery, Onyxia
   Hide Backpacks, Level-60 Head of Onyxia, and **Scales of Onyxia**. Your guild's Leatherworkers can learn the
   **Onyxia Scale Cloak** pattern (at Leatherworking 300 or via the Onyxia Head quest chain) and craft real cloaks that
   raid members automatically equip for Blackwing Lair's Shadow Flame dragons.
-- **Classic Naxxramas (40 players, Eastern Plaguelands):** On Cap-60 servers, Naxxramas is restored to its authentic
-  Level-60 40-player tuning with its entrance portal at the Plaguewood Ziggurat clearing in Eastern Plaguelands (no
+- **Classic Naxxramas (40 players, Eastern Plaguelands):** On Cap-60 servers, Naxxramas is restored to a
+  Level-60 40-player version (a few abilities do less damage than they did in Classic) with its entrance portal at the Plaguewood Ziggurat clearing in Eastern Plaguelands (no
   Northrend needed). All 15 bosses and the Four Horsemen Chest drop authentic Classic Tier 3 Desecrated tokens, Wartorn
   Scraps, Frozen Runes, Splinters of Atiesh, Sapphiron shoulder enchants, Corrupted Ashbringer, Kel'Thuzad's Phylactery,
   and Naxx40 weapons/armor, with all 72 Tier 3 armor turn-ins restored at Light's Hope Chapel.
@@ -166,12 +170,33 @@ Cap-60 servers), **Zul'Gurub**, the **Ruins of Ahn'Qiraj**, **Blackwing Lair** (
   storage, for example with the shopping list.
 - The raids want epic gear; in rare gear early bosses wipe the raid.
 
-State of the raids: Molten Core, Zul'Gurub, the Ruins and every boss of Blackwing Lair have been done by a raid of 40
-bots in tests, and Level-60 Onyxia's Lair (40-player), Level-60 Naxxramas (40-player, all 4 wings + Frostwyrm Lair),
-and dedicated Classic raid mechanics (Rogue Disarm Trap in BWL, Tranquilizing Shot, Living Bomb/Inferno, Chromaggus
+State of the raids: a raid of bots has cleared each of the seven completely in tests, the Temple of Ahn'Qiraj and the
+Level-60 Naxxramas with 40 bots in epic gear, four times each without a death. Those two forgive little: many tries of the same
+raid failed on the way. Dedicated Classic raid mechanics (Rogue Disarm Trap in BWL, Tranquilizing Shot, Living Bomb/Inferno, Chromaggus
 Breaths, Buru Eggs, Mandokir Gaze, Onyxia Deep Breath, Heigan Safety Dance, Loatheb Necrotic Aura, Thaddius Polarity
-Shift, Sapphiron Ice Block LoS, Kel'Thuzad Shadow Fissures & Interrupts) are built in.
+Shift, Sapphiron Ice Block LoS, Kel'Thuzad Shadow Fissures & Interrupts, and more) are built in.
 The Twin Emperors count as two bosses in the Temple progress display.
+
+### Prepare the guild
+
+Click **Prepare the guild** on the Dungeons tab (above the list of runs), choose the raid and for how many runs, and start
+it. The guild then works out what the raid would use and gets it by itself:
+
+- elixirs, scrolls, sharpening stones, weightstones and weapon oils that fit each member's role,
+- healing, mana, armour and protection potions,
+- the materials for enchantments that are still missing on the members' gear,
+- a signet for the shoulders of every member that is exalted with the Zandalar Tribe: it fetches it on Yojamba Isle for
+  coins of Zul'Gurub from the guild storage,
+- 8000 rounds of ammunition for each hunter, which the hunters buy themselves (**Settings**, **Bot behaviour**, **Class
+  specific**, **... for a raid** changes the number).
+
+Enchantments for head and legs come from Zul'Gurub itself: at the end of a run your raid passes by Zanza the Restless and
+hands in Primal Hakkari Idols and Punctured Voodoo Dolls from the guild storage.
+
+The bots gather, buy and craft what is missing, several at the same time, and everything goes into the guild storage. The
+window shows for each item how much is ready and how much is ordered; red lines are things nobody in the guild can make.
+It can take hours or days, and it goes on while you are offline, as long as your offline window lasts. The guild tells
+you in the event feed when it is ready. Stop it at any time with the same button.
 
 ### Preparing for the Twin Emperors
 

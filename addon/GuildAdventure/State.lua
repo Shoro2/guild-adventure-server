@@ -37,6 +37,7 @@ function State.Reset()
     -- The preparation step: the server's fight rules { tl, em, cp, cpon, ff } and what the guild storage holds for a
     -- run: { e, n, q, k, amt, lvl }
     State.dungeonPrep = { rules = {}, items = {}, loaded = false }
+    State.raidPrep = { on = false, d = 0, runs = 1, items = {}, loaded = false }
     -- Craft orders of the guild: { id, item, n, amt, made, note }; what the guild can make: { item, n, il, cls, sub, by }
     State.craftOrders = {}
     State.craftOrdersLoaded = false
@@ -431,6 +432,13 @@ end
 
 function State.SetDungeonPrep(meta, list)
     State.dungeonPrep = { rules = meta or {}, items = list or {}, loaded = true }
+end
+
+function State.SetRaidPreparation(meta, list)
+    meta = meta or {}
+    State.raidPrep = { on = meta.on and true or false, d = meta.d or 0, dn = meta.dn, runs = meta.runs or 1, items = list or {},
+        loaded = true }
+    GA.Fire("RAID_PREP")
 end
 
 function State.SetDungeonRuns(list)

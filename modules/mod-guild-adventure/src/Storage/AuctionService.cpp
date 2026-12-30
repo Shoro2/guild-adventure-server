@@ -4,6 +4,7 @@
 
 #include "AuctionService.h"
 #include "AuctionHouseMgr.h"
+#include "CraftOrders.h"
 #include "DatabaseEnv.h"
 #include "Field.h"
 #include "QueryResult.h"
@@ -372,10 +373,12 @@ uint32 AuctionService::PostKind(uint32 owner, AdventureGuild const& guild, Aucti
             ++stacks;
 
     uint32 posted = 0;
-    // What stays: the rule's keep, at least the kind's reserve (a reserved stock is not auctioned away).
+    // What stays: the rule's keep, at least the kind's reserve (a reserved stock is not auctioned away) and what the guild's open
+    // craft orders ask for. (Twenty Purple Lotus went to the auction house, and eight seconds later a farm order for twenty of
+    // them went out for the mana oil of the raid, 2026-12-27.)
     uint32 stored = sStorageService.GetStored(owner, rule.entry, rule.randomProperty);
     uint64 const keep = std::max<uint64>(rule.keep, uint64(sStorageService.GetReserve(owner, rule.entry, rule.randomProperty)) +
-        GearPlan::CopiesForGuild(owner, rule.entry));
+        GearPlan::CopiesForGuild(owner, rule.entry) + (rule.randomProperty ? 0 : sCraftOrders.OpenNeed(owner, rule.entry)));
     while (stored >= uint64(keep) + stack && stacks < settings.auctionMaxStacksPerItem)
     {
         if (sStorageService.Remove(owner, rule.entry, rule.randomProperty, stack) < stack)

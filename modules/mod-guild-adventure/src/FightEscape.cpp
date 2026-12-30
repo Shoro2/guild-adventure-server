@@ -3094,7 +3094,8 @@ namespace
         PullWalkIn = 3,  // into the creature's sight
         PullBack = 4,    // back to where the fight shall be
         PullWait = 5,    // the creature is on its way
-        PullLure = 6     // it stood and cast: out of its sight, or out of its spells' reach, to make it come
+        PullLure = 6,    // it stood and cast: out of its sight, or out of its spells' reach, to make it come
+        PullDrawn = 7    // walked by who began it (BeginDraw)
     };
     // A creature that stood and cast is waited for this long after a step out of its sight (its cast goes on first).
     constexpr uint32 PullLureStandStillMs = 5 * IN_MILLISECONDS;
@@ -3297,17 +3298,8 @@ namespace
             {
                 if (weights[i] < 1.0f)
                     continue;
-                CreatureGroup const* group = foes[i]->GetFormation();
+                CreatureGroup const* group = Escape::AssistingFormation(foes[i]);
                 if (!group)
-                    continue;
-                auto const row = sFormationMgr->CreatureGroupMap.find(foes[i]->GetSpawnId());
-                if (row == sFormationMgr->CreatureGroupMap.end())
-                    continue;
-                uint16 const groupAI = row->second.groupAI;
-                bool const isLeader = group->GetLeader() == foes[i];
-                uint16 const needs = isLeader ? uint16(GroupAIFlags::GROUP_AI_FLAG_MEMBER_ASSIST_LEADER) :
-                    uint16(GroupAIFlags::GROUP_AI_FLAG_LEADER_ASSIST_MEMBER);
-                if (!(groupAI & needs))
                     continue;
                 for (auto const& [member, info] : group->GetMembers())
                 {
@@ -3708,9 +3700,13 @@ namespace
         float const angle = side ? *side : target->GetAngle(player); // from the creature towards the bot
         // The lab doorway can hide a technician even inside bow range. Follow the actual path up to
         // the first visible firing position. A body pull must use the doorway on the way back too.
+        // The Qiraji patrols of the Temple walk ramps and bends in the same way.
+        bool const hidden = (player->GetMapId() == 469 && target->GetEntry() == 13996) || (player->GetMapId() == 531 &&
+            (target->GetEntry() == 15250 || target->GetEntry() == 15252 || target->GetEntry() == 15246 ||
+            target->GetEntry() == 15311 || target->GetEntry() == 15312));
         auto aroundCorner = [&](float nearLimit, float farLimit, float& x, float& y, float& z)
         {
-            if (side || player->GetMapId() != 469 || target->GetEntry() != 13996)
+            if (side || !hidden)
                 return false;
             Movement::PointsArray path;
             float tx = target->GetPositionX(), ty = target->GetPositionY(), tz = target->GetPositionZ();
@@ -3798,7 +3794,7 @@ namespace
         float x = 0.0f, y = 0.0f, z = 0.0f;
         pointAt(std::max(aggro - 1.5f, 2.0f), x, y, z);
         bool const corner = !CanWalkTo(player, x, y, z, std::max(dist - std::max(aggro - 1.5f, 2.0f), 8.0f)) ||
-            (player->GetMapId() == 469 && target->GetEntry() == 13996 && !SightFrom(player, target, x, y, z));
+            (hidden && !SightFrom(player, target, x, y, z));
         if (corner && !aroundCorner(0.0f, std::max(aggro - 1.5f, 2.0f), x, y, z))
             return false;
         plan.fromYards = aggro;
@@ -4623,6 +4619,11 @@ bool Escape::StepInterrupt(Player* player, BotRuntime& rt)
     }
     if (ways.empty())
         return false;
+    // (C'Thun's second phase: a mage's and a shaman's are for the Giant Eye Tentacles, StepRaidCthun casts them. All six
+    // mages had spent theirs on Eye Tentacles, the first beam killed two, 2026-12-26.)
+    if (player->getClass() == CLASS_MAGE || player->getClass() == CLASS_SHAMAN)
+        if (BotDriver::DungeonCombatHold hold; player->GetMap()->IsRaid() && BotDriver::GetDungeonCombatHold(player, hold) && hold.keepInterrupts)
+            return false;
     bool const inGroup = player->GetGroup() != nullptr;
     bool const isTank = BotDriver::IsTank(player);
     ShapeshiftForm const form = player->GetShapeshiftForm();
@@ -5471,6 +5472,42 @@ bool Escape::BeginPull(Player* player, BotRuntime& rt, Creature* target, float c
     return true;
 }
 
+bool Escape::BeginDraw(Player* player, BotRuntime& rt, Creature* target, float const* fightAt)
+{
+    if (!player || !target || rt.pull.active || rt.escape.active || !player->IsAlive() || player->IsInCombat() || !target->IsAlive() ||
+        target->IsInCombat() || !player->IsValidAttackTarget(target))
+        return false;
+    uint32 const now = getMSTime();
+    BotRuntime::CarefulPull& pull = rt.pull;
+    pull = BotRuntime::CarefulPull();
+    pull.active = true;
+    pull.ranged = true;
+    pull.forGroup = true;
+    pull.target = target->GetGUID();
+    pull.mapId = player->GetMapId();
+    pull.startedAt = now;
+    pull.phaseAt = now;
+    pull.pullX = target->GetPositionX();
+    pull.pullY = target->GetPositionY();
+    pull.pullZ = target->GetPositionZ();
+    pull.originX = pull.pullX;
+    pull.originY = pull.pullY;
+    pull.fightX = fightAt[0];
+    pull.fightY = fightAt[1];
+    pull.fightZ = fightAt[2];
+    pull.phase = PullDrawn;
+    HoldPetForPull(player);
+    BotDriver::DropTarget(player);
+    BotDriver::PauseAI(player, PullPauseMs);
+    EnsureTankFormBeforePull(player, true, false);
+    return true;
+}
+
+bool Escape::Drawing(BotRuntime const& rt)
+{
+    return rt.pull.active && rt.pull.phase == PullDrawn;
+}
+
 void Escape::CancelPull(Player* player, BotRuntime& rt, char const* why)
 {
     if (!rt.pull.active)
@@ -5562,6 +5599,12 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
     {
         EndPull(player, rt, target, "the creature is gone", false, false);
         return false;
+    }
+    if (pull.phase == PullDrawn)
+    {
+        BotDriver::PauseAI(player, PullPauseMs);
+        rt.pullOkAt = getMSTime();
+        return true;
     }
     auto pullPhaseName = [](uint8 p) -> char const*
     {
@@ -5655,7 +5698,16 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
     // Releasing the raid there carried the fight onto Firemaw's patrol.
     bool const labPull = raidGroupPull && player->GetMapId() == 469 &&
         (target->GetEntry() == 13996 || target->GetEntry() == 12459 || target->GetEntry() == 12457);
-    float const campRadius = labPull ? PullArriveYards : guardianPull ? 3.0f : batPull ? 5.0f : 0.0f;
+    // Vekniss Hive Crawlers throw their Poison Bolts (up to 3750 each) from the seventh second on at anybody they have
+    // threat for. After a long way back that was the tank and the first two healers: both bolts in the same second at
+    // the healer that had just cast. (AQ40, 2026-12-28) The raid goes in at thirty yards.
+    bool const crawlerPull = raidGroupPull && player->GetMapId() == 531 && target->GetEntry() == 15240;
+    // A Bile Retcher vomits over all in front of it within 20 yd at once, 2200 and then 1000 every three seconds, five times: 19 to 28
+    // members each time it was brought to the raid's place (Naxxramas, 2026-12-28). Its tank fights it that far before the raid.
+    auto retches = [](Unit const* foe) { return foe->GetEntry() == 16018 && foe->IsAlive(); };
+    bool const retcherPull = raidGroupPull && player->GetMapId() == 533 &&
+        (retches(target) || std::any_of(player->getAttackers().begin(), player->getAttackers().end(), retches));
+    float const campRadius = labPull ? PullArriveYards : guardianPull ? 3.0f : batPull ? 5.0f : crawlerPull ? 30.0f : retcherPull ? 27.0f : 0.0f;
     bool const keepRaidPullBack = raidGroupPull && (pull.phase == PullBack || openingPack) &&
         player->GetExactDist2d(pull.fightX, pull.fightY) > (campRadius ? campRadius : 12.0f) &&
         player->GetHealthPct() >= 50.0f;
@@ -5729,7 +5781,11 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
         target->GetMotionMaster()->GetCurrentMovementGeneratorType() == WAYPOINT_MOTION_TYPE;
     // Formation followers use a different movement generator from their
     // leader. Let the opener fire when a bat has moved toward the puller.
-    float const chaseLeash = (heavilySlowed || raidWaypointPatrol || batPull) ? 45.0f : 15.0f;
+    // (The packs that walk the Temple's tunnels the same: a pull of one was given up as its target walked on with its
+    // pack, and the pack walked into the raid, 2026-12-26.)
+    bool const templePatrol = player->GetMapId() == 531 &&
+        (target->GetEntry() == 15246 || target->GetEntry() == 15250 || target->GetEntry() == 15252);
+    float const chaseLeash = (heavilySlowed || raidWaypointPatrol || batPull || templePatrol) ? 45.0f : 15.0f;
     if (!onIt && (pull.phase == PullToPlace || pull.phase == PullWalkIn) &&
         (pull.originX != 0.0f || pull.originY != 0.0f) &&
         target->GetExactDist2d(pull.originX, pull.originY) > chaseLeash)
@@ -6156,7 +6212,9 @@ bool Escape::StepPull(Player* player, BotRuntime& rt)
             uint32 const pullBackLimit = raidGroupPull
                 ? 18 * IN_MILLISECONDS
                 : ((player->GetMap() && player->GetMap()->IsRaid()) ? 9 * IN_MILLISECONDS : PullBackMs);
-            if (distToCamp <= PullArriveYards || inPhase > pullBackLimit || (raidGroupPull && player->GetHealthPct() < 45.0f))
+            // (A Bile Retcher that runs ten yards behind its tank has not reached it at 27 yd: the tank waits for it there.)
+            if (distToCamp <= (retcherPull ? campRadius : PullArriveYards) || inPhase > pullBackLimit ||
+                (raidGroupPull && player->GetHealthPct() < 45.0f))
             {
                 player->StopMoving();
                 player->SetFacingToObject(target);
@@ -6426,6 +6484,28 @@ float Escape::WaterDepth(Player const* player, float x, float y, float z)
 bool Escape::TooWetToRest(Player const* player, float x, float y, float z)
 {
     return WaterDepth(player, x, y, z) > RestWaterYards;
+}
+
+bool Escape::SlimeNear(Player const* player, float x, float y, float z, float yards)
+{
+    Map* map = player->GetMap();
+    auto at = [&](float px, float py, float pz)
+    {
+        LiquidData const liquid = map->GetLiquidData(player->GetPhaseMask(), px, py, pz, player->GetCollisionHeight(), {});
+        return (liquid.Flags & MAP_LIQUID_TYPE_SLIME) && (liquid.Status & MAP_LIQUID_STATUS_IN_CONTACT);
+    };
+    if (at(x, y, z))
+        return true;
+    for (float ring = yards; ring > 0.5f; ring *= 0.5f)
+        for (uint8 step = 0; step < 12; ++step)
+        {
+            float const angle = float(step) * float(M_PI) / 6.0f;
+            float const px = x + ring * std::cos(angle), py = y + ring * std::sin(angle);
+            float const pz = map->GetHeight(player->GetPhaseMask(), px, py, z + 2.0f, true, 6.0f);
+            if (pz > INVALID_HEIGHT && at(px, py, pz))
+                return true;
+        }
+    return false;
 }
 
 bool Escape::RoamerNear(uint32 mapId, float x, float y, uint8 level, std::string* who, bool* stays, float* atX, float* atY)
@@ -7916,6 +7996,19 @@ std::string Escape::StepDefend(Player* player, BotRuntime& rt)
     return "";
 }
 
+// CreatureGroup::MemberEngagingTarget checks the engaging spawn's own row. In Blackrock Depths
+// the Senators help the Emperor, but pulling one of them does not call the whole throne room.
+CreatureGroup const* Escape::AssistingFormation(Creature const* creature)
+{
+    CreatureGroup const* group = creature->GetFormation();
+    if (!group)
+        return nullptr;
+    auto const row = sFormationMgr->CreatureGroupMap.find(creature->GetSpawnId());
+    GroupAIFlags const needs = group->GetLeader() == creature ? GroupAIFlags::GROUP_AI_FLAG_MEMBER_ASSIST_LEADER :
+        GroupAIFlags::GROUP_AI_FLAG_LEADER_ASSIST_MEMBER;
+    return row != sFormationMgr->CreatureGroupMap.end() && row->second.HasGroupFlag(uint16(needs)) ? group : nullptr;
+}
+
 // The core's Creature::CanAssistTo, check by check, but for CanSeeOrDetect: the call for help goes out when the creature
 // engages, and by then the bot has attacked and is out of stealth. A cat druid prowls within 30 yd of its target before a
 // fight (mod-playerbots' prowl trigger) and a rogue sneaks up, so asked while they still crept, the creatures beside
@@ -8037,6 +8130,11 @@ bool Escape::StepRacials(Player* player, BotRuntime& /*rt*/)
 
     constexpr uint32 FearCharmSleepMask = (1u << MECHANIC_FEAR) | (1u << MECHANIC_CHARM) | (1u << MECHANIC_SLEEP);
     constexpr uint32 HardCcMask = FearCharmSleepMask | (1u << MECHANIC_STUN) | (1u << MECHANIC_DISORIENTED) | (1u << MECHANIC_HORROR);
+
+    // Whose mind is taken does not shake off what its raid holds it with. (A paladin's Every Man for Himself took off the Hammer of
+    // Justice at once and left the charm, 2026-12-28.)
+    if (player->IsCharmed() && !HasAuraMechanic(player, 1u << MECHANIC_CHARM))
+        return false;
 
     if (player->IsInCombat())
     {

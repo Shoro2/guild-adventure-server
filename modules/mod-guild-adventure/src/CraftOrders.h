@@ -91,9 +91,20 @@ public:
     bool Add(GuildAdventure::AdventureGuild const& guild, uint32 item, uint32 count, std::string& code, std::string& text);
     // Automatic non-user-initiated craft order for a missing quest item (respects dismissed items and open orders).
     bool AddAutoQuestOrder(GuildAdventure::AdventureGuild& guild, uint32 item, uint32 count);
+    // An order of the guild's raid preparation (RaidPreparation): added to an open one for the same item. False when the guild
+    // leader took such an order back, or nobody has a recipe.
+    bool AddForPreparation(GuildAdventure::AdventureGuild& guild, uint32 item, uint32 count);
+    // Whether the guild can come by everything `item` is made of: a character in the world has a recipe, and each material lies
+    // in the storage, is sold, gathered, dropped or disenchanted where the guild gets to, or is made of such itself. (An
+    // Onslaught Elixir is of item level 60 and takes herbs of Outland.)
+    [[nodiscard]] bool CanSupply(GuildAdventure::AdventureGuild const& guild, uint32 item) const;
     bool Remove(GuildAdventure::AdventureGuild const& guild, uint32 id, std::string& text);
     // The guild has an order of the item that is not made yet.
     [[nodiscard]] bool HasOpen(uint32 owner, uint32 item) const;
+
+    // How many of a material the guild's open orders still ask for, with what their intermediates are made of (as the last
+    // ResolveSupply counted it). The auction house gets nothing of it.
+    [[nodiscard]] uint32 OpenNeed(uint32 owner, uint32 item) const;
 
     // The guild's orders with who makes them or what they wait for.
     [[nodiscard]] std::vector<GuildAdventure::CraftOrderView> Describe(GuildAdventure::AdventureGuild const& guild) const;
@@ -130,6 +141,8 @@ public:
     // ... and how likely, in percent (0: never).
     [[nodiscard]] float DisenchantChance(uint32 item, uint32 material) const;
     [[nodiscard]] bool IsDisenchantProduct(uint32 material) const { return _disenchantProducts.count(material) != 0; }
+    // A dust, essence, shard or crystal that only gear of a continent beyond the level cap is disenchanted into (Arcane Dust at 60).
+    [[nodiscard]] static bool IsDisenchantBeyondCap(uint32 material);
     // Bot setting Professions.DisenchantForOrders: `player`, an enchanter, turns unused weapons and armour of the
     // guild storage into their materials, when disenchanting them can give one of `wanted` (green/blue, plus spare
     // non-upgrade epics keeping at least 1 copy when a crystal is needed). `purpose` goes into each log line.
@@ -145,6 +158,7 @@ public:
     // User explicitly removed an order: do not auto-recreate it until a new craft order is added.
     void NoteDismissedCraft(uint32 owner, uint32 item);
     void NoteDismissedFarm(uint32 owner, uint32 item);
+    [[nodiscard]] bool WasDismissed(uint32 owner, uint32 item) const;
     // Surplus crafted gear (the owner, 2026-11-13: [quote left out]). How many copies of a kind of item in the guild storage
     // an enchanter may disenchant as surplus, and why: a weapon or armour piece a profession recipe makes
     // - that nobody of `members` (the guild's characters in the world) can put on: every copy, rank 2;
@@ -226,6 +240,7 @@ private:
     std::vector<Created> _created;                                      // what characters made, until their next step
     std::unordered_map<ObjectGuid, time_t> _unwornLook;                 // by character: its next look at self-made gear in its bags
     std::unordered_map<uint32, uint32> _nextSupplyCheck;                // owner -> next ResolveSupply ms
+    std::unordered_map<uint32, std::map<uint32, uint32>> _openNeed;     // owner -> material -> what open orders ask for
     std::unordered_map<uint32, std::set<uint32>> _dismissedCraft;       // owner -> user-removed craft items
     std::unordered_map<uint32, std::set<uint32>> _dismissedFarm;        // owner -> user-removed farm items
     // The orders ResolveSupply made (ga_supply_order): owner -> craft order ids / guild farm order ids. Only these are

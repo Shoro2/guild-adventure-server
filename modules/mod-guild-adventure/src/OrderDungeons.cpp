@@ -100,6 +100,7 @@
 #include "StringFormat.h"
 #include "Timer.h"
 #include "Tokenize.h"
+#include "Totem.h"
 #include "WorldIndex.h"
 #include "GossipDef.h"
 #include "Opcodes.h"
@@ -440,8 +441,14 @@ namespace
         };
         return creature && std::find(std::begin(Adds), std::end(Adds), creature->GetEntry()) != std::end(Adds);
     }
-    PullPlace const* ApproachPlaceOf(uint32 entry)
+    // (The leader: a boss that walks up and down between two places can be met at either.)
+    PullPlace const* ApproachPlaceOf(uint32 entry, Player const* leader = nullptr)
     {
+        // Patchwerk, for a raid that comes from the Embalming Slimes: 46 yards before the place where he turns round there. (The
+        // way to the other end of his corridor is his corridor: the raid met him between the Living Poisons, 2026-12-27.)
+        static PullPlace const PatchwerkWest = { 16028, 3071.0f, -3176.0f, 294.2f };
+        if (entry == 16028 && leader && leader->GetMapId() == 533 && leader->GetPositionX() < 3190.0f)
+            return &PatchwerkWest;
         static PullPlace const Places[] = {
             { 10184, -48.0f, -215.5f, -88.5f },     // Onyxia (Onyxia's Lair): flat main cavern floor (37 yd from Onyxia; entire 40-man raid gathers off the west ramp)
             { 12017, -7665.0f, -990.0f, 440.5f },   // Broodlord Lashlayer: lower suppression room entrance vestibule (safe approach, clear of upper packs)
@@ -459,17 +466,33 @@ namespace
             // pulled both twins onto the raid, and so did the raid gathered on the floor between the thrones, 35 yd from his:
             // their aggro range is 27.5 yd from their middle, 2026-11-23); the halves go to their places from here
             { 15275, -8958.0f, 1280.0f, -112.3f },
-            // Ouro: 33 yd east of his mound, where he comes out (within 40 yd of it, npc_ouro_spawner); on the mound the
-            // raid had his Ground Rupture and Sweep under it as he came, three tanks dead in 5 s, 2026-11-23
-            { 15517, -9140.0f, 2104.0f, -65.1f },
+            // Ouro: 66 yd from his mound (he comes out when somebody is within 40 yd of it); the raid gathers here and its
+            // tanks wake him (StepRaidOuro). (At 33 yd he came while the raid rode up, 2026-12-26.)
+            { 15517, -9131.0f, 2056.0f, -63.5f },
             // Viscidus: 42 yd north of him, the raid gathers there before the pull (the leader walked up to him and pulled
             // him alone, 2026-11-23)
             { 15299, -7992.0f, 950.0f, -52.6f },
-            // The Eye of C'Thun: on the ramp up into its chamber, 68 yd from it but below the chamber's floor (it takes only
-            // who stands higher than 100, boss_cthun); a hunter pulls it from there (StepCthunPull). (Behind the dragons'
-            // place on the ledge the raid's way led through its sight, 2026-11-24.)
-            { 15589, -8570.1f, 1918.8f, 93.0f },
-            { 15727, -8570.1f, 1918.8f, 93.0f },  // C'Thun, the run's boss: the same place
+            // The Eye of C'Thun: on the terrace before its chamber's door, out of its sight (it sees who comes down the
+            // steps behind the door); a tank pulls it from there (StepCthunPull). (From the ramp below, 90 yd further
+            // back, the raid came down the steps in one column when the first beam at it came, and that jumped through 33.)
+            { 15589, -8650.0f, 1916.0f, 109.0f },
+            { 15727, -8650.0f, 1916.0f, 109.0f },  // C'Thun, the run's boss: the same place
+            // Heigan the Unclean: inside his room, whose door closes when the fight begins, on the section of the floor the
+            // first eruption spares, 38 yd from him. (Fetched to the doorway he shut out half of the raid, 2026-12-27.)
+            { 15936, 2796.0f, -3668.0f, 273.7f },
+            // Patchwerk: before his corridor, round its corner; he walks up and down in it (StepPatchwerkPull). (The raid rested
+            // at the end of his round, he came upon it with its healers at a quarter of their mana, 2026-12-27.)
+            { 16028, 3290.0f, -3285.0f, 292.8f },
+            // Grobbulus: the same place, where the raid comes into his hall (OrderGrobbulus.cpp).
+            { 15931, 3290.0f, -3285.0f, 292.8f },
+            // Gothik the Harvester: on the floor of his room, 44 yd from his balcony. (The raid was put up there to him, 2026-12-27.)
+            { 16060, 2684.0f, -3398.0f, 267.9f },
+            // Instructor Razuvious: on the landing above his room (StepRazuviousPull).
+            { 16061, 2828.0f, -3124.0f, 274.0f },
+            // The Four Horsemen: inside their room, whose door closes when the fight begins, 45 yd from them.
+            { 16063, 2566.0f, -2998.0f, 241.4f },
+            // Thaddius: before the slime of his room. (The raid walked straight on into it, 2026-12-27.)
+            { 15928, 3424.0f, -3005.0f, 295.7f },
         };
         for (PullPlace const& place : Places)
             if (place.entry == entry)
@@ -992,6 +1015,17 @@ bool OrderService::IsOnDungeonRun(AdventureGuild& guild, GuildBot const& bot)
     ObjectGuid const leaderGuid = bot.order.type == OrderType::Dungeon ? bot.guid : sSquadService.GetLeader(bot.guid);
     GuildBot const* leader = leaderGuid.IsEmpty() ? nullptr : guild.FindBot(leaderGuid);
     return leader && leader->order.type == OrderType::Dungeon;
+}
+
+bool OrderService::IsOnRaidRun(Player const* player)
+{
+    AdventureGuild* guild = player ? sGuildAdventureMgr.FindGuildOfMember(player->GetGUID()) : nullptr;
+    GuildBot const* bot = guild ? guild->FindMember(player->GetGUID()) : nullptr;
+    if (!bot || !IsOnDungeonRun(*guild, *bot))
+        return false;
+    GuildBot const* leader = bot->order.type == OrderType::Dungeon ? bot : guild->FindBot(sSquadService.GetLeader(bot->guid));
+    DungeonPlan const* plan = leader ? sDungeons.GetPlan(leader->order.zoneId) : nullptr;
+    return plan && plan->raid;
 }
 
 void OrderService::LoadDungeonRuns()
@@ -1517,6 +1551,19 @@ namespace
 
     // Distinguish an actual boss kill (respawn timer hours/days away) from a temporary Creature::DespawnOnEvade
     // reset window (10-60 s on Onyxia, BWL, AQ40, and Naxxramas BossAI scripts) so a wipe never logs a fake clear.
+    // The instance counts the encounter that ends with this creature's death as done.
+    bool EncounterDone(Player* player, uint32 entry)
+    {
+        InstanceScript* script = player->GetInstanceScript();
+        DungeonEncounterList const* encounters = script ?
+            sObjectMgr->GetDungeonEncounterList(player->GetMapId(), player->GetMap()->GetDifficulty()) : nullptr;
+        if (encounters)
+            for (DungeonEncounter const* encounter : *encounters)
+                if (encounter->creditType == ENCOUNTER_CREDIT_KILL_CREATURE && encounter->creditEntry == entry)
+                    return script->GetCompletedEncounterMask() & (1u << encounter->dbcEntry->encounterIndex);
+        return false;
+    }
+
     bool BossDefeatedByRespawn(Map const* map, ObjectGuid::LowType spawnId)
     {
         if (!map || !spawnId)
@@ -1610,7 +1657,7 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
         // Anubisath Defender (Temple of Ahn'Qiraj): Explode below 10 %, 4688 fire within 20 yd
         { 15277, 20.0f, 11.0f, 0, 0.0f },
         // Anubisath Guardian (Ruins of Ahn'Qiraj): only Explode (25698 -> 25699) warrants leaving the Meteor stack.
-        { 15355, 22.0f, 10.0f, 0, 0.0f },
+        { 15355, 20.0f, 10.0f, 0, 0.0f },
         // Gurubashi Bat Rider (Zul'Gurub, Jeklik's trash): Unstable Concoction below 30 %, a cast of 3 s, 4375 fire
         // suicide blast (boss_jeklik.cpp:363). Start stepping non-tanks out at 55 % to 18 yd and never stop guarding
         // below 30 % (floorPct = 0) so fast raid bursts or interrupted casts never catch melee/casters inside the blast.
@@ -1671,6 +1718,17 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
             }
         overlap = engaged > 1;
     }
+    // The way to a place was refused after all: another one at the next look. (A hunter was sent to the same one for six seconds
+    // and stood 15 yd from the explosion, 2026-12-28.)
+    auto dropRefused = [&](Player* member, uint32& next)
+    {
+        auto const spot = run.burstSpot.find(member->GetGUID());
+        if (spot == run.burstSpot.end() || !sGroundGuard.GetRefusals(member->GetGUID(), 50, false).count)
+            return;
+        run.burstRefused[member->GetGUID()].push_back(spot->second);
+        run.burstSpot.erase(spot);
+        next = now + 100;
+    };
     for (Player* member : group)
     {
         if (!member->IsAlive() || member->IsBeingTeleported() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
@@ -1679,7 +1737,7 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
             continue;
         uint32& next = run.burstStepAt[member->GetGUID()];
         bool const stepReady = now >= next;
-        if (stepReady || !member->isMoving())
+        if (stepReady || !member->isMoving() || run.burstSpot.count(member->GetGUID()))
         for (Burst const& burst : Bursts)
         {
             // Every one of them in reach, not only the nearest: of three Bat Riders beside a member the nearest at
@@ -1693,8 +1751,8 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
                     [](Unit const* a) { return a->GetEntry() == 12099 || a->GetEntry() == 12057; })))
                 continue;
             std::list<Creature*> bursters;
-            member->GetCreatureListWithEntryInGrid(bursters, burst.entry, burst.yards + 2.0f);
             bool const anub = burst.entry == 15277 || burst.entry == 15355;
+            member->GetCreatureListWithEntryInGrid(bursters, burst.entry, anub ? 45.0f : burst.yards + 2.0f);
             Creature* burster = nullptr;
             bool casting = false;
             for (Creature* candidate : bursters)
@@ -1748,8 +1806,26 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
             // A tank running away from a neighbour's Firesworn still
             // drags its own adds. Retreat toward the cleared approach
             // so the knockback cannot separate them from Garr.
-            float const baseAngle = burst.entry == 12099 ? burster->GetAngle(766.0f, -508.0f) :
+            float baseAngle = burst.entry == 12099 ? burster->GetAngle(766.0f, -508.0f) :
                 burster->GetAngle(member);
+            // An Anubisath still throws its Meteor at a tank while it is about to explode. Everybody ran off to a side of
+            // their own, and the tank it hit had nobody to share it with: 8635 at once (Temple of Ahn'Qiraj, 2026-12-26).
+            // So the melee leave together, to where the others stand. (Not from one that throws a Plague instead.)
+            if (anub && std::none_of(group.begin(), group.end(), [](Player* p) { return p->IsAlive() && (p->HasAura(26556) || p->HasAura(22997)); }))
+            {
+                float x = 0.0f, y = 0.0f;
+                uint32 camp = 0;
+                for (Player* other : group)
+                    if (other->IsAlive() && other->FindMap() == member->FindMap() && spreads(other))
+                        if (float const gap = other->GetExactDist2d(burster); gap > 12.0f && gap < 50.0f)
+                        {
+                            x += other->GetPositionX();
+                            y += other->GetPositionY();
+                            ++camp;
+                        }
+                if (camp >= 3)
+                    baseAngle = burster->GetAngle(x / camp, y / camp);
+            }
             Position spot = burster->GetPosition();
             // A clear radial endpoint can still require walking through a wall. Check the
             // actual route before interrupting the cast, and spread plague carriers even
@@ -1758,25 +1834,63 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
             // Grid range includes combat reach. A plague carrier already clear
             // of Explode must not move across the Guardian to spread farther.
             float const currentGap = member->GetExactDist2d(burster);
-            if (anub && currentGap >= 23.0f + member->GetObjectSize())
+            if (anub && currentGap >= BotDriver::ExplodeYards + 0.6f + member->GetObjectSize() && currentGap < BotDriver::ShadowStormFrom - 0.2f)
                 continue;
+            // (Whoever is on its way to a place clear of the explosion goes on to it: looked for again after 750 ms, from a direction that
+            // had changed with the others' ways, a warrior's next best one lay at a wall inside the explosion, and it died there,
+            // 2026-12-28.)
+            if (anub && casting && !carrier)
+                if (auto const kept = run.burstSpot.find(member->GetGUID()); kept != run.burstSpot.end() && kept->second.burster == burster->GetGUID())
+                {
+                    auto const& to = kept->second;
+                    Aura const* const fuse = burster->GetAura(25698);
+                    if (burster->GetExactDist2d(to.x, to.y) >= BotDriver::ExplodeYards + 0.6f + member->GetObjectSize() && fuse &&
+                        member->GetExactDist2d(to.x, to.y) < float(fuse->GetDuration()) / 1000.0f * member->GetSpeed(MOVE_RUN) &&
+                        !sGroundGuard.WouldCancel(member, to.x, to.y, to.z))
+                    {
+                        BotDriver::PauseAI(member, StepMs + 1000);
+                        bool const underWay = member->isMoving() && !member->movespline->Finalized() &&
+                            std::hypot(member->movespline->FinalDestination().x - to.x, member->movespline->FinalDestination().y - to.y) < 1.5f;
+                        if (!underWay)
+                            member->GetMotionMaster()->MovePoint(0, to.x, to.y, to.z, FORCED_MOVEMENT_RUN);
+                        next = now + StepMs / 2;
+                        dropRefused(member, next);
+                        break;
+                    }
+                }
             bool const rider = burst.entry == 14750;
             auto const nearby = rider ? BotDriver::CollectCombatHazards(member, 50.0f) :
                 std::vector<BotDriver::CombatHazard>{};
             auto const idles = rider ? CollectUnpulledTrash(burster, member, 55.0f) : std::vector<Creature*>{};
             int bestConflicts = int(group.size()) + 1;
             float bestClearance = 0.0f;
-            for (float shift : { 0.0f, 0.45f, -0.45f, 0.9f, -0.9f, 1.4f, -1.4f, 2.0f, -2.0f, 2.6f, -2.6f, float(M_PI) })
+            std::vector<float> shifts = { 0.0f, 0.45f, -0.45f, 0.9f, -0.9f, 1.4f, -1.4f, 2.0f, -2.0f, 2.6f, -2.6f, float(M_PI) };
+            // (An explosion that kills: every nine degrees, a gap between two walls is not missed.)
+            if (anub && casting)
+            {
+                shifts = { 0.0f };
+                for (int step = 1; step <= 20; ++step)
+                    for (float const side : { 1.0f, -1.0f })
+                        shifts.push_back(side * float(step) * float(M_PI) / 20.0f);
+            }
+            for (float shift : shifts)
             {
                 Position alt = burster->GetPosition();
-                burster->MovePositionToFirstCollision(alt, burst.yards + 4.0f, baseAngle + shift - burster->GetOrientation());
+                burster->MovePositionToFirstCollision(alt, anub ? 23.3f : burst.yards + 4.0f, baseAngle + shift - burster->GetOrientation());
                 float const clearance = alt.GetExactDist2d(burster);
-                if (anub && (clearance <= currentGap || clearance * std::cos(shift) + 0.5f < currentGap))
+                if (anub && currentGap < BotDriver::ShadowStormFrom && !(clearance >= BotDriver::ExplodeYards + 0.6f + member->GetObjectSize() &&
+                    member->GetExactDist2d(alt) * 1.25f < BotDriver::ExplodeRunYards(member, burster)) && (clearance <= currentGap || clearance * std::cos(baseAngle + shift - burster->GetAngle(member)) + 0.5f < currentGap) &&
+                    (currentGap > 14.0f || clearance < burst.yards + 1.0f))
                     continue;
                 if (clearance <= bestClearance && clearance < burst.yards + 1.0f)
                     continue;
                 if (sGroundGuard.WouldCancel(member, alt.GetPositionX(), alt.GetPositionY(), alt.GetPositionZ()))
                     continue;
+                if (anub && casting)
+                    if (auto const no = run.burstRefused.find(member->GetGUID()); no != run.burstRefused.end() &&
+                        std::any_of(no->second.begin(), no->second.end(), [&](auto const& place)
+                            { return place.burster == burster->GetGUID() && alt.GetExactDist2d(place.x, place.y) < 2.0f; }))
+                        continue;
                 int conflicts = 0;
                 if (rider)
                 {
@@ -1829,6 +1943,13 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
             member->InterruptNonMeleeSpells(true);
             member->GetMotionMaster()->MovePoint(0, spot.GetPositionX(), spot.GetPositionY(), spot.GetPositionZ(), FORCED_MOVEMENT_RUN);
             next = now + StepMs;
+            if (anub && casting && bestClearance >= BotDriver::ExplodeYards + 0.6f + member->GetObjectSize())
+            {
+                run.burstSpot[member->GetGUID()] = { burster->GetGUID(), spot.GetPositionX(), spot.GetPositionY(), spot.GetPositionZ() };
+                dropRefused(member, next);
+            }
+            else
+                run.burstSpot.erase(member->GetGUID());
             ++run.metrics.burstMoves;
             if (GetSettings().debug)
                 LOG_INFO(ActivityLog, "activity: [R4 burst] {} steps {:.0f} yd clear of {} ({:.0f}% HP) to ({:.0f}, {:.0f}, {:.0f})",
@@ -1930,7 +2051,7 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
         bool movedForSickness = false;
         for (Sickness const& sickness : Sicknesses)
         {
-            if (!member->HasAura(sickness.aura))
+            if (!member->HasAura(sickness.aura) || (sickness.bossEntry == 15931 && run.grobbulus.since))
                 continue;
             if (sickness.skipVictim)
             {
@@ -2384,10 +2505,8 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
                 }
             }
         }
-        // A creature that whirls (Battleguard Sartura for 15 s, her Royal Guards for 8 s: a whirlwind that hits
-        // everybody within 10 yd once a second and runs after a random member, whoever holds it; the raid of 40 stacked at
-        // its tank lost half of its members in ten seconds, 2026-11-22): everybody within its reach steps out of it, its
-        // tank too, and a member that fights from afar or heals keeps out of its reach while it lives.
+        // A creature that whirls or burns all round it: everybody within its reach steps out of it, its tank too, and a member
+        // that fights from afar or heals keeps out of its reach while it lives. (Battleguard Sartura: OrderSartura.cpp.)
         if (now < next)
             continue;
         // (Aura 0: always, while it lives and fights. chaseRanged = false for stationary/on-tank whirlers like Herod
@@ -2397,8 +2516,6 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
         static Whirl const Whirls[] = {
             {  3975,  8989, 12.0f, false },  // Herod (Scarlet Monastery - Armory): Whirlwind (8989 -> 15578, ~10 yd; F-103/DUN-8)
             { 12056, 19695, 23.0f, false },  // Baron Geddon (Molten Core): Inferno (pulsing fire AoE; overrides healer emergency)
-            { 15516, 26083, 12.0f, false },  // Battleguard Sartura: Whirlwind (10 yd radius -> 12 yd melee / 14 yd ranged only while active)
-            { 15984, 26038, 12.0f, false },  // Sartura's Royal Guard: Whirlwind (10 yd radius -> 12 yd melee / 14 yd ranged only while active)
             { 15712,     0, 11.0f, true },   // Ouro's Dirt Mound (Temple of Ahn'Qiraj): Quake, runs after random member
             { 15925,     0, 12.0f, false },  // Viscidus' Toxic Slime: Toxin cloud (~10 yd actual radius -> 12 yd melee / 14 yd ranged)
             { 15933,     0, 10.0f, true },   // Lord Kri's Poison Cloud (AQ40 Bug Trio, summoned by 26590 on death)
@@ -2406,6 +2523,13 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
         bool const fromAfar = spreads(member);
         for (Whirl const& whirl : Whirls)
         {
+            // (StepRaidViscidus gives them places out of its reach.)
+            if (whirl.entry == 15925 && fromAfar && run.viscPhase && (run.viscPhase == 1 || roleOf(member) == DungeonRole::Healer))
+                continue;
+            // (StepRaidTrio has a place for everybody that is out of the cloud and near Vem. This step sent them eighteen yards from it, five
+            // at a time, the other one brought them back, and a mage was out of Vem's reach when he charged it for 4593, 2026-12-28.)
+            if (whirl.entry == 15933 && run.trio.since)
+                continue;
             float const yards = fromAfar ? (whirl.chaseRanged ? whirl.yards + 8.0f : whirl.yards + 2.0f) : whirl.yards;
             std::list<Creature*> whirlers;
             member->GetCreatureListWithEntryInGrid(whirlers, whirl.entry, yards + 1.0f);
@@ -2567,6 +2691,9 @@ void OrderService::StepRaidBursts(BotRuntime::DungeonRun& run, std::vector<Playe
                 return spreads(player);
             };
             if (!keepsApart(member))
+                continue;
+            // (Who has stepped up to Huhuran for her bolts: StepHuhuranBolts.)
+            if (spread.entry == 15509 && run.huhuran.standIns.count(member->GetGUID()))
                 continue;
             // (A melee member held out during Venoxis P1 only breaks hold if a non-boss add is directly attacking it
             // and NOT already tanked by a tank; off-tanks pick up Razzashi Cobras so melee do not bridge Holy Wrath.)
@@ -2882,6 +3009,14 @@ namespace
         return false;
     }
 
+    // Patchwerk's tanks (2000 armor for two minutes).
+    void DrinkStoneshield(std::vector<Player*> const& group, std::unordered_map<ObjectGuid, uint32>& checked, uint32 now)
+    {
+        for (Player* member : group)
+            if (member->IsAlive() && sRoleService.GetRole(member->GetGUID()) == DungeonRole::Tank)
+                DrinkProtection(member, checked[member->GetGUID()], now, { 13455u }, { 17540u }, "against Patchwerk's strikes");
+    }
+
     void DrinkTwinPotion(Player* member, uint32& drank, uint32 now, Creature const* lor)
     {
         if (lor && !member->IsInCombat())
@@ -3003,7 +3138,9 @@ bool OrderService::StepTwinGuards(GuildBot const& bot, Player* leader, BotRuntim
         }
         if (leader->isMoving())
             leader->StopMoving();
-        if (leader->GetExactDist(passing) > 31.0f || !leader->IsWithinLOSInMap(passing) ||
+        // (Within 31 yd it was for two seconds of its two minutes' round, and another beside it then: five minutes' wait,
+        // 2026-12-26. The tank goes out to it.)
+        if (leader->GetExactDist(passing) > 41.0f || !leader->IsWithinLOSInMap(passing) ||
             std::any_of(guards.begin(), guards.end(), [passing](Creature* one)
             {
                 return one != passing && passing->GetExactDist(one) < 40.0f;
@@ -3812,6 +3949,21 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
         return;
     }
     uint32 const now = std::max<uint32>(getMSTime(), 1);
+    // What a member summoned without being its pet (a mage's Water Elemental, a shaman's wolves) leaves the twins with it. The bolts of
+    // three elementals hit Vek'lor a second after he had changed places: he ran 100 yd to one of them, to his brother's side, and the
+    // two healed each other for ten minutes (2026-12-28).
+    auto callOff = [&](Player* member)
+    {
+        for (Unit* own : std::vector<Unit*>(member->m_Controlled.begin(), member->m_Controlled.end()))
+            if (Creature* summoned = own ? own->ToCreature() : nullptr; summoned && summoned->IsAlive() && !summoned->IsTotem() &&
+                summoned != member->GetPet() && summoned->GetVictim() &&
+                (summoned->GetVictim() == nilash || summoned->GetVictim() == lor))
+            {
+                summoned->InterruptNonMeleeSpells(false);
+                summoned->AttackStop();
+                summoned->GetMotionMaster()->MoveFollow(member, PET_FOLLOW_DIST, summoned->GetFollowAngle());
+            }
+    };
     if (!nilash || !lor || (!nilash->IsInCombat() && !lor->IsInCombat()))
     {
         // Cleanly reset Twin Emperors combat/placement state after a wipe or evade (once > 5 s past pull so we
@@ -3955,6 +4107,7 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
             if (!member->IsAlive() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()))
                 continue;
             BotDriver::PauseAI(member, 0);
+            callOff(member);
             run.twinStepAt[member->GetGUID()] = 0;
             auto const sit = run.twinSide.find(member->GetGUID());
             if (sit == run.twinSide.end())
@@ -4028,6 +4181,10 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
             raid, nilash->GetHealthPct(), lor->GetHealthPct(), getMSTimeDiff(run.twinPulledAt, now) / IN_MILLISECONDS, alive);
     }
     bool const swapSoon = sinceSwap >= 23 * IN_MILLISECONDS && sinceSwap < 45 * IN_MILLISECONDS;
+    // After a swap each twin takes the nearest player, and the core's search measures the next one without the 6 yd of the
+    // two bodies: the receivers wait at 12 to 14 yd, so whoever stands within 20 can be taken instead. Vek'lor took a
+    // rogue at 16 yd with his warlock at 12, ran after it through the melee and burst among them (2026-12-27).
+    constexpr float MeleeWaitYards = 22.0f;
     bool const meleeSwapSoon = sinceSwap >= 26 * IN_MILLISECONDS && sinceSwap < 45 * IN_MILLISECONDS;
     // The bugs of the room: a mutated one (Mutate Bug: its poison on every hit) is the ranged fighters' first target (the
     // guide: mages, warlocks and hunters swap to them); one that is about to explode (Explode Bug, 3 s) is left by
@@ -4050,6 +4207,20 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
             biting.push_back(bug);
     }
     static std::unordered_map<ObjectGuid, uint32> castLogged;
+    // Two seconds after he appears Vek'nilash takes who is nearest, a totem too: he struck a Tremor Totem beside his
+    // brother's old place down with one blow, and then ran 140 yd to a fighter whose Rend still ticked on him, past two
+    // tanks that cannot taunt him (two dead, 2026-12-26). The shamans take in what stands near the twins before that.
+    if (sinceSwap >= 21 * IN_MILLISECONDS || sinceSwap < 3500)
+        for (Player* member : group)
+        {
+            if (member->getClass() != CLASS_SHAMAN || !member->IsAlive() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+                continue;
+            for (uint8 slot = SUMMON_SLOT_TOTEM_FIRE; slot < MAX_TOTEM_SLOT; ++slot)
+                if (Creature* totem = member->m_SummonSlot[slot] ? member->GetMap()->GetCreature(member->m_SummonSlot[slot]) : nullptr;
+                    totem && totem->IsTotem() && totem->IsAlive() &&
+                    (totem->GetExactDist2d(nilash) < 21.0f || totem->GetExactDist2d(lor) < 21.0f))
+                    totem->ToTotem()->UnSummon(); // (As a click on the totem's timer does.)
+        }
     // Everybody stands on the door side of the twin at its side, on the line from his throne through the place: the
     // healers between the two tanks of the half (a healer that stood on the far side of Vek'lor was 50 yd from the
     // warlock it was to heal, and the warlock died 13 s into the fight, 2026-11-24), the others in rows across it.
@@ -4097,6 +4268,8 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
         // Keep a useful firing position after dodging. Prefer a short radial step to
         // walking through the boss. Try other angles when the wall or a spell blocks it.
         auto hazards = BotDriver::CollectCombatHazards(member, 40.0f);
+        if (kind == TwinLockTank && lorHere) // (Its way out of a Blizzard does not lead past him.)
+            hazards.push_back({ lor->GetPositionX(), lor->GetPositionY(), lor->GetPositionZ(), 10.3f, false });
         if (kind == TwinHealer)
         {
             // Reserve the entire handoff lane for the receivers. Immediately after
@@ -4196,6 +4369,8 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
         // A Felguard on the inside of its owner's turn can be the closest
         // target even after it stopped attacking. Recall it behind the
         // warlock while facing the incoming caster. Leave pet stance alone.
+        if (meleeSwapSoon || sinceSwap < 3000)
+            callOff(member);
         if (swapSoon || sinceSwap < 3000)
         {
             Pet* pet = member->GetPet();
@@ -4285,6 +4460,26 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
             Unit const* patient = kind == TwinHealer ? (lorHere ? lor : nilash)->GetVictim() : nullptr;
             if (patient && (!patient->IsPlayer() || patient->GetExactDist2d(member) > 48.0f))
                 patient = nullptr;
+            // Vek'lor's warlock stays with its healers (the one in the middle of them). Its way out of a Blizzard led past
+            // him to his far side, 37 to 40 yd from all six, and five Shadow Bolts later it was dead (2026-12-27).
+            if (kind == TwinLockTank && lorHere)
+            {
+                float hx = 0.0f, hy = 0.0f, nearest = 1.0e9f;
+                uint32 healers = 0;
+                auto heals = [&](Player const* other)
+                {
+                    auto const place = run.twinSide.find(other->GetGUID());
+                    return other->IsAlive() && place != run.twinSide.end() && place->second.first == side &&
+                        place->second.second == TwinHealer && other->GetExactDist2d(member) < 60.0f;
+                };
+                for (Player const* other : group)
+                    if (heals(other))
+                        hx += other->GetPositionX(), hy += other->GetPositionY(), ++healers;
+                for (Player const* other : group)
+                    if (healers && heals(other))
+                        if (float const off = other->GetExactDist2d(hx / float(healers), hy / float(healers)); off < nearest)
+                            nearest = off, patient = other;
+            }
             if (member->GetMotionMaster()->GetDestination(x, y, z) &&
                 (!patient || patient->GetExactDist2d(x, y) <= 35.0f) &&
                 !BotDriver::IsPointInCombatHazard(x, y, z, hazards, 1.5f) &&
@@ -4305,6 +4500,22 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
                     continue;
                 member->InterruptNonMeleeSpells(false);
                 member->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
+                continue;
+            }
+            // Cornered: three healers stood still in a Blizzard at the wall, a bug about to burst before them, until it did
+            // (one dead, 2026-12-27). Then through what bites least; the twins' own ground counts three times.
+            if (member->isMoving() && member->GetMotionMaster()->GetDestination(x, y, z) &&
+                !BotDriver::IsPointInCombatHazard(x, y, z, hazards, 1.0f))
+                continue;
+            auto ways = hazards;
+            for (Unit const* boss : { nilash, lor })
+                for (uint8 i = 0; i < 2; ++i)
+                    ways.push_back({ boss->GetPositionX(), boss->GetPositionY(), boss->GetPositionZ(), 12.0f, false });
+            if (kind != TwinTank && BotDriver::FindWayThroughHazards(member, ways, x, y, z))
+            {
+                member->InterruptNonMeleeSpells(false);
+                member->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
+                sRunTrace.RaidNote(member->GetGUID(), "move", "cornered", 0, x, y, z);
                 continue;
             }
         }
@@ -4441,7 +4652,7 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
                 // inner handoff lane have already taken precedence above.
                 bool const coverNow = sideTank && member->GetExactDist(sideTank) < 38.0f &&
                     member->IsWithinLOSInMap(sideTank) && sideTank->GetHealthPct() < (lorHere ? 86.0f : 70.0f) &&
-                    (!here || member->GetExactDist2d(here) >= (handoff ? 17.0f : 15.0f));
+                    (!here || member->GetExactDist2d(here) >= (handoff ? 20.0f : 15.0f));
                 if (!coverNow && !member->IsNonMeleeSpellCast(false, false, true) && (tooCloseBoss || outOfTankRange))
                 {
                     Unit const* anchor = sideTank ? static_cast<Unit const*>(sideTank) : here;
@@ -4923,6 +5134,21 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
                     // window (so the 13 yd pre-positioned Warlock wins Vek'lor's +2000 threat at t=+2.0s instead of
                     // stepping back to 24 yd!), [13, 30] yd normally, [18, 30] yd during swapSoon.
                     BotDriver::PauseAI(member, 1500);
+                    // The brothers heal each other within 60 yd. When Vek'lor has come to his brother's side, whoever tanks him goes back
+                    // to its own: he follows as far as 45 yd. (The warlock stood beside him there until the raid was dead, 2026-12-28.)
+                    if (sinceSwap > 2500 && lor->GetVictim() == member && lor->GetExactDist2d(nilash) < 72.0f &&
+                        member->GetExactDist2d(run.twinX[side], run.twinY[side]) > 6.0f)
+                    {
+                        member->InterruptNonMeleeSpells(false);
+                        float dx, dy, dz;
+                        if (!member->isMoving() || !member->GetMotionMaster()->GetDestination(dx, dy, dz) ||
+                            std::hypot(dx - run.twinX[side], dy - run.twinY[side]) > 1.5f)
+                        {
+                            member->GetMotionMaster()->MovePoint(0, run.twinX[side], run.twinY[side], run.twinZ[side], FORCED_MOVEMENT_RUN);
+                            sRunTrace.RaidNote(member->GetGUID(), "move", "twins_apart", 0, run.twinX[side], run.twinY[side], run.twinZ[side]);
+                        }
+                        break;
+                    }
                     float const lorDist = member->GetExactDist2d(lor);
                     float const minLockDist = swapSoon ? 18.0f : (sinceSwap < 5 * IN_MILLISECONDS ? 10.0f : 13.0f);
                     if (lorDist < minLockDist || lorDist > 30.0f || !member->IsWithinLOSInMap(lor))
@@ -4980,8 +5206,24 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
             case TwinMagic:
             {
                 float const lorDist = member->GetExactDist2d(lor);
-                float const minCasterDist = swapSoon ? 18.0f : 15.0f;
+                float const minCasterDist = swapSoon ? 20.0f : 15.0f;
                 Unit* victim = lor->GetVictim();
+                // The opening: his brother's tank is his first victim, and one Searing Pain that missed was enough for him to
+                // run the 130 yd to it, where the two healed each other until the raid was dead (2026-12-27). So the casters
+                // of his half cast too until somebody of theirs has him.
+                if (auto const held = victim ? run.twinSide.find(victim->GetGUID()) : run.twinSide.end();
+                    side == 1 && lorHere && getMSTimeDiff(run.twinPulledAt, now) < 8 * IN_MILLISECONDS &&
+                    (held == run.twinSide.end() || held->second.first != side))
+                {
+                    BotDriver::PauseAI(member, 700);
+                    if (member->IsNonMeleeSpellCast(false) || lorDist > 36.0f || !member->IsWithinLOSInMap(lor))
+                        break;
+                    if (member->isMoving())
+                        member->StopMoving();
+                    member->SetFacingToObject(lor);
+                    BotDriver::CastFirst(member, lor, { "searing pain", "scorch", "frostbolt" });
+                    break;
+                }
                 // Allow for a crit or missile already in flight. A warrior may have
                 // received the teleport with only the initial threat and no ranged attacks.
                 if (!lorHere || !victim || victim == member || (sinceSwap > 5000 &&
@@ -5104,7 +5346,7 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
                         BotDriver::PauseAI(member, 350);
                         if (member->GetVictim())
                             member->AttackStop();
-                        standAt(nilash, 18.0f);
+                        standAt(nilash, MeleeWaitYards);
                         break;
                     }
                     if (meleeSwapSoon && sinceSwap >= 27000)
@@ -5112,7 +5354,7 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
                         BotDriver::PauseAI(member, 1500);
                         if (member->GetVictim())
                             member->AttackStop();
-                        standAt(nilash, 18.0f);
+                        standAt(nilash, MeleeWaitYards);
                     }
                     else if (member->GetVictim() != nilash)
                         BotDriver::Attack(member, nilash, false);
@@ -5140,6 +5382,84 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
     }
 }
 
+namespace
+{
+    // A raid group in which three or more are hurt gets a priest's Prayer of Healing, each priest another group: 0 no such
+    // group in its reach, 1 one, but it cannot cast now, 2 it casts.
+    int PrayForGroup(Player* priest, std::vector<Player*> const& group, std::unordered_map<uint8, uint32>& begun, uint32 now, float below)
+    {
+        constexpr uint32 PrayerOfHealing = 596, CastMs = 2600;
+        uint32 const prayer = KnownRankOf(priest, PrayerOfHealing);
+        if (!prayer || priest->GetPower(POWER_MANA) <= int32(priest->GetMaxPower(POWER_MANA)) / 8)
+            return 0;
+        Player* target = nullptr;
+        float most = 0.0f;
+        for (Player* other : group)
+        {
+            if (!other->IsAlive() || other->FindMap() != priest->FindMap() || priest->GetExactDist(other) > 38.0f || !priest->IsWithinLOSInMap(other))
+                continue;
+            uint8 const sub = other->GetSubGroup();
+            if (auto const last = begun.find(sub); last != begun.end() && getMSTimeDiff(last->second, now) < CastMs)
+                continue;
+            uint32 hurt = 0;
+            float missing = 0.0f;
+            for (Player* mate : group)
+                if (mate->IsAlive() && mate->GetSubGroup() == sub && mate->GetExactDist(other) < 29.0f && mate->GetHealthPct() < below)
+                {
+                    ++hurt;
+                    missing += 100.0f - mate->GetHealthPct();
+                }
+            if (hurt >= 3 && missing > most)
+            {
+                most = missing;
+                target = other;
+            }
+        }
+        if (!target)
+            return 0;
+        BotDriver::PauseAI(priest, 700);
+        if (priest->IsNonMeleeSpellCast(false) || priest->CastSpell(target, prayer, false) != SPELL_CAST_OK)
+            return 1;
+        begun[target->GetSubGroup()] = now;
+        BotDriver::PauseAI(priest, 2800);
+        return 2;
+    }
+}
+
+// Princess Huhuran (Temple of Ahn'Qiraj, boss_huhuran). Below 30 % of her health a Poison Bolt hits the fifteen nearest
+// every two seconds, 1000 to 1700 each: all her melee and tanks. Then the priests cast Prayer of Healing on their raid
+// groups, and everybody drinks a nature protection potion who has one. (Her Wyvern Sting: BotDriver, DispelHurts.)
+void OrderService::StepRaidHuhuran(BotRuntime::DungeonRun& run, std::vector<Player*> const& group)
+{
+    constexpr uint32 HuhuranEntry = 15509;
+    constexpr float BoltsBelow = 30.0f;
+    if (group.empty() || group.front()->GetMapId() != 531)
+        return;
+    Creature* huhuran = group.front()->FindNearestCreature(HuhuranEntry, 150.0f, true);
+    if (!huhuran || !huhuran->IsInCombat())
+        return;
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    if (huhuran->GetHealthPct() < BoltsBelow + 4.0f)
+        for (Player* member : group)
+            if (member->IsAlive() && member->FindMap() == huhuran->FindMap() && member->GetExactDist(huhuran) < 15.0f)
+                DrinkProtection(member, run.viscPotionAt[member->GetGUID()], now, { 13458u, 6052u }, { 17546u, 7254u },
+                    "against the bolts of " + huhuran->GetName());
+    if (huhuran->GetHealthPct() >= BoltsBelow)
+        return;
+    uint32 prayers = 0;
+    for (Player* member : group)
+        if (member->IsAlive() && member->FindMap() == huhuran->FindMap() && member->getClass() == CLASS_PRIEST &&
+            sGuildBotHolder.IsAIPlayed(member->GetGUID()) && sRoleService.GetRole(member->GetGUID()) == DungeonRole::Healer &&
+            !member->HasUnitState(UNIT_STATE_CONTROLLED) && !member->IsCharmed() && !member->isMoving() &&
+            PrayForGroup(member, group, run.raidPrayer, now, 82.0f) == 2)
+            ++prayers;
+    if (prayers && !run.burstLogged.count(HuhuranEntry))
+    {
+        run.burstLogged.insert(HuhuranEntry);
+        LOG_INFO(ActivityLog, "activity: the priests pray for the raid groups under the bolts of {}", huhuran->GetName());
+    }
+}
+
 // Viscidus (Temple of Ahn'Qiraj, boss_viscidus; the owner's guide of 2026-11-23). Frost: his Poison Bolt Volley hits everybody
 // within 100 yd every 10-15 s (1313 nature damage and 413 every 2 s, it stacks), and 200 hits of frost spells freeze him.
 // Frozen for 15 s: 150 hits of physical damage shatter him into a glob for every 5 % of his health, which crawl to the
@@ -5151,7 +5471,7 @@ void OrderService::StepRaidTwins(BotRuntime::DungeonRun& run, std::vector<Player
 void OrderService::StepRaidViscidus(BotRuntime::DungeonRun& run, std::vector<Player*> const& group, std::string const& raid)
 {
     constexpr uint32 ViscidusEntry = 15299, GlobEntry = 15667, VolleyAura = 25991, FrozenAura = 25937, HiddenAura = 25905,
-        StunAura = 25900;
+        StunAura = 25900, SlowedMoreAura = 26036;
     constexpr float CenterX = -7992.36f, CenterY = 908.19f, CenterZ = -52.62f;
     if (group.empty())
         return;
@@ -5162,6 +5482,11 @@ void OrderService::StepRaidViscidus(BotRuntime::DungeonRun& run, std::vector<Pla
             BotDriver::SetViscidusPhase(group.front()->GetInstanceId(), 0, 0);
         run.viscPhase = 0;
         run.viscFrozenAt = 0;
+        run.viscSlowedMore = false;
+        run.viscCleanse.clear();
+        run.viscSpot.clear();
+        run.viscSoaks.clear();
+        run.raidPrayer.clear();
         return;
     }
     uint32 const now = std::max<uint32>(getMSTime(), 1);
@@ -5169,8 +5494,13 @@ void OrderService::StepRaidViscidus(BotRuntime::DungeonRun& run, std::vector<Pla
         group.front()->FindNearestCreature(GlobEntry, 250.0f, true) != nullptr;
     // Frozen: his script's melee phase lasts 15 s from the freeze, though the Freeze aura itself breaks on the first hit
     // (the raid saw him frozen for a second and went back to frost, 2026-11-23); 150 hits in it shatter him.
-    if (visc->HasAura(FrozenAura) && (!run.viscFrozenAt || getMSTimeDiff(run.viscFrozenAt, now) > 16 * IN_MILLISECONDS))
+    // It breaks within a tenth of a second when many strike him: what "slowed him more" ends there too, and only there.
+    // (In one fight the raid saw one freeze of five and lost thirty raiders to his poison at 1 % health.)
+    bool const slowedMore = visc->HasAura(SlowedMoreAura);
+    if ((visc->HasAura(FrozenAura) || (run.viscSlowedMore && !slowedMore && !globs)) &&
+        (!run.viscFrozenAt || getMSTimeDiff(run.viscFrozenAt, now) > 16 * IN_MILLISECONDS))
         run.viscFrozenAt = now;
+    run.viscSlowedMore = slowedMore;
     bool const frozen = !globs && run.viscFrozenAt && getMSTimeDiff(run.viscFrozenAt, now) < 14500;
     uint8 const phase = frozen ? 2 : globs ? 3 : 1;
     BotDriver::SetViscidusPhase(visc->GetInstanceId(), phase, 3000);
@@ -5313,13 +5643,129 @@ void OrderService::StepRaidViscidus(BotRuntime::DungeonRun& run, std::vector<Pla
     }
     std::vector<BotDriver::CombatHazard> const viscChamberHazards =
         (phase == 1) ? BotDriver::CollectCombatHazards(middleTank ? middleTank : group.front(), 70.0f) : std::vector<BotDriver::CombatHazard>{};
-    uint32 cleansed = 0, frostbolts = 0, shatterers = 0, potions = 0;
+    uint32 cleansed = 0, frostbolts = 0, shatterers = 0, potions = 0, prayers = 0;
+    std::erase_if(run.viscCleanse, [now](auto const& done) { return getMSTimeDiff(done.second, now) > 1200; });
+    // Shattered below 5 % of his health he dies, above it he becomes globs once more: about to freeze a little above it he
+    // gets no more frost until he is there.
+    bool const holdFrost = phase == 1 && slowedMore && visc->GetHealthPct() > 7.0f && visc->GetHealthPct() < 14.0f;
+    // Who heals or fights from afar has a place of its own round him, out of the reach of every Toxic Slime (one comes up
+    // under a raider every 15 to 20 s), and keeps it until a slime or his own walk spoils it. (Between a step to him and a
+    // step out of a slime on the way there the healers ran to and fro for forty seconds, and nine died, 2026-12-26.)
+    constexpr uint32 SlimeEntry = 15925;
+    constexpr float SlimeYards = 13.0f, PlaceFar = 31.0f, PlaceApart = 4.0f, FloorNorth = 936.0f;
+    std::list<Creature*> slimes;
+    visc->GetCreatureListWithEntryInGrid(slimes, SlimeEntry, 80.0f);
+    std::erase_if(slimes, [](Creature* slime) { return !slime->IsAlive(); });
+    Position const anchor = phase == 3 ? Position(CenterX, CenterY, CenterZ) : visc->GetPosition();
+    auto slimeAt = [&](float x, float y, float yards)
+    {
+        return std::any_of(slimes.begin(), slimes.end(), [&](Creature* slime) { return slime->GetExactDist2d(x, y) < yards; });
+    };
+    auto slimeOnWay = [&](Player* member, float x, float y, bool throughOwn)
+    {
+        float const length = std::max(0.1f, member->GetExactDist2d(x, y));
+        for (float at = 0.0f; at < length; at += 2.0f)
+        {
+            float const px = member->GetPositionX() + (x - member->GetPositionX()) * at / length;
+            float const py = member->GetPositionY() + (y - member->GetPositionY()) * at / length;
+            for (Creature* slime : slimes)
+                if (float const d = slime->GetExactDist2d(px, py), now2d = member->GetExactDist2d(slime);
+                    d < SlimeYards - 1.5f && d < now2d - 0.5f && !(throughOwn && now2d < SlimeYards - 1.5f))
+                    return true;
+        }
+        return false;
+    };
+    // True while the member is on its way: it does nothing else.
+    auto keepPlace = [&](Player* member)
+    {
+        bool const inCloud = slimeAt(member->GetPositionX(), member->GetPositionY(), SlimeYards - 1.5f);
+        auto good = [&](float x, float y, float z, float farthest)
+        {
+            return !slimeAt(x, y, SlimeYards) && std::hypot(x - anchor.GetPositionX(), y - anchor.GetPositionY()) <= farthest &&
+                visc->IsWithinLOS(x, y, z + 2.0f);
+        };
+        auto spot = run.viscSpot.find(member->GetGUID());
+        if (spot != run.viscSpot.end())
+        {
+            Position const& place = spot->second;
+            if (member->GetExactDist2d(&place) < 2.5f)
+                run.viscSpot.erase(spot);
+            else if (good(place.GetPositionX(), place.GetPositionY(), place.GetPositionZ(), PlaceFar) && !member->HasUnitState(UNIT_STATE_CONTROLLED))
+            {
+                BotDriver::PauseAI(member, 600);
+                if (!member->isMoving())
+                    member->GetMotionMaster()->MovePoint(0, place.GetPositionX(), place.GetPositionY(), place.GetPositionZ(), FORCED_MOVEMENT_RUN);
+                return true;
+            }
+            else
+                run.viscSpot.erase(spot);
+        }
+        if (good(member->GetPositionX(), member->GetPositionY(), member->GetPositionZ(), PlaceFar) || member->HasUnitState(UNIT_STATE_CONTROLLED))
+            return false;
+        float best = 200.0f;
+        bool chosenAny = false;
+        Position chosen;
+        // Out of a cloud everything goes that is out of it: beside others, and across the cloud it stands in. (Eight stood in one for
+        // forty seconds, a mage until it was dead: no place was four yards from everybody with a way that led only outwards, 2026-12-27.)
+        for (bool const anyPlace : { false, true })
+        for (float const radius : { 17.0f, 21.0f, 25.0f, 28.0f, 30.5f })
+            for (uint8 step = 0; step < 24; ++step)
+            {
+                if ((anyPlace && (!inCloud || (best < 200.0f && !chosenAny))) || (!anyPlace && radius > 29.0f))
+                    continue;
+                float const angle = float(step) * float(M_PI) / 12.0f;
+                float const x = anchor.GetPositionX() + radius * std::cos(angle), y = anchor.GetPositionY() + radius * std::sin(angle);
+                float const way = member->GetExactDist2d(x, y);
+                if (way >= best || y > FloorNorth || slimeAt(x, y, anyPlace ? SlimeYards : SlimeYards + 1.5f))
+                    continue;
+                float const z = visc->GetMap()->GetHeight(member->GetPhaseMask(), x, y, CenterZ + 5.0f, true, 14.0f);
+                if (z <= INVALID_HEIGHT || std::fabs(z - CenterZ) > 5.0f || !good(x, y, z, PlaceFar))
+                    continue;
+                if (std::any_of(group.begin(), group.end(), [&](Player* other)
+                    {
+                        if (other == member || !other->IsAlive())
+                            return false;
+                        auto const taken = run.viscSpot.find(other->GetGUID());
+                        float const apart = anyPlace ? 1.0f : PlaceApart;
+                        return taken != run.viscSpot.end() ? taken->second.GetExactDist2d(x, y) < apart : other->GetExactDist2d(x, y) < apart;
+                    }))
+                    continue;
+                if (slimeOnWay(member, x, y, anyPlace) || sGroundGuard.WouldCancel(member, x, y, z))
+                    continue;
+                best = way;
+                chosenAny = anyPlace;
+                chosen.Relocate(x, y, z);
+            }
+        if (best >= 200.0f)
+            return false;
+        run.viscSpot[member->GetGUID()] = chosen;
+        member->InterruptNonMeleeSpells(false);
+        BotDriver::PauseAI(member, 600);
+        member->GetMotionMaster()->MovePoint(0, chosen.GetPositionX(), chosen.GetPositionY(), chosen.GetPositionZ(), FORCED_MOVEMENT_RUN);
+        return true;
+    };
     std::size_t viscMemberIdx = 0;
     for (Player* member : group)
     {
         std::size_t const idx = viscMemberIdx++;
         if (!member->IsAlive() || member->IsBeingTeleported() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()))
             continue;
+        // (Who fights in melee and has stood in a cloud for three seconds leaves it the same way.)
+        uint32& soaks = run.viscSoaks[member->GetGUID()];
+        if (phase != 1 || visc->GetVictim() == member || !slimeAt(member->GetPositionX(), member->GetPositionY(), 10.0f))
+            soaks = 0;
+        else if (!soaks)
+            soaks = now;
+        bool const leaves = phase == 1 && visc->GetVictim() != member &&
+            ((soaks && getMSTimeDiff(soaks, now) > 3 * IN_MILLISECONDS) || run.viscSpot.count(member->GetGUID()));
+        if (DungeonRole const role = roleOf(member); role == DungeonRole::Healer || leaves ||
+            (phase == 1 && role != DungeonRole::Tank && !BotDriver::FightsInMelee(member)))
+        {
+            if (keepPlace(member))
+                continue;
+        }
+        else
+            run.viscSpot.erase(member->GetGUID());
         uint32& at = run.viscStepAt[member->GetGUID()];
         if (now < at)
             continue;
@@ -5344,9 +5790,23 @@ void OrderService::StepRaidViscidus(BotRuntime::DungeonRun& run, std::vector<Pla
         for (Player* other : group)
             if (other->IsAlive() && member->GetExactDist(other) <= 40.0f)
                 lowestNearHp = std::min(lowestNearHp, other->GetHealthPct());
-        // The poison off the raid: class-tuned HP gates and pacing with ZERO PauseAI (GCD paces naturally) so
-        // Paladins spend most GCDs pumping Holy Light / Flash of Light, Druids roll 12 s Abolish Poison HoTs, and
-        // Shamans let passive Cleansing Totem handle routine stacks while hybrid DPS pitch in aggressively.
+        // A healer the fight has left behind follows it, whatever it casts. (He stood 40 yd from twelve healers and killed
+        // everybody around him.)
+        bool const leftBehind = phase == 1 && role == DungeonRole::Healer && member->GetExactDist(visc) > 34.0f;
+        // A raid group in which three or more are hurt: a priest's Prayer of Healing, each priest another group.
+        if (role == DungeonRole::Healer && playerClass == CLASS_PRIEST && !leftBehind && !member->isMoving())
+            if (int const prayed = PrayForGroup(member, group, run.raidPrayer, now, 75.0f))
+            {
+                if (prayed == 2)
+                {
+                    ++prayers;
+                    at = now + 1000;
+                }
+                continue;
+            }
+        // The volley's poison comes off at once: a cleanse costs next to nothing and saves up to 2000 damage, more than any
+        // heal in its time. Who can take it off does only that until nobody in reach has it left, each on another raider (a
+        // paladin helps the dying first); the priests heal.
         char const* cleanses[2] = { nullptr, nullptr };
         if (playerClass == CLASS_PALADIN)
             cleanses[0] = "cleanse", cleanses[1] = "purify";
@@ -5354,63 +5814,43 @@ void OrderService::StepRaidViscidus(BotRuntime::DungeonRun& run, std::vector<Pla
             cleanses[0] = "abolish poison", cleanses[1] = "cure poison";
         else if (playerClass == CLASS_SHAMAN)
             cleanses[0] = "cure toxins", cleanses[1] = "cure poison";
-        bool healerSafeToCleanse = member->GetHealthPct() >= 60.0f;
-        float singleStackHpFloor = 0.0f;
-        uint32 cleanseSpacingMs = 1300u;
-        if (role == DungeonRole::Healer)
-        {
-            if (playerClass == CLASS_PALADIN)
-            {
-                healerSafeToCleanse = member->GetHealthPct() >= 80.0f && lowestNearHp >= 75.0f;
-                singleStackHpFloor = 85.0f;
-                cleanseSpacingMs = 4500u;
-            }
-            else if (playerClass == CLASS_DRUID)
-            {
-                healerSafeToCleanse = member->GetHealthPct() >= 75.0f && lowestNearHp >= 65.0f;
-                singleStackHpFloor = 75.0f;
-                cleanseSpacingMs = 3000u;
-            }
-            else if (playerClass == CLASS_SHAMAN)
-            {
-                healerSafeToCleanse = member->GetHealthPct() >= 80.0f && lowestNearHp >= 75.0f;
-                singleStackHpFloor = 82.0f;
-                cleanseSpacingMs = 3000u;
-            }
-            else
-            {
-                healerSafeToCleanse = member->GetHealthPct() >= 75.0f && lowestNearHp >= 70.0f;
-                singleStackHpFloor = 80.0f;
-                cleanseSpacingMs = 3000u;
-            }
-        }
-        if (cleanses[0] && phase != 2 && healerSafeToCleanse && !member->IsNonMeleeSpellCast(false) &&
-            !member->HasUnitState(UNIT_STATE_CASTING) && (role == DungeonRole::Healer || role == DungeonRole::None))
+        if (cleanses[0] && !leftBehind && (role == DungeonRole::Healer || (role == DungeonRole::None && phase != 2)) &&
+            !(playerClass == CLASS_PALADIN && lowestNearHp < 30.0f))
         {
             uint32 spell = 0;
             for (char const* name : cleanses)
                 if (!spell)
                     spell = BotDriver::SpellIdByName(member, name);
+            bool const abolish = playerClass == CLASS_DRUID && spell && spell == BotDriver::SpellIdByName(member, "abolish poison");
             Player* worst = nullptr;
-            uint32 worstStacks = 0;
-            if (spell && !member->GetGlobalCooldownMgr().HasGlobalCooldown(sSpellMgr->GetSpellInfo(spell)))
+            float worstNeed = 0.0f;
+            if (spell)
                 for (Player* other : group)
                 {
-                    if (!other->IsAlive() || member->GetExactDist(other) > 38.0f || !member->IsWithinLOSInMap(other))
+                    if (!other->IsAlive() || member->GetExactDist(other) > 38.0f || (abolish && other->HasAura(spell)))
                         continue;
-                    if (Aura const* poison = other->GetAura(VolleyAura))
-                        if (uint32 const stacks = std::max<uint32>(1, poison->GetStackAmount()); stacks > worstStacks &&
-                            !(spell == BotDriver::SpellIdByName(member, "abolish poison") && other->HasAura(spell)))
-                        {
-                            worst = other;
-                            worstStacks = stacks;
-                        }
+                    Aura const* poison = other->GetAura(VolleyAura);
+                    if (!poison)
+                        continue;
+                    int32 const stacks = std::max<int32>(1, poison->GetStackAmount()) - int32(std::count_if(run.viscCleanse.begin(),
+                        run.viscCleanse.end(), [&](auto const& done) { return done.first == other->GetGUID(); }));
+                    float const need = float(stacks) * 40.0f + 100.0f - other->GetHealthPct();
+                    if (stacks > 0 && need > worstNeed && member->IsWithinLOSInMap(other))
+                    {
+                        worst = other;
+                        worstNeed = need;
+                    }
                 }
-            bool const stacksAllowCleanse = role != DungeonRole::Healer || lowestNearHp >= singleStackHpFloor || worstStacks >= 2;
-            if (worst && stacksAllowCleanse && member->CastSpell(worst, spell, false) == SPELL_CAST_OK)
+            if (worst)
             {
-                ++cleansed;
-                at = now + cleanseSpacingMs;
+                BotDriver::PauseAI(member, 600); // (nothing new after what it casts now)
+                if (!member->IsNonMeleeSpellCast(false) && !member->HasUnitState(UNIT_STATE_CASTING) &&
+                    !member->GetGlobalCooldownMgr().HasGlobalCooldown(sSpellMgr->GetSpellInfo(spell)) &&
+                    member->CastSpell(worst, spell, false) == SPELL_CAST_OK)
+                {
+                    ++cleansed;
+                    run.viscCleanse.emplace_back(worst->GetGUID(), now);
+                }
                 continue;
             }
         }
@@ -5431,72 +5871,43 @@ void OrderService::StepRaidViscidus(BotRuntime::DungeonRun& run, std::vector<Pla
                     visc->GetPositionX(), visc->GetPositionY(), visc->GetPositionZ(), viscChamberHazards, 0.5f)))
                 member->GetMotionMaster()->MoveChase(visc);
         }
-        // Phase 1 out-of-range closer (NO PauseAI!): if a Mage, Ranged DPS, or Healer ended up stranded out of range
-        // (e.g. at Y=950..957 on the north ramp after Viscidus respawned at Center Y=908), step into a hazard-free
-        // 18-26 yd ring around Viscidus on the wide circular chamber floor (gy <= 935) so they resume casting/healing
-        // immediately on entering range.
-        if (phase == 1 && role != DungeonRole::Tank && (!BotDriver::FightsInMelee(member) || role == DungeonRole::Healer))
+        if (holdFrost && (playerClass == CLASS_MAGE || playerClass == CLASS_DEATH_KNIGHT || playerClass == CLASS_SHAMAN) &&
+            role == DungeonRole::None)
         {
-            float const dist = member->GetExactDist(visc);
-            bool needCloser = false;
-            if (role == DungeonRole::Healer)
-                needCloser = !member->IsNonMeleeSpellCast(false, false, true) && (dist > 32.0f || !member->IsWithinLOSInMap(visc));
-            else if (playerClass == CLASS_MAGE && member->HasSpell(116))
+            if (uint32 const fireball = playerClass == CLASS_MAGE ? KnownRankOf(member, 133) : 0; fireball)
             {
-                SpellInfo const* fbInfo = sSpellMgr->GetSpellInfo(116);
-                float const fbRange = fbInfo
-                    ? (member->GetSpellMaxRangeForTarget(visc, fbInfo) + member->GetCombatReach() + visc->GetCombatReach())
-                    : (35.0f + visc->GetCombatReach());
-                needCloser = dist > std::min(fbRange - 3.0f, 32.0f) || !member->IsWithinLOSInMap(visc);
+                BotDriver::PauseAI(member, 700);
+                if (!member->isMoving() && !member->IsNonMeleeSpellCast(false) && member->IsWithinLOSInMap(visc))
+                    member->CastSpell(visc, fireball, false);
             }
-            else
-                needCloser = dist > 28.0f || !member->IsWithinLOSInMap(visc);
-            if (needCloser && !member->isMoving())
-            {
-                // Spread angles around South/East/West of Viscidus (avoiding north ramp Y > 935).
-                float const frac = float((idx * 5) % 19) / 18.0f;
-                float const baseAng = -float(M_PI) * 0.95f + frac * (float(M_PI) * 1.90f);
-                float bestX = CenterX, bestY = std::min(visc->GetPositionY() + 18.0f, 932.0f), bestZ = CenterZ;
-                bool found = false;
-                for (float const rad : { 22.0f, 18.0f, 26.0f })
-                {
-                    for (float const shift : { 0.0f, 0.55f, -0.55f, 1.15f, -1.15f, 1.85f, -1.85f, float(M_PI) })
-                    {
-                        float const ang = baseAng + shift;
-                        float const gx = visc->GetPositionX() + std::cos(ang) * rad;
-                        float const gy = visc->GetPositionY() + std::sin(ang) * rad;
-                        if (gy > 935.0f)
-                            continue;
-                        float const gz = member->GetMap()->GetHeight(member->GetPhaseMask(), gx, gy, CenterZ + 4.0f, true, 12.0f);
-                        if (gz <= INVALID_HEIGHT || std::fabs(gz - CenterZ) > 4.5f)
-                            continue;
-                        if (!viscChamberHazards.empty() && BotDriver::IsPointInCombatHazard(gx, gy, gz, viscChamberHazards, 2.0f))
-                            continue;
-                        if (sGroundGuard.WouldCancel(member, gx, gy, gz))
-                            continue;
-                        if (!visc->IsWithinLOS(gx, gy, gz + 1.5f))
-                            continue;
-                        bestX = gx;
-                        bestY = gy;
-                        bestZ = gz;
-                        found = true;
-                        break;
-                    }
-                    if (found)
-                        break;
-                }
-                if (found)
-                {
-                    member->GetMotionMaster()->MovePoint(0, bestX, bestY, bestZ, FORCED_MOVEMENT_RUN);
-                    at = now + 900;
-                    continue;
-                }
-            }
+            at = now + 300;
+            continue;
         }
         // Phase 1 Frost build-up (HITCOUNTER_FREEZE = 200 SpellHits):
         // - Mages spam Frostbolt Rank 1 (116, 1.0-1.5 s cast, full spell reach incl. Arctic Reach 36 yd), or instant
         //   Ice Lance (30455) / Cone of Cold (120) while moving out of Toxic Slimes.
         // - Death Knights cast Icy Touch (45477) on cooldown/runes; Shamans cast Frost Shock (8056) when raid HP >= 75%.
+        // - A mage's first Blizzard for the start: each of its eight ticks is a hit, and one a second is more than Frostbolts
+        //   give (he counts either twice); a Frostbolt only out of its reach.
+        constexpr uint32 FirstBlizzard = 10;
+        if (phase == 1 && playerClass == CLASS_MAGE && role != DungeonRole::Healer && member->HasSpell(FirstBlizzard) &&
+            member->GetExactDist(visc) <= 34.0f && member->IsWithinLOSInMap(visc) && !member->isMoving())
+        {
+            Spell const* channel = member->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+            DynamicObject const* storm = member->GetDynObject(FirstBlizzard);
+            if (channel && channel->GetSpellInfo()->Id == FirstBlizzard && storm && storm->GetExactDist2d(visc) < 6.0f)
+            {
+                BotDriver::PauseAI(member, 800);
+                at = now + 200;
+                continue;
+            }
+            member->InterruptNonMeleeSpells(false);
+            BotDriver::PauseAI(member, 800);
+            if (member->CastSpell(visc->GetPositionX(), visc->GetPositionY(), visc->GetPositionZ(), FirstBlizzard, false) == SPELL_CAST_OK)
+                ++frostbolts;
+            at = now + 200;
+            continue;
+        }
         if (phase == 1 && playerClass == CLASS_MAGE && role != DungeonRole::Healer && member->HasSpell(116) &&
             member->IsWithinLOSInMap(visc))
         {
@@ -5671,12 +6082,17 @@ void OrderService::StepRaidViscidus(BotRuntime::DungeonRun& run, std::vector<Pla
     if (frostbolts && !run.burstLogged.count(116))
     {
         run.burstLogged.insert(116);
-        LOG_INFO(ActivityLog, "activity: the mages in {} cast the first rank of Frostbolt on {}", raid, visc->GetName());
+        LOG_INFO(ActivityLog, "activity: the mages in {} freeze {} with the first ranks of Blizzard and Frostbolt", raid, visc->GetName());
     }
     if (cleansed && !run.burstLogged.count(VolleyAura))
     {
         run.burstLogged.insert(VolleyAura);
         LOG_INFO(ActivityLog, "activity: the raid in {} takes the poison of {}'s volley off its members", raid, visc->GetName());
+    }
+    if (prayers && !run.burstLogged.count(596))
+    {
+        run.burstLogged.insert(596);
+        LOG_INFO(ActivityLog, "activity: the priests in {} heal whole groups with Prayer of Healing against {}'s volleys", raid, visc->GetName());
     }
     (void)potions;
 }
@@ -5692,8 +6108,19 @@ namespace
         return distance <= 18.0f ? float(M_PI) / 2.0f : std::asin(18.0f / distance);
     }
 
+    bool CastFirstOf(Player* caster, Unit* target, std::initializer_list<char const*> names);
+
+    // Where the steps down from the chamber's door come into the Eye's sight.
+    constexpr float CthunDoorX = -8646.0f, CthunDoorY = 1954.0f;
+    // The Eye's first three beams go to the puller, 5, 8 and 11 s after it engages: until then nobody within this reach
+    // of the puller (a beam jumps 13 yd).
+    constexpr uint32 CthunPullerBeamsMs = 11300;
+    constexpr float CthunPullerYards = 19.0f;
+
     // The places on the rings around C'Thun's Eye, given once: the melee at 17 yd (7 places), the others at 31 yd (14) and
-    // 44.5 yd (20), no two places within 13.5 yd of each other (its beam jumps 13 yd).
+    // 44.5 yd (20), no two places within 13.5 yd of each other (its beam jumps 13 yd). The puller has the melee place
+    // furthest from the door, the healers are spread evenly round the outer rings. Who has the longest way waits nearest
+    // to the door.
     void AssignCthunSlots(BotRuntime::DungeonRun& run, std::vector<Player*> const& group, std::string const& raid, Unit const* center)
     {
         AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(group.front()->GetGUID());
@@ -5702,10 +6129,14 @@ namespace
             GuildBot const* memberBot = guild ? guild->FindMember(player->GetGUID()) : nullptr;
             return memberBot ? sRoleService.EffectiveRole(*memberBot) : DungeonRole::None;
         };
-        std::vector<Player*> melee, others;
+        std::vector<Player*> melee, healers, casters;
         for (Player* member : group)
-            (BotDriver::FightsInMelee(member) && roleOf(member) != DungeonRole::Healer ? melee : others).push_back(member);
-        struct Ring { float radius; uint32 places; float offset; };
+            (roleOf(member) == DungeonRole::Healer ? healers : BotDriver::FightsInMelee(member) ? melee : casters).push_back(member);
+        std::stable_sort(melee.begin(), melee.end(), [&](Player* a, Player* b)
+        {
+            auto rank = [&](Player* p) { return p->GetGUID() == run.cthunPuller ? 0 : roleOf(p) != DungeonRole::Tank ? 1 : 2; };
+            return rank(a) < rank(b);
+        });
         // (Its beam jumps from a target to the nearest other within 10 yd and both their sizes, 13 yd between two players
         // (the core's chain search, IsWithinDist), and each jump does half as much again as the one before (its chain
         // amplitude 1.5: 2625, 3900, 5900, 8900 ... 874000): a raid on rings 13 yd apart, places 12.5 yd apart on a ring,
@@ -5713,34 +6144,105 @@ namespace
         // three rings, their places half a step out of line, are the widest 40 places in the Eye's reach: 13.5 yd. The
         // outer ring at 44.5 yd: the bots cast from 28.5 yd of the Eye's edge (its reach 15 yd, Playerbots.SpellDistance),
         // and at 45 yd they kept stepping in.)
-        Ring const rings[3] = { { 17.0f, 7, 0.0f }, { 31.0f, 14, 0.5f }, { 44.5f, 20, 0.5f } };
-        uint32 used[3] = { 0, 0, 0 };
-        auto place = [&](Player* member, uint8 first)
+        using Place = std::pair<float, float>; // radius, angle
+        auto ring = [](float radius, uint32 places, float offset)
         {
-            for (uint8 ring = first; ring < 3; ++ring)
-                if (used[ring] < rings[ring].places)
-                {
-                    float const step = 2.0f * float(M_PI) / float(rings[ring].places);
-                    float const angle = step * (float(used[ring]++) + rings[ring].offset);
-                    run.cthunSlot[member->GetGUID()] = { rings[ring].radius, angle };
-                    return;
-                }
-            run.cthunSlot[member->GetGUID()] = { 50.0f, 2.0f * float(M_PI) * float(run.cthunSlot.size() % 24) / 24.0f };
+            std::vector<Place> out;
+            for (uint32 i = 0; i < places; ++i)
+                out.push_back({ radius, 2.0f * float(M_PI) * (float(i) + offset) / float(places) });
+            return out;
         };
-        for (Player* member : melee)
-            place(member, 0);
-        for (Player* member : others)
-            place(member, 1);
+        auto fromDoor = [&](Place const& place)
+        {
+            return std::hypot(center->GetPositionX() + place.first * std::cos(place.second) - CthunDoorX,
+                center->GetPositionY() + place.first * std::sin(place.second) - CthunDoorY);
+        };
+        std::vector<Place> inner = ring(17.0f, 7, 0.0f), middle = ring(31.0f, 14, 0.5f), outer = ring(44.5f, 20, 0.5f);
+        std::sort(inner.begin(), inner.end(), [&](Place const& a, Place const& b) { return fromDoor(a) > fromDoor(b); });
+        // An even share of the places for some of the members; the places are used up.
+        auto spread = [&](std::vector<Player*> const& members, size_t from, std::vector<Place>& places)
+        {
+            size_t const count = std::min(members.size() - std::min(from, members.size()), places.size());
+            std::vector<Place> left;
+            size_t next = 0;
+            for (size_t i = 0; i < places.size(); ++i)
+                if (next < count && i == next * places.size() / count)
+                    run.cthunSlot[members[from + next++]->GetGUID()] = places[i];
+                else
+                    left.push_back(places[i]);
+            places = left;
+            return from + count;
+        };
+        // The tanks but the puller at three quarters of the middle ring: a Giant Claw Tentacle comes up under anybody and
+        // strikes 3 s later as far as 18 yd, so everybody stands within 30 yd (a taunt) of a tank.
+        {
+            std::vector<Player*> tanks;
+            for (auto itr = melee.begin(); itr != melee.end();)
+                if (roleOf(*itr) == DungeonRole::Tank && (*itr)->GetGUID() != run.cthunPuller)
+                {
+                    tanks.push_back(*itr);
+                    itr = melee.erase(itr);
+                }
+                else
+                    ++itr;
+            float const from = inner.front().second;
+            for (size_t i = 0; i < tanks.size() && !middle.empty(); ++i)
+            {
+                float const want = from + 2.0f * float(M_PI) * float(i + 1) / float(tanks.size() + 1);
+                auto const best = std::max_element(middle.begin(), middle.end(), [&](Place const& a, Place const& b)
+                    { return std::cos(a.second - want) < std::cos(b.second - want); });
+                run.cthunSlot[tanks[i]->GetGUID()] = *best;
+                middle.erase(best);
+            }
+        }
+        size_t const first = std::min(melee.size(), inner.size());
+        for (size_t i = 0; i < first; ++i)
+            run.cthunSlot[melee[i]->GetGUID()] = inner[i];
+        size_t const placed = spread(melee, first, middle);
+        middle.insert(middle.end(), outer.begin(), outer.end());
+        std::sort(middle.begin(), middle.end(), [](Place const& a, Place const& b) { return a.second < b.second; });
+        spread(healers, 0, middle);
+        size_t const cast = spread(casters, 0, middle);
+        // (More than 41 members never; whoever is left over by its role takes what is free.)
+        std::vector<Player*> rest(melee.begin() + placed, melee.end());
+        rest.insert(rest.end(), casters.begin() + cast, casters.end());
+        spread(rest, 0, middle);
+        run.cthunWait.clear();
+        std::vector<Player*> order;
+        for (Player* member : group)
+            if (run.cthunSlot.count(member->GetGUID()))
+                order.push_back(member);
+        std::stable_sort(order.begin(), order.end(), [&](Player* a, Player* b)
+        {
+            // (The hunters right behind the puller: their Aspect of the Pack reaches 40 yd.)
+            auto rank = [&](Player* p) { return p->GetGUID() == run.cthunPuller ? 0 : p->getClass() == CLASS_HUNTER ? 1 : 2; };
+            if (rank(a) != rank(b))
+                return rank(a) < rank(b);
+            return fromDoor(run.cthunSlot[a->GetGUID()]) > fromDoor(run.cthunSlot[b->GetGUID()]);
+        });
+        // Rows of four along the terrace, back from the door.
+        constexpr float Way[3][2] = { { -8665.0f, 1945.0f }, { -8662.0f, 1930.0f }, { -8652.0f, 1916.0f } };
+        float const half = std::hypot(Way[1][0] - Way[0][0], Way[1][1] - Way[0][1]);
+        for (size_t i = 0; i < order.size(); ++i)
+        {
+            float along = float(i / 4) * 2.5f;
+            float const side = (float(i % 4) - 1.5f) * 2.0f;
+            int const leg = along < half ? 0 : 1;
+            along -= leg ? half : 0.0f;
+            float const dx = Way[leg + 1][0] - Way[leg][0], dy = Way[leg + 1][1] - Way[leg][1], length = std::hypot(dx, dy);
+            run.cthunWait[order[i]->GetGUID()] = { Way[leg][0] + dx / length * along - dy / length * side,
+                Way[leg][1] + dy / length * along + dx / length * side };
+        }
         LOG_INFO(ActivityLog, "activity: the raid in {} spreads out around {}: {} melee at 17 yd, the others at 31 and 44.5 yd, "
-            "13.5 yd apart or more (its beam jumps 13 yd)", raid, center->GetName(), std::min<size_t>(melee.size(), 7));
+            "13.5 yd apart or more (its beam jumps 13 yd)", raid, center->GetName(), first);
     }
 }
 
-// The pull of C'Thun's Eye (the owner's guide of 2026-11-24): the raid waits out of its sight (it takes whoever comes within
-// 90 yd of it in its line of sight, boss_cthun), a hunter with a nature protection potion and Aspect of the Wild goes in
-// first to its own place on the rings: the Eye's first three beams are its (3, 6 and 9 s into the fight, at the one it
-// engaged), and the raid runs to its places the moment the Eye fights (StepRaidCthun). (The raid teleported into its sight
-// had the first beam jump through all of it, 15 dead at once, 2026-11-23.)
+// The pull of C'Thun's Eye: the Eye takes whoever comes within 90 yd of it in its line of sight (boss_cthun) and beams
+// that one 3, 6 and 9 s into the fight, somebody else for the first time after 17 s. A tank goes in alone, puts its Shield
+// Wall up for these three (a hunter with a nature protection potion died to the third), and the raid behind it has the
+// time until the fourth for the way to its places (StepRaidCthun): it waits on the terrace before the door and runs with
+// the hunters' Aspect of the Pack.
 bool OrderService::StepCthunPull(BotRuntime& rt, std::vector<Player*> const& group, Creature* eye, std::string const& raid)
 {
     BotRuntime::DungeonRun& run = rt.dungeon;
@@ -5754,83 +6256,98 @@ bool OrderService::StepCthunPull(BotRuntime& rt, std::vector<Player*> const& gro
     {
         std::string away;
         for (Player* member : group)
-            if (member->IsAlive() && member->GetExactDist2d(wait->x, wait->y) > 30.0f)
+            if (member->IsAlive() && (member->GetExactDist2d(wait->x, wait->y) > 30.0f || std::fabs(member->GetPositionZ() - wait->z) > 5.0f))
                 away += (away.empty() ? "" : ", ") + member->GetName();
+        if (!run.cthunGatherAt)
+            run.cthunGatherAt = now;
         if (!away.empty())
         {
             rt.why = Acore::StringFormat("In {}: the raid gathers out of the sight of {} ({} not there yet)", raid, eye->GetName(), away);
             return true;
         }
+        // (Eleven minutes of fight: everybody has rested before it, for two and a half minutes at the most.)
+        if (getMSTimeDiff(run.cthunGatherAt, now) < 150 * IN_MILLISECONDS)
+            for (Player* member : group)
+                if (member->IsAlive() && (member->GetHealthPct() < 90.0f ||
+                    (member->getPowerType() == POWER_MANA && member->GetPowerPct(POWER_MANA) < 90.0f)))
+                {
+                    rt.why = Acore::StringFormat("In {}: the raid rests before {} ({} is not ready)", raid, eye->GetName(), member->GetName());
+                    return true;
+                }
     }
-    if (run.cthunSlot.empty())
-        AssignCthunSlots(run, group, raid, eye);
     Player* puller = nullptr;
     for (Player* member : group)
         if (member->IsAlive() && member->GetGUID() == run.cthunPuller)
             puller = member;
     if (!puller)
     {
+        AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(group.front()->GetGUID());
+        bool wallLater = false;
         for (Player* member : group)
-            if (member->IsAlive() && member->getClass() == CLASS_HUNTER && sGuildBotHolder.IsAIPlayed(member->GetGUID()) &&
-                run.cthunSlot.count(member->GetGUID()))
-            {
+        {
+            GuildBot const* memberBot = guild ? guild->FindMember(member->GetGUID()) : nullptr;
+            if (!memberBot || sRoleService.EffectiveRole(*memberBot) != DungeonRole::Tank || !member->IsAlive() ||
+                !sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+                continue;
+            uint32 const wall = BotDriver::SpellIdByName(member, "shield wall");
+            if (wall && member->HasSpellCooldown(wall))
+                wallLater = true;
+            else if (wall && (!puller || member->GetMaxHealth() > puller->GetMaxHealth()))
                 puller = member;
-                break;
-            }
+        }
+        if (!puller && wallLater)
+        {
+            rt.why = Acore::StringFormat("In {}: waiting for a tank's Shield Wall for the first beams of {}", raid, eye->GetName());
+            return true;
+        }
         if (!puller)
             return false;
-        // Take the eastern edge of the doorway, well clear of the main column.
-        for (auto& [guid, slot] : run.cthunSlot)
-            if (slot.first > 40.0f && std::fabs(slot.second - 1.75f * float(M_PI)) < 0.02f)
-            {
-                std::swap(run.cthunSlot.at(puller->GetGUID()), slot);
-                break;
-            }
         run.cthunPuller = puller->GetGUID();
-        run.cthunPotionAt = 0;
+        run.cthunSlot.clear();
     }
-    // The place of a member on the rings around the Eye.
-    auto slotOf = [&](Player const* member, float& x, float& y, float& z)
-    {
-        auto const itr = run.cthunSlot.find(member->GetGUID());
-        if (itr == run.cthunSlot.end())
-            return false;
-        x = eye->GetPositionX() + itr->second.first * std::cos(itr->second.second);
-        y = eye->GetPositionY() + itr->second.first * std::sin(itr->second.second);
-        float const h = eye->GetMap()->GetHeight(eye->GetPhaseMask(), x, y, eye->GetPositionZ() + 10.0f, true, 30.0f);
-        z = h > INVALID_HEIGHT ? h : eye->GetPositionZ();
-        return true;
-    };
-    // Leave the opening beam lane to the hunter. The rest start running on combat.
+    if (run.cthunSlot.empty())
+        AssignCthunSlots(run, group, raid, eye);
+    // The others on their places before the door, the hunters' Aspect of the Pack on, then the puller goes.
+    uint32 away = 0;
     for (Player* member : group)
-        if (member != puller && member->IsAlive() && sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+        if (member->IsAlive() && sGuildBotHolder.IsAIPlayed(member->GetGUID()))
         {
             BotDriver::PauseAI(member, 2000);
-            if (member->isMoving() || member->GetMotionMaster()->GetCurrentMovementGeneratorType() != IDLE_MOTION_TYPE)
-            {
-                member->GetMotionMaster()->Clear();
-                member->GetMotionMaster()->MoveIdle();
-                member->StopMoving();
-            }
+            if (member->IsMounted())
+                member->RemoveAurasByType(SPELL_AURA_MOUNTED);
+            if (uint32 const pack = member->getClass() == CLASS_HUNTER ? BotDriver::SpellIdByName(member, "aspect of the pack") : 0;
+                pack && !member->HasAura(pack, member->GetGUID()))
+                member->CastSpell(member, pack, false);
+            auto const place = run.cthunWait.find(member->GetGUID());
+            if (place == run.cthunWait.end() || member->GetExactDist2d(place->second.first, place->second.second) <= 1.5f)
+                continue;
+            if (member != puller || !run.burstLogged.count(eye->GetEntry()))
+                ++away;
+            // (Whoever still follows on the way here is moving too: its way is replaced.)
+            if (uint32& at = run.cthunStepAt[member->GetGUID()]; now >= at)
+                if (float const z = member->GetMap()->GetHeight(member->GetPhaseMask(), place->second.first, place->second.second, 115.0f, true, 20.0f);
+                    z > INVALID_HEIGHT && (member != puller || !run.burstLogged.count(eye->GetEntry())))
+                {
+                    member->GetMotionMaster()->Clear();
+                    member->GetMotionMaster()->MovePoint(0, place->second.first, place->second.second, z, FORCED_MOVEMENT_RUN);
+                    at = now + 1500;
+                }
         }
-    BotDriver::PauseAI(puller, 2500);
-    if (puller->IsMounted())
-        puller->RemoveAurasByType(SPELL_AURA_MOUNTED);
-    // Greater Nature Protection Potion, Nature Protection Potion; then Aspect of the Wild.
-    DrinkProtection(puller, run.cthunPotionAt, now, { 13458u, 6052u }, { 17546u, 7254u },
-        "to take the first beams of " + eye->GetName());
-    if (uint32 const aspect = BotDriver::SpellIdByName(puller, "aspect of the wild"); aspect && !puller->HasAura(aspect))
-        puller->CastSpell(puller, aspect, false);
+    if (away > 0 && !run.burstLogged.count(eye->GetEntry()))
+    {
+        rt.why = Acore::StringFormat("In {}: the raid lines up before the door to {} ({} not on their places)", raid, eye->GetName(), away);
+        return true;
+    }
     auto const slot = run.cthunSlot[puller->GetGUID()];
-    float x = 0.0f, y = 0.0f, z = 0.0f;
-    slotOf(puller, x, y, z);
-    if (!puller->IsNonMeleeSpellCast(false) && puller->GetExactDist2d(x, y) > 3.0f)
-        puller->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
+    float const x = eye->GetPositionX() + slot.first * std::cos(slot.second), y = eye->GetPositionY() + slot.first * std::sin(slot.second);
+    float const h = eye->GetMap()->GetHeight(eye->GetPhaseMask(), x, y, eye->GetPositionZ() + 10.0f, true, 30.0f);
+    if (!puller->IsNonMeleeSpellCast(false) && puller->GetExactDist2d(x, y) > 1.0f)
+        puller->GetMotionMaster()->MovePoint(0, x, y, h > INVALID_HEIGHT ? h : eye->GetPositionZ(), FORCED_MOVEMENT_RUN);
     if (!run.burstLogged.count(eye->GetEntry()))
     {
         run.burstLogged.insert(eye->GetEntry());
-        LOG_INFO(ActivityLog, "activity: in {} {} pulls {} alone from its place on the rings ({:.0f} yd from it); the raid waits out "
-            "of its sight and runs to its places when it fights", raid, puller->GetName(), eye->GetName(), slot.first);
+        LOG_INFO(ActivityLog, "activity: in {} {} pulls {} alone; the raid waits before the door and runs to its places when it fights",
+            raid, puller->GetName(), eye->GetName());
     }
     rt.why = Acore::StringFormat("In {}: {} pulls {}; the raid waits out of its sight", raid, puller->GetName(), eye->GetName());
     return true;
@@ -5874,17 +6391,62 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
     if (!eyePhase && !bodyPhase)
     {
         run.glareSince = 0;
+        // Who was in his stomach when he died goes to its exit too: a warrior stood in the acid for 52 seconds after his
+        // death and died of it, 2026-12-26. (The way from Skeram to the bug trio runs 90 yd above that exit: taken for the
+        // stomach too, it sent a whole raid through the floor in the middle of its fights.)
+        constexpr float StomachTopZ = -60.0f;
+        bool inside = false;
+        for (Player* member : group)
+        {
+            if (!member->IsAlive() || member->GetMapId() != 531 || member->GetPositionZ() > StomachTopZ || member->IsBeingTeleported() ||
+                member->GetExactDist2d(ExitX, ExitY) > 90.0f || !sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+                continue;
+            inside = true;
+            uint32 const at = std::max<uint32>(getMSTime(), 1);
+            uint32& next = run.cthunStepAt[member->GetGUID()];
+            if (next && at < next && next - at < 6000)
+                continue;
+            sGroundGuard.FreeFor(member->GetGUID(), 6000);
+            member->AttackStop();
+            AreaTrigger const* pad = sObjectMgr->GetAreaTrigger(ExitTrigger);
+            if (pad && member->IsInAreaTriggerRadius(pad))
+            {
+                WorldPacket packet(CMSG_AREATRIGGER, 4);
+                packet << uint32(ExitTrigger);
+                member->GetSession()->HandleAreaTriggerOpcode(packet);
+                member->StopMoving();
+                member->GetMotionMaster()->Clear();
+                BotDriver::PauseAI(member, 5000);
+                next = at + 5000;
+                LOG_INFO(ActivityLog, "activity: {} leaves the stomach of C'Thun in {} after the fight ({:.0f}% health)", member->GetName(), raid,
+                    member->GetHealthPct());
+                continue;
+            }
+            BotDriver::PauseAI(member, 1500);
+            member->GetMotionMaster()->MovePoint(0, ExitX, ExitY, ExitZ, FORCED_MOVEMENT_RUN, 0.0f, 0.0f, false);
+            next = at + 1000;
+        }
+        if (inside)
+        {
+            run.cthunEye = run.cthunBody = false;
+            return;
+        }
         // (The places stay while the raid waits for the pull: they mark the C'Thun phase for the squads' rules, and the
         // places were dealt anew every second; a wipe clears them.)
         if (!eye && !body)
             run.cthunSlot.clear();
         run.cthunFightSince = 0;
+        run.cthunEye = run.cthunBody = false;
+        run.cthunClawTank.clear();
+        run.cthunTankHome.clear();
         run.cthunExitAt.clear();
         run.cthunInside.clear();
         return;
     }
     Unit* center = eyePhase ? static_cast<Unit*>(eye) : static_cast<Unit*>(body);
     uint32 const now = std::max<uint32>(getMSTime(), 1);
+    run.cthunEye = eyePhase;
+    run.cthunBody = bodyPhase;
     AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(group.front()->GetGUID());
     auto roleOf = [&](Player* player)
     {
@@ -5893,6 +6455,15 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
     };
     if (run.cthunSlot.empty())
         AssignCthunSlots(run, group, raid, center);
+    std::unordered_map<ObjectGuid, Creature*> clawOfTank;
+    std::unordered_map<ObjectGuid, Unit*> goNearer;
+    // A tank holds a Giant Claw Tentacle while it stands in its reach: its own coming up throws whoever is there 30 yd
+    // away, the tank that taunted it too, and the next blow (6820) took a rogue that had run back to it, 2026-12-26.
+    auto heldByTank = [&](Unit* claw)
+    {
+        Player* const victim = claw->GetVictim() ? claw->GetVictim()->ToPlayer() : nullptr;
+        return victim && roleOf(victim) == DungeonRole::Tank && claw->IsWithinMeleeRange(victim);
+    };
     // The marks. The Eye's phase: the skull on the Eye. The body's phase: the cross on a Giant Eye Tentacle (its beam
     // chains like the Eye's), the skull on C'Thun while his carapace is off, else on a Giant Claw Tentacle (else a Claw
     // Tentacle). The Eye Tentacles, eight at a time on a ring of 28 to 30 yd around the Eye, each casting Mind Flay on
@@ -6043,6 +6614,7 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
         // Each Giant Claw Tentacle gets a tank of its own, the nearest one free (two and three claws stood up at once,
         // all tanks on the skull's, and the others killed 17 of a try, 2026-11-25).
         std::unordered_set<Player*> clawTanks;
+        clawOfTank.clear();
         if (bodyPhase)
         {
             std::list<Creature*> claws;
@@ -6052,13 +6624,53 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
                 if (!claw->IsAlive() || claw->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE))
                     continue;
                 Player* tank = nullptr;
+                ObjectGuid& kept = run.cthunClawTank[claw->GetGUID()];
                 for (Player* member : dealers)
                     if (roleOf(member) == DungeonRole::Tank && !clawTanks.count(member) &&
-                        (!tank || member->GetExactDist(claw) < tank->GetExactDist(claw)))
+                        (!tank || member->GetGUID() == kept || (tank->GetGUID() != kept &&
+                            member->GetExactDist(claw) < tank->GetExactDist(claw))))
                         tank = member;
                 if (!tank)
                     break;
                 clawTanks.insert(tank);
+                clawOfTank[tank->GetGUID()] = claw;
+                kept = tank->GetGUID();
+                // It came up under somebody: the tank takes that place and gives its own for it, so the member under
+                // attack walks out of the claw's reach at once and everybody stays 13.5 yd apart for the beams.
+                {
+                    auto const fromClaw = [&](std::pair<float, float> const& slot)
+                    {
+                        return std::hypot(center->GetPositionX() + slot.first * std::cos(slot.second) - claw->GetPositionX(),
+                            center->GetPositionY() + slot.first * std::sin(slot.second) - claw->GetPositionY());
+                    };
+                    auto const own = run.cthunSlot.find(tank->GetGUID());
+                    if (own != run.cthunSlot.end() && fromClaw(own->second) > 9.0f)
+                    {
+                        auto other = run.cthunSlot.end();
+                        for (auto itr = run.cthunSlot.begin(); itr != run.cthunSlot.end(); ++itr)
+                            if (itr != own && fromClaw(itr->second) < 9.0f &&
+                                (other == run.cthunSlot.end() || fromClaw(itr->second) < fromClaw(other->second)))
+                                other = itr;
+                        if (other != run.cthunSlot.end())
+                        {
+                            run.cthunTankHome.emplace(tank->GetGUID(), own->second);
+                            std::swap(own->second, other->second);
+                            Player* gave = ObjectAccessor::FindPlayer(other->first);
+                            LOG_INFO(ActivityLog, "activity: {} takes a Giant Claw Tentacle in {} and {}'s place there", tank->GetName(),
+                                raid, gave ? gave->GetName() : std::string("nobody"));
+                        }
+                    }
+                }
+                if (claw->GetVictim() != tank && tank->GetExactDist(claw) < 28.0f + claw->GetCombatReach() && !tank->HasUnitState(UNIT_STATE_JUMPING) &&
+                    tank->GetPositionZ() < center->GetPositionZ() + 4.0f)
+                    CastFirstOf(tank, claw, { "taunt", "growl", "hand of reckoning", "dark command" });
+                // (Its Rupture throws the tank beside it away: another one takes its three seconds.)
+                else if (!heldByTank(claw) && claw->GetVictim() != tank && !(claw->GetVictim() && claw->GetVictim()->IsPlayer() &&
+                    roleOf(claw->GetVictim()->ToPlayer()) == DungeonRole::Tank))
+                    for (Player* member : dealers)
+                        if (member != tank && roleOf(member) == DungeonRole::Tank && member->GetExactDist(claw) < 28.0f + claw->GetCombatReach() &&
+                            CastFirstOf(member, claw, { "taunt", "growl", "hand of reckoning", "dark command" }))
+                            break;
                 if (skull && claw->GetGUID() == skull->GetGUID())
                     BotDriver::SetRti(tank, "skull");
                 else if (giantClaw && claw->GetGUID() == giantClaw->GetGUID())
@@ -6071,21 +6683,77 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
                 }
             }
         }
+        // A tank whose claw is dead goes back to its own quarter (whoever has that place now takes the claw's).
+        for (auto itr = run.cthunTankHome.begin(); itr != run.cthunTankHome.end();)
+        {
+            auto const own = run.cthunSlot.find(itr->first);
+            if (clawOfTank.count(itr->first) || own == run.cthunSlot.end())
+            {
+                ++itr;
+                continue;
+            }
+            for (auto& [guid, slot] : run.cthunSlot)
+                if (guid != itr->first && slot == itr->second)
+                {
+                    std::swap(slot, own->second);
+                    break;
+                }
+            itr = run.cthunTankHome.erase(itr);
+        }
+        // A Claw Tentacle (1500 health) is shot by the two casters nearest to it: left to whom it holds, up to eight of
+        // them stood in the room at once.
+        std::unordered_set<Player*> clawShooters;
+        {
+            std::list<Creature*> claws;
+            center->GetCreatureListWithEntryInGrid(claws, ClawEntry, 120.0f);
+            for (Creature* claw : claws)
+            {
+                if (!claw->IsAlive() || claw->GetPositionZ() < 0.0f || claw->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE))
+                    continue;
+                for (int shooter = 0; shooter < 2; ++shooter)
+                {
+                    Player* pick = nullptr;
+                    for (Player* member : dealers)
+                        // (No hunter with the claw at its feet: too close for a shot, its AI ran from it and out of its place.)
+                        if (!BotDriver::FightsInMelee(member) && !clawShooters.count(member) && member->GetExactDist(claw) < 30.0f &&
+                            (member->getClass() != CLASS_HUNTER || member->GetExactDist(claw) > 9.0f) &&
+                            (!pick || (member->GetVictim() == claw) > (pick->GetVictim() == claw) ||
+                                ((member->GetVictim() == claw) == (pick->GetVictim() == claw) && member->GetExactDist(claw) < pick->GetExactDist(claw))))
+                            pick = member;
+                    if (!pick)
+                        break;
+                    clawShooters.insert(pick);
+                    BotDriver::SetRti(pick, "none");
+                    if (pick->GetVictim() != claw)
+                        BotDriver::Attack(pick, claw, false);
+                }
+            }
+        }
         for (Player* member : dealers)
         {
-            if (clawTanks.count(member))
+            if (clawTanks.count(member) || clawShooters.count(member))
                 continue;
+            // (The melee on a Giant Claw Tentacle only while a tank holds it.)
+            if (skull && skull->GetEntry() == GiantClawEntry && BotDriver::FightsInMelee(member) && !heldByTank(skull))
+            {
+                if (member->GetVictim() == skull)
+                    member->AttackStop();
+                BotDriver::SetRti(member, "none");
+                continue;
+            }
             // The Giant Eye Tentacle in its reach first (a beam every 2.1 s that jumps: 20 of a try's deaths while it
             // lived a minute, the raid on the Eye Tentacles), then the Eye Tentacles (2300 health each, a Mind Flay of
             // 750 a second), then the skull.
             float const reach = reachOf(member);
+            bool const inMelee = BotDriver::FightsInMelee(member);
             // (The cross from 40 yd off, as far as its edge: Giant Eye Tentacles stood a minute at 86 % with nobody in
             // reach of their middles, 25 of a try dead to their beams, 2026-11-25. Who goes for it is let off its place
             // until it is within 28 yd, below.)
             // (Only from its place, as far as the Giant Eye Tentacle's edge: casters sent to it from farther off walked to
             // it in a line, 6 yd apart, and its beam took four of them at once, 2026-11-25.)
-            char const* best = cross && (BotDriver::FightsInMelee(member) ? member->GetExactDist(cross) < reach :
-                member->GetDistance(cross) < 30.0f) ? "cross" : nullptr;
+            char const* best = cross && (inMelee ? member->IsWithinMeleeRange(cross) : member->GetDistance(cross) < 30.0f) ?
+                "cross" : nullptr;
+            Unit* goal = best ? cross : nullptr;
             float bestAt = reach;
             bool const onCross = best != nullptr;
             for (uint8 icon = 0; icon < icons && !onCross; ++icon)
@@ -6093,10 +6761,231 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
                 {
                     bestAt = member->GetExactDist(marked[icon]);
                     best = IconNames[icon];
+                    goal = marked[icon];
                 }
             if (!best)
+            {
                 best = "skull";
+                goal = skull;
+            }
             BotDriver::SetRti(member, best);
+            // Nobody on C'Thun in his carapace (nothing hurts him then) or on a tentacle in his stomach from up here: 20 of
+            // 38 stood on them through a phase. Who has nothing in reach goes nearer to the Giant Claw Tentacle while no
+            // beam is due (the melee do anyway).
+            if (bodyPhase && goal && !(goal == body && !bodyWeak))
+            {
+                Unit* const victim = member->GetVictim();
+                if (victim != goal && (!victim || !victim->IsAlive() || (victim == body && !bodyWeak) || victim->GetEntry() == FleshEntry))
+                    BotDriver::Attack(member, goal, false);
+                if (!inMelee && goal == skull && goal->GetEntry() == GiantClawEntry && member->GetDistance(goal) > 27.0f)
+                    goNearer[member->GetGUID()] = goal;
+            }
+        }
+    }
+    // The Eye Beam of the Eye and of a Giant Eye Tentacle takes 2 s to cast and its caster looks at whom it hits: a
+    // Giant Eye Tentacle can be interrupted (a mage's Counterspell shuts its nature school for 8 s), one member per beam;
+    // the Eye cannot. Else whom it looks at gets a priest's Power Word: Shield.
+    {
+        constexpr uint32 BeamSpell = 26134, WeakenedSoul = 6788;
+        // The beam jumps 13 yd to the next one, half as strong again each time, and a Claw Tentacle's blow throws somebody
+        // among its neighbours every few seconds: ten of eleven dead in three fights (2026-12-26). The two seconds of its
+        // cast are enough for a step: whom it looks at goes where nobody is, and who still stands too close goes away
+        // from there.
+        constexpr float JumpYards = 14.5f;
+        auto clearOf = [&](Player* mark, float seconds)
+        {
+            std::vector<Player*> others;
+            bool alone = true;
+            // (Who has been thrown counts where it comes down: a hunter flew 17 yd to a paladin's feet while the beam was on
+            // a mage 14 yd off, and the beam went through both, 5386 on the paladin, 2026-12-26.)
+            auto placeOf = [](Player* who) -> std::pair<float, float>
+            {
+                if (who->IsFalling() && !who->movespline->Finalized())
+                {
+                    auto const end = who->movespline->FinalDestination();
+                    return { end.x, end.y };
+                }
+                return { who->GetPositionX(), who->GetPositionY() };
+            };
+            for (Player* member : group)
+                if (member != mark && member->IsAlive() && member->GetPositionZ() > 0.0f && member->GetMapId() == mark->GetMapId())
+                {
+                    others.push_back(member);
+                    auto const [ox, oy] = placeOf(member);
+                    alone = alone && mark->GetExactDist2d(ox, oy) > JumpYards - 0.7f && member->GetExactDist2d(mark) > JumpYards - 0.7f;
+                }
+            // Whom the beam looks at stays where it is until it is through, its AI too: two melee members set off for a
+            // Claw Tentacle beside a neighbour a moment before, and the beam jumped on, 3608, 4062 and 3320 (2026-12-26).
+            if (eyePhase && sGuildBotHolder.IsAIPlayed(mark->GetGUID()))
+            {
+                uint32 const holdMs = uint32(seconds * 1000.0f) + 150;
+                run.cthunStepAt[mark->GetGUID()] = std::max(run.cthunStepAt[mark->GetGUID()], now + holdMs);
+                if (BotDriver::FightsInMelee(mark) && roleOf(mark) != DungeonRole::Healer)
+                {
+                    BotDriver::PauseAI(mark, holdMs);
+                    if (alone && mark->isMoving() && !mark->IsFalling())
+                        mark->StopMoving();
+                }
+            }
+            if (alone || seconds < 0.2f)
+                return;
+            float const reach = std::clamp(seconds, 0.3f, 2.0f) * 6.5f;
+            auto stands = [&](Player* who, float x, float y)
+            {
+                float const ring = center->GetExactDist2d(x, y);
+                float const z = center->GetMap()->GetHeight(center->GetPhaseMask(), x, y, center->GetPositionZ() + 10.0f, true, 30.0f);
+                // (A priestess chose the foot of the wall four times, the ground guard refused each walk, she stood where she was and
+                // the beam went through four, 2026-12-27.)
+                return ring > 14.0f && ring < 50.0f && z > INVALID_HEIGHT && std::fabs(z - who->GetPositionZ()) < 4.0f &&
+                    (!sGuildBotHolder.IsAIPlayed(who->GetGUID()) || !sGroundGuard.WouldCancel(who, x, y, z));
+            };
+            auto go = [&](Player* who, float x, float y)
+            {
+                if (!sGuildBotHolder.IsAIPlayed(who->GetGUID()) || who->IsFalling() ||
+                    who->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_ROOT | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
+                    return;
+                BotDriver::PauseAI(who, BotDriver::FightsInMelee(who) ? std::max<uint32>(500, uint32(seconds * 1000.0f) + 150) : 500);
+                if (who->IsNonMeleeSpellCast(false, false, true))
+                    who->InterruptNonMeleeSpells(false);
+                float const z = center->GetMap()->GetHeight(center->GetPhaseMask(), x, y, center->GetPositionZ() + 10.0f, true, 30.0f);
+                who->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
+                // (Not back to its place before the beam is through: the mage above had stepped away and was back in time.)
+                run.cthunStepAt[who->GetGUID()] = now + std::max<uint32>(450, uint32(seconds * 1000.0f) + 150);
+            };
+            float markX = mark->GetPositionX(), markY = mark->GetPositionY(), bestClear = -1.0f;
+            if (sGuildBotHolder.IsAIPlayed(mark->GetGUID()) && !mark->IsFalling())
+                for (float const step : { 0.0f, 0.35f, 0.7f, 1.0f })
+                {
+                    for (int i = 0; i < (step > 0.0f ? 16 : 1); ++i)
+                    {
+                        float const angle = float(M_PI) / 8.0f * float(i);
+                        float const x = mark->GetPositionX() + step * reach * std::cos(angle), y = mark->GetPositionY() + step * reach * std::sin(angle);
+                        float clear = 99.0f;
+                        for (Player* other : others)
+                        {
+                            auto const [ox, oy] = placeOf(other);
+                            clear = std::min({ clear, other->GetExactDist2d(x, y), std::hypot(ox - x, oy - y) });
+                        }
+                        if (clear > bestClear + 0.5f && (step == 0.0f || stands(mark, x, y)))
+                        {
+                            bestClear = clear;
+                            markX = x;
+                            markY = y;
+                        }
+                    }
+                    if (bestClear >= JumpYards)
+                        break;
+                }
+            if (mark->GetExactDist2d(markX, markY) > 0.5f)
+                go(mark, markX, markY);
+            for (Player* other : others)
+                if (float const off = other->GetExactDist2d(markX, markY); off < JumpYards)
+                {
+                    float bestX = 0.0f, bestY = 0.0f, bestScore = -1.0f;
+                    for (int i = 0; i < 16; ++i)
+                    {
+                        float const angle = float(M_PI) / 8.0f * float(i), step = std::min(reach, JumpYards + 1.0f - off + 3.0f);
+                        float const x = other->GetPositionX() + step * std::cos(angle), y = other->GetPositionY() + step * std::sin(angle);
+                        float const score = std::hypot(x - markX, y - markY);
+                        if (score > bestScore && stands(other, x, y))
+                        {
+                            bestScore = score;
+                            bestX = x;
+                            bestY = y;
+                        }
+                    }
+                    if (bestScore > off)
+                        go(other, bestX, bestY);
+                }
+            // Somebody in the air cannot step aside: when it comes down between the mark and others, those go away from it, for the
+            // beam takes half as much again with each jump and the third one hardly lives through it.
+            for (Player* link : others)
+            {
+                if (!link->IsFalling())
+                    continue;
+                auto const [linkX, linkY] = placeOf(link);
+                if (std::hypot(linkX - markX, linkY - markY) >= JumpYards)
+                    continue;
+                for (Player* next : others)
+                {
+                    float const off = next->GetExactDist2d(linkX, linkY);
+                    if (next == link || off >= JumpYards || next->GetExactDist2d(markX, markY) < JumpYards)
+                        continue;
+                    float bestX = 0.0f, bestY = 0.0f, bestScore = off;
+                    for (int i = 0; i < 16; ++i)
+                    {
+                        float const angle = float(M_PI) / 8.0f * float(i), step = std::min(reach, JumpYards + 1.0f - off + 3.0f);
+                        float const x = next->GetPositionX() + step * std::cos(angle), y = next->GetPositionY() + step * std::sin(angle);
+                        float const score = std::hypot(x - linkX, y - linkY);
+                        if (score > bestScore && std::hypot(x - markX, y - markY) >= JumpYards && stands(next, x, y))
+                        {
+                            bestScore = score;
+                            bestX = x;
+                            bestY = y;
+                        }
+                    }
+                    if (bestScore > off)
+                        go(next, bestX, bestY);
+                }
+            }
+        };
+        std::list<Creature*> beamers;
+        if (eyePhase)
+            beamers.push_back(eye);
+        else
+            center->GetCreatureListWithEntryInGrid(beamers, GiantEyeEntry, 120.0f);
+        for (Creature* beamer : beamers)
+        {
+            Spell* cast = beamer->IsAlive() ? beamer->GetCurrentSpell(CURRENT_GENERIC_SPELL) : nullptr;
+            if (!cast || cast->GetSpellInfo()->Id != BeamSpell || cast->getState() != SPELL_STATE_PREPARING)
+                continue;
+            bool stopped = false;
+            if (!eyePhase)
+                for (uint8 kind = 0; kind < 3 && !stopped; ++kind)
+                    for (Player* member : group)
+                    {
+                        if (!member->IsAlive() || member->GetPositionZ() < 0.0f || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
+                            member->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
+                            continue;
+                        uint8 const cls = member->getClass();
+                        bool const fits = kind == 0 ? cls == CLASS_MAGE : kind == 1 ? cls == CLASS_SHAMAN :
+                            cls == CLASS_ROGUE || cls == CLASS_WARRIOR || cls == CLASS_DEATH_KNIGHT;
+                        if (!fits || member->GetDistance(beamer) > (kind == 0 ? 30.0f : kind == 1 ? 25.0f : 5.0f))
+                            continue;
+                        char const* const way = cls == CLASS_MAGE ? "counterspell" : cls == CLASS_SHAMAN ? "wind shear" :
+                            cls == CLASS_ROGUE ? "kick" : cls == CLASS_WARRIOR ? "shield bash" : "mind freeze";
+                        uint32 const spellId = BotDriver::SpellIdByName(member, way);
+                        if (!spellId || !member->HasSpell(spellId) || member->HasSpellCooldown(spellId))
+                            continue;
+                        if (member->IsNonMeleeSpellCast(false, false, true) && roleOf(member) != DungeonRole::Healer)
+                            member->InterruptNonMeleeSpells(false);
+                        if (!member->HasInArc(float(M_PI) / 2.0f, beamer))
+                            member->SetFacingToObject(beamer);
+                        if (member->CastSpell(beamer, spellId, false) != SPELL_CAST_OK)
+                            continue;
+                        LOG_INFO(ActivityLog, "activity: {} interrupts the Eye Beam of a Giant Eye Tentacle in {} with {}", member->GetName(),
+                            raid, way);
+                        stopped = true;
+                        break;
+                    }
+            Unit* mark = cast->m_targets.GetUnitTarget();
+            if (stopped || !mark || !mark->IsPlayer() || !mark->IsAlive())
+                continue;
+            clearOf(mark->ToPlayer(), float(std::max<int32>(cast->GetCastTimeRemaining(), 0)) / 1000.0f);
+            if (mark->HasAura(WeakenedSoul))
+                continue;
+            // (The beam takes up to 3375 at once: for whom that is too much a priest drops its own cast, 2026-12-26.)
+            bool shielded = false;
+            for (bool const drop : { false, true })
+                for (Player* member : group)
+                    if (!shielded && (!drop || mark->GetHealth() < 3700) && member->IsAlive() && member->getClass() == CLASS_PRIEST &&
+                        member->GetPositionZ() > 0.0f && sGuildBotHolder.IsAIPlayed(member->GetGUID()) &&
+                        (drop || !member->IsNonMeleeSpellCast(false, false, true)) && member->GetDistance(mark) < 40.0f)
+                    {
+                        if (drop)
+                            member->InterruptNonMeleeSpells(false);
+                        shielded = CastFirstOf(member, mark, { "power word: shield" });
+                    }
         }
     }
     // The body's phase in the log: his carapace off and on again, his health every 30 s.
@@ -6293,9 +7182,14 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
             // before its exit, the acid still on them; with 60 % those inside took 15 s each and the second tentacle
             // lived on, 2026-11-24.)
             DungeonRole const role = roleOf(member);
-            // (A warlock pays its Life Taps with health: out below 35 % instead; they left at 32 % and 3 stacks.)
-            float const outBelow = member->getClass() == CLASS_WARLOCK ? 35.0f : 55.0f;
-            bool leave = stacks >= 6 || member->GetHealthPct() < outBelow || !flesh || role == DungeonRole::Tank;
+            // Out in time by what the way costs: the acid ticks every 5 s for 150 a stack, the exit takes 4 s and the way
+            // there; in a Flesh Tentacle's reach its blows on top (five of a try died on the way at 6 and 7 stacks). Whom
+            // a healer in there keeps up stays as far as ten stacks.
+            bool const meleeInside = BotDriver::FightsInMelee(member) && role != DungeonRole::Healer;
+            float const toExit = member->GetExactDist2d(ExitX, ExitY);
+            float const ticks = std::ceil((4.0f + toExit / 7.0f) / 5.0f) + 1.0f;
+            float const need = ticks * 150.0f * (float(stacks) + 1.5f) + 300.0f + (meleeInside ? 1200.0f : 0.0f);
+            bool leave = stacks >= 10 || (stacks && float(member->GetHealth()) < need) || !flesh || role == DungeonRole::Tank;
             if (!leave && role == DungeonRole::Healer)
             {
                 // (While a damage dealer is inside with it, hurt or not: the acid takes them down fast, and with the
@@ -6311,6 +7205,13 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
                 {
                     if (member->GetVictim())
                         member->AttackStop();
+                    if (member->GetExactDist2d(ExitX, ExitY) > 9.0f)
+                    {
+                        BotDriver::PauseAI(member, 1200);
+                        member->GetMotionMaster()->MovePoint(0, ExitX, ExitY, ExitZ, FORCED_MOVEMENT_RUN, 0.0f, 0.0f, false);
+                        at = now + 1000;
+                        continue;
+                    }
                     at = now + 1500;
                     continue;
                 }
@@ -6347,7 +7248,28 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
                 }
                 continue;
             }
+            // Straight to its place in there: the casters beside the exit, 19.5 yd from the tentacle and out of its blows
+            // (its reach is 15 yd and the member's own), the melee 12 yd from it on the exit's side. (Their AI has no navmesh in the stomach: it took up to 20 s of
+            // the 30 there for the way and stood the casters in the tentacle's middle.)
+            {
+                float const fx = flesh->GetPositionX(), fy = flesh->GetPositionY();
+                float const away = std::max(std::hypot(fx - ExitX, fy - ExitY), 1.0f);
+                float const ux = (fx - ExitX) / away, uy = (fy - ExitY) / away;
+                float const side = (float(member->GetGUID().GetCounter() % 5) - 2.0f) * (meleeInside ? 0.8f : 1.6f);
+                float const along = meleeInside ? away - 12.0f : std::min(5.5f, away - 19.5f);
+                float const sx = ExitX + ux * along - uy * side, sy = ExitY + uy * along + ux * side;
+                float const sz = ExitZ + (flesh->GetPositionZ() - ExitZ) * along / away;
+                if (member->GetExactDist2d(sx, sy) > (meleeInside ? 2.5f : 4.0f))
+                {
+                    BotDriver::PauseAI(member, 1200);
+                    member->GetMotionMaster()->MovePoint(0, sx, sy, sz, FORCED_MOVEMENT_RUN, 0.0f, 0.0f, false);
+                    at = now + 1000;
+                    continue;
+                }
+            }
             BotDriver::SetRti(member, "square");
+            if (!member->HasInArc(float(M_PI) / 2.0f, flesh))
+                member->SetFacingToObject(flesh);
             if (member->GetVictim() != flesh)
                 BotDriver::Attack(member, flesh, false);
             at = now + 1500;
@@ -6374,9 +7296,45 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
                 WorldPacket packet(CMSG_AREATRIGGER, 4);
                 packet << uint32(4036);
                 member->GetSession()->HandleAreaTriggerOpcode(packet);
-                at = now + 1500;
+                // He throws a player 50 yd out and once. The knockback of a member that is played by the server found no
+                // way from up there (7 yd above the floor, off the navmesh) and left it where it was, to be spat out
+                // again every 1.5 s, up to nine times 750 (eleven of a try's 24 deaths). The same throw, 10 yd a second
+                // to the outer ring, on the side it faces as it falls: its place's.
+                if (member->IsAlive())
+                {
+                    constexpr float ThrowYards = 44.5f, ThrowSpeed = 10.1f;
+                    float x, y, z;
+                    ringPoint(ThrowYards, angle, x, y, z);
+                    uint32 const flight = uint32(member->GetExactDist2d(x, y) / ThrowSpeed * 1000.0f);
+                    member->StopMoving();
+                    member->GetMotionMaster()->Clear();
+                    member->GetMotionMaster()->MoveJump(x, y, z, ThrowSpeed, 25.0f);
+                    BotDriver::PauseAI(member, flight + 100);
+                    at = now + flight + 100;
+                }
                 continue;
             }
+        bool const opening = eyePhase && getMSTimeDiff(run.cthunFightSince, now) < 18000;
+        if (opening && member->GetGUID() == run.cthunPuller && getMSTimeDiff(run.cthunFightSince, now) > 3000)
+            CastFirstOf(member, member, { "shield wall" });
+        // (The puller ahead of everybody, the raid after it and never within a beam's jump of it until its third beam: 9 yd
+        // behind it thirteen members had one jump through them, 26 of them another time.)
+        if (opening && member->GetGUID() != run.cthunPuller && getMSTimeDiff(run.cthunFightSince, now) < CthunPullerBeamsMs)
+        {
+            Player* const puller = ObjectAccessor::GetPlayer(*member, run.cthunPuller);
+            if (puller && puller->IsAlive() &&
+                (getMSTimeDiff(run.cthunFightSince, now) < 1500 || member->GetExactDist2d(puller) < CthunPullerYards))
+            {
+                BotDriver::PauseAI(member, 500);
+                if (member->isMoving())
+                {
+                    member->StopMoving();
+                    member->GetMotionMaster()->Clear();
+                }
+                at = now + 120;
+                continue;
+            }
+        }
         // Along its ring, never across it: a straight way to the far side runs through the Eye's middle, where its glare
         // hits whoever stands within its body whatever way it looks (14 of the 14 glare deaths of a try stood 2 to 6 yd
         // from its middle, the last hit 25000 to 39000 from Dark Glare, 2026-11-24), and over its line. A step of at most
@@ -6388,13 +7346,59 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
                 turn -= 2.0f * float(M_PI);
             return from + std::clamp(turn, -0.6f, 0.6f);
         };
+        // Whom a Giant Claw Tentacle attacks and who is no tank walks out of its reach (its size is 15 yd: it strikes as
+        // far as 18, twice for 3000 to 5000, from 3 s after it comes up) while its tank taunts it.
+        if (bodyPhase && !clawOfTank.count(member->GetGUID()))
+        {
+            Creature* onMe = nullptr;
+            for (Creature* claw : giantClaws)
+                if (member->GetExactDist2d(claw) < 19.0f && (claw->GetVictim() == member ||
+                    (roleOf(member) != DungeonRole::Tank && !heldByTank(claw))))
+                    onMe = claw;
+            bool tanked = false;
+            for (auto const& [tankGuid, claw] : clawOfTank)
+                tanked |= claw == onMe;
+            if (onMe && tanked)
+            {
+                float x, y, z;
+                ringPoint(radius, angle, x, y, z);
+                if (onMe->GetExactDist2d(x, y) < 19.0f)
+                {
+                    // Around him and away from the claw, on its own ring.
+                    float const clawAngle = center->GetAngle(onMe);
+                    float turn = Position::NormalizeOrientation(own - clawAngle);
+                    if (turn > float(M_PI))
+                        turn -= 2.0f * float(M_PI);
+                    float const ring = std::max(at2d, 17.0f);
+                    ringPoint(ring, clawAngle + (turn >= 0.0f ? 1.0f : -1.0f) * std::min(20.5f / ring, 2.4f), x, y, z);
+                }
+                BotDriver::PauseAI(member, 700);
+                member->AttackStop();
+                member->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
+                at = now + 400;
+                continue;
+            }
+        }
+        if (auto const mine = clawOfTank.find(member->GetGUID()); mine != clawOfTank.end() && !member->IsWithinMeleeRange(mine->second))
+        {
+            Position const spot = mine->second->GetNearPosition(1.5f, mine->second->GetRelativeAngle(member));
+            BotDriver::PauseAI(member, 600);
+            member->GetMotionMaster()->MovePoint(0, spot.GetPositionX(), spot.GetPositionY(), spot.GetPositionZ(), FORCED_MOVEMENT_RUN);
+            if (member->GetVictim() != mine->second)
+                BotDriver::Attack(member, mine->second, false);
+            at = now + 400;
+            continue;
+        }
         // Whom a Giant Claw Tentacle attacks stays within its melee reach (its place waits): sent back to its place
         // every time, it left the claw with nobody beside it, and the claw came up whole elsewhere; 28 of the raid on
         // one took it from 28 % to 9 % in a minute and it was at 100 % again, 2026-11-25.
+        // (Not while a tank is on its way to it: a warrior that had run out of its reach walked back in and was dead, with
+        // its tank thrown forty yards off by the claw's Rupture, 2026-12-26.)
         if (Creature* claw = [&]() -> Creature*
             {
                 for (Creature* candidate : giantClaws)
-                    if (candidate->GetVictim() == member)
+                    if (candidate->GetVictim() == member && std::none_of(clawOfTank.begin(), clawOfTank.end(), [&](auto const& entry)
+                        { return entry.second == candidate; }))
                         return candidate;
                 return nullptr;
             }())
@@ -6457,6 +7461,22 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
                 if (off > float(M_PI))
                     off -= 2.0f * float(M_PI);
                 move = std::fabs(off) * std::max(at2d, 1.0f) > 1.0f || std::fabs(at2d - keep) > 2.0f;
+                // (A heal that ends within a second and a half is cast to its end while the line is still a second and a
+                // half and more away: all set off at once every 5 s, four heals on a priest under a Mind Flay were cut at
+                // each step, and she died with nobody's heal come through, 2026-12-26.)
+                if (Spell* const heal = move ? member->GetCurrentSpell(CURRENT_GENERIC_SPELL) : nullptr;
+                    heal && heal->getState() == SPELL_STATE_PREPARING && heal->GetSpellInfo()->IsPositive() && heal->GetCastTimeRemaining() < 1500)
+                {
+                    float line = Position::NormalizeOrientation(own - run.glareAngle);
+                    if (line > float(M_PI))
+                        line = 2.0f * float(M_PI) - line;
+                    if (line > GlareBand(std::max(at2d, 1.0f)) + 0.2f)
+                    {
+                        BotDriver::PauseAI(member, 300);
+                        at = now + 200;
+                        continue;
+                    }
+                }
             }
             // Else it holds where it stands, at its ring's distance (its AI walked the melee in under the Eye).
             if (!move && at2d >= keep - 2.0f)
@@ -6474,14 +7494,17 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
         // two rogues that fought one on the melee ring died to the line, 2026-11-24.)
         // (In the Eye's phase only a tentacle at its own place: the melee went to Claw Tentacles that came up under
         // others, 12 yd off, and stood 11 to 12 yd apart when a beam came; it jumped through six, 2026-11-25.)
-        if (Unit* victim = member->GetVictim(); victim && (victim->GetEntry() == ClawEntry || victim->GetEntry() == GiantClawEntry) &&
+        if (Unit* victim = member->GetVictim(); victim && !opening && (victim->GetEntry() == ClawEntry || victim->GetEntry() == GiantClawEntry) &&
             member->GetExactDist2d(victim) < 12.0f)
         {
             float px, py, pz;
             ringPoint(radius, angle, px, py, pz);
             // (The body's phase the same: whom a Giant Claw Tentacle attacks stays at it, above, and a tank may go to it;
             // the others shoot it from their places. Who stood around the claws stood 8 yd apart when the beams came.)
-            if (victim->GetExactDist2d(px, py) < 6.0f || (bodyPhase && (roleOf(member) == DungeonRole::Tank || (!giantEyeUp && !eyeSoon))))
+            // (A tentacle at its own place it fights from there: a hunter that a claw had thrown 8 yd off stayed there
+            // beside it for half a minute, and the beam jumped from it to a mage 6 yd away, 2026-12-26.)
+            if ((victim->GetExactDist2d(px, py) < 6.0f && (bodyPhase || member->GetExactDist2d(px, py) < 2.5f)) ||
+                (bodyPhase && (roleOf(member) == DungeonRole::Tank || (!giantEyeUp && !eyeSoon))))
                 continue;
             if (BotDriver::FightsInMelee(member))
                 member->AttackStop();
@@ -6505,7 +7528,6 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
             angle = own;
         }
         // (Back to its place after a glare: around the ring too.)
-        bool const opening = eyePhase && getMSTimeDiff(run.cthunFightSince, now) < 18000;
         if (opening)
         {
             // Shortest chord from the ramp, routing only the far slots around
@@ -6528,6 +7550,31 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
         // While he is weakened and no Giant Eye Tentacle is up the outer ring steps in to 31 yd (from 44.5 yd he is out of
         // every caster's reach: his size is 1 yd, the Eye's 15).
         ringPoint(bodyWeak && !giantEyeUp && radius > 40.0f ? 31.0f : radius, angle, x, y, z);
+        // (A caster with nothing in reach of its place: 26 yd from the edge of the Giant Claw Tentacle, back in time for
+        // the next Giant Eye Tentacle.)
+        if (auto const nearer = goNearer.find(member->GetGUID()); nearer != goNearer.end() && meleeFree && !bodyWeak)
+        {
+            Unit* const goal = nearer->second;
+            float const wanted = 26.0f + goal->GetCombatReach();
+            float const off = goal->GetAngle(member);
+            float const gx = goal->GetPositionX() + wanted * std::cos(off), gy = goal->GetPositionY() + wanted * std::sin(off);
+            float const ring = std::hypot(gx - center->GetPositionX(), gy - center->GetPositionY());
+            if (ring > 13.0f && ring < 46.0f)
+                ringPoint(ring, std::atan2(gy - center->GetPositionY(), gx - center->GetPositionX()), x, y, z);
+        }
+        // Out of a Giant Claw Tentacle's reach, whoever it hits now: it swallowed or lost its tank and killed a healer whose
+        // place was 13 yd from it at once, 2026-12-26.
+        if (bodyPhase && (!BotDriver::FightsInMelee(member) || roleOf(member) == DungeonRole::Healer))
+            for (Creature* claw : giantClaws)
+                if (claw->GetExactDist2d(x, y) < 19.5f)
+                {
+                    float const clawAngle = center->GetAngle(claw), ring = std::max(center->GetExactDist2d(x, y), 17.0f);
+                    float turn = Position::NormalizeOrientation(std::atan2(y - center->GetPositionY(), x - center->GetPositionX()) - clawAngle);
+                    if (turn > float(M_PI))
+                        turn -= 2.0f * float(M_PI);
+                    float const chord = std::min(20.5f / (2.0f * ring), 1.0f);
+                    ringPoint(ring, clawAngle + (turn >= 0.0f ? 1.0f : -1.0f) * 2.0f * std::asin(chord), x, y, z);
+                }
         // In the Eye's phase a melee fighter on an outer ring cannot reach the Eye: it holds its place and fights only a
         // tentacle that comes up beside it (its AI walked it in to the Eye, among the others, and the beams jumped
         // through them). Everybody keeps within 2 yd of its place, looked at twice a second.
@@ -6536,7 +7583,7 @@ void OrderService::StepRaidCthun(BotRuntime::DungeonRun& run, std::vector<Player
         {
             Creature* tentacleNear = nullptr;
             for (uint32 entry : { ClawEntry, EyeTentacleEntry, GiantClawEntry, GiantEyeEntry })
-                if (Creature* tentacle = member->FindNearestCreature(entry, 10.0f, true); tentacle && tentacle->GetExactDist2d(x, y) < 10.0f &&
+                if (Creature* tentacle = member->FindNearestCreature(entry, 10.0f, true); tentacle && tentacle->GetExactDist2d(x, y) < 6.0f &&
                     (!tentacleNear || member->GetExactDist(tentacle) < member->GetExactDist(tentacleNear)))
                     tentacleNear = tentacle;
             if (tentacleNear)
@@ -6954,7 +8001,8 @@ void OrderService::StepRaidAddTanks(BotRuntime::DungeonRun& run, std::vector<Pla
     {
         for (Creature* b : bosses)
         {
-            if (b->IsFlying() || b->GetEntry() == 15370 || (b->GetEntry() == 15516 && b->HasAura(26083)))
+            if (b->IsFlying() || b->GetEntry() == 15370 || (b->GetEntry() == 15263 && run.skeram.since) ||
+                (run.trio.since && (b->GetEntry() == 15511 || b->GetEntry() == 15543 || b->GetEntry() == 15544)) || (b->GetEntry() == 15516 && b->HasAura(26083)))
                 continue;
             Player* victim = b->GetVictim() ? b->GetVictim()->ToPlayer() : nullptr;
             if (!victim || std::find(group.begin(), group.end(), victim) == group.end())
@@ -7018,16 +8066,20 @@ void OrderService::StepRaidAddTanks(BotRuntime::DungeonRun& run, std::vector<Pla
     for (Creature* add : fight)
     {
         if (add->IsDungeonBoss() || !add->IsAlive() || IsFastRespawnFodder(add) || isStationaryTotemOrWard(add) ||
-            IsUntankableRaidNpc(add))
+            IsUntankableRaidNpc(add) || run.fankriss.worms.count(add->GetGUID()))
             continue;
         // Skip Sartura's Royal Guard while actively Whirlwinding (26038 resets threat every 2-7 s); the instant
         // Whirlwind ends (boss_sartura.cpp:220 ResetAllThreat), off-tanks immediately taunt-reclaim it.
         if (add->GetEntry() == 15984 && add->HasAura(26038))
             continue;
-        Player* victim = add->GetVictim() ? add->GetVictim()->ToPlayer() : nullptr;
-        if (!victim || std::find(group.begin(), group.end(), victim) == group.end())
+        // (One that strikes a totem or a pet is as loose as one on a healer: three Anubisath Sentinels broke a Cleansing Totem,
+        // and a mage was the next they knew, dead in a second and a half, 2026-12-27.)
+        Unit* const struck = add->GetVictim();
+        Player* const victim = struck ? struck->ToPlayer() : nullptr;
+        Player* const whose = struck ? struck->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+        if (!whose || std::find(group.begin(), group.end(), whose) == group.end())
             continue;
-        bool const onTank = isTank(victim);
+        bool const onTank = victim && isTank(victim);
         if (add->GetEntry() == 12460 && run.wyrmTanks.count(add->GetGUID()))
             continue;
         if (auto const it = ragerTank.find(add); it != ragerTank.end())
@@ -7060,7 +8112,7 @@ void OrderService::StepRaidAddTanks(BotRuntime::DungeonRun& run, std::vector<Pla
         // A tank holding two Wyrmguards cannot separate their Stomps.
         // Preserve existing one-to-one pairs when the first guard dies.
         bool const wyrmguard = add->GetEntry() == 12460;
-        uint32 const tankLimit = bossesHeld[victim] > 0 ? 0u : ((separateHound || wyrmguard) ? 1u : isOnyWhelp ? 8u : 2u);
+        uint32 const tankLimit = onTank && bossesHeld[victim] > 0 ? 0u : ((separateHound || wyrmguard) ? 1u : isOnyWhelp ? 8u : 2u);
         if (onTank && adds[victim] <= tankLimit)
             continue;
         float const pickReach = onTank ? TauntYards : 45.0f;
@@ -7105,7 +8157,7 @@ void OrderService::StepRaidAddTanks(BotRuntime::DungeonRun& run, std::vector<Pla
             run.burstLogged.insert(key);
             LOG_INFO(ActivityLog, "activity: the raid in {} spreads {} over its tanks: {} {} {} (level {}) off {}", raid,
                 boss ? Acore::StringFormat("the adds of {}", boss->GetName()) : std::string("a trash pack"),
-                pick->GetName(), taunted ? "taunts" : "takes", add->GetName(), uint32(add->GetLevel()), victim->GetName());
+                pick->GetName(), taunted ? "taunts" : "takes", add->GetName(), uint32(add->GetLevel()), struck->GetName());
         }
     }
 }
@@ -7120,8 +8172,7 @@ void OrderService::StepRaidTankSwap(BotRuntime::DungeonRun& run, std::vector<Pla
         { 15348, 25646, 5, 1 },  // Kurinnaxx (Ruins of Ahn'Qiraj): Mortal Wound
         { 15510, 25646, 5, 1 },  // Fankriss the Unyielding (Temple of Ahn'Qiraj): the same Mortal Wound
         { 14601, 23340, 1, 0 },  // Ebonroc (Blackwing Lair): Shadow of Ebonroc (immediate taunt off or he heals 25k/hit)
-        { 15932, 25646, 5, 1 },  // Gluth (Naxxramas): Mortal Wound (10-man / Classic)
-        { 15932, 54378, 5, 1 },  // Gluth (Naxxramas): Mortal Wound (alt ID)
+        // (Gluth: StepRaidGluth. This rule gave him to a tank among his zombies, 35 yd off, and he ate four, 2026-12-27.)
     };
     uint32 const now = std::max<uint32>(getMSTime(), 1);
     if (run.tankSwapAt && getMSTimeDiff(run.tankSwapAt, now) < 6 * IN_MILLISECONDS)
@@ -8036,7 +9087,8 @@ void OrderService::StepRaidMechanics(BotRuntime::DungeonRun& run, std::vector<Pl
     //       immediately to break active Fear / UNIT_STATE_FLEEING.
     {
         constexpr uint32 TremorTotemSpell = 8143, TremorTotemNpc = 5913, FearWardSpell = 6346, BerserkerRageSpell = 18499;
-        static constexpr uint32 FearBosses[] = { 11982u, 11583u, 15543u, 15932u };
+        // (The Anubisath Warder of the Temple too: HoldQirajiLine times its tanks' Berserker Rage.)
+        static constexpr uint32 FearBosses[] = { 11982u, 11583u, 15543u, 15932u, 15311u };
         Creature* fearBoss = nullptr;
         for (uint32 entry : FearBosses)
         {
@@ -8082,6 +9134,16 @@ void OrderService::StepRaidMechanics(BotRuntime::DungeonRun& run, std::vector<Pl
                 return a->GetDistance(fearBoss) < b->GetDistance(fearBoss);
             });
             wardTanks.insert(wardTanks.end(), otherTanks.begin(), otherTanks.end());
+            // (A Warder: the tank that keeps it, nobody else. Three wards went to tanks its fear never reached, the keeper had
+            // none for the second fear and ran out of its healers' sight, 2026-12-26. StepQirajiPatrols casts the first one.)
+            if (fearBoss->GetEntry() == 15311)
+            {
+                Player* keeper = run.warderKeeper.tank ? ObjectAccessor::FindConnectedPlayer(run.warderKeeper.tank) : nullptr;
+                if (!inFight || run.qiraji.roots)
+                    wardTanks.clear();
+                else if (keeper && keeper->IsAlive() && keeper->FindMap() == fearBoss->FindMap())
+                    wardTanks = { keeper };
+            }
             Player* const primaryTank = wardTanks.empty() ? nullptr : wardTanks.front();
 
             for (Player* member : group)
@@ -8101,7 +9163,7 @@ void OrderService::StepRaidMechanics(BotRuntime::DungeonRun& run, std::vector<Pl
                     bool const isTank = member == primaryTank || isRaidTank(member);
                 // Spending Rage on cooldown left the tank unprotected for
                 // the next Roar, sometimes one global before Shadow Flame.
-                bool const nef = fearBoss->GetEntry() == 11583;
+                bool const nef = fearBoss->GetEntry() == 11583 || fearBoss->GetEntry() == 15311;
                 if (feared || (bossCastingFear && (!nef || !member->HasAura(FearWardSpell))) || (isTank && !nef))
                     {
                         if (member->CastSpell(member, BerserkerRageSpell, false) == SPELL_CAST_OK &&
@@ -9819,7 +10881,9 @@ void OrderService::StepRaidBuru(BotRuntime::DungeonRun& run, std::vector<Player*
 // the normal raid step. Run the dispel check on the quarter-second pass.
 void OrderService::StepRaidCatalyst(BotRuntime::DungeonRun& run, Player* anchor, std::vector<Player*> const& group)
 {
-    constexpr uint32 CatalystSpell = 25187;
+    // (The Vekniss Wasps and Stingers of the Temple do the same with stronger spells.)
+    bool const temple = anchor->GetMapId() == 531;
+    uint32 const CatalystSpell = temple ? 26078 : 25187;
     // Proactive immediate poison cleanse on any raider carrying Hive'Zara Catalyst (25187).
     // Charge prefers poisoned targets within 20 yd. A melee
     // raider in the charge circle cannot wait behind a ranged
@@ -9829,7 +10893,7 @@ void OrderService::StepRaidCatalyst(BotRuntime::DungeonRun& run, Player* anchor,
         if (member->IsAlive() && SameInstance(anchor, member) && member->HasAura(CatalystSpell))
             poisoned.push_back(member);
     std::list<Creature*> stingers;
-    anchor->GetCreatureListWithEntryInGrid(stingers, 15327, 85.0f);
+    anchor->GetCreatureListWithEntryInGrid(stingers, temple ? 15235 : 15327, 85.0f);
     stingers.remove_if([](Creature const* c) { return !c->IsAlive() || !c->IsInCombat(); });
     auto exposed = [&](Player const* member)
     {
@@ -9959,8 +11023,8 @@ void OrderService::StepRaidCatalyst(BotRuntime::DungeonRun& run, Player* anchor,
                 if (!run.burstLogged.count(CatalystSpell))
                 {
                     run.burstLogged.insert(CatalystSpell);
-                    LOG_INFO(ActivityLog, "activity: {} casts against Hive'Zara Catalyst on {} in the Ruins",
-                        helper->GetName(), victim->GetName());
+                    LOG_INFO(ActivityLog, "activity: {} casts against {} Catalyst on {} in the {}",
+                        helper->GetName(), temple ? "Vekniss" : "Hive'Zara", victim->GetName(), temple ? "Temple" : "Ruins");
                 }
                 break;
             }
@@ -10057,7 +11121,9 @@ void OrderService::StepRaidAq20(BotRuntime::DungeonRun& run, std::vector<Player*
                     if (gz <= INVALID_HEIGHT || std::fabs(gz - anub->GetPositionZ()) > 6.0f)
                         continue;
                     cand.m_positionZ = gz;
+                    // (Not up onto the rocks beside the hall: whoever stood there had a bad way out when it burst.)
                     if (nearPlague(cand.GetPositionX(), cand.GetPositionY(), gz) ||
+                        !GroundGuard::HasGroundAt(member, cand.GetPositionX(), cand.GetPositionY(), gz) ||
                         sGroundGuard.WouldCancel(member, cand.GetPositionX(), cand.GetPositionY(), gz))
                         continue;
                     bestSpot = cand;
@@ -10159,7 +11225,11 @@ void OrderService::StepRaidAq20(BotRuntime::DungeonRun& run, std::vector<Player*
                 {
                     if (!member->IsAlive() || member == stackAnchor || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
                         hasPlague(member) || member->HasUnitState(UNIT_STATE_CONTROLLED) ||
-                        roleOf(member) == DungeonRole::Tank || member->GetExactDist2d(anub) > 45.0f)
+                        member->GetExactDist2d(anub) > 45.0f)
+                        continue;
+                    // (A tank that holds nothing stacks like everybody: one waited 14 yd off for its turn and took a whole
+                    // Meteor alone, 10916, 2026-12-26.)
+                    if (roleOf(member) == DungeonRole::Tank && (guardian || IsHoldingCombatTarget(member)))
                         continue;
                     uint32 alliesNear = 0;
                     for (Player* other : group)
@@ -10209,8 +11279,11 @@ void OrderService::StepRaidAq20(BotRuntime::DungeonRun& run, std::vector<Player*
                 continue;
             // At full mana Moam ends Stone Form and erupts immediately,
             // even while the Mana Fiends are still casting their bursts.
-            uint32 const pct = cand->GetPower(POWER_MANA) * 100 / cand->GetMaxPower(POWER_MANA);
-            uint32 const minPct = drainEntry == 15338u ? 15u : 10u;
+            uint32 pct = cand->GetPower(POWER_MANA) * 100 / cand->GetMaxPower(POWER_MANA);
+            uint32 const minPct = drainEntry == 15338u ? 15u : drainEntry == 15312u ? 1u : 10u;
+            // (Of two Nullifiers the one that nobody hits yet: the skull dies before its bar is full.)
+            if (drainEntry == 15312u && pct >= minPct && pct < 85u && cand->GetGUID() == run.skull)
+                pct = minPct;
             if (pct >= minPct && (!manaTarget || pct > bestManaPct))
             {
                 manaTarget = cand;
@@ -10345,7 +11418,6 @@ void OrderService::StepRaidAq20(BotRuntime::DungeonRun& run, std::vector<Player*
     }
 
     // AQ40 specifics (map 531): The Prophet Skeram (15263) True Fulfillment (785) CC + split-clone tanking,
-    // and Battleguard Sartura (15516) / Royal Guard (15984) stun-lock rotation between Whirlwinds.
     if (anchor->GetMapId() == 531)
     {
         // A. The Prophet Skeram (15263): CC mind-controlled allies (True Fulfillment 785) with Polymorph / HoJ / Fear
@@ -10356,7 +11428,8 @@ void OrderService::StepRaidAq20(BotRuntime::DungeonRun& run, std::vector<Player*
         for (Creature* sk : skerams)
             if (sk->IsAlive() && sk->IsInCombat() && !sk->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE) && !sk->IsImmuneToPC())
                 liveSkerams.push_back(sk);
-        if (!liveSkerams.empty())
+        // (The Mindslayers of the tunnels control a member's mind too: Cause Insanity. Skeram's are held by StepRaidSkeram.)
+        if (!run.skeram.since)
         {
             for (Player* charmed : group)
             {
@@ -10386,9 +11459,9 @@ void OrderService::StepRaidAq20(BotRuntime::DungeonRun& run, std::vector<Player*
                         ccSpell = KnownRankOf(member, 853); // Hammer of Justice
                         maxRange = 10.0f;
                     }
-                    else if (member->getClass() == CLASS_WARLOCK)
+                    else if (member->getClass() == CLASS_WARLOCK && !liveSkerams.empty())
                     {
-                        ccSpell = KnownRankOf(member, 5782); // Fear
+                        ccSpell = KnownRankOf(member, 5782); // Fear (not in the tunnels: into the next patrol)
                         maxRange = 20.0f;
                     }
                     if (!ccSpell || member->HasSpellCooldown(ccSpell) || member->GetExactDist(charmed) > maxRange)
@@ -10400,13 +11473,17 @@ void OrderService::StepRaidAq20(BotRuntime::DungeonRun& run, std::vector<Player*
                         if (!run.burstLogged.count(785))
                         {
                             run.burstLogged.insert(785);
-                            LOG_INFO(ActivityLog, "activity: {} crowd-controls mind-controlled {} during The Prophet Skeram in {}",
+                            LOG_INFO(ActivityLog, "activity: {} crowd-controls mind-controlled {} in {}",
                                 member->GetName(), charmed->GetName(), raid);
                         }
                         break;
                     }
                 }
             }
+        }
+        // (Who has which Skeram is StepRaidSkeram's, while its leader lives.)
+        if (!liveSkerams.empty() && !run.skeram.since)
+        {
             // Assign an off-tank into melee of every split Skeram/clone lacking a tank in melee range.
             std::unordered_set<ObjectGuid> busyTanks;
             for (Creature* sk : liveSkerams)
@@ -10446,71 +11523,7 @@ void OrderService::StepRaidAq20(BotRuntime::DungeonRun& run, std::vector<Player*
             }
         }
 
-        // B. Battleguard Sartura (15516) & Sartura's Royal Guards (15984): authentic stun-lock rotation whenever NOT
-        //    whirling (!26083 && !26038) and NOT already stunned (Guards prioritized before Sartura).
-        std::vector<Creature*> stunTargets;
-        for (uint32 entry : { 15984u, 15516u })
-        {
-            std::list<Creature*> found;
-            anchor->GetCreatureListWithEntryInGrid(found, entry, 70.0f);
-            for (Creature* c : found)
-                if (c->IsAlive() && c->IsInCombat() && !c->HasAura(26083) && !c->HasAura(26038) &&
-                    !c->HasUnitState(UNIT_STATE_STUNNED))
-                    stunTargets.push_back(c);
-        }
-        for (Creature* target : stunTargets)
-        {
-            uint32& nextStun = run.burstStepAt[target->GetGUID()];
-            if (now < nextStun)
-                continue;
-            for (Player* member : group)
-            {
-                if (!member->IsAlive() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
-                    member->HasUnitState(UNIT_STATE_CONTROLLED) || member->IsNonMeleeSpellCast(false, false, true) ||
-                    !member->IsWithinLOSInMap(target))
-                    continue;
-                uint32 stunSpell = 0;
-                float maxRange = 7.0f;
-                switch (member->getClass())
-                {
-                    case CLASS_PALADIN:
-                        stunSpell = KnownRankOf(member, 853); // Hammer of Justice
-                        maxRange = 10.0f;
-                        break;
-                    case CLASS_WARRIOR:
-                        if (member->HasSpell(12809) && !member->HasSpellCooldown(12809))
-                            stunSpell = 12809; // Concussion Blow
-                        else if (member->HasSpell(46968) && !member->HasSpellCooldown(46968))
-                            stunSpell = 46968; // Shockwave
-                        maxRange = 8.0f;
-                        break;
-                    case CLASS_DRUID:
-                        stunSpell = KnownRankOf(member, 5211); // Bash (Bear/Dire Bear Form)
-                        maxRange = 7.0f;
-                        break;
-                    case CLASS_ROGUE:
-                        stunSpell = KnownRankOf(member, 408); // Kidney Shot
-                        maxRange = 7.0f;
-                        break;
-                    default:
-                        break;
-                }
-                if (!stunSpell || member->HasSpellCooldown(stunSpell) ||
-                    member->GetExactDist(target) > maxRange + target->GetCombatReach())
-                    continue;
-                if (member->CastSpell(target, stunSpell, false) == SPELL_CAST_OK)
-                {
-                    nextStun = now + 1500;
-                    if (!run.burstLogged.count(12809))
-                    {
-                        run.burstLogged.insert(12809);
-                        LOG_INFO(ActivityLog, "activity: {} stuns {} in {} between Whirlwinds",
-                            member->GetName(), target->GetName(), raid);
-                    }
-                    break;
-                }
-            }
-        }
+        // (Battleguard Sartura and her guards: StepRaidSartura.)
         return;
     }
 
@@ -12202,6 +13215,32 @@ void OrderService::StepRaidOnyxia(BotRuntime::DungeonRun& run, std::vector<Playe
 
 // Naxxramas (Classic 60, map 533): deterministic survival overrides that outrank healer ACTION_EMERGENCY (80)
 // where mod-playerbots' RaidNaxxStrategy (ACTION_RAID + 1 = 61) loses priority.
+namespace
+{
+    // Shall one of Grand Widow Faerlina's Worshippers die now? Its Widow's Embrace keeps her from her volleys and her frenzy
+    // for 30 s; the raid turns to the next one when what is left of it is as long as killing that one takes.
+    bool WantsWidowsEmbrace(Creature const* faerlina, Creature const* next)
+    {
+        constexpr uint32 Embrace = 28732;
+        constexpr int32 TurnMs = 2 * IN_MILLISECONDS;
+        constexpr int32 HealthPerMs = 10;
+        Aura const* embrace = faerlina->GetAura(Embrace);
+        return !embrace || embrace->GetDuration() < TurnMs + (next ? int32(next->GetHealth()) / HealthPerMs : 0);
+    }
+
+    // Does its death give it to her? The spell reaches 15 yards. (There are four of them, and one that died 16, 20 or 31 yards
+    // from her was one too few: her volleys filled the last quarter minute and killed a mage in n24, 2026-12-29.)
+    bool ReachesFaerlina(Creature const* faerlina, Creature const* worshipper)
+    {
+        return worshipper->GetExactDist2d(faerlina) <= 12.0f;
+    }
+}
+
+void OrderService::PatchwerkTanksDrink(std::vector<Player*> const& tanks, BotRuntime::DungeonRun& run, uint32 now)
+{
+    DrinkStoneshield(tanks, run.patchwerk.potionAt, now);
+}
+
 void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*> const& group, std::string const& raid)
 {
     uint32 const now = std::max<uint32>(getMSTime(), 1);
@@ -12220,46 +13259,13 @@ void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*
 
     run.raidNaxxAt = now;
 
-    // 1. Heigan the Unclean (15936): deterministic Fast Dance (Plague Cloud 29350) safe-zone movement for ALL raiders
-    //    including healers so nobody stays on the lethal platform or misses the 4-second eruption rhythm.
-    if (Creature* heigan = anchor->FindNearestCreature(15936, 120.0f, true); heigan && heigan->IsInCombat())
-    {
-        if (Aura const* plagueCloud = heigan->GetAura(29350))
-        {
-            static constexpr float WayX[4] = { 2794.88f, 2775.49f, 2762.30f, 2755.99f };
-            static constexpr float WayY[4] = { -3668.12f, -3674.43f, -3684.59f, -3703.96f };
-            int32 const auraElapsed = std::max<int32>(0, plagueCloud->GetMaxDuration() - plagueCloud->GetDuration());
-            uint32 const elapsed = 1000u + uint32(auraElapsed);
-            uint32 const idx = (elapsed < 7300u) ? 0u : (elapsed - 7300u) / 4000u + 1u;
-            uint32 const r = idx >= 10u ? 0u : (idx % 6u);
-            uint32 const wp = r < 4u ? r : (6u - r);
-            float const tx = WayX[wp], ty = WayY[wp], tz = 273.65f;
-            bool movedAny = false;
-            for (Player* member : group)
-            {
-                if (!member->IsAlive() || member->GetMapId() != 533 || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
-                    member->HasUnitState(UNIT_STATE_CONTROLLED))
-                    continue;
-                if (member->GetExactDist2d(tx, ty) <= 4.5f)
-                    continue;
-                BotDriver::PauseAI(member, 1100);
-                member->InterruptNonMeleeSpells(true);
-                member->GetMotionMaster()->MovePoint(0, tx, ty, tz, FORCED_MOVEMENT_RUN);
-                movedAny = true;
-            }
-            if (movedAny && !run.burstLogged.count(29350))
-            {
-                run.burstLogged.insert(29350);
-                LOG_INFO(ActivityLog, "activity: the raid in {} dances through Heigan the Unclean's Plague Cloud", raid);
-            }
-        }
-    }
+    // 1. Heigan the Unclean: StepRaidHeigan (OrderHeigan.cpp).
 
     // 2. Thaddius (15928):
     //    - Phase 1 (Thaddius non-attackable, Stalagg 15929 & Feugen 15930 active): balanced 50/50 left/right ledge
     //      split, simultaneous-kill 8% HP throttle so both die within the 5 s revive window, then jump off upper ledges.
     //    - Phase 2 (Thaddius active): deterministic Polarity Shift left/right split and drop-down for ledge stragglers.
-    if (Creature* thaddius = anchor->FindNearestCreature(15928, 160.0f, true); thaddius && thaddius->IsAlive())
+    if (Creature* thaddius = run.thaddius.goAt ? nullptr : anchor->FindNearestCreature(15928, 160.0f, true); thaddius && thaddius->IsAlive())
     {
         auto jumpOffLedge = [&](Player* member)
         {
@@ -12385,7 +13391,7 @@ void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*
     // 3. Sapphiron (15989): hide directly behind Iceblocked (28522) raid members during air-phase Frost Breath
     //    (using MovePositionToFirstCollision so nobody walks into walls), dodge roaming Blizzard (16474), and
     //    enforce ground-phase dragon flank positioning (avoiding frontal Cleave 19983 & rear Tail Sweep 55697).
-    if (Creature* sapp = anchor->FindNearestCreature(15989, 140.0f, true); sapp && sapp->IsInCombat())
+    if (Creature* sapp = anchor->FindNearestCreature(15989, 140.0f, true); sapp && sapp->IsInCombat() && !run.sapphiron.since && !run.sapphironGround.since)
     {
         std::vector<Player*> iceBlocks;
         for (Player* member : group)
@@ -12512,7 +13518,7 @@ void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*
     //      and drop any targets on idle alcove mobs (!IsInCombat()).
     //    - Phase 2/3: Shadow Fissure (16129) dodge, Frost Blast (27808) >= 12 yd ranged/healer spread, and
     //      Chains of Kel'Thuzad (28410) MC-CC + Off-Tank MT re-taunt.
-    if (Creature* kt = anchor->FindNearestCreature(15990, 120.0f, true); kt && kt->IsInCombat())
+    if (Creature* kt = anchor->FindNearestCreature(15990, 120.0f, true); kt && kt->IsInCombat() && !run.kelthuzad.since)
     {
         if (kt->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE))
         {
@@ -12705,7 +13711,7 @@ void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*
     Creature* zeliek = nullptr;
     for (uint32 hmEntry : { 16064u, 30549u, 16065u, 16063u })
     {
-        Creature* c = anchor->FindNearestCreature(hmEntry, 150.0f, true);
+        Creature* c = run.horsemen.goAt ? nullptr : anchor->FindNearestCreature(hmEntry, 150.0f, true);
         if (c && c->IsAlive() && c->IsInCombat())
         {
             if (!hm) hm = c;
@@ -12875,7 +13881,7 @@ void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*
                 }
                 continue;
             }
-            if (!swarming || anub->GetVictim() == member || member->GetExactDist2d(anub) >= 33.0f)
+            if (!swarming || run.anub.since || anub->GetVictim() == member || member->GetExactDist2d(anub) >= 33.0f)
                 continue;
             uint32& next = run.burstStepAt[member->GetGUID()];
             if (now < next)
@@ -12896,50 +13902,20 @@ void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*
         }
     }
 
-    // 7. Patchwerk (16028): keep assist tanks inside melee range so Hateful Strikes split cleanly across 2-3 tanks.
-    if (Creature* patch = anchor->FindNearestCreature(16028, 120.0f, true); patch && patch->IsInCombat())
-    {
-        float const soakRange = patch->GetCombatReach() + 4.0f;
-        for (Player* member : group)
-        {
-            if (!member->IsAlive() || member->GetMapId() != 533 || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
-                sRoleService.GetRole(member->GetGUID()) != DungeonRole::Tank || patch->GetVictim() == member ||
-                member->HasUnitState(UNIT_STATE_CONTROLLED))
-                continue;
-            if (member->GetExactDist(patch) <= soakRange)
-                continue;
-            uint32& next = run.burstStepAt[member->GetGUID()];
-            if (now < next)
-                continue;
-            Position spot = patch->GetPosition();
-            patch->MovePositionToFirstCollision(spot, std::max(3.5f, patch->GetCombatReach() - 1.0f),
-                patch->GetAngle(member) - patch->GetOrientation());
-            BotDriver::PauseAI(member, 1200);
-            member->GetMotionMaster()->MovePoint(0, spot.GetPositionX(), spot.GetPositionY(), spot.GetPositionZ(), FORCED_MOVEMENT_RUN);
-            BotDriver::Attack(member, patch, false);
-            next = now + 1200;
-            if (!run.burstLogged.count(41926))
-            {
-                run.burstLogged.insert(41926);
-                LOG_INFO(ActivityLog, "activity: off-tanks in {} stack in melee range to soak Patchwerk's Hateful Strikes", raid);
-            }
-        }
-    }
+    // 7. Patchwerk: StepRaidPatchwerk (OrderPatchwerk.cpp).
 
-    // 8. Grand Widow Faerlina (15953): during Frenzy (28798, without Widow's Embrace 28732), bring the tank holding
-    //    the lowest-HP Naxxramas Worshipper (16506) within <= 8 yd of Faerlina so Widow's Embrace dispels Frenzy on death.
+    // 8. Grand Widow Faerlina (15953): whoever holds a Naxxramas Worshipper (16506) stays beside her with it all the time, so
+    //    that its death gives her Widow's Embrace (28732). (Fetched only when its turn came it was too late: she had been led
+    //    out of a Rain of Fire, and it stood 31 to 42 yd from her for forty seconds.)
     if (Creature* faerlina = anchor->FindNearestCreature(15953, 120.0f, true);
-        faerlina && faerlina->IsInCombat() && faerlina->HasAura(28798) && !faerlina->HasAura(28732))
+        faerlina && faerlina->IsInCombat())
     {
         std::list<Creature*> worshippers;
         faerlina->GetCreatureListWithEntryInGrid(worshippers, 16506, 80.0f);
-        Creature* chosen = nullptr;
         for (Creature* w : worshippers)
-            if (w->IsAlive() && (!chosen || w->GetHealth() < chosen->GetHealth()))
-                chosen = w;
-        if (chosen && chosen->GetExactDist2d(faerlina) > 8.5f)
-            if (Player* ot = chosen->GetVictim() ? chosen->GetVictim()->ToPlayer() : nullptr;
-                ot && ot->IsAlive() && sGuildBotHolder.IsAIPlayed(ot->GetGUID()) && faerlina->GetVictim() != ot)
+            if (Player* ot = w->IsAlive() && w->GetVictim() && w->GetExactDist2d(faerlina) > 8.5f ? w->GetVictim()->ToPlayer() : nullptr;
+                ot && ot->IsAlive() && sGuildBotHolder.IsAIPlayed(ot->GetGUID()) && faerlina->GetVictim() != ot &&
+                sRoleService.GetRole(ot->GetGUID()) == DungeonRole::Tank)
             {
                 uint32& next = run.burstStepAt[ot->GetGUID()];
                 if (now >= next)
@@ -12947,7 +13923,7 @@ void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*
                     Position spot = faerlina->GetPosition();
                     faerlina->MovePositionToFirstCollision(spot, 5.0f, faerlina->GetAngle(ot) - faerlina->GetOrientation());
                     BotDriver::SetTankHazardDrag(ot->GetGUID(), 1400);
-                    BotDriver::MoveTankFacing(ot, chosen, spot.GetPositionX(), spot.GetPositionY(), spot.GetPositionZ());
+                    BotDriver::MoveTankFacing(ot, w, spot.GetPositionX(), spot.GetPositionY(), spot.GetPositionZ());
                     next = now + 1000;
                 }
             }
@@ -12978,153 +13954,26 @@ void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*
         }
     }
 
-    // 10. Loatheb (16011): wait until Spore (16286) reaches <= 12 yd of >= 3 non-tank raiders, then pop it for Fungal Creep (29232).
+    // Sapphiron's frost wears the raid down until an icebolt finds somebody at half of its health: from his second flight on
+    // everybody but the healers, who keep theirs for mana, has a potion against Frost.
+    if (run.sapphironFlights >= 2)
+        if (Creature const* dragon = anchor->FindNearestCreature(15989, 120.0f, true); dragon && dragon->IsInCombat() && dragon->HasReactState(REACT_PASSIVE))
+            for (Player* m : group)
+                if (m->IsAlive() && sRoleService.GetRole(m->GetGUID()) != DungeonRole::Healer)
+                    DrinkProtection(m, run.loatheb.potionAt[m->GetGUID()], now, { 13456u, 6050u }, { 17544u, 7239u }, "against Sapphiron's frost");
+
+    // 10. Loatheb (16011); his spores: StepRaidLoatheb.
     if (Creature* loatheb = anchor->FindNearestCreature(16011, 100.0f, true); loatheb && loatheb->IsInCombat())
     {
-        std::list<Creature*> spores;
-        loatheb->GetCreatureListWithEntryInGrid(spores, 16286, 60.0f);
-        for (Creature* spore : spores)
-        {
-            if (!spore->IsAlive())
-                continue;
-            uint32 nearDps = 0;
+        // A potion against Shadow before the first of his Dooms, two minutes after the pull. (The healers keep theirs for mana.)
+        constexpr uint32 PotionMs = 80 * IN_MILLISECONDS;
+        if (run.loatheb.since && getMSTimeDiff(run.loatheb.since, now) > PotionMs)
             for (Player* m : group)
-                if (m->IsAlive() && sRoleService.GetRole(m->GetGUID()) == DungeonRole::None &&
-                    m->GetExactDist2d(spore) <= 12.0f)
-                    ++nearDps;
-            if (nearDps < 3)
-                continue;
-            uint32 switched = 0;
-            for (Player* m : group)
-            {
-                if (switched >= 2)
-                    break;
-                if (!m->IsAlive() || !sGuildBotHolder.IsAIPlayed(m->GetGUID()) ||
-                    sRoleService.GetRole(m->GetGUID()) != DungeonRole::None ||
-                    m->HasUnitState(UNIT_STATE_CONTROLLED) || m->GetExactDist(spore) > 30.0f)
-                    continue;
-                BotDriver::Attack(m, spore, false);
-                ++switched;
-            }
-            break;
-        }
+                if (m->IsAlive() && sRoleService.GetRole(m->GetGUID()) != DungeonRole::Healer)
+                    DrinkProtection(m, run.loatheb.potionAt[m->GetGUID()], now, { 13459u, 6048u }, { 17548u, 7242u }, "before Loatheb's Dooms");
     }
 
-    // 11. Instructor Razuvious (16061): authentic Obedience Crystal (29912, spellclick 55479) possession of Death Knight
-    //     Understudies (16803), alternating Bone Barrier (29061) -> Taunt (29060) so Unbalancing Strike never kills players.
-    if (Creature* raz = anchor->FindNearestCreature(16061, 120.0f, true); raz && raz->IsInCombat())
-    {
-        std::vector<std::pair<Player*, Creature*>> controllers;
-        for (Player* member : group)
-            if (member->IsAlive() && member->isPossessing())
-                if (Unit* charm = member->GetCharm(); charm && charm->IsAlive() && charm->GetEntry() == 16803)
-                    if (Creature* uc = charm->ToCreature())
-                        controllers.emplace_back(member, uc);
-
-        // Steer possessed Understudies: keep controllers paused, move into melee, alternate Bone Barrier + Taunt.
-        Unit const* razVic = raz->GetVictim();
-        bool const vicIsUnderstudy = razVic && razVic->IsAlive() && razVic->GetEntry() == 16803;
-        int32 vicBarrierLeft = 0;
-        if (vicIsUnderstudy)
-            if (Aura const* bb = razVic->GetAura(29061))
-                vicBarrierLeft = bb->GetDuration();
-        bool tauntedThisTick = false;
-        for (auto& [ctrl, uc] : controllers)
-        {
-            BotDriver::PauseAI(ctrl, 1500);
-            if (uc->GetExactDist(raz) > 5.0f)
-            {
-                uc->GetMotionMaster()->MovePoint(0, raz->GetPositionX(), raz->GetPositionY(), raz->GetPositionZ(), FORCED_MOVEMENT_RUN);
-                continue;
-            }
-            bool const isCurrentTank = (razVic == uc);
-            bool const needTaunt = !tauntedThisTick && (!vicIsUnderstudy || (!isCurrentTank && vicBarrierLeft <= 2500));
-            if (needTaunt && !uc->HasSpellCooldown(29060))
-            {
-                if (!uc->HasAura(29061) && !uc->HasSpellCooldown(29061))
-                    uc->CastSpell(uc, 29061, false); // Bone Barrier first
-                if (uc->CastSpell(raz, 29060, false) == SPELL_CAST_OK)
-                    tauntedThisTick = true;
-            }
-            else if (isCurrentTank && !uc->HasAura(29061) && !uc->HasSpellCooldown(29061))
-                uc->CastSpell(uc, 29061, false);
-            else if (!uc->HasSpellCooldown(61696))
-                uc->CastSpell(raz, 61696, false); // Blood Strike
-        }
-
-        // Acquire up to 2 Understudies via Obedience Crystals (29912, fallback Priest Mind Control 605).
-        if (controllers.size() < 2)
-        {
-            std::list<Creature*> crystals;
-            raz->GetCreatureListWithEntryInGrid(crystals, 29912, 95.0f);
-            bool usedCrystal = false;
-            for (Creature* crystal : crystals)
-            {
-                if (controllers.size() >= 2)
-                    break;
-                if (!crystal->IsAlive() || !crystal->HasNpcFlag(UNIT_NPC_FLAG_SPELLCLICK))
-                    continue;
-                Player* picker = nullptr;
-                for (Player* member : group)
-                {
-                    if (!member->IsAlive() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
-                        member->isPossessing() || member->HasAura(55479) || member->HasUnitState(UNIT_STATE_CONTROLLED) ||
-                        sRoleService.GetRole(member->GetGUID()) == DungeonRole::Tank)
-                        continue;
-                    bool const prefer = member->getClass() == CLASS_PRIEST || !BotDriver::FightsInMelee(member);
-                    if (!prefer)
-                        continue;
-                    if (!picker || member->GetExactDist(crystal) < picker->GetExactDist(crystal))
-                        picker = member;
-                }
-                if (!picker)
-                    continue;
-                usedCrystal = true;
-                BotDriver::PauseAI(picker, 1500);
-                if (picker->GetExactDist(crystal) > 5.0f)
-                {
-                    picker->GetMotionMaster()->MovePoint(0, crystal->GetPositionX(), crystal->GetPositionY(),
-                        crystal->GetPositionZ(), FORCED_MOVEMENT_RUN);
-                }
-                else
-                {
-                    picker->StopMoving();
-                    crystal->HandleSpellClick(picker);
-                    if (!run.burstLogged.count(55479))
-                    {
-                        run.burstLogged.insert(55479);
-                        LOG_INFO(ActivityLog, "activity: {} uses an Obedience Crystal to control a Death Knight Understudy against Razuvious in {}",
-                            picker->GetName(), raid);
-                    }
-                }
-                break;
-            }
-            if (!usedCrystal)
-            {
-                // Fallback when no Obedience Crystal is available: Priest Mind Control (605) on an uncharmed Understudy (16803).
-                std::list<Creature*> understudies;
-                raz->GetCreatureListWithEntryInGrid(understudies, 16803, 70.0f);
-                for (Creature* us : understudies)
-                {
-                    if (!us->IsAlive() || us->IsCharmed())
-                        continue;
-                    for (Player* member : group)
-                    {
-                        if (!member->IsAlive() || member->getClass() != CLASS_PRIEST ||
-                            !sGuildBotHolder.IsAIPlayed(member->GetGUID()) || member->isPossessing() ||
-                            member->HasUnitState(UNIT_STATE_CONTROLLED) || member->IsNonMeleeSpellCast(false, false, true) ||
-                            !member->HasSpell(605) || member->HasSpellCooldown(605) ||
-                            member->GetExactDist(us) > 20.0f || !member->IsWithinLOSInMap(us))
-                            continue;
-                        BotDriver::PauseAI(member, 2500);
-                        if (member->CastSpell(us, 605, false) == SPELL_CAST_OK)
-                            break;
-                    }
-                    break;
-                }
-            }
-        }
-    }
+    // 11. Instructor Razuvious: StepRaidRazuvious (OrderRazuvious.cpp).
 
     // 12. Gothik the Harvester (16060): Phase 1 balcony immunity redirect & closed inner gate (GO 181170, GateY = -3360.78)
     //     same-side target enforcement so raiders never run helplessly into the closed portcullis.
@@ -13180,7 +14029,8 @@ void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*
 
     // 13. Grobbulus (15931): dynamic Grobbulus Cloud (16363, GetCombatReach() grows 2 -> 15 yd) dodge & frontal
     //     Slime Spray (28157) avoidance for non-tanks.
-    if (Creature* grobb = anchor->FindNearestCreature(15931, 120.0f, true); grobb && grobb->IsInCombat())
+    //     (StepRaidGrobbulus has a place for everybody.)
+    if (Creature* grobb = run.grobbulus.since ? nullptr : anchor->FindNearestCreature(15931, 120.0f, true); grobb && grobb->IsInCombat())
     {
         std::list<Creature*> clouds;
         grobb->GetCreatureListWithEntryInGrid(clouds, 16363, 120.0f);
@@ -13226,68 +14076,7 @@ void OrderService::StepRaidNaxx(BotRuntime::DungeonRun& run, std::vector<Player*
         }
     }
 
-    // 14. Gluth (15932): anchor MT at north-east (3330, -3105, 297.4) away from SW Zombie Chow (16360) spawns, keep
-    //     1 off-tank holding Zombies away from Gluth, and burn any <= 15% HP (post-Decimate) or <= 22 yd Zombie Chow.
-    if (Creature* gluth = anchor->FindNearestCreature(15932, 140.0f, true); gluth && gluth->IsInCombat())
-    {
-        if (Player* mt = gluth->GetVictim() ? gluth->GetVictim()->ToPlayer() : nullptr;
-            mt && mt->IsAlive() && sGuildBotHolder.IsAIPlayed(mt->GetGUID()) &&
-            mt->GetExactDist2d(3330.0f, -3105.0f) > 14.0f)
-        {
-            uint32& next = run.burstStepAt[mt->GetGUID()];
-            if (now >= next)
-            {
-                BotDriver::SetTankHazardDrag(mt->GetGUID(), 1500);
-                BotDriver::MoveTankFacing(mt, gluth, 3330.0f, -3105.0f, 297.4f);
-                next = now + 1000;
-            }
-        }
-        std::list<Creature*> zombies;
-        gluth->GetCreatureListWithEntryInGrid(zombies, 16360, 120.0f);
-        Creature* urgentZombie = nullptr;
-        for (Creature* z : zombies)
-            if (z->IsAlive() && (z->GetHealthPct() <= 15.0f || z->GetExactDist2d(gluth) <= 22.0f))
-                if (!urgentZombie || z->GetExactDist2d(gluth) < urgentZombie->GetExactDist2d(gluth))
-                    urgentZombie = z;
-        if (urgentZombie)
-        {
-            uint32 switched = 0;
-            for (Player* member : group)
-            {
-                if (switched >= 8)
-                    break;
-                if (!member->IsAlive() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
-                    sRoleService.GetRole(member->GetGUID()) != DungeonRole::None ||
-                    BotDriver::FightsInMelee(member) || member->HasUnitState(UNIT_STATE_CONTROLLED) ||
-                    member->GetExactDist(urgentZombie) > 40.0f || !member->IsWithinLOSInMap(urgentZombie))
-                    continue;
-                BotDriver::Attack(member, urgentZombie, false);
-                ++switched;
-            }
-        }
-        else if (!zombies.empty())
-        {
-            // Keep 1 free off-tank kiting/holding live Zombie Chows toward SW (3285, -3150) away from Gluth.
-            for (Player* member : group)
-            {
-                if (!member->IsAlive() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
-                    sRoleService.GetRole(member->GetGUID()) != DungeonRole::Tank || gluth->GetVictim() == member ||
-                    member->HasUnitState(UNIT_STATE_CONTROLLED))
-                    continue;
-                if (member->GetExactDist2d(gluth) < 25.0f)
-                {
-                    uint32& next = run.burstStepAt[member->GetGUID()];
-                    if (now >= next)
-                    {
-                        BotDriver::PauseAI(member, 1400);
-                        member->GetMotionMaster()->MovePoint(0, 3285.0f, -3150.0f, 297.4f, FORCED_MOVEMENT_RUN);
-                        next = now + 1800;
-                    }
-                }
-                break;
-            }
-        }
-    }
+    // 14. Gluth (15932): StepRaidGluth (OrderGluth.cpp).
 }
 
 // Naxxramas OOC routing (map 533):
@@ -13303,6 +14092,12 @@ bool OrderService::StepNaxxTravel(GuildBot const& bot, Player* player, BotRuntim
 
     uint32 const now = std::max<uint32>(getMSTime(), 1);
     BotRuntime::DungeonRun& run = rt.dungeon;
+
+    // 0. Gluth: through the pipe behind Grobbulus' balcony; his room's door opens when he is dead.
+    // (Not when he is dead already: a run that began behind Sapphiron's gate went back to the pipe, 2026-12-27.)
+    InstanceScript* const naxx = player->GetInstanceScript();
+    if (boss.entry == 15932 && !(naxx && naxx->GetBossState(2) == DONE) && StepGluthPipe(player, rt, group))
+        return true;
 
     // 1. Active wing return portal within 90 yd when the next boss lies > 250 yd away (another wing or Frostwyrm Lair).
     if (Dist2dTo(player, boss.x, boss.y) > 250.0f)
@@ -13994,6 +14789,124 @@ bool OrderService::LeadsRaidRun(Player const* player) const
     return plan && (plan->raid || sSquadService.GetMembers(bot->guid).size() + 1 > MAXGROUPSIZE);
 }
 
+namespace
+{
+    // Why the teleport into a dungeon cannot take a character now; nullptr: it can.
+    char const* EntryBlock(Player const* member)
+    {
+        return !member->IsAlive() ? "dead" : member->IsInCombat() ? "in a fight" : member->IsInFlight() ? "on a flight" :
+            member->IsBeingTeleported() ? "on its way" : nullptr;
+    }
+}
+
+bool OrderService::RecoversForEntry(AdventureGuild& guild, Player* member)
+{
+    // (Its mana only when it has something to drink, or it is the healer: a hunter with nothing to drink
+    // held the start for three minutes, "At the entrance of Deadmines: Hunterbm recovers".)
+    GuildBot const* memberBot = guild.FindMember(member->GetGUID());
+    bool const healer = memberBot && sRoleService.EffectiveRole(*memberBot) == DungeonRole::Healer;
+    bool const waitsForMana = healer || CarriesDrink(member) || StorageSupply::HasDrink(member);
+    bool const shortHealth = member->GetHealthPct() < ReadyHealth;
+    bool const shortMana = waitsForMana && member->getPowerType() == POWER_MANA &&
+        member->GetMaxPower(POWER_MANA) && member->GetPowerPct(POWER_MANA) < ReadyMana;
+    if (!shortHealth && !shortMana)
+        return false;
+    // (No wait for a drink out of the guild storage any more: a character takes one piece there at the
+    // moment it drinks, StorageSupply::TakeOne; the old wait for a stack held every start for three minutes.)
+    if (sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+        if (BotRuntime* rt = FindRuntime(member->GetGUID()))
+        {
+            rt->gateHealth = shortHealth ? uint8(ReadyHealth) : 0;
+            rt->gateMana = shortMana ? uint8(ReadyMana) : 0;
+            rt->gateUntil = std::max<uint32>(getMSTime(), 1) + 6000;
+        }
+    return true;
+}
+
+// the owner, 2026-12-25 ([quote left out]): of 33 raid starts the middle
+// one gathered for seven minutes, and in the 18 that waited for a flight last, all but two characters had been ready
+// three minutes earlier.
+std::vector<ObjectGuid> OrderService::FindRaidLatecomers(AdventureGuild& guild, Player* leader, DungeonPlan const& plan,
+    std::vector<Player*> const& group, Player* guest)
+{
+    uint32 const percent = uint32(std::max<int32>(sBotSettings.Get(leader, Setting::DungeonsRaidStartReady), 0));
+    if (!plan.raid || !GetSettings().dungeonsTeleport || percent >= 100)
+        return {};
+    // (The character its owner plays by hand is waited for, and so is one that still stands in the raid.)
+    bool core = !guest || (!EntryBlock(guest) && guest->GetMapId() != plan.mapId);
+    std::vector<ObjectGuid> late;
+    for (Player* member : group)
+    {
+        core = core && member->GetMapId() != plan.mapId;
+        // (Who is free eats and drinks while the others come, not only after the last of them is there.)
+        if (!EntryBlock(member) && !RecoversForEntry(guild, member))
+            continue;
+        GuildBot const* memberBot = guild.FindMember(member->GetGUID());
+        DungeonRole const role = memberBot ? sRoleService.EffectiveRole(*memberBot) : DungeonRole::None;
+        core = core && member != leader && role != DungeonRole::Tank && role != DungeonRole::Healer;
+        late.push_back(member->GetGUID());
+    }
+    if (!RaidMayStart(uint32(group.size()), uint32(group.size() - late.size()), core, percent))
+        late.clear();
+    return late;
+}
+
+bool OrderService::IsRaidLatecomer(ObjectGuid guid) const
+{
+    BotRuntime const* lead = GetRuntime(sSquadService.GetLeader(guid));
+    return lead && lead->dungeon.id && lead->dungeon.phase == PhaseInside && lead->dungeon.latecomers.count(guid);
+}
+
+void OrderService::StepRaidLatecomers(AdventureGuild& guild, GuildBot const& bot, Player* leader, BotRuntime::DungeonRun& run,
+    DungeonPlan const& plan)
+{
+    constexpr uint32 LookMs = 2 * IN_MILLISECONDS;
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    if (run.latecomers.empty() || now < run.nextLatecomerLook || !leader->IsInWorld() || leader->IsBeingTeleported() ||
+        leader->GetMapId() != plan.mapId || !leader->GetInstanceId())
+        return;
+    run.nextLatecomerLook = now + LookMs;
+    // (StepDungeonEnter takes nobody in while the raid fights: until then it waits here, on its own.)
+    bool const fighting = CatchUpInCombat(leader, DungeonGroup(guild, bot.guid));
+    for (auto itr = run.latecomers.begin(); itr != run.latecomers.end();)
+    {
+        ObjectGuid const guid = itr->first;
+        RaidLatecomer& late = itr->second;
+        Player* member = ObjectAccessor::FindConnectedPlayer(guid);
+        // Out of the world, out of the raid's squad, inside already or played by its owner: the run's other rules hold.
+        if (!member || sSquadService.GetLeader(guid) != bot.guid ||
+            (member->IsInWorld() && (!BotDriver::GetAI(member) || member->GetMapId() == plan.mapId)))
+        {
+            itr = run.latecomers.erase(itr);
+            continue;
+        }
+        if (!member->IsInWorld())
+        {
+            ++itr;
+            continue;
+        }
+        char const* block = EntryBlock(member);
+        bool const wasOverdue = late.overdue;
+        bool const goesIn = late.Update(now, block ? (member->IsAlive() && !member->IsInCombat() ? RaidLatecomer::State::Flying :
+            RaidLatecomer::State::Busy) : RecoversForEntry(guild, member) ? RaidLatecomer::State::Recovering : RaidLatecomer::State::Ready);
+        if (goesIn && !fighting)
+        {
+            LOG_INFO(ActivityLog, "activity: {} follows its raid into {} ({} s after it went in)", member->GetName(), plan.name,
+                getMSTimeDiff(late.since, now) / IN_MILLISECONDS);
+            DungeonUpkeep(guild, bot, { member });
+            run.enterPending.push_back(guid);
+            run.nextEnterLook = 0;
+            itr = run.latecomers.erase(itr);
+            continue;
+        }
+        if (late.overdue && !wasOverdue)
+            LOG_INFO(ActivityLog, "activity: {}'s raid in {} waits for {} at its bosses no longer ({}, {} s after it went in): it goes in "
+                "when it is free", bot.name, plan.name, member->GetName(), block ? block : "it recovers",
+                getMSTimeDiff(late.since, now) / IN_MILLISECONDS);
+        ++itr;
+    }
+}
+
 bool OrderService::KeepRaidGroup(AdventureGuild& guild, Player* leader, std::vector<Player*> const& group, bool force)
 {
     constexpr uint32 LookMs = 5 * IN_MILLISECONDS;
@@ -14225,6 +15138,36 @@ bool OrderService::KeepRaidGroup(AdventureGuild& guild, Player* leader, std::vec
                     shamanGroups.insert(bestGrp);
                     locked.insert(sGuid);
                 }
+            }
+        }
+        // The melee damage dealers fill the last groups: they stand together, one Prayer of Healing reaches five of them. (Two of
+        // them in each of five groups were at 10 to 25 % after Princess Huhuran's fourth bolt, and no group had three hurt members to
+        // pray for, 2026-12-28.)
+        constexpr uint32 SmallestRaid = 20;
+        if (uint32 const members = party->GetMembersCount(); members >= SmallestRaid)
+        {
+            std::vector<ObjectGuid> melee;
+            for (Player* member : group)
+                if (member && party->IsMember(member->GetGUID()) && !locked.count(member->GetGUID()) && BotDriver::FightsInMelee(member))
+                    if (GuildBot const* mb = guild.FindMember(member->GetGUID()); mb && sRoleService.EffectiveRole(*mb) == DungeonRole::None)
+                        melee.push_back(member->GetGUID());
+            std::sort(melee.begin(), melee.end());
+            uint8 target = uint8(std::min<uint32>(MAX_RAID_SUBGROUPS, (members + MAXGROUPSIZE - 1) / MAXGROUPSIZE) - 1);
+            std::size_t placed = 0;
+            while (placed < melee.size() && target > 0)
+            {
+                // (A shaman may have its place there already.)
+                std::size_t room = MAXGROUPSIZE;
+                for (auto const& slot : party->GetMemberSlots())
+                    if (slot.group == target && locked.count(slot.guid))
+                        --room;
+                std::size_t const last = std::min(melee.size(), placed + room);
+                for (std::size_t i = placed; i < last; ++i)
+                    locked.insert(melee[i]);
+                for (; placed < last; ++placed)
+                    if (placeInSubgroup(melee[placed], target))
+                        ++swapped;
+                --target;
             }
         }
         if (swapped > 0)
@@ -14461,7 +15404,13 @@ namespace
         {
             uint32 const spell = BotDriver::SpellIdByName(caster, name);
             SpellInfo const* info = spell ? sSpellMgr->GetSpellInfo(spell) : nullptr;
-            if (!info || caster->HasSpellCooldown(spell))
+            // (Kept for Gothik: StepRaidGothik.)
+            if (BotDriver::DungeonCombatHold kept; info && (info->HasAura(SPELL_AURA_MOD_TAUNT) || info->HasEffect(SPELL_EFFECT_ATTACK_ME)) &&
+                BotDriver::GetDungeonCombatHold(caster, kept) && kept.keepTaunt)
+                continue;
+            // (A rogue without a throwing weapon tried to throw one four times a second.)
+            if (!info || caster->HasSpellCooldown(spell) || caster->GetGlobalCooldownMgr().HasGlobalCooldown(info) ||
+                !caster->HasItemFitToSpellRequirements(info))
                 continue;
             if (target != caster && (!caster->IsWithinCombatRange(target, info->GetMaxRange(false)) || !caster->IsWithinLOSInMap(target)))
                 continue;
@@ -14729,6 +15678,11 @@ void OrderService::StepDungeonRescue(AdventureGuild& guild, GuildBot const& bot,
                     continue;
                 if (threat.creature->HasAura(26083) || threat.creature->HasAura(26038))
                     continue; // never pull/chase Battleguard Sartura or Royal Guards during active Whirlwind
+                // (Grobbulus sprays all before him every twenty seconds and leaves a slime for each. Taken off his dying tank a second
+                // before that, he turned to the raid: twelve slimes at once, and nobody lived, 2026-12-30.)
+                if (threat.creature->GetEntry() == 15931 && run.grobbulus.sprayAt && getMSTimeDiff(run.grobbulus.sprayAt, now) > 16 * IN_MILLISECONDS &&
+                    getMSTimeDiff(run.grobbulus.sprayAt, now) < 22 * IN_MILLISECONDS)
+                    continue;
                 if (CastFirstOf(protector, threat.creature, { "taunt", "hand of reckoning", "growl", "dark command" }))
                 {
                     run.nextTaunt = now + 1500;
@@ -15216,6 +16170,73 @@ namespace
 DungeonBoss const& OrderService::RunBoss(BotRuntime::DungeonRun const& run, DungeonPlan const& plan, std::size_t at)
 {
     return plan.bosses[run.order.empty() ? at : run.order[at]];
+}
+
+// After a wipe a raid goes on from the boss it defeated last, before the first one from the entrance (the owner, 2026-12-26).
+// Where it stood when it was done with that boss, else the last place on the way from the entrance to that boss, as far
+// as nothing hostile is near.
+bool OrderService::WipeCheckpoint(Player* leader, BotRuntime::DungeonRun const& run, DungeonPlan const& plan, float (&at)[3], std::string& name)
+{
+    constexpr float BackYards = 150.0f, StepYards = 5.0f, LookYards = 100.0f;
+    Map* map = leader->GetMap();
+    DungeonBoss const* last = nullptr;
+    // (The farthest one of the run's order that is dead, not the run's count: that starts anew after a restart.)
+    for (std::size_t i = RunBossCount(run, plan); i-- > 0 && !last;)
+        if (DungeonBoss const& boss = RunBoss(run, plan, i); BossDefeatedByRespawn(map, boss.spawnId) || EncounterDone(leader, boss.entry))
+            last = &boss;
+    if (!last)
+        return false;
+    auto safe = [&](float x, float y, float z)
+    {
+        map->LoadGrid(x, y);
+        if (std::fabs(map->GetHeight(leader->GetPhaseMask(), x, y, z + 3.0f, true, 8.0f) - z) > 2.5f)
+            return false;
+        auto hostile = [&](WorldObject* obj)
+        {
+            Creature* creature = obj->ToCreature();
+            if (!creature || !creature->IsInWorld() || !creature->IsAlive() || creature->IsCritter() || creature->IsControlledByPlayer() ||
+                !creature->IsHostileTo(leader) || creature->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE))
+                return false;
+            float const reach = std::max(45.0f, creature->GetAttackDistance(leader) + 20.0f);
+            return creature->GetExactDist(x, y, z) < reach || creature->GetHomePosition().GetExactDist(x, y, z) < reach;
+        };
+        std::list<WorldObject*> found;
+        Acore::WorldObjectListSearcher<decltype(hostile)> searcher(leader, found, hostile, GRID_MAP_TYPE_MASK_CREATURE);
+        Cell::VisitObjects(x, y, map, searcher, LookYards);
+        return found.empty();
+    };
+    name = last->name;
+    if (run.checkpointEntry == last->entry && safe(run.checkpointX, run.checkpointY, run.checkpointZ))
+    {
+        at[0] = run.checkpointX;
+        at[1] = run.checkpointY;
+        at[2] = run.checkpointZ;
+        return true;
+    }
+    std::vector<NavPoint> corners;
+    if (!sDungeonNav.FindWay(plan.mapId, plan.inX, plan.inY, plan.inZ, last->x, last->y, last->z, &corners, nullptr, map) || corners.size() < 2)
+        return false;
+    float gone = 0.0f;
+    for (std::size_t i = corners.size() - 1; i > 0 && gone < BackYards; --i)
+    {
+        NavPoint const& from = corners[i];
+        NavPoint const& to = corners[i - 1];
+        float const length = std::sqrt((to.x - from.x) * (to.x - from.x) + (to.y - from.y) * (to.y - from.y) + (to.z - from.z) * (to.z - from.z));
+        for (float along = 0.0f; along < length && gone + along < BackYards; along += StepYards)
+        {
+            float const part = along / length;
+            float const x = from.x + (to.x - from.x) * part, y = from.y + (to.y - from.y) * part, z = from.z + (to.z - from.z) * part;
+            if (safe(x, y, z))
+            {
+                at[0] = x;
+                at[1] = y;
+                at[2] = z;
+                return true;
+            }
+        }
+        gone += length;
+    }
+    return false;
 }
 
 std::size_t OrderService::RunBossCount(BotRuntime::DungeonRun const& run, DungeonPlan const& plan)
@@ -15938,44 +16959,500 @@ namespace
 {
     // In the corridor past the emperors a Slayer and Champion can both hit every
     // player around them. Keep the line fixed even when a tank gets knocked back.
-    bool HoldQirajiLine(Player* lead, BotRuntime& rt, uint32 now)
+    // The tank of a Warder: takes it, walks it to a place and holds it there.
+    void KeepWarder(Player* tank, Creature* warder, float x, float y, float z, uint32& sent, uint32 now, float loose = 5.0f)
     {
+        if (tank->HasAuraType(SPELL_AURA_MOD_FEAR))
+            CastFirstOf(tank, tank, { "berserker rage" });
+        if (tank->HasUnitState(UNIT_STATE_CONTROLLED) || tank->IsCharmed())
+            return;
+        // (Early: its healers wait until the raid's tanks have the Nullifiers.)
+        if (tank->HealthBelowPct(80))
+            CastFirstOf(tank, tank, { "shield wall", "barkskin", "icebound fortitude", "divine protection" });
+        if (tank->HealthBelowPct(40))
+            CastFirstOf(tank, tank, { "last stand", "frenzied regeneration" });
+        if (warder->GetVictim() != tank)
+        {
+            if (tank->GetDistance(warder) <= 28.0f)
+                CastFirstOf(tank, warder, { "taunt", "hand of reckoning", "growl", "dark command", "mocking blow" });
+            if (tank->GetDistance(warder) > 6.0f && (!tank->isMoving() || !sent || getMSTimeDiff(sent, now) > 1000))
+            {
+                tank->GetMotionMaster()->MovePoint(0, warder->GetPositionX(), warder->GetPositionY(), warder->GetPositionZ(), FORCED_MOVEMENT_RUN);
+                sent = now;
+            }
+            if (tank->GetVictim() != warder)
+                BotDriver::Attack(tank, warder);
+            if (tank->isMoving())
+                BotDriver::PauseAI(tank, 400);
+            return;
+        }
+        if (tank->GetExactDist2d(x, y) > loose)
+        {
+            if (!tank->isMoving() || !sent || getMSTimeDiff(sent, now) > 1500)
+            {
+                tank->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
+                sent = now;
+            }
+            BotDriver::PauseAI(tank, 400);
+            return;
+        }
+        if (tank->GetVictim() != warder)
+            BotDriver::Attack(tank, warder);
+    }
+
+    // Its healers stand at one place while it holds the Warder at its own (`post`): as far behind it as their heals
+    // reach, which is outside of the Warder's fear, silence, roots and Fire Nova or at their edge, and near enough to the
+    // raid for a dispel. (They walked to and fro between those spells and their tank, healed it with one spell in ten
+    // seconds, and it fell four times, 2026-12-26.) While it leads the Warder about they heal it from where they are.
+    template <typename Walk>
+    void HealWarderKeeper(Player* healer, Player* tank, Player* partner, float const* post, bool hold, uint32& sent, uint32 now, Walk const& walk)
+    {
+        if (healer->HasUnitState(UNIT_STATE_CONTROLLED) || healer->IsCharmed())
+            return;
+        // It heals nobody else: its own rules gave every second global to the raid, and the tank died of it, 2026-12-26.
+        BotDriver::PauseAI(healer, 400);
+        bool const sight = healer->IsWithinLOSInMap(tank);
+        // (Its heals reach 40 yd and both their sizes. Counted without them, a post 40 yd off and 10 yd lower was a hand's
+        // breadth out of it: both healers broke off their heals and ran to and fro, and the tank died three times, 2026-12-26.)
+        // (Closer by three yards more while it walks: the tank steps about, and each step of it ended a heal.)
+        bool const reach = healer->IsWithinCombatRange(tank, healer->isMoving() ? 36.5f : 39.5f) && sight;
+        // (No sight of it from the post: closer, until there is. At the post itself: on the last yards to it the ground hides
+        // the tank, and from there both turned round again and again for twenty seconds, and it died, 2026-12-26.)
+        if (post && !reach && healer->GetExactDist2d(post[0], post[1]) <= 2.5f)
+            post = nullptr;
+        // Its fear off the tank before anything else: it runs out of their sight in it for eight seconds, 2026-12-26.
+        constexpr uint32 WarderFear = 26070, WarderSilence = 26069;
+        if (tank->HasAura(WarderFear) && sight && !healer->HasSpellCooldown(4987))
+        {
+            if (healer->IsNonMeleeSpellCast(false, false, true))
+                healer->InterruptNonMeleeSpells(false);
+            if (CastFirstOf(healer, tank, { "cleanse", "dispel magic" }))
+                return;
+        }
+        // (Who sees a hurt tank heals it from there. Back to the post in the midst of a heal: three of them were lost so.
+        // Whether a heal still reaches it is for the core to say at its end, which allows three yards more.)
+        if (!healer->isMoving() && healer->IsNonMeleeSpellCast(false, false, true))
+            return;
+        if (post ? healer->GetExactDist2d(post[0], post[1]) > 2.0f && !(reach && tank->HealthBelowPct(85)) : !reach)
+        {
+            // (Along the walkable way where there is one: the ground between them is no straight line in these halls.)
+            float const x = post ? post[0] : tank->GetPositionX(), y = post ? post[1] : tank->GetPositionY(), z = post ? post[2] : tank->GetPositionZ();
+            if (!healer->isMoving() || !sent || getMSTimeDiff(sent, now) > 1200)
+            {
+                if (!walk(healer, x, y, z))
+                    healer->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
+                sent = now;
+            }
+            return;
+        }
+        if (hold || healer->IsNonMeleeSpellCast(false, false, true))
+            return;
+        if (healer->isMoving())
+        {
+            healer->GetMotionMaster()->Clear();
+            healer->StopMoving();
+        }
+        if (healer->HealthBelowPct(45))
+            CastFirstOf(healer, healer, { "holy shock", "flash of light", "flash heal", "lesser healing wave", "regrowth" });
+        else if (partner && partner != healer && partner->IsAlive() && tank->HealthAbovePct(55) &&
+            (partner->HasAura(WarderFear) || partner->HasAura(WarderSilence)) && CastFirstOf(healer, partner, { "cleanse", "dispel magic" }))
+            return;
+        else if (healer->getClass() == CLASS_DRUID && tank->HealthBelowPct(98) &&
+            !tank->GetAuraEffect(SPELL_AURA_PERIODIC_HEAL, SPELLFAMILY_DRUID, 0x10, 0, 0, healer->GetGUID()) &&
+            CastFirstOf(healer, tank, { "rejuvenation" }))
+            return;
+        else if (healer->getClass() == CLASS_PALADIN && !tank->HasAura(53563) && !healer->HasSpellCooldown(53563) && tank->HealthAbovePct(60))
+            CastFirstOf(healer, tank, { "beacon of light" });
+        else if (tank->HealthBelowPct(80))
+            CastFirstOf(healer, tank, { "holy shock", "holy light", "greater heal", "healing touch", "healing wave" });
+        else if (tank->HealthBelowPct(95))
+            CastFirstOf(healer, tank, { "flash of light", "flash heal", "rejuvenation", "lesser healing wave" });
+    }
+
+    bool SamePatrolFormation(Creature const* a, Creature const* b);
+    bool IsQirajiPatrol(Creature const* creature);
+    bool IsStingerPatrol(Creature const* creature);
+    bool IsTempleHallPack(Creature const* creature);
+    bool IsStandingTemplePack(Creature const* creature);
+    bool IsVeknissHallPack(Creature const* creature);
+    bool IsVeknissPatrol(Creature const* creature);
+
+    constexpr float HallApartYards = 42.0f;     // between the walking Warriors of the hall before Sartura and a pack that stands there
+
+    // The tank goes for a pack its raid waits for round a bend: along the walkable way until it sees it within the
+    // reach of its taunt, and back. It turns back when another pack comes near before that. (The ordinary pull walked
+    // straight at it, stood at a wall for nine seconds, and two packs came at once, 2026-12-26.)
+    template <typename Walk>
+    void StepQirajiDraw(Player* lead, BotRuntime& rt, uint32 now, Walk const& walk)
+    {
+        constexpr float OpenYards = 29.0f;
+        // (The Stingers' packs see a player at half the distance the Qiraji do.)
+        Creature const* const goal = ObjectAccessor::GetCreature(*lead, rt.pull.target);
+        bool const stingers = goal && IsStingerPatrol(goal);
+        float const OtherYards = stingers ? 38.0f : 48.0f;      // of another pack from the one it goes for
+        float const OtherNearYards = stingers ? 30.0f : 38.0f;  // and from the tank
+        constexpr uint32 DrawMs = 16 * IN_MILLISECONDS;
+        constexpr float LeashYards = 62.0f;      // from the raid: its healers, and the way back with the pack behind it
+        constexpr float HallLeashYards = 85.0f;
+        auto& hold = rt.dungeon.qirajiHold;
+        BotDriver::PauseAI(lead, 700);
+        Creature* target = ObjectAccessor::GetCreature(*lead, rt.pull.target);
+        if (lead->IsInCombat())
+        {
+            // (HoldQirajiLine plants the raid as soon as they have a victim.)
+            if (!lead->isMoving() || !hold.drawnBack)
+            {
+                hold.drawnBack = true;
+                lead->GetMotionMaster()->Clear();
+                lead->GetMotionMaster()->MovePoint(0, hold.x, hold.y, hold.z, FORCED_MOVEMENT_RUN);
+            }
+            // Something else came to it on its way (a Hive Crawler on its round): the pull is over as soon as it is back at its
+            // raid, or caught by them. The raid held its place for ten seconds more while two of them killed a healer beside the
+            // tank, 2026-12-27.
+            constexpr float BackYards = 8.0f;
+            bool const drawn = target && target->IsAlive() && target->IsInCombat();
+            bool const back = lead->GetExactDist2d(hold.x, hold.y) <= BackYards;
+            if ((!drawn && back) || getMSTimeDiff(hold.goAt ? hold.goAt : rt.pull.startedAt, now) > DrawMs + 10 * IN_MILLISECONDS)
+                Escape::CancelPull(lead, rt, "something else came");
+            return;
+        }
+        // The tank that keeps the Warder stands in its place first: it was still beside the raid when the Warder was
+        // there, and led it back through its healers, 2026-12-26.
+        constexpr uint32 KeeperMs = 12 * IN_MILLISECONDS;
+        if (!hold.keeperSince)
+            hold.keeperSince = now;
+        if (Player* tank = rt.dungeon.warderKeeper.tank ? ObjectAccessor::FindConnectedPlayer(rt.dungeon.warderKeeper.tank) : nullptr;
+            tank && tank->IsAlive() && tank->FindMap() == lead->FindMap() && getMSTimeDiff(hold.keeperSince, now) < KeeperMs &&
+            tank->GetExactDist2d(rt.dungeon.warderKeeper.waitX, rt.dungeon.warderKeeper.waitY) > 7.0f)
+        {
+            hold.goAt = now;
+            if (lead->isMoving())
+                lead->StopMoving();
+            return;
+        }
+        if (!hold.goAt)
+            hold.goAt = now;
+        char const* off = nullptr;
+        if (!target || !target->IsAlive() || target->IsInCombat())
+            off = "the pack is gone";
+        else if (getMSTimeDiff(hold.goAt, now) > DrawMs)
+            off = "the tank did not get to it in time";
+        else if ((IsQirajiPatrol(target) && lead->GetExactDist2d(hold.x, hold.y) > LeashYards) ||
+            (IsVeknissPatrol(target) && lead->GetExactDist2d(hold.x, hold.y) > HallLeashYards))
+            off = "the pack walks away";
+        else
+            for (Creature* other : HostilesAround(lead, lead, 100.0f))
+            {
+                // (The three Warriors walk past the standing Guardians. The tank followed them from 98 to 145 yd and had both
+                // packs on it there, 2026-12-27.)
+                if (IsVeknissHallPack(other) && IsVeknissHallPack(target) && !SamePatrolFormation(other, target) && !other->IsInCombat() &&
+                    (IsVeknissPatrol(other) || IsVeknissPatrol(target)) && other->GetExactDist(target) < HallApartYards)
+                {
+                    off = "another pack comes near, the tank turns back";
+                    break;
+                }
+                if (IsQirajiPatrol(other) && !SamePatrolFormation(other, target) && !other->IsInCombat() &&
+                    (other->GetExactDist(target) < OtherYards || other->GetExactDist(lead) < OtherNearYards))
+                {
+                    off = "another pack comes near, the tank turns back";
+                    break;
+                }
+            }
+        if (off)
+        {
+            Escape::CancelPull(lead, rt, off);
+            hold.returning = true;
+            walk(hold.x, hold.y, hold.z);
+            return;
+        }
+        if (lead->GetExactDist(target) <= OpenYards && lead->IsWithinLOSInMap(target))
+        {
+            if (lead->isMoving())
+                lead->StopMoving();
+            lead->SetFacingToObject(target);
+            if (lead->IsMounted())
+            {
+                lead->Dismount();
+                lead->RemoveAurasByType(SPELL_AURA_MOUNTED);
+            }
+            if (lead->IsNonMeleeSpellCast(false, false, true) ||
+                CastFirstOf(lead, target, { "taunt", "hand of reckoning", "growl", "dark command", "shoot", "throw" }))
+                return;
+            // (None of them from here: nearer, into its sight at last.)
+        }
+        if (now >= hold.nextStep)
+        {
+            hold.nextStep = now + 600;
+            walk(target->GetPositionX(), target->GetPositionY(), target->GetPositionZ());
+        }
+    }
+
+    // A Mindslayer's Mind Flay takes a member to half its health, two at once kill a mage in two seconds; a mage's
+    // Counterspell shuts all its shadow spells for eight seconds, its mind control too. One member per cast.
+    void KickMindslayers(BotRuntime::DungeonRun& run, Player* lead, std::vector<Creature*> const& targets, uint32 now)
+    {
+        constexpr uint32 MindFlay = 26044, CauseInsanity = 26079;
+        for (Creature* foe : targets)
+        {
+            if ((foe->GetEntry() != 15246 && foe->GetEntry() != 15247) || !foe->IsAlive())
+                continue;
+            Spell* channel = foe->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+            Spell* cast = foe->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+            if (cast && cast->getState() != SPELL_STATE_PREPARING)
+                cast = nullptr;
+            uint32& next = run.qiraji.kicked[foe->GetGUID()];
+            if ((!channel && !cast) || (next && now < next))
+                continue;
+            // (Mind Blast goes to its tank, who takes it; a kick near the tank is free all the same.)
+            bool const bad = (channel && channel->GetSpellInfo()->Id == MindFlay) || (cast && cast->GetSpellInfo()->Id == CauseInsanity);
+            bool stopped = false;
+            for (uint8 kind = 0; kind < 3 && !stopped; ++kind)
+                for (ObjectGuid const& guid : run.groupGuids)
+                {
+                    Player* member = ObjectAccessor::FindConnectedPlayer(guid);
+                    if (!member || !member->IsInWorld() || member->FindMap() != lead->FindMap() || !member->IsAlive() || member->IsCharmed() ||
+                        !sGuildBotHolder.IsAIPlayed(guid) || member->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
+                        continue;
+                    uint8 const cls = member->getClass();
+                    bool const byHand = cls == CLASS_WARRIOR || cls == CLASS_ROGUE || cls == CLASS_DEATH_KNIGHT;
+                    bool const fits = kind == 0 ? byHand : kind == 1 ? cls == CLASS_SHAMAN : cls == CLASS_MAGE;
+                    if (!fits || member->GetDistance(foe) > (kind == 0 ? 4.0f : kind == 1 ? 25.0f : 30.0f) || !member->IsWithinLOSInMap(foe))
+                        continue;
+                    // (The mages' stay for the flay and the mind control.)
+                    if (kind && !bad)
+                        continue;
+                    char const* const way = cls == CLASS_MAGE ? "counterspell" : cls == CLASS_SHAMAN ? "wind shear" :
+                        cls == CLASS_ROGUE ? "kick" : cls == CLASS_WARRIOR ? "shield bash" : "mind freeze";
+                    uint32 const spellId = BotDriver::SpellIdByName(member, way);
+                    if (!spellId || !member->HasSpell(spellId) || member->HasSpellCooldown(spellId))
+                        continue;
+                    if (kind && member->IsNonMeleeSpellCast(false, false, true))
+                        member->InterruptNonMeleeSpells(false);
+                    if (!member->HasInArc(float(M_PI) / 2.0f, foe))
+                        member->SetFacingToObject(foe);
+                    if (member->CastSpell(foe, spellId, false) != SPELL_CAST_OK)
+                        continue;
+                    sRunTrace.RaidEvent("mindslayer_kick", member, foe, spellId, channel ? channel->GetSpellInfo()->Id : cast->GetSpellInfo()->Id);
+                    next = now + 500;
+                    stopped = true;
+                    break;
+                }
+        }
+    }
+
+    void RestoreRaidPets(BotRuntime::DungeonRun::PetStances& stances, char const* note);
+    void RecallRaidPets(BotRuntime::DungeonRun::PetStances& stances, std::vector<Player*> const& group,
+        Creature* boss, char const* note);
+
+    // Whom a foe has turned to that no tank has: a priest's shield, below 60 % of its health a paladin's Hand of Protection
+    // (then it goes for the next one), and what it has itself.
+    void ShieldVictim(BotRuntime::DungeonRun const& run, Player* victim)
+    {
+        constexpr uint32 WeakenedSoul = 6788, Forbearance = 25771;
+        bool const shield = !victim->HasAura(WeakenedSoul);
+        bool const hand = victim->HealthBelowPct(60) && !victim->HasAura(Forbearance) && victim->getClass() != CLASS_PALADIN;
+        if (victim->HealthBelowPct(60) && sGuildBotHolder.IsAIPlayed(victim->GetGUID()) &&
+            CastFirstOf(victim, victim, { "ice block", "divine shield", "evasion", "barkskin", "icebound fortitude" }))
+            return;
+        for (bool const byHand : { true, false })
+            for (ObjectGuid const& guid : run.groupGuids)
+            {
+                Player* healer = byHand ? hand ? ObjectAccessor::FindConnectedPlayer(guid) : nullptr : shield ? ObjectAccessor::FindConnectedPlayer(guid) : nullptr;
+                char const* const name = byHand ? "hand of protection" : "power word: shield";
+                if (!healer || !healer->IsInWorld() || healer->FindMap() != victim->FindMap() || !healer->IsAlive() || healer->IsCharmed() ||
+                    healer->getClass() != (byHand ? CLASS_PALADIN : CLASS_PRIEST) || !sGuildBotHolder.IsAIPlayed(guid) ||
+                    healer->HasUnitState(UNIT_STATE_CONTROLLED) || !BotDriver::CouldCast(healer, victim, name))
+                    continue;
+                if (healer->IsNonMeleeSpellCast(false, false, true))
+                    healer->InterruptNonMeleeSpells(false);
+                if (CastFirstOf(healer, victim, { name }))
+                {
+                    sRunTrace.RaidNote(healer->GetGUID(), "threat", byHand ? "loose_hand" : "loose_shield");
+                    return;
+                }
+            }
+    }
+
+    // The Borers of a burst Vekniss Warrior: the tank with the most of them loose around it shouts, the others taunt them off
+    // whoever has them.
+    void TakeBorers(Player* lead, BotRuntime::DungeonRun& run, uint32 now)
+    {
+        constexpr uint32 Borer = 15622;
+        constexpr float ShoutYards = 9.5f;
+        std::list<Creature*> found;
+        lead->GetCreatureListWithEntryInGrid(found, Borer, 60.0f);
+        std::vector<Player*> tanks;
+        for (ObjectGuid const& guid : run.groupGuids)
+            if (Player* p = ObjectAccessor::FindConnectedPlayer(guid); p && p->IsInWorld() && p->IsAlive() && p->FindMap() == lead->FindMap() &&
+                sRoleService.GetRole(guid) == DungeonRole::Tank && !p->IsCharmed() && !p->HasUnitState(UNIT_STATE_CONTROLLED))
+                tanks.push_back(p);
+        std::vector<Creature*> loose;
+        for (Creature* c : found)
+            if (c->IsAlive() && c->IsInCombat() && c->GetVictim() && std::find(tanks.begin(), tanks.end(), c->GetVictim()) == tanks.end())
+                loose.push_back(c);
+        if (loose.empty())
+            return;
+        auto around = [&](Player* tank)
+            { return std::count_if(loose.begin(), loose.end(), [tank](Creature* c) { return c->GetDistance(tank) < ShoutYards; }); };
+        std::sort(tanks.begin(), tanks.end(), [&](Player* a, Player* b) { return around(a) > around(b); });
+        for (Player* tank : tanks)
+        {
+            if (!sGuildBotHolder.IsAIPlayed(tank->GetGUID()))
+                continue;
+            if (around(tank) >= 3 && (!run.borerShoutAt || getMSTimeDiff(run.borerShoutAt, now) > 5000) &&
+                CastFirstOf(tank, tank, { "challenging shout", "challenging roar" }))
+            {
+                run.borerShoutAt = now;
+                sRunTrace.RaidNote(tank->GetGUID(), "threat", "borer_shout", uint32(around(tank)));
+                continue;
+            }
+            // (While a shout holds them, the next tank keeps its taunt.)
+            if (run.borerShoutAt && getMSTimeDiff(run.borerShoutAt, now) < 4500)
+                continue;
+            Creature* next = nullptr;
+            for (Creature* c : loose)
+                if (c->GetDistance(tank) < 28.0f && tank->IsWithinLOSInMap(c) && (!next || c->GetExactDist(tank) < next->GetExactDist(tank)))
+                    next = c;
+            if (next && CastFirstOf(tank, next, { "taunt", "hand of reckoning", "growl", "dark command" }))
+                loose.erase(std::find(loose.begin(), loose.end(), next));
+            if (around(tank) >= 2)
+                CastFirstOf(tank, tank, { "thunder clap", "demoralizing shout" });
+        }
+    }
+
+    template <typename Walk>
+    bool HoldQirajiLine(Player* lead, BotRuntime& rt, uint32 now, Walk const& walk)
+    {
+        constexpr float LineShares[] = { 1.0f, 0.6f, 0.3f, 0.0f, -0.3f, -0.6f, -1.0f }; // of the way aside, for a place in sight
         auto& run = rt.dungeon;
         auto& line = run.qiraji;
         if (!lead->IsInCombat() && !line.since)
             return false;
         std::vector<Creature*> targets;
-        for (Creature* c : HostilesAround(lead, lead, 70.0f))
-            if ((c->GetEntry() == 15250 || c->GetEntry() == 15252 || c->GetEntry() == 15246) &&
-                c->IsInCombat() && c->GetVictim() && !c->IsInEvadeMode() && lead->CanSeeOrDetect(c))
+        // (A leader whose mind a Mindslayer controls has no enemies among them: the line broke up and its melee ran into
+        // the Whirlwind, 2026-12-26.)
+        // (Nor has one that a Guardian threw onto the rock 80 yd away: the line was given up, taken anew where it lay, and
+        // thirty ran for a place without a way, 2026-12-27.)
+        Player* eye = lead;
+        auto fit = [](Player* p) { return p->IsAlive() && !p->IsCharmed() && !p->IsPolymorphed(); };
+        // (Not while it still brings the pack from 100 yd away: the line was given up at once and taken where it ran.)
+        line.reached = line.since && (line.reached || lead->GetExactDist2d(line.x, line.y) < 15.0f);
+        bool const thrown = line.reached && !line.hall && lead->GetExactDist2d(line.x, line.y) > 40.0f;
+        if (!fit(lead) || thrown)
+            for (ObjectGuid const& guid : run.groupGuids)
+                if (Player* p = ObjectAccessor::FindConnectedPlayer(guid); p && p != lead && p->IsInWorld() && p->FindMap() == lead->FindMap() && fit(p) &&
+                    (thrown ? p->GetExactDist2d(line.x, line.y) < 25.0f : p->GetExactDist(lead) < 45.0f))
+                {
+                    eye = p;
+                    break;
+                }
+        // (A Warder is kept far from the raid.)
+        for (Creature* c : HostilesAround(eye, eye, 130.0f))
+            if ((c->GetEntry() == 15311 || lead->GetExactDist(c) <= 70.0f) && (IsQirajiPatrol(c) || c->GetEntry() == 15311 || c->GetEntry() == 15312) &&
+                c->IsInCombat() && c->GetVictim() && !c->IsInEvadeMode() && (c->GetEntry() == 15311 || eye->CanSeeOrDetect(c)))
                 targets.push_back(c);
-        auto priority = [](Creature* c) { return c->GetEntry() == 15250 ? 0 : c->GetEntry() == 15252 ? 1 : 2; };
+        // The Vekniss packs of the first half the same way: a Guardian's Impale throws everybody within ten yards of it 50 yd
+        // into the air, and of a raid in one heap on the ramp below Skeram 111 were thrown in two minutes, 2026-12-26.
+        constexpr uint32 Guardian = 15233, Brainwasher = 15247, VekWarrior = 15230, Borer = 15622, Stinger = 15235, Wasp = 15236, Lasher = 15249;
+        bool vekniss = false;
+        if (targets.empty())
+        {
+            for (Creature* c : HostilesAround(eye, eye, 75.0f))
+                if ((c->GetEntry() == Guardian || c->GetEntry() == Brainwasher || c->GetEntry() == VekWarrior) && c->IsInCombat() && c->GetVictim() && !c->IsInEvadeMode())
+                {
+                    targets.push_back(c);
+                    // (A Warrior bursts into some seventeen Borers, which go for whoever is nearest: a warlock in its Metamorphosis
+                    // and a hunter in the heap round the third one were dead in half a second, 2026-12-26.)
+                    vekniss = vekniss || c->GetEntry() == Guardian || c->GetEntry() == VekWarrior;
+                }
+            if (!vekniss)
+                targets.clear();
+        }
+        TakeBorers(lead, run, now);
+        // A Nullifier first: with a full mana bar, some 36 s after the pull, it sets everybody within 45 yd to one health.
+        auto priority = [](Creature* c)
+        {
+            uint32 const entry = c->GetEntry();
+            return entry == 15312 || entry == Brainwasher || entry == Stinger ? 0 : entry == 15250 || entry == Guardian || entry == Lasher ? 1 :
+                entry == 15252 || entry == VekWarrior || entry == Wasp ? 2 : 3;
+        };
         std::sort(targets.begin(), targets.end(), [&](Creature* a, Creature* b)
         {
             return priority(a) != priority(b) ? priority(a) < priority(b) : a->GetGUID() < b->GetGUID();
         });
-        if (targets.empty() || priority(targets.front()) == 2)
+        if (targets.empty() || (priority(targets.front()) == 3 && !line.hall))
         {
             line = {};
+            run.warderKeeper = {};
+            RestoreRaidPets(run.warderPets, "warder_release");
             return false;
         }
         Creature* first = targets.front();
+        // A Slayer's Whirlwind and a Champion's Cleave keep the melee out; a Nullifier is hit from behind.
+        // (Of the Guardians the last one is the melee's again.)
+        // A Stinger charges somebody within 20 yd of it every six seconds, five to seven thousand on whom a Wasp's Itch became
+        // the Catalyst: only its tanks stay in that.
+        bool const stinger = std::any_of(targets.begin(), targets.end(), [](Creature* c) { return c->GetEntry() == Stinger; });
+        // (Nor beside the last Guardian with bosses that wait within its throw: one threw five melee fighters 70 yd into the Bug
+        // Trio's room, and the three came into the pack's fight, 2026-12-28.)
+        auto const guardians = std::count_if(targets.begin(), targets.end(), [](Creature* c) { return c->GetEntry() == Guardian; });
+        auto bossInThrow = [&]()
+        {
+            for (Creature* c : HostilesAround(eye, eye, 130.0f))
+                if (uint32 const entry = c->GetEntry(); (entry == 15511 || entry == 15543 || entry == 15544 || entry == 15516 || entry == 15510) &&
+                    c->IsAlive() && !c->IsInCombat())
+                    return true;
+            return false;
+        };
+        bool const splash = stinger || std::any_of(targets.begin(), targets.end(), [](Creature* c)
+            { return c->GetEntry() == 15250 || c->GetEntry() == 15252 || c->GetEntry() == Lasher || c->GetEntry() == VekWarrior; }) ||
+            guardians >= 2 || (guardians == 1 && bossInThrow());
         if (!line.since)
         {
             line.since = now;
+            // (From the first moment on: the fight's own rules come up to a second later, and a mage whose place could not be
+            // reached followed the leader 25 yd into the pack he brought, 2026-12-28.)
+            for (ObjectGuid const& memberGuid : run.groupGuids)
+                if (Player* p = ObjectAccessor::FindConnectedPlayer(memberGuid); p && p->IsInWorld() && p->FindMap() == lead->FindMap() &&
+                    sGuildBotHolder.IsAIPlayed(memberGuid) && sRoleService.GetRole(memberGuid) != DungeonRole::Tank &&
+                    (splash || sRoleService.GetRole(memberGuid) == DungeonRole::Healer || !BotDriver::FightsInMelee(p)))
+                {
+                    BotDriver::DungeonCombatHold early;
+                    if (!BotDriver::GetDungeonCombatHold(p, early))
+                        early.expiresAt = getMSTime() + 1500;
+                    early.holdLine = true;
+                    BotDriver::SetDungeonCombatHold(p, early);
+                }
             line.x = lead->GetPositionX();
             line.y = lead->GetPositionY();
             line.z = lead->GetPositionZ();
+            line.baseX = line.x;
+            line.baseY = line.y;
+            line.baseZ = line.z;
             line.facing = lead->GetAngle(first);
-            if (rt.pull.active && std::any_of(targets.begin(), targets.end(),
-                [&](Creature* c) { return c->GetGUID() == rt.pull.target; }))
+            line.hall = std::any_of(targets.begin(), targets.end(), [](Creature* c) { return c->GetEntry() == 15311 || c->GetEntry() == 15312; });
+            bool const drawn = run.qirajiHold.since && (Escape::Drawing(rt) || run.qirajiHold.returning);
+            if (drawn)
+            {
+                rt.pull.fightX = run.qirajiHold.x;
+                rt.pull.fightY = run.qirajiHold.y;
+                rt.pull.fightZ = run.qirajiHold.z;
+                run.qirajiHold.returning = false;
+            }
+            if (drawn || (rt.pull.active && std::any_of(targets.begin(), targets.end(),
+                [&](Creature* c) { return c->GetGUID() == rt.pull.target; })))
             {
                 // The opener can be 50 yd ahead of the cleared camp. Pull
                 // back along that approach before planting, away from patrols.
                 float const gap = lead->GetExactDist2d(rt.pull.fightX, rt.pull.fightY);
+                line.baseX = rt.pull.fightX;
+                line.baseY = rt.pull.fightY;
+                line.baseZ = rt.pull.fightZ;
                 if (gap > 4.0f)
                 {
-                    float const step = std::min(gap, 10.0f);
+                    // (A pack drawn round a bend is fought where the raid stands: the round of the next one leads to
+                    // the bend, and a pack takes two minutes.)
+                    float const step = line.hall || drawn ? 0.0f : std::min(gap, 10.0f);
                     line.facing = std::atan2(line.y - rt.pull.fightY, line.x - rt.pull.fightX);
                     line.x = rt.pull.fightX + step * std::cos(line.facing);
                     line.y = rt.pull.fightY + step * std::sin(line.facing);
@@ -15985,10 +17462,14 @@ namespace
                 lead->GetMotionMaster()->Clear();
                 lead->StopMoving();
             }
-            LOG_INFO(ActivityLog, "activity: {} holds the Qiraji line at ({:.1f}, {:.1f}, {:.1f}), {} foes",
-                lead->GetName(), line.x, line.y, line.z, targets.size());
+            LOG_INFO(ActivityLog, "activity: {} holds the {} line at ({:.1f}, {:.1f}, {:.1f}), {} foes",
+                lead->GetName(), vekniss || stinger ? "Vekniss" : "Qiraji", line.x, line.y, line.z, targets.size());
         }
+        line.splash = splash;
         run.raidHoldUntil = now + 800;
+        // Whoever a Slayer turns to keeps its place and is taunted free. Eight that ran to the tank stood in the
+        // Whirlwind and the Cleave there, and five of them died in ten seconds.
+        run.combatSpreadUntil = std::max(run.combatSpreadUntil, now + 800);
         AdventureGuild* guild = sGuildAdventureMgr.FindGuildOfMember(lead->GetGUID());
         if (!guild)
             return false;
@@ -15997,28 +17478,584 @@ namespace
             party->SetTargetIcon(SkullIcon, lead->GetGUID(), first->GetGUID());
             run.skull = first->GetGUID();
         }
+        KickMindslayers(run, lead, targets, now);
         float const dx = std::cos(line.facing), dy = std::sin(line.facing);
-        uint32 tankIndex = 1, healIndex = 0, rangeIndex = 0, meleeIndex = 0;
+        // (While the leader is out of the fight another tank has its creature.)
+        uint32 tankIndex = fit(lead) ? 1 : 0, healIndex = 0, rangeIndex = 0, meleeIndex = 0;
+        // The Warder's fear, silence, roots and dust reach 45 yd, and a raid under them is too slow for two Nullifiers:
+        // one tank keeps it where the pack stood, 60 yd from the raid, until they are dead, and then brings it.
+        auto& keeper = run.warderKeeper;
+        Creature* warder = nullptr;
+        for (Creature* c : targets)
+            if (c->GetEntry() == 15311)
+                warder = c;
+        Player* keepTank = keeper.tank ? ObjectAccessor::FindConnectedPlayer(keeper.tank) : nullptr;
+        if (keepTank && (!keepTank->IsAlive() || !warder || keepTank->FindMap() != lead->FindMap()))
+            keepTank = nullptr;
+        bool const warderOnly = warder && warder == first;
+        auto isTank = [&](ObjectGuid guid)
+        {
+            GuildBot const* bot = guild->FindMember(guid);
+            return bot && sRoleService.EffectiveRole(*bot) == DungeonRole::Tank;
+        };
+        auto fearless = [](Player* p) { return !p->HasAuraType(SPELL_AURA_MOD_FEAR) && !p->HasUnitState(UNIT_STATE_CONTROLLED); };
+        // The next tank for it when its keeper is down or runs in fear.
+        if (warder && line.hall && (!keepTank || (warderOnly && line.warderReady && !fearless(keepTank))))
+        {
+            Player* next = nullptr;
+            for (ObjectGuid const& guid : run.groupGuids)
+                if (Player* p = ObjectAccessor::FindConnectedPlayer(guid); p && p != keepTank && p->IsInWorld() && p->FindMap() == lead->FindMap() && fit(p) &&
+                    fearless(p) && isTank(guid) && sGuildBotHolder.IsAIPlayed(guid) && (warderOnly || p != lead) &&
+                    (!next || p->GetExactDist(warder) < next->GetExactDist(warder)))
+                    next = p;
+            if (next)
+            {
+                LOG_INFO(ActivityLog, "activity: {} takes {} over from {}", next->GetName(), warder->GetName(),
+                    keepTank ? keepTank->GetName() : "nobody");
+                keepTank = next;
+                keeper.tank = next->GetGUID();
+                if (keeper.healers.empty())
+                    line.warderReady = true;
+            }
+        }
+        // Everything of it ends 45 yd from it, so only its tank, a second one and the casters go into that, the healers
+        // and the melee stay outside; its fear and its silence are magic, they dispel them from there. It is brought when
+        // everybody is in place. Or they go for it where its tank holds it, when there are places for that (`there`): at the
+        // line the healers had none in sight of it but beside it, and the melee stood 43 yd from every healer, where a
+        // scorpion's poison killed two of them, 2026-12-26.
+        bool const there = keeper.there && !keeper.healers.empty();
+        // Its fear drives whoever it hits 28 to 43 yd away from it. A pet beside it ran into the next pack, and the raid had
+        // two Warders and two Nullifiers at once, 2026-12-26: so while the casters kill it there, the pets stay with them.
+        // A Vekniss Guardian's Impale throws whoever is within 10 yd of it, and a pet flies all of the 120 yd: a Felguard came
+        // down beside the Bug Trio, 2026-12-28, and one beside Battleguard Sartura on her round, 2026-12-30, and they were in the
+        // pack's fight. (Called back once a second and still defensive, the pets were back at it at once: 122 throws in a run.)
+        // So beside Guardians only the pets that fight from afar are let go (Imp, Water Elemental).
+        bool const petsHome = warderOnly && there;
+        if (petsHome || guardians)
+        {
+            constexpr uint32 Imp = 416, WaterElemental = 510;
+            std::vector<Player*> owners;
+            for (ObjectGuid const& guid : run.groupGuids)
+                if (Player* p = ObjectAccessor::FindConnectedPlayer(guid); p && p->IsInWorld() && p->FindMap() == lead->FindMap())
+                    if (auto* pet = p->GetGuardianPet(); pet && (petsHome || (pet->GetEntry() != Imp && pet->GetEntry() != WaterElemental)))
+                        owners.push_back(p);
+            RecallRaidPets(run.warderPets, owners, petsHome ? warder : first, petsHome ? "warder_follow" : "guardian_follow");
+        }
+        else
+            RestoreRaidPets(run.warderPets, "warder_release");
+        Position const warderSpot(line.x + 4.5f * dx, line.y + 4.5f * dy, line.z);
+        if (warderOnly && !line.warderSince)
+        {
+            line.warderSince = now;
+            line.spot.clear();
+            line.tried.clear();
+            line.moved.clear();
+            if (!keepTank || keeper.healers.empty() || warder->GetExactDist2d(line.x, line.y) < 40.0f)
+                line.warderReady = true;
+        }
+        if (warderOnly && !line.warderReady && getMSTimeDiff(line.warderSince, now) > 3000)
+        {
+            bool ready = getMSTimeDiff(line.warderSince, now) > 14 * IN_MILLISECONDS;
+            if (!ready)
+                ready = std::none_of(run.groupGuids.begin(), run.groupGuids.end(), [&](ObjectGuid const& guid)
+                {
+                    Player* p = ObjectAccessor::FindConnectedPlayer(guid);
+                    if (!p || p == keepTank || !p->IsInWorld() || p->FindMap() != lead->FindMap() || !p->IsAlive() ||
+                        std::find(keeper.healers.begin(), keeper.healers.end(), guid) != keeper.healers.end())
+                        return false;
+                    auto const spot = line.spot.find(guid);
+                    return p->GetHealthPct() < 88.0f || spot == line.spot.end() || p->GetExactDist2d(spot->second.first, spot->second.second) > 8.0f;
+                });
+            // (Its tank is healed up first: one set out for the raid with a third of its health and died on the way.)
+            if (ready && keepTank && keepTank->HealthBelowPct(75) && getMSTimeDiff(line.warderSince, now) < 30 * IN_MILLISECONDS)
+                ready = false;
+            if (ready)
+            {
+                line.warderReady = true;
+                LOG_INFO(ActivityLog, "activity: {} {} {} after {} s", keepTank ? keepTank->GetName() : "nobody",
+                    there ? "holds, and the raid goes for" : "brings to the raid", warder->GetName(),
+                    getMSTimeDiff(line.warderSince, now) / IN_MILLISECONDS);
+            }
+        }
+        bool const keepAway = keepTank && !keeper.healers.empty() && (first->GetEntry() == 15312 || (warderOnly && (!line.warderReady || there)));
+        // (A Nullifier that hangs on it too: to the other tanks first. It had both 85 yd away and died, 2026-12-26.)
+        bool const shed = keepAway && std::any_of(targets.begin(), targets.end(), [&](Creature* c)
+            { return c->GetEntry() == 15312 && c->GetVictim() == keepTank; });
+        constexpr uint32 ShedMs = 5 * IN_MILLISECONDS;
+        Creature* shedFrom = nullptr;
+        Player* shedTank = nullptr;
+        if (!shed)
+            line.shedSince = 0;
+        else
+        {
+            if (!line.shedSince)
+                line.shedSince = now;
+            for (Creature* c : targets)
+                if (c->GetEntry() == 15312 && c->GetVictim() == keepTank)
+                    shedFrom = c;
+            auto ready = [](Player* p)
+            {
+                for (char const* name : { "taunt", "hand of reckoning", "growl", "dark command" })
+                    if (uint32 const spell = BotDriver::SpellIdByName(p, name); spell && !p->HasSpellCooldown(spell))
+                        return true;
+                return false;
+            };
+            for (ObjectGuid const& guid : run.groupGuids)
+                if (Player* p = ObjectAccessor::FindConnectedPlayer(guid); p && p != keepTank && p->IsInWorld() && p->FindMap() == lead->FindMap() &&
+                    fit(p) && fearless(p) && isTank(guid) && sGuildBotHolder.IsAIPlayed(guid) && ready(p) &&
+                    std::none_of(targets.begin(), targets.end(), [&](Creature* c) { return c != shedFrom && c->GetEntry() == 15312 && c->GetVictim() == p; }) &&
+                    (!shedTank || p->GetExactDist(shedFrom) < shedTank->GetExactDist(shedFrom)))
+                    shedTank = p;
+        }
+        if (warder)
+        {
+            // The fear: five seconds after the pull, then every twenty. Berserker Rage holds ten and comes back after
+            // thirty, a Fear Ward takes the one between.
+            constexpr uint32 FearAura = 26070, FearWard = 6346, BerserkerRage = 18499;
+            if (!line.fearAt)
+                line.fearAt = line.since + 5000;
+            constexpr uint32 RootsAura = 26071;
+            if (!line.roots)
+                for (ObjectGuid const& guid : run.groupGuids)
+                    if (Player* p = ObjectAccessor::FindConnectedPlayer(guid); p && p->IsInWorld() && p->FindMap() == lead->FindMap() && p->HasAura(RootsAura))
+                    {
+                        line.roots = true;
+                        break;
+                    }
+            for (ObjectGuid const& guid : run.groupGuids)
+                if (Player* p = ObjectAccessor::FindConnectedPlayer(guid); p && p->IsInWorld() && p->FindMap() == lead->FindMap())
+                    if (Aura* fear = p->GetAura(FearAura); fear && fear->GetMaxDuration() - fear->GetDuration() < 600 && getMSTimeDiff(line.since, now) > 2000)
+                    {
+                        line.fearAt = now + 20000 - uint32(std::max(0, fear->GetMaxDuration() - fear->GetDuration()));
+                        break;
+                    }
+            if (int32(now - line.fearAt) > 1500)
+                line.fearAt += 20000;
+            if (int32(line.fearAt - now) < 1500 && !line.roots)
+                for (ObjectGuid const& guid : run.groupGuids)
+                    if (Player* p = ObjectAccessor::FindConnectedPlayer(guid); p && p->IsInWorld() && p->FindMap() == lead->FindMap() && p->IsAlive() &&
+                        p->getClass() == CLASS_WARRIOR && sGuildBotHolder.IsAIPlayed(guid) && isTank(guid) && p->GetExactDist(warder) < 47.0f &&
+                        !p->HasAura(FearWard) && !p->HasAura(BerserkerRage) && p->HasSpell(BerserkerRage) && !p->HasSpellCooldown(BerserkerRage))
+                        p->CastSpell(p, BerserkerRage, false);
+        }
+        if (keepTank && warder != first)
+            targets.erase(std::find(targets.begin(), targets.end(), warder));
+        // Scarabs and scorpions that joined: nobody took one off a mage at the back for ten seconds.
+        // (They are neutral to everybody they do not attack: not among the hostiles around the leader. One scorpion spat at a
+        // death knight for 25 seconds with seven others idle beside it, and killed it, 2026-12-26.)
+        // A foe whose tank is gone, mind-controlled or was never there: the tank with the least on it takes it, at once. (A
+        // Mindslayer's Cause Insanity took the raid's tank, its Slayer turned to a hunter and killed a mage, 2026-12-26.)
+        auto danger = [](Creature const* c) { return c->GetEntry() == 15312 || c->GetEntry() == 15250 ? 3 : c->GetEntry() == 15252 || c->GetEntry() == Guardian ||
+            c->GetEntry() == Stinger || c->GetEntry() == Lasher ? 2 : 1; };
+        auto load = [&](Player* p)
+        {
+            int32 most = 0;
+            for (Creature* c : targets)
+                if (c->GetVictim() == p)
+                    most = std::max(most, danger(c));
+            return most;
+        };
+        std::vector<Creature*> worst = targets;
+        std::stable_sort(worst.begin(), worst.end(), [&](Creature* a, Creature* b) { return danger(a) > danger(b); });
+        for (Creature* c : worst)
+        {
+            Player* const by = c->GetVictim() ? c->GetVictim()->ToPlayer() : nullptr;
+            if (c == warder || (by && by->IsAlive() && !by->IsCharmed() && isTank(by->GetGUID())))
+                continue;
+            if (by && by->IsAlive() && !by->IsCharmed() && danger(c) >= 2 && c->GetDistance(by) < 14.0f)
+                ShieldVictim(run, by);
+            if (uint32 const at = line.taunted[c->GetGUID()]; at && getMSTimeDiff(at, now) < 1500)
+                continue;
+            // (First who has nothing as bad on it, but a tank with two is better than a healer with one: a pack of five came
+            // to four tanks, the Champion was nobody's and killed a priest from full health, 2026-12-26.)
+            Player* taker = nullptr;
+            Player* walker = nullptr;
+            auto better = [&](Player* p, Player* than)
+            {
+                if (!than)
+                    return true;
+                bool const free = load(p) < danger(c), thanFree = load(than) < danger(c);
+                if (free != thanFree)
+                    return free;
+                return load(p) != load(than) ? load(p) < load(than) : p->GetExactDist(c) < than->GetExactDist(c);
+            };
+            for (ObjectGuid const& guid : run.groupGuids)
+            {
+                Player* p = ObjectAccessor::FindConnectedPlayer(guid);
+                if (!p || !p->IsInWorld() || !p->IsAlive() || p == keepTank || p->FindMap() != lead->FindMap() || !sGuildBotHolder.IsAIPlayed(guid) ||
+                    !isTank(guid) || p->IsCharmed() || p->HasUnitState(UNIT_STATE_CONTROLLED) || p->HealthBelowPct(25) ||
+                    p->GetDistance(c) > 28.0f || !p->IsWithinLOSInMap(c))
+                    continue;
+                if (std::count_if(targets.begin(), targets.end(), [&](Creature* t) { return t->GetVictim() == p; }) >= (vekniss ? 3 : 2))
+                    continue;
+                // (One tank was to fetch the Champion and a Mindslayer at once, by turns, with another one free beside them, and
+                // the Champion killed a healer, 2026-12-26.)
+                if (auto const other = line.fetches.find(guid); (other == line.fetches.end() || other->second == c->GetGUID()) && better(p, walker))
+                    walker = p;
+                if (!p->HasSpellCooldown(355) && better(p, taker))
+                    taker = p;
+            }
+            if (taker && CastFirstOf(taker, c, { "taunt", "hand of reckoning", "growl", "dark command" }))
+            {
+                line.taunted[c->GetGUID()] = now;
+                sRunTrace.RaidNote(taker->GetGUID(), "threat", "line_takes_loose", c->GetEntry());
+            }
+            else if (walker && c->GetExactDist2d(line.x, line.y) < 32.0f &&
+                std::none_of(line.fetches.begin(), line.fetches.end(), [&](auto const& f) { return f.second == c->GetGUID(); }))
+            {
+                line.fetches[walker->GetGUID()] = c->GetGUID();
+                sRunTrace.RaidNote(walker->GetGUID(), "threat", "line_fetches", c->GetEntry());
+            }
+        }
+        // The raid's way to here, yard by yard, for the places round the Warder at the line: between forty-six yards from it and what a
+        // heal reaches from there to its tank there are three. (Its own points lie farther apart: the healers stood at fifty, 2026-12-28.)
+        std::vector<NavPoint> warderWay;
+        if (warderOnly && !there)
+            for (std::size_t i = 0; i < run.trail.size(); ++i)
+            {
+                auto const& p = run.trail[i];
+                if (warderSpot.GetExactDist2d(p.x, p.y) > 75.0f)
+                    continue;
+                warderWay.push_back({ p.x, p.y, p.z });
+                if (i + 1 == run.trail.size())
+                    break;
+                auto const& q = run.trail[i + 1];
+                float const step = std::hypot(q.x - p.x, q.y - p.y);
+                if (step < 20.0f && std::fabs(q.z - p.z) < 8.0f)
+                    for (float at = 1.0f; at < step; at += 1.0f)
+                        warderWay.push_back({ p.x + (q.x - p.x) * at / step, p.y + (q.y - p.y) * at / step, p.z + (q.z - p.z) * at / step });
+            }
+        std::vector<Creature*> bugs;
+        for (uint32 entry : { 15316u, 15317u, Borer })
+        {
+            std::list<Creature*> some;
+            eye->GetCreatureListWithEntryInGrid(some, entry, 70.0f);
+            for (Creature* c : some)
+                if (c->IsAlive() && c->IsInCombat() && c->GetVictim() && c->GetVictim()->GetCharmerOrOwnerPlayerOrPlayerItself())
+                    bugs.push_back(c);
+        }
         for (ObjectGuid const& guid : run.groupGuids)
         {
             Player* member = ObjectAccessor::FindConnectedPlayer(guid);
             if (!member || !member->IsInWorld() || member->FindMap() != lead->FindMap() || member->IsBeingTeleported() ||
                 !sGuildBotHolder.IsAIPlayed(guid))
                 continue;
+            if (keepTank && member == keepTank)
+            {
+                if (!keepAway || (shed && getMSTimeDiff(line.shedSince, now) > ShedMs))
+                {
+                    KeepWarder(member, warder, line.x, line.y, line.z, line.moved[guid], now);
+                    continue;
+                }
+                // It holds the Warder where it waited for it. When it caught it only behind itself: out past its place, then
+                // back to it, so that it stands between the Warder and its healers.
+                if (keeper.turned && warder->GetVictim() == member && warder->GetDistance(member) < 6.0f && member->GetExactDist2d(keeper.waitX, keeper.waitY) < 7.0f &&
+                    warder->GetExactDist2d(line.x, line.y) < member->GetExactDist2d(line.x, line.y) + 0.5f)
+                    keeper.turned = false;
+                if (!keeper.turned && member->GetExactDist2d(keeper.x, keeper.y) < 9.0f && warder->GetVictim() == member && warder->GetDistance(member) < 6.0f)
+                    keeper.turned = true;
+                KeepWarder(member, warder, keeper.turned ? keeper.waitX : keeper.x, keeper.turned ? keeper.waitY : keeper.y,
+                    keeper.turned ? keeper.waitZ : keeper.z, line.moved[guid], now, keeper.turned ? 3.0f : 5.0f);
+                continue;
+            }
+            // Another tank takes the Nullifier that hangs on it: the keeper itself led it to the raid, with the Warder and
+            // its fear behind, 2026-12-26.
+            if (shed && member == shedTank && shedFrom)
+            {
+                BotDriver::PauseAI(member, 400);
+                if (member->GetDistance(shedFrom) < 28.0f && member->IsWithinLOSInMap(shedFrom))
+                    CastFirstOf(member, shedFrom, { "taunt", "hand of reckoning", "growl", "dark command", "mocking blow", "heroic throw", "shoot", "throw" });
+                else if (uint32& sent = line.moved[guid]; !member->isMoving() || !sent || getMSTimeDiff(sent, now) > 900)
+                {
+                    walk(member, shedFrom->GetPositionX(), shedFrom->GetPositionY(), shedFrom->GetPositionZ());
+                    sent = now;
+                }
+                continue;
+            }
+            // (They heal it on its way to the raid too, and until it stands at the line: roots held it eleven yards before that for
+            // fifteen seconds, every healer 57 yd away, 2026-12-28.)
+            if ((keepAway || (keepTank && warderOnly && (warder->GetExactDist2d(line.x, line.y) > 32.0f ||
+                    keepTank->GetExactDist2d(line.x, line.y) > 5.0f))) && member->IsAlive() &&
+                std::find(keeper.healers.begin(), keeper.healers.end(), guid) != keeper.healers.end())
+            {
+                // (The first heal had the threat of both Nullifiers, which had only seen the leader: they killed its healer
+                // in passing, 2026-12-26.)
+                bool const hold = keepTank->HealthAbovePct(30) && getMSTimeDiff(line.since, now) < 10 * IN_MILLISECONDS &&
+                    std::any_of(targets.begin(), targets.end(), [&](Creature* c)
+                    {
+                        return c->GetEntry() == 15312 && (!c->GetVictim() || !isTank(c->GetVictim()->GetGUID()) ||
+                            c->GetExactDist2d(line.x, line.y) > 12.0f || c->GetThreatMgr().GetThreat(c->GetVictim()) < 1500.0f);
+                    });
+                // (A post without a sight of the tank after all: it goes no more to it in this fight. Both healers ran between
+                // the post and a place 28 yd from the tank for eighteen seconds without a heal, and it died, 2026-12-26.)
+                bool const place = keepTank->GetExactDist2d(keeper.waitX, keeper.waitY) < 3.0f && !keepTank->isMoving();
+                if (place && !member->isMoving() && member->GetExactDist2d(keeper.healX, keeper.healY) < 4.0f && !member->IsWithinLOSInMap(keepTank))
+                    line.postLost.insert(guid);
+                float const post[3] = { keeper.healX, keeper.healY, keeper.healZ };
+                Player* partner = nullptr;
+                std::size_t const own = std::find(keeper.healers.begin(), keeper.healers.end(), guid) - keeper.healers.begin();
+                bool working = false;
+                for (std::size_t i = 0; i < std::min<std::size_t>(keeper.healers.size(), 2); ++i)
+                    if (Player* other = keeper.healers[i] != guid ? ObjectAccessor::FindConnectedPlayer(keeper.healers[i]) : nullptr)
+                    {
+                        partner = other;
+                        working = working || (other->IsAlive() && other->FindMap() == member->FindMap() && !other->HasUnitState(UNIT_STATE_CONTROLLED) &&
+                            !other->HasAuraType(SPELL_AURA_MOD_SILENCE) && !other->HasAuraType(SPELL_AURA_MOD_PACIFY_SILENCE) &&
+                            other->IsWithinCombatRange(keepTank, 40.0f) && other->IsWithinLOSInMap(keepTank));
+                    }
+                // The second pair waits out of the Warder's reach and takes its silence and its fear off the first: they held
+                // both for ten seconds at once, and the tank died, 2026-12-26. It steps in when they are down or out of reach.
+                Player* freed = nullptr;
+                if (own >= 2)
+                    for (std::size_t i = 0; i < 2; ++i)
+                        if (Player* other = ObjectAccessor::FindConnectedPlayer(keeper.healers[(own + i) % 2]); !freed && other && other->IsAlive() &&
+                            other->FindMap() == member->FindMap() && (other->HasAura(26069) || other->HasAura(26070) || other->HasAura(26071)) &&
+                            member->IsWithinCombatRange(other, 39.5f) && member->IsWithinLOSInMap(other))
+                            freed = other;
+                if (own >= 2 && keepAway && !(!working && !freed && keepTank->HealthBelowPct(90)) && !keepTank->HealthBelowPct(35) &&
+                    !(member->IsNonMeleeSpellCast(false, false, true) && !member->isMoving()))
+                {
+                    BotDriver::PauseAI(member, 400);
+                    if (freed && CastFirstOf(member, freed, { "cleanse", "dispel magic" }))
+                        continue;
+                    if (!member->HasUnitState(UNIT_STATE_CONTROLLED) && member->GetExactDist2d(keeper.backX, keeper.backY) > 2.5f)
+                        if (uint32& sent = line.moved[guid]; !member->isMoving() || !sent || getMSTimeDiff(sent, now) > 1200)
+                        {
+                            if (!walk(member, keeper.backX, keeper.backY, keeper.backZ))
+                                member->GetMotionMaster()->MovePoint(0, keeper.backX, keeper.backY, keeper.backZ, FORCED_MOVEMENT_RUN);
+                            sent = now;
+                        }
+                    continue;
+                }
+                if (partner && (!partner->IsInWorld() || partner->FindMap() != member->FindMap()))
+                    partner = nullptr;
+                HealWarderKeeper(member, keepTank, partner, !line.postLost.count(guid) && keepAway && keepTank->GetExactDist2d(keeper.waitX, keeper.waitY) < 14.0f ? post : nullptr,
+                    hold, line.moved[guid], now, walk);
+                continue;
+            }
             GuildBot const* bot = guild->FindMember(guid);
             DungeonRole const role = bot ? sRoleService.EffectiveRole(*bot) : sRoleService.GetRole(guid);
             bool const tank = member == lead || role == DungeonRole::Tank;
             bool const heal = role == DungeonRole::Healer;
             bool const melee = !heal && !tank && BotDriver::FightsInMelee(member);
-            uint32 const index = member == lead ? 0 : tank ? tankIndex++ : heal ? healIndex++ :
+            uint32 const index = member == lead ? 0 : tank ? (fit(member) ? tankIndex++ : 0) : heal ? healIndex++ :
                 melee ? meleeIndex++ : rangeIndex++;
             if (!member->IsAlive() || member->HasUnitState(UNIT_STATE_CONTROLLED) || member->IsCharmed() ||
                 member->IsInFlight() || member->HasAura(27827))
                 continue;
+            // A bug at the back is the melee's, who have no work at the line then.
+            auto squash = [&]()
+            {
+                Creature* bug = nullptr;
+                // (The melee leave one that is on a tank, and one whose way leads past a Slayer, a Champion or the line where those will
+                // stand: eleven ran to a Scorpion that came on the heels of the tank, and Knock Away and Whirlwind killed two rogues
+                // within half a second, 2026-12-28.)
+                auto passes = [&](Creature* c, float x, float y, float yards)
+                {
+                    float const mx = member->GetPositionX(), my = member->GetPositionY();
+                    float const wx = c->GetPositionX() - mx, wy = c->GetPositionY() - my, len = wx * wx + wy * wy;
+                    float const part = len > 0.01f ? std::clamp(((x - mx) * wx + (y - my) * wy) / len, 0.0f, 1.0f) : 0.0f;
+                    return std::hypot(x - mx - part * wx, y - my - part * wy) < yards;
+                };
+                for (Creature* c : bugs)
+                    if (member->GetExactDist(c) < 32.0f && (!warderOnly || c->GetExactDist(warder) > 38.0f) &&
+                        !(melee && splash && ((c->GetVictim() && isTank(c->GetVictim()->GetGUID())) || passes(c, line.x, line.y, 13.0f))) &&
+                        std::none_of(targets.begin(), targets.end(), [&](Creature* foe)
+                            { return (foe->GetEntry() == 15250 || foe->GetEntry() == 15252 || foe->GetEntry() == Guardian || foe->GetEntry() == VekWarrior) &&
+                                (foe->GetExactDist2d(c) < 13.0f || (melee && passes(c, foe->GetPositionX(), foe->GetPositionY(), 13.0f))); }) &&
+                        (!bug || member->GetExactDist(c) < member->GetExactDist(bug)))
+                        bug = c;
+                if (!bug)
+                    return false;
+                if (member->GetTarget() != bug->GetGUID() || member->GetVictim() != bug)
+                    BotDriver::Attack(member, bug);
+                if (!member->IsWithinMeleeRange(bug))
+                {
+                    uint32& sent = line.moved[guid];
+                    if (!member->isMoving() || !sent || getMSTimeDiff(sent, now) > 1000)
+                    {
+                        if (!sGroundGuard.WouldCancel(member, bug->GetPositionX(), bug->GetPositionY(), bug->GetPositionZ()))
+                            member->GetMotionMaster()->MovePoint(0, bug->GetPositionX(), bug->GetPositionY(), bug->GetPositionZ(), FORCED_MOVEMENT_RUN);
+                        sent = now;
+                    }
+                    BotDriver::PauseAI(member, 400);
+                }
+                return true;
+            };
+            if (warderOnly)
+            {
+                bool const second = tank && (fit(lead) && keepTank != lead ? member == lead : index <= 1);
+                bool const inside = second || (!tank && !heal && !melee);
+                auto [spot, fresh] = line.spot.try_emplace(guid, line.x, line.y);
+                float spotZ = line.z;
+                float best = 1000.0f;
+                float const wanted = second ? 21.0f : 28.0f;
+                if (there)
+                {
+                    best = 0.0f;
+                    spot->second = { inside ? keeper.fireX : keeper.restX, inside ? keeper.fireY : keeper.restY };
+                    spotZ = inside ? keeper.fireZ : keeper.restZ;
+                }
+                for (NavPoint const& p : warderWay)
+                {
+                    float const d = warderSpot.GetExactDist(p.x, p.y, p.z);
+                    float const cost = inside ? std::fabs(d - wanted) : d < 46.0f + (melee || tank ? 2.0f : 0.0f) ? 900.0f : d;
+                    if (cost >= best || cost >= 60.0f || ((p.x - line.x) * dx + (p.y - line.y) * dy) > 6.0f ||
+                        (!melee && !lead->GetMap()->isInLineOfSight(p.x, p.y, p.z + 2.0f, line.x, line.y, line.z + 2.0f, lead->GetPhaseMask(),
+                            LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing)))
+                        continue;
+                    best = cost;
+                    spot->second = { p.x, p.y };
+                    spotZ = p.z;
+                }
+                // (No such place on the raid's trail: with the raid at least. A warrior stood where the fear had taken him,
+                // 48 yd from every healer, until the third Fire Nova killed him, 2026-12-26.)
+                if (best >= 1000.0f && !second && member->GetExactDist2d(line.baseX, line.baseY) > 12.0f)
+                {
+                    best = 0.0f;
+                    spot->second = { line.baseX, line.baseY };
+                    spotZ = line.baseZ;
+                }
+                if (best < 1000.0f)
+                {
+                    if (fresh)
+                        sRunTrace.RaidNote(guid, "move", "warder_place", uint32(warderSpot.GetExactDist(spot->second.first, spot->second.second, spotZ)),
+                            spot->second.first, spot->second.second, spotZ);
+                    bool const caught = !inside && member->GetExactDist(warder) < 45.5f;
+                    float const off = member->GetExactDist2d(spot->second.first, spot->second.second);
+                    if (off > (caught ? 1.0f : 4.0f) && !(melee && squash()))
+                    {
+                        uint32& sent = line.moved[guid];
+                        if ((caught || !member->IsNonMeleeSpellCast(false, false, true)) &&
+                            (!member->isMoving() || !sent || getMSTimeDiff(sent, now) > 1500))
+                        {
+                            if (member->IsNonMeleeSpellCast(false, false, true))
+                                member->InterruptNonMeleeSpells(false);
+                            walk(member, spot->second.first, spot->second.second, spotZ);
+                            sent = now;
+                        }
+                        if (member->isMoving())
+                        {
+                            BotDriver::PauseAI(member, 400);
+                            continue;
+                        }
+                    }
+                    else if (off <= 1.0f && member->isMoving() && !melee)
+                        member->StopMoving();
+                }
+                if (second && keepTank && warder->GetVictim() && warder->GetVictim() != keepTank && warder->GetVictim() != member &&
+                    line.warderReady && member->GetDistance(warder) <= 28.0f)
+                    CastFirstOf(member, warder, { "taunt", "hand of reckoning", "growl", "dark command" });
+                if (melee || tank)
+                {
+                    if (!squash())
+                        BotDriver::PauseAI(member, 450);
+                    continue;
+                }
+                // The keeper's healers stand nearer to it: its silence and its fear off them.
+                if (heal && !member->IsNonMeleeSpellCast(false, false, true))
+                {
+                    bool freed = false;
+                    for (ObjectGuid const& other : keeper.healers)
+                        if (Player* p = ObjectAccessor::FindConnectedPlayer(other); p && p->IsInWorld() && p->FindMap() == member->FindMap() && p->IsAlive() &&
+                            (p->HasAura(26069) || p->HasAura(26070)) && member->IsWithinCombatRange(p, 29.5f) && member->IsWithinLOSInMap(p) &&
+                            CastFirstOf(member, p, { "cleanse", "dispel magic" }))
+                        {
+                            freed = true;
+                            break;
+                        }
+                    if (freed)
+                    {
+                        BotDriver::PauseAI(member, 300);
+                        continue;
+                    }
+                }
+                // (Its tank is just within a heal's reach of them, further than their own rule looks.)
+                if (heal && index < 6 && keepTank && line.warderReady && keepTank->HealthBelowPct(90) && member->IsWithinLOSInMap(keepTank) &&
+                    !member->IsNonMeleeSpellCast(false, false, true) &&
+                    (keepTank->HealthBelowPct(65) ? CastFirstOf(member, keepTank, { "holy shock", "greater heal", "holy light", "healing wave", "healing touch" }) :
+                        CastFirstOf(member, keepTank, { "flash of light", "flash heal", "lesser healing wave", "rejuvenation" })))
+                    BotDriver::PauseAI(member, 300);
+                else if (!heal && line.warderReady && member->GetDistance(warder) <= 32.0f && !member->IsNonMeleeSpellCast(false, false, true) &&
+                    member->GetTarget() != warder->GetGUID() && warder->GetVictim() == keepTank)
+                    BotDriver::Attack(member, warder);
+                continue;
+            }
             auto place = [&](float back, float side, float tolerance)
             {
-                float const x = line.x - dx * back - dy * side;
-                float const y = line.y - dy * back + dx * side;
+                float x = line.x - dx * back - dy * side;
+                float y = line.y - dy * back + dx * side;
+                // (The tunnel bends: a place on the way the raid came, so far behind the line. Two mages stood in the
+                // Whirlwind at the line itself for want of ground at their place, 2026-12-26.)
+                auto onTrail = [&](float behind, std::pair<float, float>& spot)
+                {
+                    // (Not nearer than half of that: a place 3 yd from the line was in the pack, 2026-12-27.)
+                    float const most = std::min(16.0f, behind * 0.5f);
+                    float best = most;
+                    for (auto const& p : run.wayIn)
+                    {
+                        float const d = std::hypot(p.x - line.x, p.y - line.y);
+                        if (std::fabs(d - behind) >= best || std::fabs(p.z - line.z) > 12.0f ||
+                            ((p.x - line.x) * dx + (p.y - line.y) * dy) > 0.2f * d ||
+                            !lead->GetMap()->isInLineOfSight(p.x, p.y, p.z + 2.0f, line.x, line.y, line.z + 2.0f, lead->GetPhaseMask(),
+                                LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                            continue;
+                        best = std::fabs(d - behind);
+                        spot = { p.x, p.y };
+                    }
+                    return best < most;
+                };
+                // (Nor on the way it came, when the pack came down that way: any ground in sight of the line, the straight way
+                // back first. A priest had a place inside the rock and stood in the pack until a Warrior burst, 2026-12-27.)
+                auto around = [&](float behind, std::pair<float, float>& spot, uint32 skip)
+                {
+                    constexpr float Turns[] = { 0.0f, 0.35f, -0.35f, 0.7f, -0.7f, 1.05f, -1.05f, 1.4f, -1.4f, 1.75f, -1.75f };
+                    constexpr uint32 Count = uint32(std::size(Turns));
+                    float const straight = std::atan2(-dy, -dx);
+                    for (float const nearer : { 0.0f, 0.2f, 0.4f })
+                        for (uint32 i = 0; i < Count; ++i)
+                        {
+                            float const angle = straight + Turns[(i + skip) % Count];
+                            float const px = line.x + behind * (1.0f - nearer) * std::cos(angle);
+                            float const py = line.y + behind * (1.0f - nearer) * std::sin(angle);
+                            float const pz = lead->GetMap()->GetHeight(lead->GetPhaseMask(), px, py, line.z + 7.0f, true, 22.0f);
+                            if (pz <= INVALID_HEIGHT || std::fabs(pz - line.z) > 12.0f || !lead->GetMap()->isInLineOfSight(px, py, pz + 2.0f,
+                                    line.x, line.y, line.z + 2.0f, lead->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                                continue;
+                            spot = { px, py };
+                            return;
+                        }
+                };
+                auto& tried = line.tried[guid];
+                // (In sight of the line: round the bend of a tunnel a caster's AI walks up to its target.)
+                if (!tank)
+                {
+                    auto [spot, fresh] = line.spot.try_emplace(guid, x, y);
+                    if (fresh)
+                    {
+                        auto fits = [&](float px, float py)
+                        {
+                            float const pz = lead->GetMap()->GetHeight(lead->GetPhaseMask(), px, py, line.z + 7.0f, true, 16.0f);
+                            return std::fabs(pz - line.z) <= 8.0f && lead->GetMap()->isInLineOfSight(px, py, pz + 2.0f, line.x, line.y,
+                                line.z + 2.0f, lead->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing);
+                        };
+                        bool found = false;
+                        for (float const nearer : { 0.0f, 3.0f })
+                        {
+                            auto const share = std::find_if(std::begin(LineShares), std::end(LineShares), [&](float s)
+                                { return fits(line.x - dx * (back - nearer) - dy * side * s, line.y - dy * (back - nearer) + dx * side * s); });
+                            if (share == std::end(LineShares))
+                                continue;
+                            spot->second = { line.x - dx * (back - nearer) - dy * side * *share, line.y - dy * (back - nearer) + dx * side * *share };
+                            found = !sGroundGuard.WouldCancel(member, spot->second.first, spot->second.second, line.z);
+                            break;
+                        }
+                        if (!found && !onTrail(back, spot->second))
+                            around(back, spot->second, 0);
+                    }
+                    x = spot->second.first;
+                    y = spot->second.second;
+                }
                 if (member->GetExactDist2d(x, y) <= tolerance)
                 {
                     if (!tank && member->isMoving() && !member->IsNonMeleeSpellCast(false, false, true))
@@ -16028,21 +18065,101 @@ namespace
                     }
                     return false;
                 }
+                float z = lead->GetMap()->GetHeight(lead->GetPhaseMask(), x, y, line.z + 7.0f, true, 16.0f);
+                uint32& sent = line.moved[guid];
+                // (The tank that comes back with a pack from far off, by the walkable way and at once: 145 yd from the line it stood
+                // among six Guardians for three seconds until it was taken for a stray, 2026-12-27.)
+                if (tank && member->GetExactDist2d(x, y) > 25.0f)
+                {
+                    if ((!sent || getMSTimeDiff(sent, now) > 1500 || (!member->isMoving() && getMSTimeDiff(sent, now) > 300)) && !member->IsFalling())
+                    {
+                        if (member->IsNonMeleeSpellCast(false, false, true))
+                            member->InterruptNonMeleeSpells(false);
+                        sent = now;
+                        if (!walk(member, x, y, std::fabs(z - line.z) <= 8.0f ? z : line.z))
+                            return false;
+                    }
+                    BotDriver::PauseAI(member, 400);
+                    return true;
+                }
                 if (member->GetExactDist2d(x, y) > 95.0f)
                     return false;
-                float const z = lead->GetMap()->GetHeight(lead->GetPhaseMask(), x, y, line.z + 7.0f, true, 16.0f);
+                if (!tank)
+                {
+                    bool const again = !sent || getMSTimeDiff(sent, now) > 1500;
+                    if (again && ((sent && member->GetExactDist2d(tried.x, tried.y) < 1.0f) ||
+                        (!tried.times && (std::fabs(z - line.z) > 8.0f || sGroundGuard.WouldCancel(member, x, y, z)))))
+                    {
+                        if (!onTrail(back + 4.0f * float(tried.times % 4), line.spot[guid]))
+                            around(back, line.spot[guid], tried.times);
+                        ++tried.times;
+                    }
+                    if (tried.times)
+                    {
+                        if (again)
+                        {
+                            if (member->IsNonMeleeSpellCast(false, false, true))
+                                member->InterruptNonMeleeSpells(false);
+                            auto const& spot = line.spot[guid];
+                            float const pz = lead->GetMap()->GetHeight(lead->GetPhaseMask(), spot.first, spot.second, line.z + 12.0f, true, 24.0f);
+                            sRunTrace.RaidNote(guid, "move", "line_trail", tried.times, spot.first, spot.second, pz);
+                            walk(member, spot.first, spot.second, pz > INVALID_HEIGHT ? pz : line.z);
+                            tried.x = member->GetPositionX();
+                            tried.y = member->GetPositionY();
+                            sent = now;
+                        }
+                        else if (!member->isMoving() && !member->IsNonMeleeSpellCast(false, false, true))
+                        {
+                            // (The way is walked in pieces of some yards: the mage stood still between them, a second and a
+                            // half each time, and once of them in a Slayer's Whirlwind, 2026-12-28.)
+                            auto const& spot = line.spot[guid];
+                            float const pz = lead->GetMap()->GetHeight(lead->GetPhaseMask(), spot.first, spot.second, line.z + 12.0f, true, 24.0f);
+                            walk(member, spot.first, spot.second, pz > INVALID_HEIGHT ? pz : line.z);
+                        }
+                        BotDriver::PauseAI(member, 400);
+                        return true;
+                    }
+                }
                 if (std::fabs(z - line.z) > 8.0f || sGroundGuard.WouldCancel(member, x, y, z))
-                    return false;
-                uint32& sent = line.moved[guid];
+                {
+                    // (No straight way from here: first to where the raid stood when the pack came.)
+                    if (tank || member->GetExactDist2d(line.baseX, line.baseY) < 6.0f || sGroundGuard.WouldCancel(member, line.baseX, line.baseY, line.baseZ))
+                    {
+                        sRunTrace.RaidNote(guid, "move", "line_no_way", 0, x, y, z);
+                        return false;
+                    }
+                    x = line.baseX;
+                    y = line.baseY;
+                    z = line.baseZ;
+                }
                 if (!member->isMoving() || !sent || getMSTimeDiff(sent, now) > 1500)
                 {
                     if (member->IsNonMeleeSpellCast(false, false, true))
                         member->InterruptNonMeleeSpells(false);
+                    if (!sent || getMSTimeDiff(sent, now) > 1500)
+                    {
+                        tried.x = member->GetPositionX();
+                        tried.y = member->GetPositionY();
+                    }
                     if (tank)
                         BotDriver::MoveTankFacing(member, first, x, y, z);
                     else
                         member->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
-                    sent = now;
+                    // (Beforehand the guard saw nothing wrong with it, but the order itself was refused, eight times in five
+                    // seconds: a ledge ten yards above the floor, 2026-12-28. So another place at once.)
+                    if (GroundRefusals const refused = sGroundGuard.GetRefusals(guid, 100, false); !tank && refused.count &&
+                        std::hypot(refused.x - x, refused.y - y) < 1.0f)
+                    {
+                        if (!onTrail(back, line.spot[guid]))
+                            around(back, line.spot[guid], tried.times);
+                        ++tried.times;
+                        sent = 0;
+                        BotDriver::PauseAI(member, 400);
+                        return true;
+                    }
+                    // (Asked again four times a second while it stands, but judged after a second and a half.)
+                    if (!sent || getMSTimeDiff(sent, now) > 1500 || tank)
+                        sent = now;
                 }
                 BotDriver::PauseAI(member, 400);
                 return true;
@@ -16050,28 +18167,164 @@ namespace
             if (tank)
             {
                 Creature* foe = index < targets.size() ? targets[index] : first;
-                if (foe->GetVictim() != member && index < targets.size() && member->GetDistance(foe) <= 28.0f &&
-                    (member == lead || member->GetExactDist2d(line.x, line.y) < 14.0f))
+                // (Its own work first: what hangs on it, the most dangerous of them.)
+                if (foe->GetVictim() != member)
+                    for (Creature* c : targets)
+                        if (c->GetVictim() == member && (foe->GetVictim() != member || danger(c) > danger(foe)))
+                            foe = c;
+                // (Its taunt is not ready: to the loose one, a blow on it, and back with it.)
+                if (auto fetch = line.fetches.find(guid); fetch != line.fetches.end())
+                {
+                    Creature* c = nullptr;
+                    for (Creature* t : targets)
+                        if (t->GetGUID() == fetch->second)
+                            c = t;
+                    Player* const by = c && c->GetVictim() ? c->GetVictim()->ToPlayer() : nullptr;
+                    if (!c || by == member || (by && !by->IsCharmed() && isTank(by->GetGUID())) || c->GetExactDist2d(line.x, line.y) > 38.0f)
+                        line.fetches.erase(fetch);
+                    else
+                    {
+                        if (member->GetVictim() != c)
+                            BotDriver::Attack(member, c);
+                        CastFirstOf(member, c, { "taunt", "mocking blow", "heroic throw", "charge", "intercept", "shield slam", "devastate", "revenge", "heroic strike" });
+                        if (!member->IsWithinMeleeRange(c) && !member->HasUnitState(UNIT_STATE_CHARGING) && (!member->isMoving() || now >= line.moved[guid]))
+                        {
+                            line.moved[guid] = now + 500;
+                            member->GetMotionMaster()->MovePoint(0, c->GetPositionX(), c->GetPositionY(), c->GetPositionZ(), FORCED_MOVEMENT_RUN);
+                        }
+                        BotDriver::PauseAI(member, 350);
+                        continue;
+                    }
+                }
+                auto const onIt = std::count_if(targets.begin(), targets.end(), [&](Creature* c)
+                    { return c->GetEntry() != 15246 && c->GetVictim() == member && c->GetDistance(member) < 8.0f; });
+                if (onIt >= 2 && member->HealthBelowPct(onIt >= 3 ? 75 : 45) && !member->HasAura(871))
+                    CastFirstOf(member, member, { "shield wall", "barkskin", "icebound fortitude", "divine protection" });
+                if (onIt >= 2 && member->HealthBelowPct(35))
+                    CastFirstOf(member, member, { "last stand", "frenzied regeneration" });
+                // (The first heal on the one that drew them had more threat than its walk: a blow on all of them as they come.)
+                if (std::count_if(targets.begin(), targets.end(), [&](Creature* c) { return c->GetDistance(member) < 7.0f; }) >= 2)
+                    CastFirstOf(member, member, { "thunder clap" });
+                // (A foe that another tank holds stays with it, unless that one has two and this one none.)
+                Player* const by = foe->GetVictim() ? foe->GetVictim()->ToPlayer() : nullptr;
+                auto const heldBy = [&](Player* p) { return std::count_if(targets.begin(), targets.end(), [&](Creature* c) { return c->GetVictim() == p; }); };
+                bool const held = by && by != member && by->IsAlive() && isTank(by->GetGUID()) && by != keepTank && by->GetHealthPct() > 30.0f &&
+                    !(heldBy(by) >= 2 && !heldBy(member));
+                if (foe->GetVictim() != member && !held && index < targets.size() && member->GetDistance(foe) <= 28.0f &&
+                    (index == 0 || member->GetExactDist2d(line.x, line.y) < 14.0f))
                     CastFirstOf(member, foe, { "taunt", "hand of reckoning", "growl", "dark command" });
-                if (place(0.0f, 3.5f * float(index), 5.0f))
+                // (In sight of the healers: a tank stood seven yards beside the line round the wall's edge, all heals on it
+                // failed for want of a sight for nine seconds, and it died with twelve healers 25 yd off, 2026-12-26.)
+                auto& aside = line.aside[guid];
+                if (!aside.at || getMSTimeDiff(aside.at, now) > 1500)
+                {
+                    std::vector<Player*> healers;
+                    for (ObjectGuid const& other : run.groupGuids)
+                        if (Player* p = ObjectAccessor::FindConnectedPlayer(other); p && p->IsInWorld() && p->IsAlive() && p->FindMap() == lead->FindMap() &&
+                            p->GetExactDist2d(line.x, line.y) < 45.0f && sRoleService.GetRole(other) == DungeonRole::Healer)
+                            healers.push_back(p);
+                    auto seenBy = [&](float x, float y, float z)
+                    {
+                        return int32(std::count_if(healers.begin(), healers.end(), [&](Player* p)
+                            { return p->IsWithinLOS(x, y, z + 2.0f, VMAP::ModelIgnoreFlags::Nothing, LINEOFSIGHT_ALL_CHECKS); }));
+                    };
+                    int32 const all = int32(healers.size());
+                    int32 most = -1;
+                    float const last = aside.side;
+                    float const step = float(index);
+                    bool const had = aside.at != 0;
+                    for (float const side : { had ? last : 3.5f * step, 3.5f * step, -3.5f * step, 2.0f * step, -2.0f * step, 1.0f * step, -1.0f * step, 0.0f })
+                    {
+                        float const x = line.x - dy * side, y = line.y + dx * side;
+                        float const z = lead->GetMap()->GetHeight(lead->GetPhaseMask(), x, y, line.z + 5.0f, true, 12.0f);
+                        if (std::fabs(z - line.z) >= 5.0f || sGroundGuard.WouldCancel(member, x, y, z))
+                            continue;
+                        int32 const seen = seenBy(x, y, z);
+                        if (seen > most + (most >= 0 ? 1 : 0))
+                        {
+                            most = seen;
+                            aside.side = side;
+                        }
+                        if (seen * 10 >= all * 8)
+                            break;
+                    }
+                    if (most < 0)
+                        aside.side = 0.0f;
+                    aside.at = now;
+                    aside.hidden = all >= 3 && seenBy(member->GetPositionX(), member->GetPositionY(), member->GetPositionZ()) * 2 < all;
+                    if (aside.hidden)
+                        sRunTrace.RaidNote(guid, "move", "tank_hidden", uint32(std::max(most, 0)), line.x - dy * aside.side, line.y + dx * aside.side, line.z);
+                }
+                if (place(0.0f, aside.side, aside.hidden ? 1.5f : 5.0f))
                     continue;
+                // It waits there for the pack. (A tank charged out to meet it and died alone with a Slayer 45 yd before
+                // its healers, 2026-12-26.)
+                if (member->GetExactDist2d(line.x, line.y) < 20.0f && std::none_of(targets.begin(), targets.end(), [&](Creature* c)
+                    { return c->GetDistance(member) < 6.0f || (c->GetExactDist2d(line.x, line.y) < 9.0f && c->GetVictim() != member); }))
+                {
+                    BotDriver::PauseAI(member, 450);
+                    continue;
+                }
                 if (member->GetVictim() != foe && member->GetDistance(foe) < 8.0f)
                     BotDriver::Attack(member, foe);
                 if (member->IsWithinMeleeRange(foe) && !foe->HasUnitState(UNIT_STATE_STUNNED))
                     CastFirstOf(member, foe, { "shockwave", "concussion blow", "hammer of justice", "bash" });
                 continue;
             }
+            if (melee && !splash)
+            {
+                if (member->GetExactDist2d(line.x, line.y) > 30.0f || first->GetExactDist2d(line.x, line.y) > 15.0f)
+                    place(12.0f + 3.0f * float(index / 7), 4.0f * (float(index % 7) - 3.0f), 6.0f);
+                else if (first->GetVictim() && first->GetVictim() != member && member->GetTarget() != first->GetGUID())
+                    BotDriver::Attack(member, first);
+                else if (Unit* const foe = member->GetVictim(); foe && !foe->IsPlayer() && foe->GetVictim() && foe->GetVictim() != member &&
+                    member->IsWithinMeleeRange(foe) && !member->isMoving() && getMSTimeDiff(line.moved[guid], now) > 1500)
+                {
+                    // Not before them: they cleave. (A warrior's and a death knight's profile looks for no place behind its foe. Two
+                    // Nullifiers' Cleaves within a second left a rogue 942 health, 2026-12-28.)
+                    auto before = [&](Position const& at)
+                    {
+                        return std::any_of(targets.begin(), targets.end(), [&](Creature* c)
+                            { return c->GetVictim() && c->GetVictim() != member && c->GetExactDist2d(&at) < 14.0f && c->HasInArc(float(M_PI) * 1.1f, &at); });
+                    };
+                    if (before(*member))
+                    {
+                        float const yards = std::max(1.5f, foe->GetMeleeRange(member) - 1.5f);
+                        for (float const turn : { 0.0f, 0.4f, -0.4f, 0.8f, -0.8f })
+                        {
+                            float const angle = foe->GetOrientation() + float(M_PI) + turn;
+                            Position const at(foe->GetPositionX() + yards * std::cos(angle), foe->GetPositionY() + yards * std::sin(angle), foe->GetPositionZ());
+                            if (before(at) || sGroundGuard.WouldCancel(member, at.GetPositionX(), at.GetPositionY(), at.GetPositionZ()))
+                                continue;
+                            member->GetMotionMaster()->MovePoint(0, at.GetPositionX(), at.GetPositionY(), at.GetPositionZ(), FORCED_MOVEMENT_RUN);
+                            BotDriver::PauseAI(member, 400);
+                            break;
+                        }
+                        line.moved[guid] = now;
+                    }
+                }
+                continue;
+            }
             // Do not chase a stunned or fleeing mob towards the next patrol. Keep
             // melee out until both physical splash sources are gone.
-            float const back = (heal ? 25.0f : melee ? 15.0f : 20.0f) + 3.0f * float(index / 7);
+            // (The healers too: the tank comes with the pack on its heels from 20 yd before the line.)
+            float const back = (stinger ? 21.0f : heal ? 18.0f : melee ? 15.0f : 18.0f) + 3.0f * float(index / 7);
             float const side = 4.0f * (float(index % 7) - 3.0f);
             bool const close = std::any_of(targets.begin(), targets.end(), [&](Creature* foe)
-                { return priority(foe) < 2 && member->GetExactDist2d(foe) < 14.0f; });
-            if ((close || (!member->IsNonMeleeSpellCast(false, false, true) && (!heal || lead->GetHealthPct() > 65.0f))) &&
-                place(back, side, close ? 2.5f : 6.0f))
+                { return priority(foe) < 3 && member->GetExactDist2d(foe) < (foe->GetEntry() == Stinger ? 21.5f : 14.0f); });
+            // (A healer on its way to the tank that comes from far off goes on: it was called back to its place when it was nearly
+            // within reach of it, and the tank died, 2026-12-27.)
+            constexpr uint32 NursingMs = 2500;
+            auto const nursing = run.nursing.find(guid);
+            bool const meets = heal && nursing != run.nursing.end() && getMSTimeDiff(nursing->second, now) < NursingMs &&
+                lead->GetExactDist2d(line.x, line.y) > 20.0f;
+            if ((close || (!meets && !member->IsNonMeleeSpellCast(false, false, true) && (!heal || lead->GetHealthPct() > 65.0f))) &&
+                place(back, side, close || stinger ? 2.5f : 6.0f))
                 continue;
             if (melee)
             {
+                if (squash())
+                    continue;
                 if (member->isMoving())
                     member->StopMoving();
                 BotDriver::PauseAI(member, 450);
@@ -16112,6 +18365,10 @@ void OrderService::StepDungeonConductor(Player* leader, BotRuntime& rt)
     constexpr uint32 ResendMs = 1500;
     constexpr uint32 HoldMs = 700;
     BotRuntime::DungeonRun& run = rt.dungeon;
+    // (The line in the Temple's tunnels stands on when its leader falls.)
+    if (run.id && run.phase == PhaseInside && !leader->IsAlive() && leader->GetMapId() == 531 && run.qiraji.since && !leader->IsBeingTeleported())
+        HoldQirajiLine(leader, rt, std::max<uint32>(getMSTime(), 1),
+            [&](Player* member, float x, float y, float z) { return WalkDungeonWay(member, x, y, z, true); });
     if (!run.id || run.phase != PhaseInside || !leader->IsAlive() || !leader->GetMap()->IsDungeon() || leader->IsBeingTeleported())
         return;
     uint32 const now = std::max<uint32>(getMSTime(), 1);
@@ -16122,20 +18379,128 @@ void OrderService::StepDungeonConductor(Player* leader, BotRuntime& rt)
     {
         return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
     };
-    if (run.trail.empty() || dist(run.trail.front(), here) > JumpYards)
+    // Never a point in the air: a camp taken from the flight of a tank a Vekniss Guardian had thrown lay twelve yards
+    // over the floor, and the raid tried for two minutes to walk there, 2026-12-26.
+    constexpr float InTheAirYards = 2.5f;
+    float const floorHere = leader->GetMapHeight(here.x, here.y, here.z + 1.0f);
+    bool const inTheAir = floorHere > INVALID_HEIGHT && here.z - floorHere > InTheAirYards && !leader->IsInWater();
+    if (inTheAir)
+    {
+        // The members keep following the way as it was.
+    }
+    else if (run.trail.empty() || dist(run.trail.front(), here) > JumpYards)
     {
         run.trail.clear();
         run.trail.push_front(here);
+        run.wayIn.clear();
+        run.wayIn.push_front(here);
     }
     else if (dist(run.trail.front(), here) >= TrailStep)
     {
         run.trail.push_front(here);
         if (run.trail.size() > TrailMax)
             run.trail.pop_back();
+        // The way without its loops: a tank that looks for the next pack nine times from the same place walks 500 yards, and
+        // the way by which the raid came was gone from the trail. Its places behind the line were in the rock then, and 26
+        // members stood among the Vekniss Stingers, 2026-12-27.
+        constexpr float SamePlace = 7.0f;
+        std::size_t loop = 0;
+        for (std::size_t i = 10; i < run.wayIn.size(); ++i)
+            if (dist(run.wayIn[i], here) < SamePlace)
+                loop = i;
+        if (loop)
+            run.wayIn.erase(run.wayIn.begin(), run.wayIn.begin() + loop);
+        run.wayIn.push_front(here);
+        if (run.wayIn.size() > TrailMax)
+            run.wayIn.pop_back();
     }
 
-    if (leader->GetMapId() == 531 && HoldQirajiLine(leader, rt, now))
+    // A raid's own step has sent everybody to a place of its own: the half that was to go up to Feugen was called back to the
+    // leader four times a second and stood between the two ways when he pulled Stalagg, 2026-12-27.
+    if (run.thaddius.goAt || run.horsemen.goAt || run.patchwerk.crossAt || run.gluth.since || run.kelthuzad.since || run.sapphiron.since ||
+        run.sapphironGround.since || run.anub.since || run.poisonLanes.since)
         return;
+
+    // Nobody loots the last pack while the raid fights the next: a warlock went through the corpses for forty seconds, ninety
+    // yards behind a boss whose poison reaches everywhere, and died of it with every healer out of reach, 2026-12-26.
+    if (leader->IsInCombat() && run.groupGuids.size() > 5)
+    {
+        constexpr float LootLookYards = 200.0f;
+        constexpr float WithRaidYards = 32.0f;
+        for (ObjectGuid const& guid : run.groupGuids)
+            if (Player* member = ObjectAccessor::FindConnectedPlayer(guid); member && member != leader && member->IsInWorld() && member->IsAlive() &&
+                member->FindMap() == leader->FindMap() && sGuildBotHolder.IsAIPlayed(guid) && BotDriver::HasLootTarget(member, LootLookYards))
+            {
+                BotDriver::DeferLootTarget(member);
+                if (member->GetLootGUID())
+                    member->SendLootRelease(member->GetLootGUID());
+                if (member->GetExactDist(leader) > WithRaidYards && !member->isMoving() && !member->GetVictim() &&
+                    !member->IsNonMeleeSpellCast(false, false, true) && !member->HasUnitState(UNIT_STATE_CONTROLLED))
+                {
+                    BotDriver::PauseAI(member, 1200);
+                    WalkDungeonWay(member, leader->GetPositionX(), leader->GetPositionY(), leader->GetPositionZ());
+                }
+            }
+    }
+
+    // While the tank is out for a patrol, nobody follows it with a spell of 30 yd: the pack comes back faster than it.
+    if (run.qirajiHold.since && (rt.pull.active || run.qirajiHold.returning) && leader->GetMapId() == 531)
+        for (ObjectGuid const& guid : run.groupGuids)
+            if (Player* member = ObjectAccessor::FindConnectedPlayer(guid); member && member != leader && member->IsInWorld() &&
+                member->FindMap() == leader->FindMap() && !member->IsInCombat() && sGuildBotHolder.IsAIPlayed(guid))
+            {
+                auto const& keeper = run.warderKeeper;
+                // (Without the pack nobody stays out there, and nobody follows the tank to where it turned.)
+                if (run.qirajiHold.returning && member->IsAlive() && !member->isMoving() && member->GetExactDist2d(run.qirajiHold.x, run.qirajiHold.y) > 15.0f)
+                    if (!WalkDungeonWay(member, run.qirajiHold.x, run.qirajiHold.y, run.qirajiHold.z))
+                        member->GetMotionMaster()->MovePoint(0, run.qirajiHold.x, run.qirajiHold.y, run.qirajiHold.z, FORCED_MOVEMENT_RUN);
+                if (!run.qirajiHold.returning && guid == keeper.tank && member->IsAlive() && !member->isMoving() &&
+                    member->GetExactDist2d(keeper.waitX, keeper.waitY) > 4.0f)
+                    if (!WalkDungeonWay(member, keeper.waitX, keeper.waitY, keeper.waitZ))
+                        member->GetMotionMaster()->MovePoint(0, keeper.waitX, keeper.waitY, keeper.waitZ, FORCED_MOVEMENT_RUN);
+                if (std::size_t const own = std::find(keeper.healers.begin(), keeper.healers.end(), guid) - keeper.healers.begin();
+                    own < keeper.healers.size() && !run.qirajiHold.returning && member->IsAlive() && !member->isMoving())
+                {
+                    float const x = own < 2 ? keeper.healX : keeper.backX, y = own < 2 ? keeper.healY : keeper.backY, z = own < 2 ? keeper.healZ : keeper.backZ;
+                    if (member->GetExactDist2d(x, y) > 3.0f && !WalkDungeonWay(member, x, y, z))
+                        member->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
+                }
+                // (Out of the saddle before the pack is there: nobody could cast in the first two seconds.)
+                if (member->IsMounted() && !member->isMoving())
+                {
+                    member->Dismount();
+                    member->RemoveAurasByType(SPELL_AURA_MOUNTED);
+                }
+                BotDriver::PauseAI(member, 400);
+            }
+    if (leader->GetMapId() == 531 && HoldQirajiLine(leader, rt, now,
+        [&](Player* member, float x, float y, float z) { return WalkDungeonWay(member, x, y, z, true); }))
+        return;
+    if (!run.qirajiHold.returning && Escape::Drawing(rt))
+        StepQirajiDraw(leader, rt, now, [&](float x, float y, float z) { WalkDungeonWay(leader, x, y, z); });
+    // (Nor on its way back without one, from the moment it turns: the whole raid was sent to where the tank turned, and met
+    // the pack there, 2026-12-26.)
+    // (The tank's way back is walked here: the order's step stood for the group first, which waited at the camp for the
+    // tank, and both stood 34 yd apart for forty minutes, 2026-12-26.)
+    if (auto& hold = run.qirajiHold; hold.returning)
+    {
+        constexpr uint32 ReturnMs = 25 * IN_MILLISECONDS;
+        if (!hold.returnSince)
+            hold.returnSince = now;
+        if (!hold.since || leader->GetExactDist2d(hold.x, hold.y) <= 4.0f || getMSTimeDiff(hold.returnSince, now) > ReturnMs)
+        {
+            hold.returning = false;
+            hold.returnSince = 0;
+        }
+        else
+        {
+            if (!leader->isMoving() && leader->IsAlive() && !leader->IsInCombat())
+                WalkDungeonWay(leader, hold.x, hold.y, hold.z);
+            return;
+        }
+    }
+    else
+        hold.returnSince = 0;
 
     // A pet can enter combat several seconds before its owner. Do not
     // reform the travelling column over the first bomb spread.
@@ -16278,7 +18643,7 @@ void OrderService::StepDungeonConductor(Player* leader, BotRuntime& rt)
     //     (melees/OTs on camp flanks leaving the center runway clear; ranged 18+ yd behind; other healers 23+ yd behind)
     //     and hold fire until the pull completes / the boss reaches camp.
     bool const isRaidMap = leader->GetMap()->IsRaid();
-    bool const specialChoreography = !run.twinSide.empty() || !run.cthunSlot.empty() ||
+    bool const specialChoreography = !run.twinSide.empty() || !run.cthunSlot.empty() || run.heigan.since ||
         (run.twinBugsSince && !run.twinBugsDone) || run.twinGuards || leader->GetMapId() == 249;
     bool const longPullActive = run.longPullFor && run.longPullFor == run.boss + 1;
     bool const pullBackActive = run.pullBackFor && run.pullBackFor == run.boss + 1;
@@ -16423,10 +18788,16 @@ void OrderService::StepDungeonConductor(Player* leader, BotRuntime& rt)
             static std::unordered_map<ObjectGuid, ObjectGuid> sPullHealerByLeader;
             static std::unordered_map<ObjectGuid, uint64> sPullStageLogged;
             Player* pullHealer = nullptr;
+            // (Who heals the keeper of a Warder has its own post.)
+            auto healsKeeper = [&](Player* m)
+            {
+                auto const& healers = run.warderKeeper.healers;
+                return run.qirajiHold.since && std::find(healers.begin(), healers.end(), m->GetGUID()) != healers.end();
+            };
             if (auto it = sPullHealerByLeader.find(leader->GetGUID()); it != sPullHealerByLeader.end() && !it->second.IsEmpty())
             {
                 for (Player* m : raidMembers)
-                    if (m->GetGUID() == it->second && m != pullTank && sGuildBotHolder.IsAIPlayed(m->GetGUID()) &&
+                    if (m->GetGUID() == it->second && m != pullTank && !healsKeeper(m) && sGuildBotHolder.IsAIPlayed(m->GetGUID()) &&
                         roleOf(m) == DungeonRole::Healer && !m->HasUnitState(UNIT_STATE_CONTROLLED) &&
                         m->GetMaxPower(POWER_MANA) > 0 && m->GetPower(POWER_MANA) * 100 / m->GetMaxPower(POWER_MANA) >= 15)
                     {
@@ -16439,7 +18810,7 @@ void OrderService::StepDungeonConductor(Player* leader, BotRuntime& rt)
                 float bestScore = -1e9f;
                 for (Player* m : raidMembers)
                 {
-                    if (m == pullTank || !sGuildBotHolder.IsAIPlayed(m->GetGUID()) || roleOf(m) != DungeonRole::Healer ||
+                    if (m == pullTank || healsKeeper(m) || !sGuildBotHolder.IsAIPlayed(m->GetGUID()) || roleOf(m) != DungeonRole::Healer ||
                         m->HasUnitState(UNIT_STATE_CONTROLLED))
                         continue;
                     BotRuntime const* mr = FindRuntime(m->GetGUID());
@@ -16515,6 +18886,24 @@ void OrderService::StepDungeonConductor(Player* leader, BotRuntime& rt)
                     return false;
                 if (pullTarget && pullTarget->GetExactDist2d(sx, sy) < minTargetDist)
                     return false;
+                // Not in the slime of Naxxramas (2790 a step), nor through it. (A mage waited at its edge for a Bile Retcher and died to
+                // the first Bile Vomit, 2026-12-28.)
+                if (leader->GetMapId() == 533)
+                {
+                    if (Escape::SlimeNear(who, sx, sy, ground, 2.9f))
+                        return false;
+                    float const wx = who->GetPositionX(), wy = who->GetPositionY(), wz = who->GetPositionZ();
+                    float const way = who->GetExactDist2d(sx, sy);
+                    if (way < 40.0f && !Escape::SlimeNear(who, wx, wy, wz))
+                        for (float on = 2.0f; on < way; on += 2.0f)
+                        {
+                            float const px = wx + (sx - wx) * on / way, py = wy + (sy - wy) * on / way;
+                            float const pz = leader->GetMap()->GetHeight(leader->GetPhaseMask(), px, py,
+                                wz + (ground - wz) * on / way + 2.5f, true, 8.0f);
+                            if (pz > INVALID_HEIGHT && Escape::SlimeNear(who, px, py, pz))
+                                return false;
+                        }
+                }
                 for (Creature const* h : campHostiles)
                 {
                     if (!h || !h->IsAlive() || h->IsInCombat() || h == pullTarget ||
@@ -16714,6 +19103,10 @@ void OrderService::StepDungeonConductor(Player* leader, BotRuntime& rt)
                 if (member == pullTank || member == pullHealer || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
                     !member->getAttackers().empty())
                     continue;
+                // (The keeper of a Warder and its healers wait ahead of the camp: it was called back each time it set out.)
+                if (auto const& keeper = run.warderKeeper; run.qirajiHold.since && (member->GetGUID() == keeper.tank ||
+                    std::find(keeper.healers.begin(), keeper.healers.end(), member->GetGUID()) != keeper.healers.end()))
+                    continue;
                 BotRuntime const* mr = FindRuntime(member->GetGUID());
                 if (mr && mr->rest.active)
                     continue;
@@ -16861,7 +19254,7 @@ void OrderService::StepDungeonConductor(Player* leader, BotRuntime& rt)
 
     // The tank's walk into melee must not drag the half at the other throne
     // into the ordinary travel formation before the first hit.
-    if (!run.twinSide.empty() && (run.twinPlacesSince || run.twinPulledAt))
+    if ((!run.twinSide.empty() && (run.twinPlacesSince || run.twinPulledAt)) || run.poisonLanes.since)
     {
         run.slotSent.clear();
         return;
@@ -17154,6 +19547,19 @@ void OrderService::StepDungeonConductor(Player* leader, BotRuntime& rt)
             sy = y;
             sz = z;
         }
+        // (Nobody's place in the column is in Naxxramas' slime while the tank stands beside it: the step out of it and this one
+        // sent a dozen members to and fro for a minute, and a rogue died of it, 2026-12-27.)
+        if (leader->GetMapId() == 533 && Escape::SlimeNear(leader, sx, sy, sz, 1.0f) && !Escape::SlimeNear(leader, here.x, here.y, here.z, 1.0f))
+        {
+            sx = here.x - dy * side;
+            sy = here.y + dx * side;
+            sz = here.z;
+            if (Escape::SlimeNear(leader, sx, sy, sz, 1.0f))
+            {
+                sx = here.x;
+                sy = here.y;
+            }
+        }
         if (member->GetExactDist(sx, sy, sz) <= SlotTolerance)
         {
             if (march && leader->isMoving())
@@ -17395,6 +19801,8 @@ namespace
     }
 
     // A trap the group learned of lies within HazardYards of the place.
+    constexpr float SlimeYards = 14.0f;   // a raid that rests keeps this far from slime
+
     bool NearHazard(BotRuntime::DungeonRun const& run, float x, float y, float z)
     {
         for (BotRuntime::DungeonRun::Hazard const& hazard : run.hazards)
@@ -17443,7 +19851,10 @@ namespace
             bool const lost = last.alive && !last.fight && !next.fight && last.at && getMSTimeDiff(last.at, now) <= LookGapMs &&
                 next.maxHealth >= last.maxHealth && last.maxHealth && next.health + last.maxHealth / 25 <= last.health && !enemyDot();
             if (lost && member->GetMapId() == plan.mapId && member->getClass() != CLASS_WARLOCK && !member->HasAura(SpellBloodrage) &&
-                !member->IsUnderWater() && !member->HasUnitMovementFlag(MOVEMENTFLAG_FALLING))
+                !member->IsUnderWater() && !member->HasUnitMovementFlag(MOVEMENTFLAG_FALLING) &&
+                // (Naxxramas' slime is no trap: the raid has to go through it, and rests beside it, outOfTrap below. It went back
+                // 69 yd through it to rest, and through it a third time, 2026-12-27.)
+                !(plan.mapId == 533 && Escape::SlimeNear(member, member->GetPositionX(), member->GetPositionY(), member->GetPositionZ(), 6.0f)))
             {
                 float const x = member->GetPositionX(), y = member->GetPositionY(), z = member->GetPositionZ();
                 uint8 hits = next.alive ? 1 : 2;
@@ -17489,6 +19900,8 @@ bool OrderService::StepDungeonGroupRest(AdventureGuild& guild, GuildBot const& b
     constexpr uint32 MaxMs = 3 * MINUTE * IN_MILLISECONDS;
     BotRuntime::DungeonRun& run = rt.dungeon;
     uint32 const now = std::max<uint32>(getMSTime(), 1);
+    if (run.pipe.stage)
+        return false;                                       // in the gas nobody sits down
     for (Player* member : group)
         if (member->IsAlive() && InRealFight(member))
         {
@@ -17550,8 +19963,61 @@ bool OrderService::StepDungeonGroupRest(AdventureGuild& guild, GuildBot const& b
     // "rested after 0 s" each time, beside a patrol's round, which then caught the hunter 60 yd behind the tank).
     auto outOfTrap = [&]()
     {
-        if (!leader->IsAlive() || !NearHazard(run, leader->GetPositionX(), leader->GetPositionY(), leader->GetPositionZ()))
+        // (Naxxramas: the slime that runs across the corridors takes 500 health a second from whoever stands in it. The raid rested
+        // at its edge, half of it within, for three and a half minutes, and five died of it, 2026-12-27.)
+        // (Nor does it rest where Patchwerk turns round: it had just sat down there with half its mana when he came, and his whole wing
+        // with him, 2026-12-28.)
+        Creature const* const patchwerk = plan.raid && plan.mapId == 533 ? leader->FindNearestCreature(16028, 300.0f, true) : nullptr;
+        bool const roundEnd = patchwerk && !patchwerk->IsInCombat();
+        auto trapped = [&](float x, float y, float z)
+        {
+            return NearHazard(run, x, y, z) || (roundEnd && std::hypot(x - 3103.0f, y + 3146.0f) < 33.0f) ||
+                (plan.raid && plan.mapId == 533 && Escape::SlimeNear(leader, x, y, z, SlimeYards));
+        };
+        if (!leader->IsAlive() || !trapped(leader->GetPositionX(), leader->GetPositionY(), leader->GetPositionZ()))
             return false;
+        // (On the side of the slime it has come to: the raid went back through it to rest, 90 s, and then through it a third time.)
+        if (plan.raid && plan.mapId == 533 && !NearHazard(run, leader->GetPositionX(), leader->GetPositionY(), leader->GetPositionZ()))
+        {
+            float const lx = leader->GetPositionX(), ly = leader->GetPositionY(), lz = leader->GetPositionZ();
+            float best = 0.0f, bx = 0.0f, by = 0.0f, bz = 0.0f;
+            for (float yards = 4.0f; yards < 29.0f; yards += 4.0f)
+                for (uint8 step = 0; step < 16; ++step)
+                {
+                    float const angle = float(step) * float(M_PI) / 8.0f, px = lx + yards * std::cos(angle), py = ly + yards * std::sin(angle);
+                    float const pz = leader->GetMap()->GetHeight(leader->GetPhaseMask(), px, py, lz + 3.0f, true, 8.0f);
+                    if (pz <= INVALID_HEIGHT || std::fabs(pz - lz) > 4.0f || trapped(px, py, pz) || !leader->IsWithinLOS(px, py, pz + 2.0f))
+                        continue;
+                    bool out = false, again = false;
+                    for (float on = 0.0f; on < yards && !again; on += 1.0f)
+                    {
+                        bool const wet = Escape::SlimeNear(leader, lx + on * std::cos(angle), ly + on * std::sin(angle), lz + (pz - lz) * on / yards);
+                        again = out && wet;
+                        out = out || !wet;
+                    }
+                    if (again)
+                        continue;
+                    float const cost = yards + 0.6f * std::hypot(px - run.wayX, py - run.wayY);
+                    if (!best || cost < best)
+                    {
+                        best = cost;
+                        bx = px;
+                        by = py;
+                        bz = pz;
+                    }
+                }
+            if (best)
+            {
+                run.restSpot = true;
+                run.restX = bx;
+                run.restY = by;
+                run.restZ = bz;
+                run.restWalkSince = now;
+                run.restWalkLimit = 30 * IN_MILLISECONDS;
+                LOG_INFO(ActivityLog, "activity: {}'s group rests {:.0f} yd on, out of the slime of {}", bot.name, std::hypot(bx - lx, by - ly), plan.name);
+                return true;
+            }
+        }
         float back = 0.0f;
         BotRuntime::DungeonRun::TrailPoint previous { leader->GetPositionX(), leader->GetPositionY(), leader->GetPositionZ() };
         for (BotRuntime::DungeonRun::TrailPoint const& point : run.trail)
@@ -17560,7 +20026,7 @@ bool OrderService::StepDungeonGroupRest(AdventureGuild& guild, GuildBot const& b
             previous = point;
             if (back > 80.0f)
                 break;
-            if (!NearHazard(run, point.x, point.y, point.z))
+            if (!trapped(point.x, point.y, point.z))
             {
                 run.restSpot = true;
                 run.restX = point.x;
@@ -17579,6 +20045,13 @@ bool OrderService::StepDungeonGroupRest(AdventureGuild& guild, GuildBot const& b
         if (member->getPowerType() != POWER_MANA || !member->GetMaxPower(POWER_MANA))
             return -1;
         return int32(uint64(member->GetPower(POWER_MANA)) * 100 / member->GetMaxPower(POWER_MANA));
+    };
+    // Gothik's Harvest Soul takes a tenth of everybody's health each time and lasts a minute. (The raid went on with six tenths of its
+    // health and met a patrol of five, a healer had 8 % left, 2026-12-29.)
+    auto weakened = [&](Player* member)
+    {
+        constexpr uint32 HarvestSoul = 28679;
+        return plan.raid && plan.mapId == 533 && member->HasAura(HarvestSoul);
     };
     if (!run.groupRestSince)
     {
@@ -17617,6 +20090,8 @@ bool OrderService::StepDungeonGroupRest(AdventureGuild& guild, GuildBot const& b
                 low = Acore::StringFormat("{} health {:.0f}%", member->GetName(), member->GetHealthPct());
             else if (mana >= 0 && mana < (healer ? TriggerHealerMana : TriggerDamageMana) && (healer || HasDrinkAnywhere(member)))
                 low = Acore::StringFormat("{} mana {}%", member->GetName(), mana);
+            else if (weakened(member))
+                low = Acore::StringFormat("{} is weakened", member->GetName());
             if (!low.empty())
                 break;
         }
@@ -17759,7 +20234,7 @@ bool OrderService::StepDungeonGroupRest(AdventureGuild& guild, GuildBot const& b
         // second trip for a few percent spent on buffs while waiting.
         bool const shortMana = mana >= 0 && mana < (run.groupRestAsked ? 85 : FullMana) &&
             (healer || HasDrinkAnywhere(member));
-        if (!shortHealth && !shortMana)
+        if (!shortHealth && !shortMana && !weakened(member))
             continue;
         if (BotRuntime* other = member == leader ? &rt : FindRuntime(member->GetGUID()))
         {
@@ -17840,11 +20315,16 @@ namespace
                 if (m && m != leader && m->IsAlive() && !m->IsInCombat() && OrderService::SameInstance(m, leader) &&
                     m->GetExactDist2d(leader) <= 45.0f)
                     d = std::min(d, m->GetExactDist2d(c));
-            if (d <= maxDist && d < bestDist)
-            {
-                best = c;
-                bestDist = d;
-            }
+            if (d > maxDist || d >= bestDist)
+                continue;
+            // (Naxxramas: one that walks its round behind a wall, with 135 yd to go to the raid, is none: the raid was led out of the
+            // way of such a Belcher while it waited for Patchwerk, into the slime, 2026-12-27.)
+            if (float way = 0.0f; leader->GetMapId() == 533 && !leader->IsWithinLOSInMap(c) &&
+                (!sDungeonNav.FindWay(533, c->GetPositionX(), c->GetPositionY(), c->GetPositionZ(), leader->GetPositionX(),
+                    leader->GetPositionY(), leader->GetPositionZ(), nullptr, &way, leader->GetMap()) || way > 2.0f * maxDist))
+                continue;
+            best = c;
+            bestDist = d;
         }
         return best;
     }
@@ -17865,6 +20345,8 @@ namespace
             if (bz <= INVALID_HEIGHT || std::fabs(bz - leader->GetPositionZ()) > 4.0f)
                 return false;
             if (patrol && patrol->GetExactDist2d(bx, by) < std::max(dist + minGainDist, 26.0f))
+                return false;
+            if (leader->GetMapId() == 533 && Escape::SlimeNear(leader, bx, by, bz, 5.0f))
                 return false;
             for (Creature const* other : backCheck)
                 if (other != patrol && !other->IsInCombat() && other->IsAlive() && !IsFastRespawnFodder(other) &&
@@ -17971,7 +20453,8 @@ namespace
 bool OrderService::BackOffWhileRegrouping(Player* leader, BotRuntime& rt, std::vector<Player*> const& group, uint32 now)
 {
     auto& run = rt.dungeon;
-    if (InFastRespawnGauntlet(leader))
+    // (Nor out of the places a fight's own step has given it.)
+    if (InFastRespawnGauntlet(leader) || run.patchwerk.crossAt || run.poisonLanes.since)
         return false;
     uint32 const elapsed = getMSTimeDiff(run.regroupBackAt, now);
     if (run.regroupBackAt && elapsed < 3500)
@@ -18065,7 +20548,11 @@ bool OrderService::StepDungeonSpread(GuildBot const& bot, Player* leader, BotRun
         run.longPullFor == run.boss + 1 || run.pullBackFor == run.boss + 1 ||
         (run.raidHoldUntil && now < run.raidHoldUntil) || (plan.raid && activeWalkIn) ||
         (!run.twinSide.empty() && (run.twinPlacesSince || run.twinPulledAt)) || !run.cthunSlot.empty() ||
-        (run.twinBugsSince && !run.twinBugsDone))
+        (run.twinBugsSince && !run.twinBugsDone) || run.poisonLanes.since ||
+        // (In Patchwerk's corridor everybody has a place of its own, the casters 25 yd behind the tank. While the tank stood for
+        // one of them this step came first, the places lapsed, and all ran up to the tank, back and up again: a healer stood
+        // three yards from it when he came and took his second strike. Naxxramas, 2026-12-28)
+        (run.patchwerk.crossAt && !run.patchwerk.since))
     {
         run.spreadSince = 0;
         run.strayedSince.clear();
@@ -18151,6 +20638,13 @@ bool OrderService::StepDungeonSpread(GuildBot const& bot, Player* leader, BotRun
                 std::fabs(member->GetPositionZ() - leader->GetPositionZ()) < 12.0f))
         {
             run.strayedSince.erase(member->GetGUID());
+            // Its way up ends here, with the tank, not where the tank was when it set out: a priest walked on past the tank
+            // that came back from a look at the next pack, 25 yards further into that pack, 2026-12-27.
+            if (run.walksUp.erase(member->GetGUID()) && member->isMoving() && !member->IsInCombat())
+            {
+                member->GetMotionMaster()->Clear();
+                member->StopMoving();
+            }
             continue;
         }
         uint32& since = run.strayedSince[member->GetGUID()];
@@ -18165,13 +20659,14 @@ bool OrderService::StepDungeonSpread(GuildBot const& bot, Player* leader, BotRun
                 sGroundGuard.GetRefusals(member->GetGUID(), 15 * IN_MILLISECONDS, false).count > 0)
                 ? 3 * IN_MILLISECONDS : FetchAfterMs / 4;
             bool const busy = plan.raid && BusyRejoiningRaid(member, FindRuntime(member->GetGUID()));
-            bool sidestepping = false;
+            // (A listed crossing of a gap in the navmesh comes first.)
+            bool sidestepping = strayedMs >= 3 * IN_MILLISECONDS && !busy && !member->IsInCombat() && BridgeDungeonGap(member, leader);
             // A formation step can end on a disconnected lip even with solid
             // ground on all sides. Take a short step back to a walkable start
             // with a complete route to the waiting tank. Keep GroundGuard on.
             bool const terraceLip = plan.mapId == 509 && member->GetExactDist2d(-8939.0f, 1563.0f) < 7.0f;
             bool const courtyardCorner = plan.mapId == 509 && member->GetExactDist(-8594.0f, 1490.0f, 33.1f) < 1.5f;
-            if (plan.raid && !busy && !member->isMoving() &&
+            if (plan.raid && !busy && !sidestepping && !member->isMoving() &&
                 strayedMs >= walkAfterMs && (strayedMs % 4000 < 1200 || courtyardCorner) &&
                 (distance < 80.0f || terraceLip) &&
                 (strayedMs >= 15000 || sGroundGuard.GetRefusals(member->GetGUID(), 10000, false).count > 0) &&
@@ -18238,6 +20733,9 @@ bool OrderService::StepDungeonSpread(GuildBot const& bot, Player* leader, BotRun
             if (busy || sidestepping || (strayedMs >= walkAfterMs && strayedMs < 3 * FetchAfterMs &&
                 WalkDungeonWay(member, leader->GetPositionX(), leader->GetPositionY(), leader->GetPositionZ())))
             {
+                BotRuntime const* const walker = FindRuntime(member->GetGUID());
+                if (plan.raid && !busy && !sidestepping && !(walker && walker->dropUntil))
+                    run.walksUp.insert(member->GetGUID());
                 if (!busy && strayedMs < walkAfterMs + 1500)
                     LOG_INFO(ActivityLog, "activity: {} walks the navmesh's way to its {} {} in {} ({:.0f} yd away)", member->GetName(),
                         sRoleService.EffectiveRole(bot) == DungeonRole::Tank ? "tank" : "leader",
@@ -18253,7 +20751,7 @@ bool OrderService::StepDungeonSpread(GuildBot const& bot, Player* leader, BotRun
                     run.boss < RunBossCount(run, plan) && (plan.bosses.size() <= 1 || !run.order.empty()))
                 {
                     DungeonBoss const& curBoss = RunBoss(run, plan, run.boss);
-                    PullPlace const* curPlace = ApproachPlaceOf(curBoss.entry);
+                    PullPlace const* curPlace = ApproachPlaceOf(curBoss.entry, leader);
                     if (!curPlace)
                         curPlace = PullPlaceOf(curBoss.entry);
                     float const bx = curPlace ? curPlace->x : curBoss.x;
@@ -18376,6 +20874,780 @@ bool OrderService::StepDungeonSpread(GuildBot const& bot, Player* leader, BotRun
     return true;
 }
 
+namespace
+{
+    // The six packs of a Vekniss Stinger with its Wasps and Lashers behind Viscidus: their rounds cross at the mouth of the
+    // tunnel, and the raid that walked out of it had five of them within 25 seconds, seven dead, 2026-12-26.
+    bool IsStingerPatrol(Creature const* creature)
+    {
+        return creature->GetEntry() == 15235 || creature->GetEntry() == 15236 || creature->GetEntry() == 15249;
+    }
+
+    bool IsQirajiPatrol(Creature const* creature)
+    {
+        return creature->GetEntry() == 15250 || creature->GetEntry() == 15252 || creature->GetEntry() == 15246 || IsStingerPatrol(creature);
+    }
+
+    // The packs that stand in the halls behind them, a Warder and two Nullifiers each. The Warder's fear reaches 45 yd
+    // and sends the raid into the next pack where it is fought where it stands.
+    bool IsTempleHallPack(Creature const* creature)
+    {
+        return creature->GetEntry() == 15311 || creature->GetEntry() == 15312;
+    }
+
+    // The four packs of six Guardians and the three Warriors in the hall before Sartura.
+    bool IsVeknissHallPack(Creature const* creature)
+    {
+        return (creature->GetEntry() == 15233 || creature->GetEntry() == 15230) && creature->GetHomePosition().GetPositionX() > -8480.0f &&
+            creature->GetHomePosition().GetPositionZ() < 40.0f;
+    }
+
+    // Those Warriors walk a round past the four packs.
+    bool IsVeknissPatrol(Creature const* creature)
+    {
+        return creature->GetEntry() == 15230 && IsVeknissHallPack(creature);
+    }
+
+    // The Vekniss Guardians' Impale throws a tank up to fifty yards away. One landed in the next pack and one beside the bug
+    // trio, and the raid had all of them at once, 2026-12-26. So a pack of them with others that near is fought far off too.
+    bool IsCrowdedVeknissPack(Creature const* creature)
+    {
+        constexpr float CrowdYards = 90.0f;
+        constexpr uint32 KeepMs = 3 * IN_MILLISECONDS;
+        if (creature->GetEntry() != 15233 && creature->GetEntry() != 15247 && !IsVeknissHallPack(creature))
+            return false;
+        thread_local std::unordered_map<ObjectGuid, std::pair<uint32, bool>> known;
+        uint32 const now = std::max<uint32>(getMSTime(), 1);
+        auto& [at, crowded] = known[creature->GetGUID()];
+        if (at && getMSTimeDiff(at, now) < KeepMs)
+            return crowded;
+        at = now;
+        crowded = false;
+        std::list<Creature*> others;
+        for (uint32 entry : { 15233u, 15247u, 15511u, 15543u, 15544u, 15516u, 15510u })
+            creature->GetCreatureListWithEntryInGrid(others, entry, CrowdYards);
+        if (IsVeknissHallPack(creature))
+            creature->GetCreatureListWithEntryInGrid(others, 15230, CrowdYards);
+        for (Creature const* other : others)
+            crowded = crowded || (other->IsAlive() && !other->IsInCombat() && !SamePatrolFormation(other, creature) &&
+                std::fabs(other->GetPositionZ() - creature->GetPositionZ()) < 20.0f);
+        return crowded;
+    }
+
+    // They stand where they are, and the tank brings them from up to a hundred yards.
+    bool IsStandingTemplePack(Creature const* creature)
+    {
+        return IsTempleHallPack(creature) || IsCrowdedVeknissPack(creature);
+    }
+
+    bool IsDrawnTemplePack(Creature const* creature)
+    {
+        return IsQirajiPatrol(creature) || IsStandingTemplePack(creature);
+    }
+}
+
+namespace
+{
+    // The healthiest tank but the leader keeps the Warder of a pack away from the raid.
+    Player* WarderTank(AdventureGuild& guild, Player* leader, std::vector<Player*> const& group)
+    {
+        Player* tank = nullptr;
+        for (Player* member : group)
+        {
+            if (member == leader || !member->IsAlive() || member->FindMap() != leader->FindMap() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+                continue;
+            GuildBot const* bot = guild.FindMember(member->GetGUID());
+            if (bot && sRoleService.EffectiveRole(*bot) == DungeonRole::Tank && (!tank || member->GetMaxHealth() > tank->GetMaxHealth()))
+                tank = member;
+        }
+        return tank;
+    }
+
+    // Who keeps the Warder of a pack away from the raid: the healthiest tank but the leader, and two healers, paladins
+    // before others (their heals reach 40 yd). The tank waits 50 yd ahead of the camp, takes the Warder as it comes and
+    // holds it right there, and the healers stand 41 yd behind it: out of the Warder's 45 yd from the first moment. (The
+    // tank used to lead it back to where the pack stood, with its healers walking in and out of that reach behind it:
+    // three times it died on that way, 2026-12-26.)
+    // False: from this camp there is no such place.
+    bool AssignWarderKeeper(AdventureGuild& guild, BotRuntime::DungeonRun& run, Player* leader, std::vector<Player*> const& group,
+        Creature* warder, Creature* pick, float const (&camp)[3], bool tell)
+    {
+        constexpr float KeepYards = 50.0f;  // of the tank from the camp
+        constexpr float PackYards = 22.0f;  // and from each of the pack, at least: they came to it before the leader had them
+        constexpr float MinKeepYards = 44.0f;
+        // (Its spells reach 46.5 yd, a heal 42.5 to a tank 3.5 yd before it: its healers are in them anywhere. So not at the
+        // edge of their own reach, where each step of the tank ended a heal; others dispel them, 2026-12-26.)
+        constexpr float HealYards = 38.0f;
+        constexpr float MinHealYards = 30.0f;
+        constexpr float TurnYards = 11.0f;  // (HoldQirajiLine: as far beyond its place it goes when the Warder got past it)
+        auto& keeper = run.warderKeeper;
+        // The walkable way from the camp to the pack, a point every two yards.
+        std::vector<NavPoint> corners, way;
+        if (!sDungeonNav.FindWay(leader->GetMapId(), camp[0], camp[1], camp[2], warder->GetPositionX(), warder->GetPositionY(), warder->GetPositionZ(),
+                &corners, nullptr, leader->GetMap()) || corners.size() < 2)
+            return false;
+        for (std::size_t i = 0; i + 1 < corners.size(); ++i)
+        {
+            float const leg = std::hypot(corners[i + 1].x - corners[i].x, corners[i + 1].y - corners[i].y);
+            for (float at = 0.0f; at < leg; at += 1.0f)
+            {
+                float const x = corners[i].x + (corners[i + 1].x - corners[i].x) * at / leg, y = corners[i].y + (corners[i + 1].y - corners[i].y) * at / leg;
+                float const level = corners[i].z + (corners[i + 1].z - corners[i].z) * at / leg;
+                float const z = leader->GetMap()->GetHeight(leader->GetPhaseMask(), x, y, level + 4.0f, true, 12.0f);
+                way.push_back({ x, y, z > INVALID_HEIGHT ? z : level });
+            }
+        }
+        // (A point a yard: between its distance from the camp and from the pack there are two yards to choose from.)
+        auto fromCamp = [&](NavPoint const& p) { return std::hypot(p.x - camp[0], p.y - camp[1]); };
+        std::list<Creature*> pack;
+        for (uint32 entry : { 15311u, 15312u })
+        {
+            std::list<Creature*> some;
+            pick->GetCreatureListWithEntryInGrid(some, entry, 60.0f);
+            pack.splice(pack.end(), some);
+        }
+        auto packAt = [&](NavPoint const& p, float yards)
+        {
+            return std::any_of(pack.begin(), pack.end(), [&](Creature* c) { return c->IsAlive() && c->GetExactDist2d(p.x, p.y) < yards; });
+        };
+        Map* const map = leader->GetMap();
+        // A place for its healers: as far from `stand` as they reach it and in sight of it (3 yd about too: they do not stand
+        // on the spot), on this side of the pack, the nearest to the camp by foot. (Only along the way itself, a bend left
+        // them 16 yd behind the tank, in the fear, and both died, 2026-12-26.)
+        auto findPost = [&](NavPoint const& stand, NavPoint& post, std::vector<std::pair<float, NavPoint>>* all = nullptr)
+        {
+            auto sees = [&](float x, float y, float z)
+            {
+                return map->isInLineOfSight(x, y, z + 2.0f, stand.x, stand.y, stand.z + 2.0f, leader->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS,
+                    VMAP::ModelIgnoreFlags::Nothing);
+            };
+            // (Every five degrees and every yard: with half as many looks the same hall had a place from one camp and none from a
+            // camp a yard beside it. The raid fought the Warder at its line and was wiped out, 2026-12-27.)
+            float best = 90.0f;
+            for (float reach = HealYards - 2.0f; reach >= MinHealYards; reach -= 1.0f)
+                for (uint32 step = 0; step < 72; ++step)
+                {
+                    float const angle = float(step) * float(M_PI) / 36.0f;
+                    NavPoint p{ stand.x + reach * std::cos(angle), stand.y + reach * std::sin(angle), 0.0f };
+                    p.z = map->GetHeight(leader->GetPhaseMask(), p.x, p.y, stand.z + 12.0f, true, 30.0f);
+                    if (p.z <= INVALID_HEIGHT || std::fabs(p.z - stand.z) > 14.0f || packAt(p, 40.0f) || fromCamp(p) > 60.0f ||
+                        std::hypot(reach, p.z - stand.z) > HealYards || !sees(p.x, p.y, p.z) || !sees(p.x + 2.0f, p.y, p.z) ||
+                        !sees(p.x - 2.0f, p.y, p.z) || !sees(p.x, p.y + 2.0f, p.z) || !sees(p.x, p.y - 2.0f, p.z))
+                        continue;
+                    float length = 0.0f;
+                    if (!sDungeonNav.FindWay(leader->GetMapId(), camp[0], camp[1], camp[2], p.x, p.y, p.z, nullptr, &length, map) || length >= 90.0f)
+                        continue;
+                    if (all)
+                        all->push_back({ length, p });
+                    if (length < best)
+                    {
+                        best = length;
+                        post = p;
+                    }
+                }
+            return best < 90.0f;
+        };
+        std::size_t place = 0;
+        NavPoint post;
+        for (float const closer : { 0.0f, 2.0f, 4.0f })
+        {
+            for (std::size_t i = 0; i < way.size() && !packAt(way[i], PackYards - closer); ++i)
+            {
+                if (fromCamp(way[i]) < MinKeepYards - closer)
+                    continue;
+                if (NavPoint at; findPost(way[i], at))
+                {
+                    place = i;
+                    post = at;
+                }
+                if (place && fromCamp(way[i]) >= KeepYards)
+                    break;
+                if (fromCamp(way[i]) > KeepYards + 12.0f)
+                    break;
+            }
+            if (place)
+                break;
+        }
+        if (!place && !tell)
+            return false;
+        if (!place)
+        {
+            float farthest = 0.0f, nearest = 200.0f;
+            for (NavPoint const& p : way)
+                if (!packAt(p, PackYards - 2.0f))
+                    farthest = std::max(farthest, fromCamp(p));
+            for (Creature* c : pack)
+                nearest = std::min(nearest, c->GetExactDist2d(camp[0], camp[1]));
+            LOG_INFO(ActivityLog, "activity: {}'s raid has no place to keep {} away from it: it fights it at its line (camp ({:.1f}, {:.1f}, {:.1f}), "
+                "{} points of the way up to {:.0f} yd, the pack from {:.0f} yd)", leader->GetName(), warder->GetName(), camp[0], camp[1], camp[2],
+                way.size(), farthest, nearest);
+            return false;
+        }
+        float const away = fromCamp(way[place]);
+        Player* tank = WarderTank(guild, leader, group);
+        std::vector<Player*> healers;
+        for (Player* member : group)
+        {
+            if (member == leader || !member->IsAlive() || member->FindMap() != leader->FindMap() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+                continue;
+            GuildBot const* bot = guild.FindMember(member->GetGUID());
+            if (bot && sRoleService.EffectiveRole(*bot) == DungeonRole::Healer)
+                healers.push_back(member);
+        }
+        if (!tank || healers.size() < 6)
+            return true;
+        std::stable_sort(healers.begin(), healers.end(), [](Player* a, Player* b)
+            { return (a->getClass() == CLASS_PALADIN) > (b->getClass() == CLASS_PALADIN); });
+        // (Then a paladin and a priest, who take its silence and its fear off those two.)
+        std::vector<Player*> second;
+        for (uint8 cls : { CLASS_PALADIN, CLASS_PRIEST })
+            for (std::size_t i = 2; i < healers.size(); ++i)
+                if (healers[i]->getClass() == cls)
+                {
+                    second.push_back(healers[i]);
+                    break;
+                }
+        keeper.tank = tank->GetGUID();
+        keeper.healers = { healers[0]->GetGUID(), healers[1]->GetGUID() };
+        keeper.turned = true;
+        NavPoint const& stand = way[place];
+        NavPoint const& beyond = way[std::min(way.size() - 1, place + std::size_t(TurnYards) + 1)];
+        keeper.waitX = stand.x;
+        keeper.waitY = stand.y;
+        keeper.waitZ = stand.z;
+        keeper.x = beyond.x;
+        keeper.y = beyond.y;
+        keeper.z = beyond.z;
+        keeper.healX = post.x;
+        keeper.healY = post.y;
+        keeper.healZ = post.z;
+        // The raid's places to kill it there: the nearest to the camp by foot.
+        auto sees = [&](NavPoint const& a, NavPoint const& b)
+        {
+            return map->isInLineOfSight(a.x, a.y, a.z + 2.0f, b.x, b.y, b.z + 2.0f, leader->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS,
+                VMAP::ModelIgnoreFlags::Nothing);
+        };
+        float const out = std::max(0.1f, std::hypot(beyond.x - stand.x, beyond.y - stand.y));
+        NavPoint const held{ stand.x + (beyond.x - stand.x) * 3.5f / out, stand.y + (beyond.y - stand.y) * 3.5f / out, stand.z };
+        // The second pair of healers: the nearest place to the first pair's, in sight of it, that the Warder's spells do not
+        // reach, and not at the raid's line. (One stood 8 yd from it and died of a Nullifier's Cleave, 2026-12-26.)
+        constexpr float BackYards = 45.0f;
+        auto findBack = [&](NavPoint const& from)
+        {
+            float backBest = BackYards;
+            for (float const campYards : { 15.0f, 9.0f })
+            for (float reach = 6.0f; backBest >= BackYards && reach <= 36.0f; reach += 3.0f)
+                for (uint32 step = 0; step < 24; ++step)
+                {
+                    float const angle = float(step) * float(M_PI) / 12.0f;
+                    NavPoint p{ from.x + reach * std::cos(angle), from.y + reach * std::sin(angle), 0.0f };
+                    p.z = map->GetHeight(leader->GetPhaseMask(), p.x, p.y, from.z + 6.0f, true, 14.0f);
+                    float length = 0.0f;
+                    if (p.z > INVALID_HEIGHT && !packAt(p, 40.0f) && fromCamp(p) > campYards && sees(p, from) &&
+                        std::sqrt((p.x - held.x) * (p.x - held.x) + (p.y - held.y) * (p.y - held.y) + (p.z - held.z) * (p.z - held.z)) > 49.0f &&
+                        sDungeonNav.FindWay(leader->GetMapId(), from.x, from.y, from.z, p.x, p.y, p.z, nullptr, &length, map) && length < backBest)
+                    {
+                        backBest = length;
+                        keeper.backX = p.x;
+                        keeper.backY = p.y;
+                        keeper.backZ = p.z;
+                    }
+                }
+            return backBest < BackYards;
+        };
+        bool backed = false;
+        if (second.size() == 2 && healers.size() >= 9 && !(backed = findBack(post)))
+        {
+            // (No such place by the nearest post: another post, then. Both healers were silenced for ten seconds at once with
+            // nobody behind them, and then in fear, and the tank died, 2026-12-28.)
+            std::vector<std::pair<float, NavPoint>> posts;
+            NavPoint nearest;
+            findPost(stand, nearest, &posts);
+            std::stable_sort(posts.begin(), posts.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+            std::vector<NavPoint> looked{ post };
+            for (auto const& [length, p] : posts)
+            {
+                if (looked.size() > 16)
+                    break;
+                if (std::any_of(looked.begin(), looked.end(), [&](NavPoint const& q) { return std::hypot(p.x - q.x, p.y - q.y) < 6.0f; }))
+                    continue;
+                looked.push_back(p);
+                if (!findBack(p))
+                    continue;
+                keeper.healX = p.x;
+                keeper.healY = p.y;
+                keeper.healZ = p.z;
+                backed = true;
+                break;
+            }
+        }
+        if (backed)
+        {
+            for (Player* healer : second)
+                keeper.healers.push_back(healer->GetGUID());
+            LOG_INFO(ActivityLog, "activity: {} and {} stand by for them at ({:.0f}, {:.0f}, {:.0f})", second[0]->GetName(), second[1]->GetName(),
+                keeper.backX, keeper.backY, keeper.backZ);
+        }
+        // (The hall falls 17 yards on the 50 yards to where the others wait: with 14 allowed there was no such place, the Warder came to
+        // the raid's line, and its roots and the healers out of reach killed the tank, 2026-12-28.)
+        auto findPlace = [&](float from, float to, float drop, NavPoint& found, auto const& fits)
+        {
+            float best = 80.0f;
+            for (float reach = from; reach <= to; reach += 2.0f)
+                for (uint32 step = 0; step < 36; ++step)
+                {
+                    float const angle = float(step) * float(M_PI) / 18.0f;
+                    NavPoint p{ held.x + reach * std::cos(angle), held.y + reach * std::sin(angle), 0.0f };
+                    p.z = map->GetHeight(leader->GetPhaseMask(), p.x, p.y, held.z + 12.0f, true, drop + 16.0f);
+                    float length = 0.0f;
+                    if (p.z > INVALID_HEIGHT && std::fabs(p.z - held.z) < drop && !packAt(p, 40.0f) && fits(p) &&
+                        sDungeonNav.FindWay(leader->GetMapId(), camp[0], camp[1], camp[2], p.x, p.y, p.z, nullptr, &length, map) && length < best)
+                    {
+                        best = length;
+                        found = p;
+                    }
+                }
+            return best < 80.0f;
+        };
+        NavPoint fire, rest;
+        keeper.there = findPlace(24.0f, 28.0f, 14.0f, fire, [&](NavPoint const& p) { return sees(p, held) && sees(p, stand); }) &&
+            findPlace(49.0f, 61.0f, 24.0f, rest, [&](NavPoint const& p) { return std::hypot(p.x - fire.x, p.y - fire.y) < 34.0f && sees(p, fire); });
+        if (keeper.there)
+        {
+            keeper.fireX = fire.x;
+            keeper.fireY = fire.y;
+            keeper.fireZ = fire.z;
+            keeper.restX = rest.x;
+            keeper.restY = rest.y;
+            keeper.restZ = rest.z;
+            LOG_INFO(ActivityLog, "activity: {}'s raid will kill {} there: casters at ({:.0f}, {:.0f}, {:.0f}), the others at ({:.0f}, {:.0f}, {:.0f})",
+                leader->GetName(), warder->GetName(), fire.x, fire.y, fire.z, rest.x, rest.y, rest.z);
+        }
+        else
+            LOG_INFO(ActivityLog, "activity: {}'s raid has no places to kill {} there", leader->GetName(), warder->GetName());
+        LOG_INFO(ActivityLog, "activity: {} keeps {} away from the raid at ({:.0f}, {:.0f}, {:.0f}), {:.0f} yd before it; {} and {} heal it from "
+            "({:.0f}, {:.0f}, {:.0f}), {:.0f} yd behind it", tank->GetName(), warder->GetName(), keeper.waitX, keeper.waitY, keeper.waitZ, away,
+            healers[0]->GetName(), healers[1]->GetName(), keeper.healX, keeper.healY, keeper.healZ,
+            std::hypot(keeper.waitX - keeper.healX, keeper.waitY - keeper.healY));
+        return true;
+    }
+}
+
+// From the Twin Emperors to C'Thun packs of a Champion and four Slayers or Mindslayers walk rounds that overlap. They see
+// a player at 40 yd and run twice as fast as one. A raid that waits for one "to pass" beside its round has it among its
+// healers. So the raid stops at the last place no round can see, and the tank brings one pack there while the others
+// are far off.
+bool OrderService::StepQirajiPatrols(AdventureGuild& guild, GuildBot const& bot, Player* leader, BotRuntime& rt, DungeonPlan const& plan,
+    std::vector<Player*> const& group, Player* guest)
+{
+    constexpr float LookYards = 170.0f;
+    constexpr float SightMargin = 14.0f;   // the raid stands up to so far ahead of its tank
+    constexpr float FightMargin = 32.0f;   // and a fight moves about: the next pack's round must not lead into it
+    constexpr float HallMargin = 50.0f;    // from a pack of the halls: its Warder is kept out of reach of the raid
+    constexpr float PullYards = 88.0f;     // a pack this near the raid is worth the tank's walk while it comes nearer
+    constexpr float PullNearYards = 66.0f; // or in any case
+    constexpr float HallPullYards = 100.0f;
+    constexpr float ApartYards = 62.0f;    // between the pack and any other: its sight, and the way it runs
+    constexpr float ApartTightYards = 48.0f;
+    constexpr float StandingApartYards = 20.0f; // a creature calls for help within 10 yd
+    constexpr uint32 TightAfterMs = 3 * MINUTE * IN_MILLISECONDS;
+    constexpr uint32 GiveUpMs = 7 * MINUTE * IN_MILLISECONDS;
+    BotRuntime::DungeonRun& run = rt.dungeon;
+    auto& hold = run.qirajiHold;
+    if (plan.mapId != 531 || !plan.raid)
+        return false;
+    uint32 const now = std::max<uint32>(getMSTime(), 1);
+    if (hold.freeUntil && now < hold.freeUntil)
+        return false;
+    if (hold.since && now < hold.nextLook)
+        return true;
+    hold.nextLook = now + 500;
+
+    std::vector<Creature*> const around = HostilesAround(leader, leader, LookYards);
+    std::vector<Creature*> patrols;
+    for (Creature* creature : around)
+        if (IsDrawnTemplePack(creature) && !creature->IsInCombat())
+            patrols.push_back(creature);
+    // (Nor within a Guardian's throw of a sleeping boss.)
+    constexpr float BossYards = 75.0f;
+    std::vector<Creature*> sleepers;
+    if (std::any_of(patrols.begin(), patrols.end(), [](Creature* c) { return IsCrowdedVeknissPack(c); }))
+        for (Creature* creature : around)
+            if (creature->IsDungeonBoss() && !creature->IsInCombat())
+                sleepers.push_back(creature);
+    // (The packs of the hall before Sartura: out of a Guardian's throw of each of them, seen or not. Fought 50 yd from the next
+    // one, behind the hall's corner, a pack of six had a tank thrown into that after 12 s, and 27 were on the raid in the
+    // end, 2026-12-27.)
+    constexpr float ThrowYards = 82.0f;
+    auto thrownInto = [&](float x, float y, float z, float yards)
+    {
+        return yards > 0.0f && std::any_of(patrols.begin(), patrols.end(), [&](Creature* c)
+            { return IsVeknissHallPack(c) && c->GetExactDist2d(x, y) < yards && std::fabs(c->GetPositionZ() - z) < 25.0f; });
+    };
+    auto seen = [&](float x, float y, float z, float margin = 14.0f /* SightMargin */)
+    {
+        if (std::any_of(sleepers.begin(), sleepers.end(), [&](Creature* c) { return c->GetExactDist(x, y, z) < BossYards; }))
+            return true;
+        return std::any_of(patrols.begin(), patrols.end(), [&](Creature* c) { return IdleSees(c, leader, x, y, z,
+            IsStandingTemplePack(c) ? HallMargin : margin); });
+    };
+    // (The two packs that stand in the Bug Trio's room are drawn out in any case. Only Vem's round had made the raid stop before the
+    // second one: with him at its far end the raid walked in, found no place to fight that pack in the room, and had it and the trio
+    // at once, 2026-12-28.)
+    constexpr float TrioRoomYards = 90.0f;
+    constexpr float TrioStopYards = 70.0f;  // so near to one of them the raid stops
+    constexpr float TrioFightYards = 72.0f; // and so far from it the other is fought
+    std::vector<Creature*> trioPacks;
+    for (Creature* c : patrols)
+        if ((c->GetEntry() == 15233 || c->GetEntry() == 15247) && std::any_of(around.begin(), around.end(), [c](Creature* b)
+            { return (b->GetEntry() == 15511 || b->GetEntry() == 15543 || b->GetEntry() == 15544) && b->IsAlive() &&
+                b->GetExactDist2d(c) < TrioRoomYards && std::fabs(b->GetPositionZ() - c->GetPositionZ()) < 25.0f; }))
+            trioPacks.push_back(c);
+    auto trioPackNear = [&](float x, float y, float z, float yards)
+    {
+        return std::any_of(trioPacks.begin(), trioPacks.end(), [&](Creature* c)
+            { return c->GetExactDist2d(x, y) < yards && std::fabs(c->GetPositionZ() - z) < 25.0f; });
+    };
+    // (The rounds of the Stingers' packs lead through Princess Huhuran's room and the tunnel before it. In six complete runs all six
+    // packs were dead before she was pulled, in the seventh one was left: it was at the raid nine seconds after the pull, and a Stinger's
+    // charge, four times as hard on whom a Wasp's Catalyst is on, killed a shaman at once, 2026-12-30: his cleansers had her poison to
+    // look after. So the raid waits at the end of the tunnel until the last one has come.)
+    constexpr uint32 Huhuran = 15509, Stinger = 15235;
+    constexpr float HuhuranWaitYards = 118.0f;
+    constexpr float StingerYards = 500.0f;
+    auto stingersLeft = [&]()
+    {
+        if (run.boss >= plan.bosses.size() || plan.bosses[run.boss].entry != Huhuran)
+            return false;
+        std::list<Creature*> found;
+        leader->GetCreatureListWithEntryInGrid(found, Huhuran, HuhuranWaitYards);
+        if (std::none_of(found.begin(), found.end(), [](Creature* c) { return c->IsAlive() && !c->IsInCombat(); }))
+            return false;
+        found.clear();
+        leader->GetCreatureListWithEntryInGrid(found, Stinger, StingerYards);
+        return std::any_of(found.begin(), found.end(), [](Creature* c) { return c->IsAlive() && !c->IsInCombat(); });
+    };
+    bool const stingers = stingersLeft();
+    if (!hold.since)
+    {
+        float const x = leader->GetPositionX(), y = leader->GetPositionY(), z = leader->GetPositionZ();
+        bool const inSight = !patrols.empty() && (seen(x, y, z) || thrownInto(x, y, z, ThrowYards) || trioPackNear(x, y, z, TrioStopYards));
+        if (!inSight && !stingers)
+            return false;
+        BotRuntime::DungeonRun::TrailPoint const here{ x, y, z };
+        BotRuntime::DungeonRun::TrailPoint const* back = inSight ? nullptr : &here;
+        for (auto const& [margin, yards] : std::initializer_list<std::pair<float, float>>{ { FightMargin, ThrowYards }, { FightMargin, 60.0f },
+                 { FightMargin, 0.0f }, { SightMargin, 0.0f } })
+        {
+            if (back)
+                break;
+            for (auto const& point : run.trail)
+                if (!seen(point.x, point.y, point.z, margin) && !thrownInto(point.x, point.y, point.z, yards) &&
+                    !(yards > 0.0f && trioPackNear(point.x, point.y, point.z, TrioFightYards)))
+                {
+                    back = &point;
+                    break;
+                }
+        }
+        // (Stingers all along the way back: it takes them where it stands. It went on for a minute instead, with the pack behind it.)
+        if (!back && std::all_of(patrols.begin(), patrols.end(), [](Creature* c) { return IsStingerPatrol(c); }))
+        {
+            LOG_INFO(ActivityLog, "activity: {}'s raid waits for the patrol where it stands in {}: it sees all the way back ({} places)",
+                leader->GetName(), plan.name, run.trail.size());
+            back = &here;
+        }
+        if (!back)
+        {
+            hold.freeUntil = now + MINUTE * IN_MILLISECONDS;
+            LOG_INFO(ActivityLog, "activity: {} finds no place out of sight of the patrols on its way back in {}", leader->GetName(), plan.name);
+            return false;
+        }
+        hold = {};
+        hold.since = now;
+        hold.nextLook = now + 500;
+        hold.x = back->x;
+        hold.y = back->y;
+        hold.z = back->z;
+        hold.aheadX = x;
+        hold.aheadY = y;
+        hold.aheadZ = z;
+        if (inSight)
+            LOG_INFO(ActivityLog, "activity: {}'s raid holds at ({:.1f}, {:.1f}, {:.1f}) in {}, out of sight of the patrols ahead ({} creatures)",
+                leader->GetName(), hold.x, hold.y, hold.z, plan.name, patrols.size());
+        else
+            LOG_INFO(ActivityLog, "activity: {}'s raid waits at ({:.1f}, {:.1f}, {:.1f}) in {} for the Stingers whose round leads through the room ahead",
+                leader->GetName(), hold.x, hold.y, hold.z, plan.name);
+    }
+    // (Nor while one is near round a bend: it walks on, and the raid met it in the tunnel, 2026-12-26.)
+    else if (!stingers && !seen(hold.aheadX, hold.aheadY, hold.aheadZ) && !thrownInto(hold.aheadX, hold.aheadY, hold.aheadZ, ThrowYards) &&
+        !trioPackNear(hold.x, hold.y, hold.z, HallPullYards) && std::none_of(patrols.begin(), patrols.end(), [&](Creature* c)
+        { return IsQirajiPatrol(c) && std::fabs(c->GetPositionZ() - hold.z) < 25.0f && c->GetExactDist2d(hold.x, hold.y) < 70.0f; }))
+    {
+        LOG_INFO(ActivityLog, "activity: {}'s raid goes on in {} after {} s and {} pull{}: no patrol sees the way ahead", leader->GetName(),
+            plan.name, getMSTimeDiff(hold.since, now) / IN_MILLISECONDS, hold.pulls, hold.pulls == 1 ? "" : "s");
+        hold = {};
+        return false;
+    }
+    // (One round of a Stingers' pack takes ten minutes.)
+    if (getMSTimeDiff(hold.since, now) > (stingers ? 2 * GiveUpMs : GiveUpMs))
+    {
+        LOG_INFO(ActivityLog, "activity: {}'s raid gives up its wait for the patrols in {} after {} s", leader->GetName(), plan.name,
+            getMSTimeDiff(hold.since, now) / IN_MILLISECONDS);
+        hold = {};
+        hold.freeUntil = now + 2 * MINUTE * IN_MILLISECONDS;
+        return false;
+    }
+
+    PauseStuck(rt);
+    run.bossStuckSince = now;
+    run.patrol.Clear();
+    run.campFor.Clear();
+    run.wayBlocker.Clear();
+    if (leader->GetExactDist2d(hold.x, hold.y) > 4.0f)
+    {
+        WalkDungeonWay(leader, hold.x, hold.y, hold.z);
+        PullGroupToClearedSpot(leader, group, hold.x, hold.y, hold.z, 1500);
+        rt.why = Acore::StringFormat("In {}: back out of sight of the patrols", plan.name);
+        return true;
+    }
+    if (leader->isMoving())
+        BotDriver::Rest(leader);
+    if (!DungeonGate(guild, bot, leader, rt, plan, group, guest, "the next patrol", 7600 + run.boss, true, false, false))
+        return true;
+
+    float const camp[3] = { hold.x, hold.y, hold.z };
+    bool const tight = getMSTimeDiff(hold.since, now) > TightAfterMs;
+    float const apart = tight ? ApartTightYards : ApartYards;
+    // The place the tank opens from, about 30 yd before the creature; nothing else may stand near it either.
+    auto alone = [&](Creature* target)
+    {
+        float const d = std::max(1.0f, target->GetExactDist2d(hold.x, hold.y));
+        float const step = std::min(30.0f, d) / d;
+        float const x = target->GetPositionX() + (hold.x - target->GetPositionX()) * step;
+        float const y = target->GetPositionY() + (hold.y - target->GetPositionY()) * step;
+        for (Creature* other : around)
+        {
+            if (other == target || other->IsInCombat() || !other->isElite() || SamePatrolFormation(other, target))
+                continue;
+            // (Another round may come nearer while the tank is out; a pack that stands only counts where it would help.)
+            if (IsVeknissHallPack(other) && IsVeknissHallPack(target) && (IsVeknissPatrol(other) || IsVeknissPatrol(target)) &&
+                other->GetExactDist2d(target) < HallApartYards)
+                return false;
+            if (other->GetExactDist2d(target) < (IsStingerPatrol(other) ? apart - 17.0f : IsQirajiPatrol(other) ? apart : StandingApartYards) ||
+                other->GetExactDist2d(x, y) < other->GetAggroRange(leader) + 10.0f)
+                return false;
+        }
+        return true;
+    };
+    Creature* pick = nullptr;
+    float best = HallPullYards;
+    float nearestPatrol = LookYards;
+    bool others = false;
+    for (Creature* patrol : patrols)
+    {
+        float const d = patrol->GetExactDist2d(hold.x, hold.y);
+        nearestPatrol = std::min(nearestPatrol, d);
+        // (Not asked for sight from here: a ramp or a bend may hide it, the tank walks to where it sees it.)
+        float& last = hold.lastYards[patrol->GetGUID()];
+        bool const comes = last > 0.0f && d < last - 0.3f;
+        last = d;
+        if (d >= best || (d >= (comes ? PullYards : PullNearYards) && !IsStandingTemplePack(patrol)) || (patrol->GetGUID() == rt.pullFailedTarget && now < rt.pullFailedUntil))
+            continue;
+        if (!alone(patrol))
+        {
+            others = true;
+            continue;
+        }
+        best = d;
+        pick = patrol;
+    }
+    // Scarabs and scorpions on the ground between: they join any fight near them, so they go first, while no
+    // patrol is about.
+    if (!pick)
+    {
+        float bugBest = 70.0f;
+        for (Creature* bug : around)
+        {
+            if ((bug->GetEntry() != 15316 && bug->GetEntry() != 15317) || bug->IsInCombat())
+                continue;
+            float const d = bug->GetExactDist2d(hold.x, hold.y);
+            if (d >= bugBest || !leader->IsWithinLOSInMap(bug) || (bug->GetGUID() == rt.pullFailedTarget && now < rt.pullFailedUntil) ||
+                std::any_of(patrols.begin(), patrols.end(), [&](Creature* p) { return p->GetExactDist2d(bug) < 78.0f; }))
+                continue;
+            bugBest = d;
+            pick = bug;
+        }
+    }
+    // Only packs that stand are left ahead, too far for a pull: on to the last place out of their sight.
+    if (!pick && !stingers && nearestPatrol >= HallPullYards - 4.0f && std::none_of(patrols.begin(), patrols.end(), [&](Creature* c)
+        { return IsQirajiPatrol(c) && IdleSees(c, leader, hold.aheadX, hold.aheadY, hold.aheadZ, SightMargin); }))
+    {
+        LOG_INFO(ActivityLog, "activity: {}'s raid goes nearer to the pack ahead in {} ({:.0f} yd)", leader->GetName(), plan.name, nearestPatrol);
+        hold = {};
+        return false;
+    }
+    if (pick)
+        hold.since = now;
+    if (pick && IsTempleHallPack(pick))
+    {
+        run.warderKeeper = {};
+        // The Warder's fear comes five seconds after the pull: a priest's Fear Ward on its tank before it goes out, one that
+        // lasts for the fight. The raid waits for one. (The last pack's ran out three seconds before the fear, 2026-12-26.)
+        constexpr uint32 FearWard = 6346, WardMs = 45 * IN_MILLISECONDS, WardWaitMs = 100 * IN_MILLISECONDS;
+        bool const withWarder = std::any_of(around.begin(), around.end(), [&](Creature* c)
+            { return c->GetEntry() == 15311 && (c == pick || SamePatrolFormation(c, pick)); });
+        if (Player* tank = withWarder ? WarderTank(guild, leader, group) : nullptr)
+        {
+            auto warded = [&]()
+            {
+                Aura* ward = tank->GetAura(FearWard);
+                return ward && ward->GetDuration() > int32(WardMs);
+            };
+            bool priests = false;
+            for (Player* priest : group)
+            {
+                if (warded())
+                    break;
+                if (!priest->IsAlive() || priest->getClass() != CLASS_PRIEST || !sGuildBotHolder.IsAIPlayed(priest->GetGUID()) || !priest->HasSpell(FearWard))
+                    continue;
+                priests = true;
+                if (priest->IsMounted() && !priest->HasSpellCooldown(FearWard))
+                {
+                    priest->Dismount();
+                    priest->RemoveAurasByType(SPELL_AURA_MOUNTED);
+                }
+                if (!priest->HasSpellCooldown(FearWard) && priest->GetDistance(tank) < 29.0f && priest->IsWithinLOSInMap(tank) &&
+                    priest->CastSpell(tank, FearWard, false) == SPELL_CAST_OK)
+                {
+                    LOG_INFO(ActivityLog, "activity: {} casts Fear Ward on {} against the Warder", priest->GetName(), tank->GetName());
+                    break;
+                }
+            }
+            if (!warded() && priests)
+            {
+                if (!hold.wardSince)
+                {
+                    hold.wardSince = now;
+                    LOG_INFO(ActivityLog, "activity: {}'s raid waits for a Fear Ward on {} before the Warder", leader->GetName(), tank->GetName());
+                }
+                if (getMSTimeDiff(hold.wardSince, now) < WardWaitMs)
+                {
+                    rt.why = Acore::StringFormat("In {}: waiting for a Fear Ward on {}", plan.name, tank->GetName());
+                    return true;
+                }
+            }
+        }
+        hold.wardSince = 0;
+        for (Creature* warder : around)
+            if (warder->GetEntry() == 15311 && (warder == pick || SamePatrolFormation(warder, pick)) &&
+                !AssignWarderKeeper(guild, run, leader, group, warder, pick, camp, false))
+            {
+                // A few yards back on the way it came there may be a place: the raid goes there first. (With the Warder at its
+                // line the second Nullifier was not dead in time, and the raid was wiped out, 2026-12-27.)
+                constexpr float BackYards = 18.0f, StepYards = 3.0f;
+                float tried = 0.0f;
+                for (auto const& point : run.trail)
+                {
+                    float const back = std::hypot(point.x - hold.x, point.y - hold.y);
+                    float const there[3] = { point.x, point.y, point.z };
+                    if (hold.shifted || back < tried + StepYards || back > BackYards)
+                        continue;
+                    tried = back;
+                    if (std::fabs(point.z - hold.z) > 12.0f ||
+                        pick->GetExactDist2d(point.x, point.y) < pick->GetExactDist2d(hold.x, hold.y) ||
+                        pick->GetExactDist2d(point.x, point.y) >= HallPullYards || seen(point.x, point.y, point.z, FightMargin) ||
+                        !AssignWarderKeeper(guild, run, leader, group, warder, pick, there, false))
+                        continue;
+                    LOG_INFO(ActivityLog, "activity: {}'s raid moves its line {:.0f} yd back to ({:.1f}, {:.1f}, {:.1f}) in {}: from there a tank can "
+                        "keep {} away from it", leader->GetName(), back, point.x, point.y, point.z, plan.name, warder->GetName());
+                    run.warderKeeper = {};
+                    hold.shifted = true;
+                    hold.x = point.x;
+                    hold.y = point.y;
+                    hold.z = point.z;
+                    return true;
+                }
+                AssignWarderKeeper(guild, run, leader, group, warder, pick, camp, true);
+            }
+    }
+    if (pick && (IsDrawnTemplePack(pick) ? Escape::BeginDraw(leader, rt, pick, camp) : Escape::BeginPull(leader, rt, pick, camp)))
+    {
+        ++hold.pulls;
+        hold.keeperSince = hold.goAt = 0;
+        hold.drawnBack = false;
+        hold.nextStep = 0;
+        if (!IsTempleHallPack(pick))
+            run.warderKeeper = {};
+        LOG_INFO(ActivityLog, "activity: {} draws {} to the raid in {}: {:.0f} yd from it{}", leader->GetName(), pick->GetName(), plan.name,
+            pick->GetExactDist2d(hold.x, hold.y), tight ? " (the others are nearer than wanted)" : "");
+        sRunTrace.RaidNote(leader->GetGUID(), "move", "qiraji_draw", pick->GetEntry(), hold.x, hold.y, hold.z);
+        rt.why = Acore::StringFormat("In {}: drawing {} to the raid", plan.name, pick->GetName());
+        return true;
+    }
+    rt.why = Acore::StringFormat("In {}: waiting for a patrol to come alone ({:.0f} yd{}{})", plan.name, nearestPatrol,
+        others ? ", others near it" : "", pick ? ", no place to pull it from" : "");
+    return true;
+}
+
+namespace
+{
+    // The raid's long buffs are given again on the way while a quarter of their time is left (15 minutes of an hour, 7 of the
+    // blessings' half hour), by whoever gave them. mod-playerbots gives a buff only once it is gone, and in a fight hardly at all: an
+    // hour after the start of a run Fortitude, the Gift of the Wild and Shadow Protection went out in the middle of the Twin Emperors,
+    // the warlock before Vek'lor had 4052 health instead of 5154, and one Shadow Bolt of 4162 killed it from full (2026-12-28).
+    void RenewLongBuffs(std::vector<Player*> const& group, Player* leader)
+    {
+        auto longBuff = [](uint32 spellId)
+        {
+            uint32 const first = sSpellMgr->GetFirstSpellInChain(spellId);
+            switch (first ? first : spellId)
+            {
+                case 1459: case 23028:  // Arcane Intellect, Arcane Brilliance
+                case 1126: case 21849:  // Mark and Gift of the Wild
+                case 1243: case 21562:  // Fortitude
+                case 14752: case 27681: // Spirit
+                case 976: case 27683:   // Shadow Protection
+                case 19740: case 25782: // Might
+                case 19742: case 25894: // Wisdom
+                case 20217: case 25898: // Kings
+                case 20911: case 25899: // Sanctuary
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        std::unordered_set<ObjectGuid> busy; // one cast each at a time
+        for (Player* holder : group)
+        {
+            if (!holder->IsAlive() || !OrderService::SameInstance(holder, leader))
+                continue;
+            // (Looked up first, cast after: a cast changes the list of auras.)
+            std::vector<std::pair<uint32, ObjectGuid>> ending;
+            for (auto const& [spellId, app] : holder->GetAppliedAuras())
+                if (Aura const* aura = app ? app->GetBase() : nullptr; aura && aura->GetMaxDuration() >= int32(29 * MINUTE * IN_MILLISECONDS) &&
+                    aura->GetDuration() < aura->GetMaxDuration() / 4 && longBuff(spellId))
+                    ending.emplace_back(spellId, aura->GetCasterGUID());
+            for (auto const& [spellId, giverGuid] : ending)
+            {
+                Player* giver = ObjectAccessor::FindConnectedPlayer(giverGuid);
+                if (!giver || busy.count(giverGuid) || std::find(group.begin(), group.end(), giver) == group.end() || !giver->IsAlive() ||
+                    !sGuildBotHolder.IsAIPlayed(giverGuid) || !OrderService::SameInstance(giver, leader) || giver->IsInCombat() || !giver->HasSpell(spellId) ||
+                    giver->IsNonMeleeSpellCast(false) || !giver->IsStandState() || giver->GetExactDist(holder) > 28.0f ||
+                    !giver->IsWithinLOSInMap(holder))
+                    continue;
+                SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+                if (!info || giver->GetGlobalCooldownMgr().HasGlobalCooldown(info) || giver->HasSpellCooldown(spellId))
+                    continue;
+                busy.insert(giverGuid);
+                if (giver->IsMounted())
+                    giver->RemoveAurasByType(SPELL_AURA_MOUNTED);
+                if (giver->CastSpell(holder, spellId, false) == SPELL_CAST_OK)
+                    LOG_INFO(ActivityLog, "activity: {} renews {} on {} before it ends", giver->GetName(), GuildAdventure::DbcText(info->SpellName), holder->GetName());
+            }
+        }
+    }
+}
+
 bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Player* leader, BotRuntime& rt, DungeonPlan const& plan,
     std::vector<Player*> const& group, Player* guest, float toX, float toY, float toZ, float& goX, float& goY, float& goZ, uint32 avoidEntry)
 {
@@ -18397,6 +21669,66 @@ bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Pl
         return true;
     if (rt.pull.active || leader->IsInCombat() || !leader->IsAlive())
         return false;
+    if (auto& hold = run.qirajiHold; hold.returning)
+    {
+        if (hold.since && leader->GetExactDist2d(hold.x, hold.y) > 4.0f)
+        {
+            WalkDungeonWay(leader, hold.x, hold.y, hold.z);
+            PauseStuck(rt);
+            rt.why = Acore::StringFormat("In {}: back to its raid without the pack", plan.name);
+            return true;
+        }
+        hold.returning = false;
+    }
+    if (plan.raid && (!run.buffRenewAt || int32(now - run.buffRenewAt) >= 0))
+    {
+        run.buffRenewAt = now + 2 * IN_MILLISECONDS;
+        RenewLongBuffs(group, leader);
+    }
+    // A raid sets out with its buffs on, at the start and after a wipe. (Temple of Ahn'Qiraj, 2026-12-27: forty without a
+    // single one met the Eradicator on its round half a minute after they had come in, and two of its blows killed a priest.)
+    if (plan.raid && (!run.buffWaitOver || getMSTimeDiff(run.buffWaitOver, now) > 10 * MINUTE * IN_MILLISECONDS))
+    {
+        constexpr uint32 BuffWaitMs = MINUTE * IN_MILLISECONDS;
+        constexpr uint32 Fortitude[] = { 10938, 10937, 21562, 21564, 25389, 25392, 48161, 48162 };
+        uint32 bare = 0, here = 0;
+        bool priest = false;
+        for (Player* member : group)
+        {
+            if (!member->IsAlive() || !SameInstance(member, leader) || !sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+                continue;
+            ++here;
+            priest = priest || member->getClass() == CLASS_PRIEST;
+            bare += std::none_of(std::begin(Fortitude), std::end(Fortitude), [member](uint32 id) { return member->HasAura(id); }) ? 1 : 0;
+        }
+        // (Nobody casts a buff from a saddle: the priest sat on its horse for the whole minute.)
+        auto ride = [&group](bool allowed)
+        {
+            for (Player* member : group)
+                if (member->IsAlive() && member->IsInWorld() && sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+                    BotDriver::SetMountAllowed(member, allowed);
+        };
+        if (priest && bare * 4 > here)
+        {
+            if (!run.buffWaitSince)
+                run.buffWaitSince = now;
+            if (getMSTimeDiff(run.buffWaitSince, now) < BuffWaitMs)
+            {
+                ride(false);
+                if (leader->isMoving())
+                    BotDriver::Rest(leader);
+                PauseStuck(rt);
+                rt.why = Acore::StringFormat("In {}: waiting for the raid's buffs", plan.name);
+                return true;
+            }
+            LOG_INFO(ActivityLog, "activity: {}'s raid goes on in {} without its buffs: {} of {} have no Fortitude after {} s", bot.name, plan.name,
+                bare, here, BuffWaitMs / IN_MILLISECONDS);
+            run.buffWaitOver = now;
+        }
+        if (run.buffWaitSince)
+            ride(true);
+        run.buffWaitSince = 0;
+    }
     // In raids (especially multi-level tunnel runs like AQ40 Skeram->Sartura), never advance into a new trash stretch
     // while >= 3 raiders or any dedicated Tank/Healer are > 35 yd (or > 12 yd vertically) behind the leader (skip during
     // intentional multi-room splits such as Twin Emperors or C'Thun).
@@ -18528,6 +21860,8 @@ bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Pl
     }
     else if (rt.dropUntil)
         DropDone(leader, rt);
+    if (StepQirajiPatrols(guild, bot, leader, rt, plan, group, guest))
+        return true;
     // The creature the tank walked into stays its target until it fights: one decision, not one each second (the
     // first round walked the tank in, let the gate call it back when it was 15 yd from its group, and in again).
     if (!run.wayBlocker.IsEmpty())
@@ -18951,7 +22285,9 @@ bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Pl
             leader->GetPositionX() > 730.0f && leader->GetPositionX() < 790.0f &&
             leader->GetPositionY() < -730.0f && leader->GetPositionY() > -850.0f &&
             leader->GetPositionZ() < -210.0f && !InMagma(leader->GetLiquidData());
-        if ((!spiderRoad && !lavaCrossing) ||
+        // (An Eradicator on its round in the entrance hall of Ahn'Qiraj: waited for at 12 yd from its way it came upon the healers.)
+        bool const eradicator = plan.mapId == 531 && patrol->GetEntry() == 15262;
+        if ((!spiderRoad && !lavaCrossing && !eradicator) ||
             sRoleService.EffectiveRole(bot) != DungeonRole::Tank || !run.campFor.IsEmpty() ||
             leader->GetExactDist(patrol) > 30.0f || !leader->IsWithinLOSInMap(patrol) ||
             isMidPatrolBackoff(patrol) || std::any_of(group.begin(), group.end(), [&](Player* p)
@@ -19069,10 +22405,14 @@ bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Pl
     std::vector<Creature*> around = HostilesAround(leader, leader, SectionYards + MinEngage + 25.0f);
     // One guard brings the entire formation. Leave the pull for
     // the boss gate, just as the room-clear list does.
+    // (So do Lord Kri and Princess Yauj: only Vem stands for the three in the run's list. Kri was "in the way" to him, a
+    // careful pull left the raid at a camp 104 yd back, and the healer of the pull stood alone between the two when
+    // they came for it. 2026-12-28)
     auto bossEscort = [&](Creature const* creature)
     {
         uint32 const entry = creature->GetEntry();
-        return plan.mapId == 409 && (entry == 12099 || entry == 11663 || entry == 11664);
+        return (plan.mapId == 409 && (entry == 12099 || entry == 11663 || entry == 11664)) ||
+            (plan.mapId == 531 && (entry == 15511 || entry == 15543));
     };
     around.erase(std::remove_if(around.begin(), around.end(), [&](Creature* creature) {
         return IsTributeSpared(run, creature) || creature->GetEntry() == 15514 || bossEscort(creature);
@@ -19166,6 +22506,7 @@ bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Pl
     // independent Death Talon Hatchers in BWL's Suppression Room) keep tracking the SAME patrol instead of
     // ping-ponging `run.patrol` and resetting PatrolWaitMs (8 s) whenever another Hatcher sorts earlier in `around`.
     std::vector<Creature*> blockingPatrols;
+    bool const leavePatrols = plan.mapId == 531 && plan.raid && !(run.qirajiHold.freeUntil && now < run.qirajiHold.freeUntil);
     for (Creature* creature : around)
     {
         // (No boss, no phase-1 encounter that spawns a boss on death like Sneed's Shredder 642 -> Sneed 643, no
@@ -19181,6 +22522,8 @@ bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Pl
             continue;
         if (std::any_of(plan.bosses.begin(), plan.bosses.end(), [&](DungeonBoss const& b) { return b.entry == creature->GetEntry(); }))
             continue;
+        if (leavePatrols && IsDrawnTemplePack(creature))
+            continue; // StepQirajiPatrols stops the raid before any of them sees it.
         if (creature->IsInCombat() || IsFastRespawnFodder(creature) || offStretchZ(creature) > 10.0f ||
             creature->GetMotionMaster()->GetCurrentMovementGeneratorType() != WAYPOINT_MOTION_TYPE || isBossOrPreForm ||
             creature->GetExactDist2d(toX, toY) <= BossRoomYards)
@@ -19372,6 +22715,8 @@ bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Pl
             continue;
         if (std::any_of(plan.bosses.begin(), plan.bosses.end(), [&](DungeonBoss const& b) { return b.entry == creature->GetEntry(); }))
             continue;
+        if (leavePatrols && IsDrawnTemplePack(creature))
+            continue;
         if (creature->IsInCombat() || IsFastRespawnFodder(creature) || offStretchZ(creature) > 10.0f)
             continue;
         if (creature->GetGUID() == rt.pullFailedTarget && now < rt.pullFailedUntil)
@@ -19534,7 +22879,7 @@ bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Pl
         if (cluster.size() > pack.size())
         {
             if (!DungeonGate(guild, bot, leader, rt, plan, group, guest, Acore::StringFormat("the big pull of {}", blocker->GetName()),
-                    1000 + run.pulls))
+                    1000 + run.pulls, true, true, false))
                 return true;
             BotRuntime::DungeonRun::Gather& gather = run.gather;
             gather = BotRuntime::DungeonRun::Gather();
@@ -19762,7 +23107,8 @@ bool OrderService::StepDungeonWay(AdventureGuild& guild, GuildBot const& bot, Pl
             return returnToCamp();
         stagingMs = uint32(std::clamp((toCamp - 5.0f) * 1000.0f / 7.0f, 600.0f, 5000.0f));
     }
-    if (!DungeonGate(guild, bot, leader, rt, plan, group, guest, Acore::StringFormat("the pull of {}", blocker->GetName()), 1000 + run.pulls))
+    if (!DungeonGate(guild, bot, leader, rt, plan, group, guest, Acore::StringFormat("the pull of {}", blocker->GetName()), 1000 + run.pulls,
+            true, true, false))
         return true;
     // Lucifron patrols right through the first pack. Leave time to walk into
     // Taunt range and for the last hound to follow before the patrol returns.
@@ -19929,7 +23275,7 @@ void OrderService::StopRaidApproach(Player* leader, BotRuntime& rt)
         !sGuildBotHolder.IsAIPlayed(leader->GetGUID()) || rt.pull.active || rt.dropUntil ||
         !rt.squad.fetchMember.IsEmpty() || leader->HasUnitState(UNIT_STATE_LOST_CONTROL | UNIT_STATE_CHARGING) ||
         leader->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE ||
-        HostileGroundEffectAt(leader, leader))
+        HostileGroundEffectAt(leader, leader) || rt.dungeon.qirajiHold.returning)
         return;
     leader->StopMoving();
     leader->GetMotionMaster()->Clear();
@@ -19939,8 +23285,49 @@ void OrderService::StopRaidApproach(Player* leader, BotRuntime& rt)
         leader->GetPositionY(), leader->GetPositionZ());
 }
 
+namespace
+{
+    // The bosses before which a raid renews its elixirs and flasks: every one of Blackwing Lair, the Temple of Ahn'Qiraj and
+    // Naxxramas, the last one of the smaller raids and of Molten Core.
+    bool IsHardRaidBoss(uint32 mapId, uint32 entry)
+    {
+        constexpr uint32 BlackwingLair = 469, AhnQirajTemple = 531, Naxxramas = 533;
+        constexpr uint32 Onyxia = 10184, Majordomo = 12018, Ragnaros = 11502, Hakkar = 14834, Ossirian = 15339;
+        return mapId == BlackwingLair || mapId == AhnQirajTemple || mapId == Naxxramas || entry == Onyxia || entry == Majordomo ||
+            entry == Ragnaros || entry == Hakkar || entry == Ossirian;
+    }
+}
+
+void OrderService::RenewRaidElixirs(AdventureGuild& guild, GuildBot const& bot, DungeonPlan const& plan, std::vector<Player*> const& group,
+    Player const* leader, std::string const& boss)
+{
+    std::vector<uint32> const items = GetRunItems(bot.guid);
+    if (items.empty())
+        return;
+    uint32 members = 0;
+    for (Player* member : group)
+    {
+        GuildBot const* memberBot = guild.FindMember(member->GetGUID());
+        if (!sGuildBotHolder.IsAIPlayed(member->GetGUID()) || member->GetMapId() != plan.mapId || !member->IsAlive() || member->IsInCombat())
+            continue;
+        // (The raid rides through the Temple of Ahn'Qiraj, and nobody drinks an elixir in the saddle. Who still comes up rides on.)
+        if (member->IsMounted())
+        {
+            if (member->GetExactDist2d(leader) > 30.0f)
+                continue;
+            member->RemoveAurasByType(SPELL_AURA_MOUNTED);
+        }
+        if (!DungeonSupplies::Use(member, items, "for its dungeon run", memberBot ? int8(sRoleService.EffectiveRole(*memberBot)) : int8(0),
+                DungeonSupplies::RenewBelowMs).empty())
+            ++members;
+    }
+    if (members)
+        LOG_INFO(ActivityLog, "activity: {} of {}'s raid renew their elixirs before {} in {} (less than {} minutes left)", members, bot.name,
+            boss, plan.name, DungeonSupplies::RenewBelowMs / (MINUTE * IN_MILLISECONDS));
+}
+
 bool OrderService::DungeonGate(AdventureGuild& guild, GuildBot const& bot, Player* leader, BotRuntime& rt, DungeonPlan const& plan,
-    std::vector<Player*> const& group, Player* guest, std::string const& what, uint32 key, bool big, bool counted)
+    std::vector<Player*> const& group, Player* guest, std::string const& what, uint32 key, bool big, bool counted, bool boss)
 {
     // the owner's thresholds for bosses and big pulls (E2): health 90 %, a healer's mana 80 %, a damage dealer's 60 %; the
     // whole group at the tank (12 yd, the Doc's gather distance), the character its owner plays by hand included, but
@@ -19976,6 +23363,20 @@ bool OrderService::DungeonGate(AdventureGuild& guild, GuildBot const& bot, Playe
         run.gateAway.clear();
     std::string missing;
     auto add = [&missing](std::string const& text) { missing += (missing.empty() ? "" : ", ") + text; };
+    // A boss waits for those that come after their raid; the creatures on the way (`boss` false, or no big gate) do not.
+    if (big && boss)
+    {
+        for (auto const& [guid, late] : run.latecomers)
+            if (Player const* member = late.overdue ? nullptr : ObjectAccessor::FindConnectedPlayer(guid))
+            {
+                char const* block = EntryBlock(member);
+                add(Acore::StringFormat("{} is not in yet ({})", member->GetName(), block ? block : "it recovers"));
+            }
+        // (On its way in it is on no map for a moment, and so in no group: the gate opened in that very second.)
+        for (ObjectGuid guid : run.enterPending)
+            if (Player const* member = ObjectAccessor::FindConnectedPlayer(guid); member && !member->IsInWorld())
+                add(member->GetName() + " comes in");
+    }
     for (Player* member : characters)
     {
         bool const byHand = member == guest || !sGuildBotHolder.IsAIPlayed(member->GetGUID());
@@ -20106,6 +23507,11 @@ bool OrderService::DungeonGate(AdventureGuild& guild, GuildBot const& bot, Playe
                     sRoleService.EffectiveRole(bot) == DungeonRole::Tank ? "tank" : "leader");
             ++run.metrics.gates;
             run.metrics.gateMs += getMSTimeDiff(run.gateSince, now);
+            // (Only at the gate of a boss or its event, the last thing before the fight: nothing is used up on the way. A boss
+            // with a pull of its own has no gate: RunDungeon does it at the place the raid pulls it from.)
+            if (plan.raid && big && boss && run.boss < RunBossCount(run, plan))
+                if (DungeonBoss const& next = RunBoss(run, plan, run.boss); IsHardRaidBoss(plan.mapId, next.entry))
+                    RenewRaidElixirs(guild, bot, plan, group, leader, next.name);
         }
         run.gateKey = 0;
         return true;
@@ -20820,6 +24226,42 @@ namespace
                 return focus;
         }
         return nullptr;
+    }
+
+    // Four Anubisath Sentinels, each with a power of its own that anybody sees on it, and a dying one leaves its power to all that
+    // still stand. So the one whose power hurts a raid most dies last: then it is never there more than once. (Mana Burn strikes
+    // everybody with mana within forty yards. Its Sentinel died first, the three others burned a mage for 2881 at once, 2026-12-28.)
+    Creature* SentinelFocus(std::vector<Creature*> const& fight, ObjectGuid current)
+    {
+        constexpr std::pair<uint32, uint32> Powers[] =
+        {
+            { 812, 64 },            // Mana Burn
+            { 13022, 32 },          // Arcane and Fire Reflect
+            { 19595, 32 },          // Shadow and Frost Reflect
+            { 2148, 16 },           // Shadow Storm
+            { 2834, 8 },            // Thunderclap
+            { 9347, 4 },            // Mortal Strike
+            { 25777, 2 },           // Thorns
+            { 21737, 1 },           // Knock Away
+        };
+        Creature* focus = nullptr;
+        uint32 least = 0;
+        for (Creature* c : fight)
+        {
+            if (c->GetEntry() != 15264 || !c->IsAlive() || !c->IsInCombat() || c->IsInEvadeMode())
+                continue;
+            uint32 harm = 0;
+            for (auto const& [power, weight] : Powers)
+                if (c->HasAura(power))
+                    harm += weight;
+            if (!focus || harm < least || (harm == least && focus->GetGUID() != current &&
+                (c->GetGUID() == current || c->GetHealth() < focus->GetHealth())))
+            {
+                focus = c;
+                least = harm;
+            }
+        }
+        return focus;
     }
 
     bool HasBroodPower(Creature const* c)
@@ -23149,6 +26591,8 @@ void OrderService::StepDungeonMetricsTick(Player* leader, BotRuntime& rt)
     if (leader->GetMapId() == 509 && run.boss < RunBossCount(run, *plan) &&
         RunBoss(run, *plan, run.boss).entry == 15341 && !run.bossEngagedThisAttempt)
         GuardAndorov(*guild, run, leader, group);
+    if (leader->GetMapId() == 531)
+        StepRaidCatalyst(run, leader, group);
     if (leader->GetMapId() == 509 && run.boss < RunBossCount(run, *plan))
     {
         uint32 const entry = RunBoss(run, *plan, run.boss).entry;
@@ -23834,7 +27278,7 @@ void OrderService::StepDungeonSkull(AdventureGuild& guild, BotRuntime::DungeonRu
             float const scanDist = pt.entry == 15555 ? 110.0f : 60.0f;
             searchAnchor->GetCreatureListWithEntryInGrid(totems, pt.entry, scanDist);
             for (Creature* totem : totems)
-                if (totem->IsAlive() && searchAnchor->IsHostileTo(totem) &&
+                if (totem->IsAlive() && searchAnchor->IsHostileTo(totem) && !run.fankriss.unheld.count(totem->GetGUID()) &&
                     (!mark || pt.tier > markTier ||
                         (pt.tier == markTier && (pt.entry == 15555 && mark->GetEntry() == 15555 ?
                             EarlierLarva(totem, mark) : searchAnchor->GetExactDist2d(totem) < searchAnchor->GetExactDist2d(mark)))))
@@ -24074,7 +27518,9 @@ void OrderService::StepDungeonSkull(AdventureGuild& guild, BotRuntime::DungeonRu
             if (e == 15516)
                 hasSartura = true;
             else if (e == 15984)
-                if (!lowestGuard || creature->GetHealth() < lowestGuard->GetHealth() ||
+                // (One that whirls only when all do.)
+                if (!lowestGuard || (lowestGuard->HasAura(26038) && !creature->HasAura(26038)) ||
+                    (creature->HasAura(26038) && !lowestGuard->HasAura(26038) ? false : creature->GetHealth() < lowestGuard->GetHealth()) ||
                     (creature->GetHealth() == lowestGuard->GetHealth() &&
                         tank && tank->GetExactDist2d(creature) < tank->GetExactDist2d(lowestGuard)))
                     lowestGuard = creature;
@@ -24082,6 +27528,8 @@ void OrderService::StepDungeonSkull(AdventureGuild& guild, BotRuntime::DungeonRu
         if (hasSartura && lowestGuard)
         {
             mark = lowestGuard;
+            // (Who fights what is StepRaidSartura's, once the fight is on.)
+            if (!run.sartura.since)
             for (Player* member : group)
             {
                 if (!member->IsAlive() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
@@ -24145,9 +27593,30 @@ void OrderService::StepDungeonSkull(AdventureGuild& guild, BotRuntime::DungeonRu
         }
         if (faerlina)
         {
-            bool const needDispel = faerlina->HasAura(28798) && !faerlina->HasAura(28732);
+            worshipper = nullptr;
+            for (Creature* creature : fight)
+                if (creature->IsAlive() && creature->GetEntry() == 16506 && ReachesFaerlina(faerlina, creature) &&
+                    (!worshipper || creature->GetHealth() < worshipper->GetHealth()))
+                    worshipper = creature;
+            // Each Worshipper that dies beside her keeps her from Poison Bolt Volley and Frenzy for half a minute. All four
+            // died at once under the raid's area spells, and thirty seconds later her volleys came every seven seconds and
+            // took a druid's life (2026-12-27). So one after the other, the first at once, and no area spell while one stands.
+            bool const needDispel = WantsWidowsEmbrace(faerlina, worshipper);
             mark = (needDispel && worshipper) ? worshipper : (follower ? follower : faerlina);
-            if (!needDispel)
+            if (needDispel && worshipper)
+            {
+                for (Player* member : group)
+                {
+                    GuildBot const* mb = guild.FindMember(member->GetGUID());
+                    DungeonRole const role = mb ? sRoleService.EffectiveRole(*mb) : DungeonRole::None;
+                    if (!member->IsAlive() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) || member->HasUnitState(UNIT_STATE_CONTROLLED) ||
+                        role == DungeonRole::Tank || role == DungeonRole::Healer || BotDriver::IntendedTarget(member) == mark ||
+                        member->GetExactDist(mark) > 45.0f || !member->IsWithinLOSInMap(mark))
+                        continue;
+                    BotDriver::Attack(member, mark, false);
+                }
+            }
+            else
                 for (Player* member : group)
                 {
                     if (!member->IsAlive() || !sGuildBotHolder.IsAIPlayed(member->GetGUID()) ||
@@ -24387,10 +27856,12 @@ void OrderService::StepDungeonSkull(AdventureGuild& guild, BotRuntime::DungeonRu
     // and handled exclusively by cursed raiders in StepRaidMechanics.
     auto isRaidSkullEligible = [&](Creature const* c) -> bool
     {
-        return c && c->IsAlive() && !isFeignedSim(c) && !IsUntankableRaidNpc(c) && c->GetEntry() != 14986;
+        return c && c->IsAlive() && !isFeignedSim(c) && !IsUntankableRaidNpc(c) && c->GetEntry() != 14986 && !run.fankriss.unheld.count(c->GetGUID());
     };
     if (!mark && tank->GetMapId() == 469)
         mark = tank->GetPositionZ() < 435.0f ? DeathTalonFocus(fight) : LabWarlock(fight);
+    if (!mark && tank->GetMapId() == 531)
+        mark = SentinelFocus(fight, run.skull);
     if (!mark && tank->GetMapId() == 509)
         for (Creature* boss : fight)
             if (boss->GetEntry() == 15370 && boss->IsAlive() && boss->HasAura(25640))
@@ -24472,8 +27943,13 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
     BotRuntime::DungeonRun& run = rt.dungeon;
     if (!run.id || run.phase != PhaseInside)
         return;
+    if (player->IsInCombat() || !player->IsAlive())
+        run.roomApproachAt = 0;
     DungeonFightRules const rules = GetFightRules(bot.guid);
     uint32 const now = std::max<uint32>(getMSTime(), 1);
+    // Who came after the raid and is free now is in the group from here on.
+    if (DungeonPlan const* plan = sDungeons.GetPlan(run.id))
+        StepRaidLatecomers(guild, bot, player, run, *plan);
     std::vector<Player*> const group = DungeonGroup(guild, bot.guid);
     bool nefarianWaves = false;
     // In a corridor of small packs, let the other rows finish rebuffing
@@ -24505,10 +27981,13 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
             // Ruins of Ahn'Qiraj (509) and Temple of Ahn'Qiraj (531): heavy Nature/Poison damage across encounters
             // (Ayamiss Stinger Spray 25749 / Poison Stinger 25748, Hive'Zara Catalyst 25187, Buru, Kurinnaxx, Lord Kri,
             // Viscidus, Huhuran, C'Thun): shamans set Cleansing Totem and Nature Resistance Totem.
+            // (Not at Princess Huhuran: a Wyvern Sting that is taken off costs 3000.)
             if (plan->mapId == 531 || plan->mapId == 509)
                 for (Player* member : group)
                     if (member->IsAlive() && member->GetMapId() == plan->mapId && sGuildBotHolder.IsAIPlayed(member->GetGUID()) &&
-                        BotDriver::SetTotems(member, "cleansing", "nature resistance") && !run.burstLogged.count(8170))
+                        BotDriver::SetTotems(member, plan->mapId == 531 && run.boss < RunBossCount(run, *plan) &&
+                            RunBoss(run, *plan, run.boss).entry == 15509 && player->FindNearestCreature(15509, 90.0f, true) ? "healing stream" : "cleansing",
+                            "nature resistance") && !run.burstLogged.count(8170))
                     {
                         run.burstLogged.insert(8170);
                         LOG_INFO(ActivityLog, "activity: the shamans of the raid in {} set Cleansing Totem and Nature Resistance Totem "
@@ -24583,17 +28062,31 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
                             mRt->earlyManaPotionUntil = now + 5000;
                         }
                 }
-            StepRaidBursts(run, group, plan->name);
-            StepRaidAddTanks(run, group, plan->name);
+            // (Ouro's fight is StepRaidOuro's, four times a second, and Sartura's is StepRaidSartura's.)
+            // (And so are Heigan's, Patchwerk's and the other fights of Naxxramas that have a step of their own.)
+            bool const wholeFight = run.ouro.since || run.ouro.divedAt || run.sartura.since || run.heigan.since || run.patchwerk.since;
+            // The steps of these deal out places and tanks, but not the Tranquilizing Shot for Gluth, the interrupts of Kel'Thuzad
+            // and the wards against fear: those stay with the general rules.
+            bool const ownPlaces = wholeFight || run.embalming.since || run.grobbulus.since || run.gluth.since || run.thaddius.goAt || run.horsemen.goAt ||
+                run.sapphiron.since || run.sapphironGround.since || run.kelthuzad.since;
+            if (!ownPlaces)
+            {
+                StepRaidBursts(run, group, plan->name);
+                StepRaidAddTanks(run, group, plan->name);
+            }
             // The quarter-second pass owns Twin positioning and spell releases.
             StepRaidViscidus(run, group, plan->name);
+            StepRaidHuhuran(run, group);
             StepRaidCthun(run, group, plan->name);
-            StepRaidTankSwap(run, group, plan->name);
+            if (!ownPlaces && !run.trio.since)
+                StepRaidTankSwap(run, group, plan->name);
             StepRaidOssirian(run, group, plan->name);
-            StepDungeonPullBack(run, group, *plan);
+            if (!ownPlaces && !run.trio.since)
+                StepDungeonPullBack(run, group, *plan);
             StepRaidHakkar(run, group, plan->name);
             StepRaidRazorgore(run, group, *plan, player);
-            StepRaidMechanics(run, group, *plan);
+            if (!wholeFight)
+                StepRaidMechanics(run, group, *plan);
             if (plan->mapId == 469)
                     StepRaidSuppression(run, group, plan->name, player);
             if (plan->mapId == 509 || plan->mapId == 531)
@@ -25073,7 +28566,10 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
     bool const packFight = run.watchPackArrival && (fight.size() >= 2 || !run.packApproach.empty());
     if (packFight)
     {
-        uint32 const opening = rules.tankLeadSeconds * IN_MILLISECONDS;
+        // Two Nullifiers have to be dead or drained before their mana bar is full, half a minute after the pull.
+        bool const nullifiers = std::any_of(fight.begin(), fight.end(), [](Creature* c) { return c->GetEntry() == 15312; });
+        uint32 const opening = nullifiers ? std::min<uint32>(1500, rules.tankLeadSeconds * IN_MILLISECONDS) :
+            rules.tankLeadSeconds * IN_MILLISECONDS;
         for (Creature* foe : fight)
         {
             if (!PackEnemy(tank, foe))
@@ -25189,11 +28685,19 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
     Creature* broodlord = nullptr;
     Creature* chromaggus = nullptr;
     Creature* landing = nullptr;
+    // Loatheb: his spores' Fungal Creep takes all threat from those who have it; who has none yet waits for the tanks. (A
+    // warrior was at the top of his list 30 s into the fight, with nobody near a spore, and died to nine of his blows.)
+    Creature* loathebFoe = nullptr;
+    // Princess Huhuran cannot be taunted: whoever takes her off the tanks keeps her. (A warrior struck three seconds into a fight that
+    // began by itself, before a tank had done anything: she stayed on him for 54 seconds, through 25 taunts, 2026-12-28.)
+    constexpr uint32 HuhuranEntry = 15509;
+    Creature* huhuranFoe = nullptr;
+    constexpr uint32 FungalCreepAura = 29232;
     RaidTankThreat bossThreat;
     unsigned liveTanks = 0;
-    if (player->GetMapId() == 469)
+    if (player->GetMapId() == 469 || player->GetMapId() == 533 || player->GetMapId() == 531)
         for (Creature* foe : fight)
-            if ((foe->GetEntry() == 12017 || foe->GetEntry() == 14020 ||
+            if ((foe->GetEntry() == 12017 || foe->GetEntry() == 14020 || foe->GetEntry() == 16011 || foe->GetEntry() == HuhuranEntry ||
                 (foe->GetEntry() == 11583 && foe->GetHealthPct() > 96.0f && !foe->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE))) &&
                 foe->IsAlive() && foe->IsInCombat() && !foe->IsInEvadeMode())
             {
@@ -25201,6 +28705,10 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
                     broodlord = foe;
                 else if (foe->GetEntry() == 14020)
                     chromaggus = foe;
+                else if (foe->GetEntry() == 16011)
+                    loathebFoe = foe;
+                else if (foe->GetEntry() == HuhuranEntry)
+                    huhuranFoe = foe;
                 else
                     landing = foe;
                 for (Player* ally : group)
@@ -25215,7 +28723,7 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
             }
     // Threat from the drakonids does not carry over to the dragon.
     bool const landingHold = landing && liveTanks && bossThreat.first < 1100.0f;
-    Creature* const threatBoss = landingHold ? landing : (broodlord ? broodlord : chromaggus);
+    Creature* const threatBoss = landingHold ? landing : (broodlord ? broodlord : chromaggus ? chromaggus : huhuranFoe ? huhuranFoe : loathebFoe);
     auto holdBossDamage = [&](Unit* attacker, float burst = 0.0f)
     {
         if (!threatBoss || !liveTanks)
@@ -25223,6 +28731,8 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
         if (landingHold)
             return true;
         float const own = threatBoss->GetThreatMgr().GetThreat(attacker);
+        if (huhuranFoe == threatBoss || loathebFoe == threatBoss)
+            return !attacker->HasAura(FungalCreepAura) && own + std::max(burst, 1500.0f) >= bossThreat.first;
         if (broodlord)
             return bossThreat.Hold(own, burst);
         bool const backup = liveTanks > 1 && (bossThreat.second >= 1800.0f ||
@@ -25272,6 +28782,52 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
     // Protect Hibernate during its cast as well as after it lands. Waiting
     // for the next planner pass allowed a queued Cleave to break it at once.
     std::shared_ptr<std::unordered_set<ObjectGuid>> sleepTargets;
+    // Grand Widow Faerlina's Worshippers whose turn has not come. The warriors' Rend and their tanks' blows wore them down all the
+    // while: the last two died within eight seconds, and her volleys took a warlock to 7 % at the end (2026-12-28). So nobody who does
+    // damage strikes one, and its tank stops at half of its health: it has its threat, and nobody else gains any.
+    std::unordered_set<ObjectGuid> savedAdds, savedFromTanks;
+    if (player->GetMapId() == 533)
+        if (auto const lady = std::find_if(fight.begin(), fight.end(), [](Creature* c) { return c->IsAlive() && c->GetEntry() == 15953; });
+            lady != fight.end())
+        {
+            Creature* next = nullptr;
+            for (Creature* c : fight)
+                if (c->IsAlive() && c->GetEntry() == 16506 && ReachesFaerlina(*lady, c) && (!next || c->GetHealth() < next->GetHealth()))
+                    next = c;
+            bool const wanted = WantsWidowsEmbrace(*lady, next);
+            for (Creature* c : fight)
+                if (c->IsAlive() && c->GetEntry() == 16506 && !(wanted && c == next))
+                {
+                    savedAdds.insert(c->GetGUID());
+                    if (c->GetHealthPct() < 50.0f && c->GetVictim() && sRoleService.GetRole(c->GetVictim()->GetGUID()) == DungeonRole::Tank)
+                        savedFromTanks.insert(c->GetGUID());
+                }
+        }
+    // One Vekniss Warrior at a time: each bursts into some seventeen Borers, and those of the next one come to the same tank. (Two
+    // died within three seconds with the first one's Borers still there: 29 on a tank at once, 7059 health in one swing, 2026-12-28.)
+    if (player->GetMapId() == 531)
+    {
+        constexpr uint32 Warrior = 15230, Borer = 15622;
+        constexpr std::size_t ManyBorers = 8;
+        constexpr float SavedPct = 35.0f, TankSavedPct = 20.0f;
+        Creature* next = nullptr;
+        for (Creature* c : fight)
+            if (c->IsAlive() && c->GetEntry() == Warrior && (!next || c->GetHealth() < next->GetHealth()))
+                next = c;
+        if (next)
+        {
+            std::list<Creature*> borers;
+            next->GetCreatureListWithEntryInGrid(borers, Borer, 60.0f);
+            bool const many = std::size_t(std::count_if(borers.begin(), borers.end(), [](Creature* c) { return c->IsAlive(); })) >= ManyBorers;
+            for (Creature* c : fight)
+                if (c->IsAlive() && c->GetEntry() == Warrior && (many || c != next) && c->GetHealthPct() < SavedPct)
+                {
+                    savedAdds.insert(c->GetGUID());
+                    if (c->GetHealthPct() < TankSavedPct)
+                        savedFromTanks.insert(c->GetGUID());
+                }
+        }
+    }
     if (talonFocus)
         for (Creature* c : fight)
             if (c != talonFocus && c->GetEntry() == 12465 && c->IsAlive() &&
@@ -25333,8 +28889,46 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
             }
         }
         mhold.avoidFriendlyFire = raidCharm;
-        mhold.holdPackAoe = run.hakkarSince && !allOnTank && fight.size() >= 3 &&
-            sRoleService.EffectiveRole(*memberBot) != DungeonRole::Tank;
+        // (Beside a mind-controlled member nobody whirls: Bladestorm, Blade Flurry and Cleave killed the raid's tank in
+        // three seconds, its health full, 2026-12-26.)
+        bool const besideCharmed = raidCharm && !member->IsCharmed() && std::any_of(group.begin(), group.end(), [member](Player* p)
+            { return p->IsAlive() && p->IsCharmed() && p->IsWithinDistInMap(member, 50.0f); }); // (and no area spell: StepRaidCharmed)
+        mhold.holdPackAoe = besideCharmed || (run.hakkarSince && !allOnTank && fight.size() >= 3 &&
+            sRoleService.EffectiveRole(*memberBot) != DungeonRole::Tank);
+        // (Four warlocks amid the ranged burnt a hunter to death within three seconds of a Qiraji Brainwasher's Cause Insanity,
+        // 2026-12-26: an Immolation Aura cannot be broken off, so none is lit while a foe of the fight takes minds.)
+        mhold.mindTaker = std::any_of(fight.begin(), fight.end(), [](Creature* c)
+            { return c->IsAlive() && (c->GetEntry() == 15247 || c->GetEntry() == 15246 || c->GetEntry() == 15990); }); // Brainwasher, Mindslayer, Kel'Thuzad
+        // (The keeper of a Warder strikes nothing else of its pack.)
+        // (Also when the raid comes for the Warder: with its own rules back, "tank face" took it through the Warder, 11 yd
+        // out of its healers' reach and back, five times, until it died, 2026-12-26.)
+        mhold.keepsWarder = run.qiraji.since && run.warderKeeper.tank == member->GetGUID();
+        // (With none of them near it, it weakens and slows it like any tank: Thunder Clap and Demoralizing Shout.)
+        if (mhold.keepsWarder && std::any_of(fight.begin(), fight.end(), [member](Creature* c)
+            { return c->IsAlive() && c->GetEntry() != 15311 && c->GetExactDist2d(member) < 14.0f; }))
+            mhold.holdPackAoe = true;
+        // (At The Prophet Skeram a mind can be taken at any moment, and an Immolation Aura cannot be broken off: it burnt
+        // three of them to death, 2026-12-26. And his images are single foes, each with a tank of its own: three tanks charged
+        // the image of the next one, all shocks and no threat, 2026-12-26.)
+        // (Faerlina's Worshippers are for one after the other.)
+        if (member->GetMapId() == 533 && std::any_of(fight.begin(), fight.end(), [](Creature* c) { return c->IsAlive() && c->GetEntry() == 16506; }) &&
+            std::any_of(fight.begin(), fight.end(), [](Creature* c) { return c->IsAlive() && c->GetEntry() == 15953; }))
+            mhold.holdPackAoe = true;
+        // (Lord Kri, Yauj and Vem: likewise a tank for each.)
+        if (run.trio.since)
+        {
+            mhold.keepsWarder = mhold.keepsWarder || sRoleService.EffectiveRole(*memberBot) == DungeonRole::Tank;
+            // (Within Vem's reach is their place: casters and healers backed away from him, back and forth twice a second, and the
+            // charge of the last of the three took all 4167 health of a priest 7.7 yd from him, 2026-12-28.)
+            mhold.standClose = true;
+        }
+        if (run.skeram.since)
+        {
+            mhold.holdPackAoe = true;
+            mhold.keepsWarder = mhold.keepsWarder || sRoleService.EffectiveRole(*memberBot) == DungeonRole::Tank;
+        }
+        if (besideCharmed && sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+            BotDriver::StopUnsafeDamage(member, mhold);
         mhold.avoidOhgan = !run.ohganTank.IsEmpty() && run.ohganTank != member->GetGUID();
         if (raidCharm && !member->IsCharmed() && sGuildBotHolder.IsAIPlayed(member->GetGUID()))
         {
@@ -25347,7 +28941,8 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
                 member->AttackStop();
             for (CurrentSpellTypes type : { CURRENT_AUTOREPEAT_SPELL, CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL })
                 if (Spell* cast = member->GetCurrentSpell(type); cast && !cast->GetSpellInfo()->IsPositive() &&
-                    cast->GetSpellInfo()->GetFirstRankSpell()->Id != 118 &&
+                    // (Polymorph and Fear hold it. The warlocks' Fear was broken off a quarter of a second after it began, every time.)
+                    cast->GetSpellInfo()->GetFirstRankSpell()->Id != 118 && cast->GetSpellInfo()->GetFirstRankSpell()->Id != 5782 &&
                     ally(ObjectAccessor::GetPlayer(*member, cast->m_targets.GetUnitTargetGUID())))
                     member->InterruptSpell(type);
             if (Guardian* pet = member->GetGuardianPet(); pet && ally(pet->GetVictim()))
@@ -25362,6 +28957,48 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
         mhold.holdLabDoor = labDoor;
         mhold.holdLabRamp = labRamp;
         DungeonRole const memberRole = sRoleService.EffectiveRole(*memberBot);
+        // (Naxxramas: the raid's own steps have a place for everybody at every moment. Grobbulus' tank ran to and fro between
+        // that place and the way out of a cloud that did not reach it, turned him round, and his slime hit eleven, 2026-12-27.)
+        bool const placed = run.embalming.since || run.heigan.since || run.grobbulus.since || run.gluth.since || run.thaddius.goAt || run.horsemen.engagedAt || run.sapphiron.since || run.sapphironGround.since ||
+            run.kelthuzad.since || run.anub.since;
+        mhold.holdLine = memberRole != DungeonRole::Tank &&
+            ((run.qiraji.since && (run.qiraji.splash || memberRole == DungeonRole::Healer || !BotDriver::FightsInMelee(member))) ||
+             ((run.ouro.since || run.ouro.divedAt || run.sartura.since || run.trio.since || placed) && (memberRole == DungeonRole::Healer || !BotDriver::FightsInMelee(member))));
+        // (C'Thun's places are 13.5 yd apart for the beam that jumps 13: a tank that went to a Claw Tentacle 10 yd off made
+        // the third link of four, and the last one took 9085, 2026-12-26. A caster on its way to a Giant Eye Tentacle
+        // beyond its reach is let go, as in StepRaidCthun.)
+        Unit const* const holdFoe = member->GetVictim();
+        // (In his stomach everybody: StepRaidCthun takes them to their places there. A rogue ran to and fro behind the
+        // Flesh Tentacle, out of its own reach half of the time, 2026-12-26.)
+        if (run.cthunEye || (run.cthunBody && member->GetPositionZ() < 0.0f) || (run.cthunBody && (memberRole == DungeonRole::Healer || (memberRole != DungeonRole::Tank &&
+            !BotDriver::FightsInMelee(member) && !(holdFoe && holdFoe->GetEntry() == 15334 && member->GetDistance(holdFoe) > 28.0f)))))
+            mhold.holdLine = true;
+        // (Thaddius' own places are within reach of him, and the way behind him leads through the other charge.)
+        if (run.thaddius.goAt && memberRole != DungeonRole::Tank)
+            mhold.holdLine = true;
+        // (Sapphiron is so large that every place round him is within reach of him.)
+        if (run.sapphironGround.since && memberRole != DungeonRole::Tank)
+            mhold.holdLine = true;
+        // (The two healers up at each side place of The Prophet Skeram.)
+        if (run.skeram.since && run.skeram.IsNurse(member->GetGUID()))
+            mhold.holdLine = true;
+        mhold.givenPlace = placed;
+        mhold.keepShieldWall = run.patchwerk.since != 0;
+        mhold.noSacrifice = run.gluth.since != 0;
+        // (Fankriss: the step gives each of his Spawns a tank and casts the taunts. Kel'Thuzad: a tank that took a Soul Weaver off a
+        // druid across the room had her wail over 28 of the raid, 2026-12-30.)
+        mhold.keepTaunt = (run.harvester.saving && (member->GetGUID() == run.harvester.first || member->GetGUID() == run.harvester.second)) ||
+            ((run.fankriss.since || run.sapphironGround.since || run.kelthuzad.since) && memberRole == DungeonRole::Tank);
+        // (Playerbots' own choice, the foe with the least health, changed at Gluth and Kel'Thuzad with the step's four times a second:
+        // ten melee fighters stood between Gluth and his chows and struck neither, 2026-12-27.)
+        mhold.givenTarget = run.gluth.since || run.kelthuzad.since || run.horsemen.engagedAt;
+        mhold.keepInterrupts = run.cthunBody;
+        mhold.noAreaTaunt = run.qiraji.since != 0;
+        // (Who feigns death stands up again as soon as nobody looks: a hunter lay in the Dark Glare's way for eight
+        // seconds, 2026-12-26.)
+        constexpr uint32 FeignDeath = 5384;
+        if (Aura* feign = member->GetMap()->IsRaid() ? member->GetAura(FeignDeath) : nullptr; feign && feign->GetMaxDuration() - feign->GetDuration() > 1500)
+            member->RemoveAurasDueToSpell(FeignDeath);
         mhold.holdRaidFlank = player->GetMapId() == 469 &&
             std::any_of(fight.begin(), fight.end(), [member, memberRole](Creature* c)
             {
@@ -25508,7 +29145,7 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
                             redirect = foe;
                 }
         }
-        else if (memberRole == DungeonRole::None && !pack.empty() && sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+        else if (memberRole == DungeonRole::None && !pack.empty() && !run.embalming.since && sGuildBotHolder.IsAIPlayed(member->GetGUID()))
         {
             // Once the opening window ends, let safe single targets through.
             // A cleave or ground spell still needs headroom on every add.
@@ -25519,10 +29156,22 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
                 return (foe->GetEntry() == 11663 || foe->GetEntry() == 11664) &&
                     foe->HasAura(melee ? 21075 : 20619);
             };
+            // (A Nullifier has to be dead in time, so nobody waits for the opening of that fight. But who has nearly the
+            // tank's threat stops: two mages took it off the tank with their first criticals and died, 2026-12-26.)
+            auto overLead = [&](PackTarget const& target)
+            {
+                float const threat = target.foe->GetThreatMgr().GetThreat(member);
+                // (Nor does anybody start before a tank has it: a rogue's first blows took a loose one, 2026-12-26.)
+                if (run.qiraji.since && target.threat.tank < 1200.0f && getMSTimeDiff(run.qiraji.since, now) < 20 * IN_MILLISECONDS)
+                    return true;
+                return run.qiraji.since && threat > 1000.0f && threat + (melee ? 1000.0f : 2500.0f) > target.threat.tank * (melee ? 1.05f : 1.25f);
+            };
             for (PackTarget const& target : pack)
             {
                 Creature* foe = target.foe;
-                if (!reflected(foe) && !target.threat.HoldArea(foe->GetThreatMgr().GetThreat(member),
+                if (foe->GetEntry() == 15312 && foe->GetGUID() == run.skull && !overLead(target))
+                    continue;
+                if (!reflected(foe) && !overLead(target) && !target.threat.HoldArea(foe->GetThreatMgr().GetThreat(member),
                     foe->IsWithinMeleeRange(member), pack.size() > 1))
                     continue;
                 if (!blocked)
@@ -25553,7 +29202,7 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
                 }
                 for (PackTarget const& target : pack)
                     if (!(wyrmguardActive && target.foe->GetEntry() == 12460) &&
-                        !target.threat.HoldSingle(safe != nullptr) && !reflected(target.foe))
+                        !target.threat.HoldSingle(safe != nullptr) && !reflected(target.foe) && !overLead(target))
                         blocked->erase(target.foe->GetGUID());
                 if (!blocked->empty())
                     mhold.unsafeTargets = std::move(blocked);
@@ -25566,6 +29215,9 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
                 BotDriver::StopUnsafeDamage(member, mhold);
             }
         }
+        // (Four of the Temple's packmates strike the tank from the first second, 1000 a blow.)
+        if (run.qiraji.since)
+            mhold.holdHeals = false;
         if (isHealerRole && (landingHold || (chromaggus && liveTanks && bossThreat.first < 1200.0f)))
         {
             mhold.holdHeals = true;
@@ -25624,6 +29276,55 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
                 member->IsWithinDistInMap(talonFocus, 30.0f))
                 redirect = BotDriver::IntendedTarget(member) == talonFocus ? nullptr : talonFocus;
         }
+        // (Nobody holds the Embalming Slimes, so nobody waits for a tank's threat: StepRaidEmbalming.)
+        if (run.embalming.since)
+        {
+            mhold.holdDps = mhold.holdPackAoe = mhold.waitForPack = mhold.holdHeals = false;
+            mhold.unsafeTargets = nullptr;
+        }
+        // (A Spawn of Fankriss no tank has yet: StepFankrissSpawns. Until then they strike him.)
+        if (!run.fankriss.unheld.empty() && memberRole == DungeonRole::None && sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+        {
+            auto blocked = std::make_shared<std::unordered_set<ObjectGuid>>(run.fankriss.unheld);
+            if (mhold.unsafeTargets)
+                blocked->insert(mhold.unsafeTargets->begin(), mhold.unsafeTargets->end());
+            mhold.unsafeTargets = blocked;
+            if (redirect && run.fankriss.unheld.count(redirect->GetGUID()))
+                redirect = nullptr;
+            BotDriver::StopUnsafeDamage(member, mhold);
+            if (Unit* intended = BotDriver::IntendedTarget(member); !redirect && intended && run.fankriss.unheld.count(intended->GetGUID()))
+                for (Creature* foe : fight)
+                    if (foe->IsDungeonBoss() && foe->IsAlive() && !mhold.WaitForThreat(foe->GetGUID()) && member->IsValidAttackTarget(foe))
+                        redirect = foe;
+        }
+        // (One that a tank has comes before Fankriss, and one that goes berserk soon before the hatchlings: the raid struck him
+        // two thirds of the time, and the third Spawn of a wave outlived its half minute, 2026-12-28.)
+        if (run.fankriss.since && memberRole == DungeonRole::None && sGuildBotHolder.IsAIPlayed(member->GetGUID()) && !mhold.holdDps)
+        {
+            Creature* spawn = nullptr;
+            for (Creature* foe : fight)
+                if (foe->GetEntry() == 15630 && foe->IsAlive() && !mhold.WaitForThreat(foe->GetGUID()) &&
+                    member->IsWithinDistInMap(foe, BotDriver::FightsInMelee(member) ? 25.0f : 34.0f) &&
+                    member->IsValidAttackTarget(foe) && member->IsWithinLOSInMap(foe) &&
+                    (!spawn || std::make_pair(foe->GetHealth(), foe->GetGUID()) < std::make_pair(spawn->GetHealth(), spawn->GetGUID())))
+                    spawn = foe;
+            Unit* const intended = BotDriver::IntendedTarget(member);
+            auto const worm = spawn ? run.fankriss.worms.find(spawn->GetGUID()) : run.fankriss.worms.end();
+            if (spawn && intended != spawn && (!intended || intended->GetEntry() == 15510 || intended->GetEntry() == 15630 ||
+                (worm != run.fankriss.worms.end() && worm->second.since && getMSTimeDiff(worm->second.since, now) > 15000)))
+                redirect = spawn;
+        }
+        if (auto const& saved = memberRole == DungeonRole::Tank ? savedFromTanks : savedAdds;
+            !saved.empty() && memberRole != DungeonRole::Healer && sGuildBotHolder.IsAIPlayed(member->GetGUID()))
+        {
+            auto blocked = std::make_shared<std::unordered_set<ObjectGuid>>(saved);
+            if (mhold.unsafeTargets)
+                blocked->insert(mhold.unsafeTargets->begin(), mhold.unsafeTargets->end());
+            mhold.unsafeTargets = blocked;
+            if (redirect && saved.count(redirect->GetGUID()))
+                redirect = nullptr;
+            BotDriver::StopUnsafeDamage(member, mhold);
+        }
         BotDriver::SetDungeonCombatHold(member, mhold);
         if (redirect && member->IsInCombat() && !member->IsCharmed() &&
             !member->HasUnitState(UNIT_STATE_CONTROLLED) && !member->IsNonMeleeSpellCast(false) &&
@@ -25644,6 +29345,8 @@ void OrderService::StepDungeonFight(AdventureGuild& guild, GuildBot& bot, Player
             else if (labDoor && pet->GetVictim() && pet->GetVictim()->GetPositionX() > -7568.0f)
                 recallPet(pet, member);
             else if (threatBoss && pet->GetVictim() == threatBoss && holdBossDamage(pet))
+                recallPet(pet, member);
+            else if (run.embalming.since && pet->GetVictim() && pet->GetVictim()->GetEntry() == 16024)
                 recallPet(pet, member);
             else if (mhold.holdOnyxiaDamage && pet->GetVictim() && pet->GetVictim()->GetEntry() == 10184)
                 recallPet(pet, member);
@@ -26870,6 +30573,14 @@ OrderService::EventStep OrderService::StepObjectEvent(AdventureGuild& guild, Gui
         sEventSkip.erase(player->GetGUID());
         sObjectWayFar.erase(player->GetGUID());
     };
+    // Dead since an earlier visit to this saved instance: what she came from brings nothing any more, and the raid stood
+    // ten minutes at the Gong of Bethekk for her (2026-12-27).
+    if (!creature && !run.eventBossSeen && EncounterDone(player, boss.entry))
+    {
+        LOG_INFO(ActivityLog, "activity: {}'s group finds {} dead already in {}: {} is left alone", bot.name, boss.name, plan.name, objectName);
+        clearEventState();
+        return EventStep::Done;
+    }
     auto& skipMap = sEventSkip[player->GetGUID()];
     for (auto itr = skipMap.begin(); itr != skipMap.end();)
         itr = now >= itr->second ? skipMap.erase(itr) : std::next(itr);
@@ -27589,7 +31300,14 @@ bool OrderService::LeaveDungeonWithoutRun(AdventureGuild& guild, GuildBot& bot, 
     if (!leaderGuid.IsEmpty())
         if (GuildBot const* leader = guild.FindBot(leaderGuid))
             if (leader->order.type == OrderType::Dungeon)
-                return false;
+            {
+                // (While its group still gathers outside, one that a restart left inside comes out to it: a raid waited at
+                // its gathering place for a healer that stood behind the entrance, 2026-12-26.)
+                Player const* leads = ObjectAccessor::FindPlayer(leaderGuid);
+                BotRuntime const* run = GetRuntime(leaderGuid);
+                if (!leads || !run || leads->IsBeingTeleported() || leads->GetMap()->IsDungeon() || run->dungeon.phase == PhaseInside)
+                    return false;
+            }
 
     DungeonPlan const* plan = nullptr;
     for (DungeonPlan const& candidate : sDungeons.GetPlans())
@@ -27626,8 +31344,13 @@ bool OrderService::LeaveDungeonWithoutRun(AdventureGuild& guild, GuildBot& bot, 
 std::vector<Player*> OrderService::DungeonGroup(AdventureGuild& guild, ObjectGuid leader) const
 {
     std::vector<Player*> group;
+    // (Not who comes after its raid: StepRaidLatecomers.)
+    BotRuntime const* lead = GetRuntime(leader);
+    bool const someLate = lead && lead->dungeon.phase == PhaseInside && !lead->dungeon.latecomers.empty();
     auto add = [&](ObjectGuid guid)
     {
+        if (someLate && lead->dungeon.latecomers.count(guid))
+            return;
         Player* player = ObjectAccessor::FindPlayer(guid);
         if (player && player->IsInWorld() && BotDriver::GetAI(player))
             group.push_back(player);
@@ -27806,6 +31529,8 @@ void OrderService::EndDungeonRun(AdventureGuild& guild, GuildBot& bot, Player* p
     RestoreRaidPets(rt.dungeon.commandPets, "command_release");
     RestoreRaidPets(rt.dungeon.buruPets, "buru_release");
     RestoreRaidPets(rt.dungeon.ossirianPets, "ossirian_release");
+    RestoreRaidPets(rt.dungeon.warderPets, "warder_release");
+    rt.dungeon.latecomers.clear();
     sGatherFlightSince.erase(player->GetGUID());
     sEventIdleSince.erase(player->GetGUID());
     sEventClearLogged.erase(player->GetGUID());
@@ -28025,67 +31750,9 @@ void OrderService::EndDungeonRun(AdventureGuild& guild, GuildBot& bot, Player* p
 
 namespace
 {
-    // Only use ground the raid actually reached on foot before this attempt. A position
-    // safe on the approach may now hold a patrol, an evade target or a fresh spell.
-    bool SafeRaidRegroup(Player* leader, BotRuntime::DungeonRun const& run, DungeonBoss const& boss,
-        BotRuntime::DungeonRun::RaidRegroup const& point)
-    {
-        Map* map = leader->GetMap();
-        if (point.instance != leader->GetInstanceId() || point.entry != boss.entry ||
-            !map->IsGridLoaded(point.x, point.y) || NearHazard(run, point.x, point.y, point.z) ||
-            std::hypot(point.x - boss.x, point.y - boss.y) < 60.0f ||
-            std::fabs(map->GetHeight(leader->GetPhaseMask(), point.x, point.y, point.z + 3.0f, true, 6.0f) - point.z) > 2.0f)
-            return false;
-        auto unsafe = [&](WorldObject* obj)
-        {
-            if (!obj->IsInWorld())
-                return false;
-            bool const sameFloor = std::fabs(obj->GetPositionZ() - point.z) <= 18.0f;
-            float const d = obj->GetExactDist2d(point.x, point.y);
-            if (Creature* c = obj->ToCreature())
-            {
-                if (c->IsCritter() || c->IsControlledByPlayer() ||
-                    (!c->IsAlive() && (!c->GetRespawnTime() || c->GetRespawnTime() > GameTime::GetGameTime().count() + 60)))
-                    return false;
-                bool const elite = c->isWorldBoss() || c->IsDungeonBoss() || c->GetEntry() == boss.entry;
-                if (!elite && !c->IsHostileTo(leader) && !c->IsInCombat() && !c->IsInEvadeMode())
-                    return false;
-                float const radius = elite ? 60.0f : std::max(35.0f, c->GetAttackDistance(leader) + 15.0f);
-                return (sameFloor && d < radius) || c->GetHomePosition().GetExactDist(point.x, point.y, point.z) < radius ||
-                    IdleSees(c, leader, point.x, point.y, point.z, 15.0f);
-            }
-            if (!sameFloor)
-                return false;
-            if (DynamicObject* effect = obj->ToDynObject())
-            {
-                SpellInfo const* info = sSpellMgr->GetSpellInfo(effect->GetSpellId());
-                return (!info || !info->IsPositive()) && d < effect->GetRadius() + 10.0f;
-            }
-            if (GameObject* go = obj->ToGameObject())
-                return go->isSpawned() && go->GetGoType() == GAMEOBJECT_TYPE_TRAP && d < 24.0f;
-            return false;
-        };
-        std::list<WorldObject*> danger;
-        Acore::WorldObjectListSearcher<decltype(unsafe)> searcher(leader, danger, unsafe,
-            GRID_MAP_TYPE_MASK_CREATURE | GRID_MAP_TYPE_MASK_DYNAMICOBJECT | GRID_MAP_TYPE_MASK_GAMEOBJECT);
-        Cell::VisitObjects(point.x, point.y, map, searcher, 225.0f);
-        if (!danger.empty())
-            return false;
-        PullPlace const* place = ApproachPlaceOf(boss.entry);
-        if (!place)
-            place = PullPlaceOf(boss.entry);
-        if (place && point.x == place->x && point.y == place->y && point.z == place->z)
-            return true; // Already on the staging point. The caller checks the route from the leader.
-        return sDungeonNav.FindWay(map->GetId(), point.x, point.y, point.z, place ? place->x : boss.x,
-            place ? place->y : boss.y, place ? place->z : boss.z, nullptr, nullptr, map);
-    }
-}
-
-namespace
-{
     // The dead bot's normal AI is paused to prevent a release to the graveyard.
     // Accept only a request actually sent by a living member of this raid.
-    bool RaiseAfterDragon(Player* dead, std::vector<Player*> const& group, bool allowWalk)
+    bool RaiseByCast(Player* dead, std::vector<Player*> const& group, bool allowWalk)
     {
         if (!dead->GetSession() || dead->IsBeingTeleported() || dead->HasPreventResurectionAura() ||
             !sGuildBotHolder.IsAIPlayed(dead->GetGUID()))
@@ -28172,7 +31839,9 @@ namespace
                     if (points.empty() || std::any_of(points.begin(), points.end(), [&](auto const& point)
                         { return SpotNearUnpulledTrash(nearby, point.x, point.y, point.z); }))
                         continue;
-                    BotDriver::PauseAI(walker, 1200);
+                    // (Until it is there: its AI turned back to its leader after a second, and the raid stood for four
+                    // minutes about a body forty yards off, 2026-12-26.)
+                    BotDriver::PauseAI(walker, 1500 + uint32(path.getPathLength() * 1000.0f / walker->GetSpeed(MOVE_RUN)));
                     walker->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_RUN);
                     sRunTrace.RaidNote(walker->GetGUID(), "move", "resurrection_range", dead->GetGUID().GetCounter(), x, y, z);
                     return true;
@@ -28182,7 +31851,7 @@ namespace
         if (!caster || dead->isResurrectRequested() || caster->CastSpell(dead, spell, false) != SPELL_CAST_OK)
             return false;
         sRunTrace.RaidEvent("resurrection_started", caster, dead, spell);
-        LOG_INFO(ActivityLog, "activity: {} casts {} to resurrect {} after combat in Blackwing Lair",
+        LOG_INFO(ActivityLog, "activity: {} casts {} to resurrect {} after combat",
             caster->GetName(), spell, dead->GetName());
         return true;
     }
@@ -28190,6 +31859,9 @@ namespace
 
 bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player* player, BotRuntime& rt)
 {
+    // (One that comes after its raid is not in it yet: it comes back to life as anywhere in the open world.)
+    if (IsRaidLatecomer(bot.guid))
+        return false;
     // The run it belongs to: its own (it leads) or its squad leader's.
     ObjectGuid const leaderGuid = bot.order.type == OrderType::Dungeon ? bot.guid : sSquadService.GetLeader(bot.guid);
     GuildBot* leaderBot = leaderGuid.IsEmpty() ? nullptr : guild.FindBot(leaderGuid);
@@ -28423,6 +32095,11 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
         if (Creature* reset = alive->FindNearestCreature(boss.entry, 300.0f, true))
             regroupSurvivor = !reset->IsInCombat() && !reset->IsInEvadeMode() && reset->GetHealthPct() >= 99.5f;
     }
+    // The same after a wipe on the way: a hunter that had feigned death among a patrol had the whole raid brought back
+    // beside it, 25 yd from creatures that see 40, and it died there four times without one wipe counted.
+    if (plan->raid && group.size() >= 10 && !guestAlive && !fighting && !bossInCombat && !encounterActive && aliveCount <= 2 &&
+        !aliveTank && !aliveHealer && deadCount + 2 >= group.size())
+        regroupSurvivor = true;
     if (!forcedWipe && !regroupSurvivor && alive && !reviveAnchor)
     {
         if (!fighting)
@@ -28466,17 +32143,16 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
         // whose living stood near creatures that had not seen them waited for good.)
         constexpr uint32 DeadMaxMs = 3 * MINUTE * IN_MILLISECONDS;
         bool const overdue = getMSTimeDiff(rt.dungeon.deadSince, now) >= DeadMaxMs;
-        // Give the raid a chance to cast real resurrection spells after
-        // Burning Adrenaline. Never start a cast while another bomb is live.
-        // A death early in a long fight must not spend the time healers
-        // have to offer a normal resurrection after the pull.
-        if (plan->mapId == 469 && fighting)
-            rt.dungeon.rezWindowSince = 0;
-        if (plan->mapId == 469 && !fighting && !player->IsAlive() &&
-            player->GetMapId() == plan->mapId && !player->HasPlayerFlag(PLAYER_FLAGS_GHOST))
+        // A raid brings its dead back as players do: a priest, paladin, shaman or druid casts its resurrection (first in
+        // Blackwing Lair, 2026-12-23; in every raid since 2026-12-26, where the dead used to stand up by themselves).
+        // Never a cast while a Burning Adrenaline is live. A death early in a long fight does not spend the time the
+        // healers have after it, and each cast or walk to the body starts the two minutes anew. Whom nobody can reach
+        // (in the stomach of C'Thun, or with no healer left) releases its spirit and runs in again from the entrance.
+        if (plan->raid)
         {
-            if (std::any_of(group.begin(), group.end(), [](Player* p)
-                { return p->IsInCombat() || (p->IsAlive() && p->HasAura(18173)); }))
+            constexpr uint32 NobodyComesMs = 2 * MINUTE * IN_MILLISECONDS;
+            if (fighting || player->GetMapId() != plan->mapId || player->HasPlayerFlag(PLAYER_FLAGS_GHOST) ||
+                std::any_of(group.begin(), group.end(), [](Player* p) { return p->IsInCombat() || (p->IsAlive() && p->HasAura(18173)); }))
             {
                 rt.dungeon.rezWindowSince = 0;
                 return true;
@@ -28486,22 +32162,32 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
                 rt.dungeon.rezWindowSince = now;
                 rt.dungeon.rezWalkAt = now + 12000;
             }
-            bool const allowWalk = int32(now - rt.dungeon.rezWalkAt) >= 0 &&
-                getMSTimeDiff(rt.dungeon.rezWindowSince, now) < 75000;
+            bool const allowWalk = int32(now - rt.dungeon.rezWalkAt) >= 0;
             if (allowWalk)
                 rt.dungeon.rezWalkAt = now + 16000;
-            if (RaiseAfterDragon(player, group, allowWalk))
+            if (RaiseByCast(player, group, allowWalk))
             {
+                rt.dungeon.rezWindowSince = now;
                 if (player->IsAlive() || player->IsBeingTeleported())
                 {
                     rt.dungeon.deadSince = 0;
                     rt.dungeon.revivedAt = now;
+                    rt.dungeon.rezWindowSince = 0;
                     rt.hasLastPosition = false;
                 }
                 return true;
             }
-            if (getMSTimeDiff(rt.dungeon.rezWindowSince, now) < 90 * IN_MILLISECONDS)
+            if (getMSTimeDiff(rt.dungeon.rezWindowSince, now) < NobodyComesMs)
                 return true;
+            LOG_INFO(ActivityLog, "activity: nobody can resurrect {} in {}: it releases its spirit and comes in again at the entrance",
+                bot.name, plan->name);
+            Revive(player, nullptr);
+            ObservedRequest(player, "entry", __LINE__)->TeleportTo(plan->mapId, plan->inX, plan->inY, plan->inZ, plan->inO);
+            rt.dungeon.deadSince = 0;
+            rt.dungeon.revivedAt = now;
+            rt.dungeon.rezWindowSince = 0;
+            rt.hasLastPosition = false;
+            return true;
         }
         if (!fighting && getMSTimeDiff(rt.dungeon.deadSince, now) >= wait)
         {
@@ -28571,54 +32257,7 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
                 uint32(WipesFor(*plan))) : std::string("the group was wiped out twice"), false);
             return true;
         }
-        BotRuntime::DungeonRun::RaidRegroup regroup{ 0, 0, plan->inX, plan->inY, plan->inZ, plan->inO };
         auto& run = lead->dungeon;
-        if (plan->raid && !resetPending && !forcedWipe && leaderPlayer && leaderPlayer->GetMapId() == plan->mapId &&
-            run.boss < RunBossCount(run, *plan))
-        {
-            DungeonBoss const& boss = RunBoss(run, *plan, run.boss);
-            bool const foughtBoss = run.bossEngagedThisAttempt && run.bossEngagedIndex == run.boss;
-            for (auto it = run.regroupPath.rbegin(); it != run.regroupPath.rend(); ++it)
-                if (leaderPlayer->GetExactDist(it->x, it->y, it->z) < 225.0f &&
-                    SafeRaidRegroup(leaderPlayer, run, boss, *it))
-                {
-                    regroup = *it;
-                    break;
-                }
-            // A guard pull can leave the last approach far back in the patrol hall.
-            // Prefer a nearby staging point over that, with the same safety checks
-            // and a real walk back from the tank in this specific instance.
-            if (PullPlace const* door = ApproachPlaceOf(boss.entry);
-                foughtBoss && door && leaderPlayer->GetExactDist(door->x, door->y, door->z) < 225.0f &&
-                (!regroup.entry || std::hypot(regroup.x - door->x, regroup.y - door->y) > 60.0f))
-            {
-                BotRuntime::DungeonRun::RaidRegroup point{ leaderPlayer->GetInstanceId(), boss.entry,
-                    door->x, door->y, door->z, leaderPlayer->GetAngle(boss.x, boss.y) };
-                auto reachable = [&]()
-                {
-                    return leaderPlayer->GetExactDist(point.x, point.y, point.z) < 225.0f &&
-                        SafeRaidRegroup(leaderPlayer, run, boss, point) && sDungeonNav.FindWay(plan->mapId,
-                            leaderPlayer->GetPositionX(), leaderPlayer->GetPositionY(), leaderPlayer->GetPositionZ(),
-                            point.x, point.y, point.z, nullptr, nullptr, leaderPlayer->GetMap());
-                };
-                if (reachable())
-                    regroup = point;
-                else if (!regroup.entry && boss.entry == TwinVeknilash)
-                {
-                    // After a restart the approach history may start inside the room.
-                    // Retry the landing used by a previous safe regroup, with fresh
-                    // hazard checks and both walks proved in the current instance.
-                    point.x = -8970.7f;
-                    point.y = 1293.2f;
-                    point.z = -112.1f;
-                    if (reachable())
-                        regroup = point;
-                }
-            }
-        }
-        LOG_INFO(ActivityLog, "activity: {}'s group was wiped out in {} (wipe {} of {}): regroup at {} ({:.1f}, {:.1f}, {:.1f})",
-            leaderBot->name, plan->name, uint32(run.wipes), uint32(WipesFor(*plan)),
-            regroup.entry ? "the last safe boss approach" : "the entrance", regroup.x, regroup.y, regroup.z);
         // No mark left from the fight: the damage dealers attack the creature their icon marks as soon as they see it again.
         if (leaderPlayer)
             if (Group* party = leaderPlayer->GetGroup())
@@ -28626,10 +32265,15 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
                     party->SetTargetIcon(icon, leaderPlayer->GetGUID(), ObjectGuid::Empty);
         lead->dungeon.skull.Clear();
         lead->dungeon.qiraji = {};
+        lead->dungeon.qirajiHold = {};
         lead->dungeon.twinPulledAt = lead->dungeon.twinPlacesSince = 0;
         lead->dungeon.cthunSlot.clear();
         lead->dungeon.cthunPuller.Clear();
+        lead->dungeon.burstLogged.erase(15589);
         lead->dungeon.cthunFightSince = 0;
+        lead->dungeon.cthunEye = lead->dungeon.cthunBody = false;
+        lead->dungeon.cthunSlot.clear();
+        lead->dungeon.cthunGatherAt = 0;
         lead->dungeon.cthunExitAt.clear();
         lead->dungeon.cthunInside.clear();
         lead->dungeon.twinPlacedAt = lead->dungeon.twinSwapAt = 0;
@@ -28729,9 +32373,6 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
         bool const curBossEngaged = lead->dungeon.bossEngagedThisAttempt && lead->dungeon.bossEngagedIndex == lead->dungeon.boss;
         if (leaderPlayer && sRunTrace.RaidEnabled())
             sRunTrace.RaidEvent("wipe", leaderPlayer, nullptr, 0, curBossEngaged, lead->dungeon.historyRunId, bossAlreadyDead);
-        // A fresh pull must earn its own checkpoints, especially after an
-        // entrance fallback while the previous patrol is still alive.
-        lead->dungeon.regroupPath.clear();
         lead->dungeon.bossEngagedThisAttempt = false;
         if (!bossAlreadyDead && leaderPlayer)
             ClearBossTelemetry(leaderPlayer->GetInstanceId());
@@ -28763,6 +32404,16 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
             }
         }
         lead->dungeon.wipeRecoveredAt = now;
+        // (A raid at the boss it defeated last, a dungeon group and a raid without one at the entrance: the owner, 2026-12-26.
+        // Until then always at the entrance, as players run back in.)
+        float back[3] = { plan->inX, plan->inY, plan->inZ };
+        std::string lastBoss;
+        bool const atBoss = plan->raid && leaderPlayer && leaderPlayer->GetMapId() == plan->mapId &&
+            WipeCheckpoint(leaderPlayer, run, *plan, back, lastBoss);
+        LOG_INFO(ActivityLog, "activity: {}'s group was wiped out in {} (wipe {} of {}): it starts again at {} ({:.0f}, {:.0f}, {:.0f})",
+            leaderBot->name, plan->name, uint32(run.wipes), uint32(WipesFor(*plan)),
+            atBoss ? Acore::StringFormat("the place of {}, the last boss it defeated", lastBoss) : std::string("the entrance"),
+            back[0], back[1], back[2]);
         for (Player* member : group)
         {
             if (!member->IsAlive())
@@ -28791,8 +32442,7 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
             member->clearResurrectRequestData();
             BotDriver::LeaveTransport(member);
             BotDriver::SetDungeonBuffHold(member, true, 5000);
-            ObservedRequest(member, regroup.entry ? "raid_regroup" : "entry", __LINE__)->TeleportTo(
-                plan->mapId, regroup.x, regroup.y, regroup.z, regroup.orientation);
+            ObservedRequest(member, "entry", __LINE__)->TeleportTo(plan->mapId, back[0], back[1], back[2], plan->inO);
             if (BotRuntime* other = FindRuntime(member->GetGUID()))
             {
                 other->dungeon.deadSince = 0;
@@ -28812,10 +32462,9 @@ bool OrderService::StepDungeonDead(AdventureGuild& guild, GuildBot& bot, Player*
         {
             ObservedRequest(guest, "ResurrectPlayer", __LINE__)->ResurrectPlayer(0.5f);
             guest->SpawnCorpseBones();
-            TellGuest(guest, regroup.entry ? "Your raid is regrouping on the way to the boss after a wipe." :
-                "Your group starts again at the entrance after a wipe.");
-            ObservedRequest(guest, regroup.entry ? "raid_regroup" : "entry", __LINE__)->TeleportTo(
-                plan->mapId, regroup.x, regroup.y, regroup.z, regroup.orientation);
+            TellGuest(guest, atBoss ? Acore::StringFormat("Your raid starts again at the place of {} after a wipe.", lastBoss) :
+                std::string("Your group starts again at the entrance after a wipe."));
+            ObservedRequest(guest, "entry", __LINE__)->TeleportTo(plan->mapId, back[0], back[1], back[2], plan->inO);
         }
         lead->dungeon.bossStuckSince = 0;
     }
@@ -29526,7 +33175,14 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             ClearTask(rt, 0, teleport ? "getting ready for the dungeon" : "at the entrance");
         // (With the teleport the owner's own character goes in with the group, like the bots: he started the run
         // with it in the group. Without it he walks in by himself.)
-        std::vector<Player*> movers = group;
+        // (A raid does not wait for its last few: with its leader, tanks and healers and most of the others ready it goes
+        // in, and `late` comes after it, Dungeons.RaidStartReady.)
+        run.latecomers.clear();
+        std::vector<ObjectGuid> const late = FindRaidLatecomers(guild, player, *plan, group, takeGuest ? guest : nullptr);
+        auto isLate = [&late](Player const* member) { return std::find(late.begin(), late.end(), member->GetGUID()) != late.end(); };
+        std::vector<Player*> entering;
+        std::copy_if(group.begin(), group.end(), std::back_inserter(entering), [&isLate](Player const* member) { return !isLate(member); });
+        std::vector<Player*> movers = entering;
         if (takeGuest && teleport)
             movers.push_back(guest);
         for (Player* member : movers)
@@ -29576,7 +33232,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             }
             return;
         }
-        if (CatchUpInCombat(player, movers, guest))
+        if (CatchUpInCombat(player, movers, guest, isLate))
         {
             rt.why = Acore::StringFormat("Waiting for combat to end before entering {}", plan->name);
             return;
@@ -29587,7 +33243,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         if (run.repeat)
         {
             run.repeat = false;
-            DungeonUpkeep(guild, bot, group);
+            DungeonUpkeep(guild, bot, entering);
         }
         // A fresh dungeon: nobody of the group is bound to an old instance of it. (The reset at the end of a run
         // does not reach the instance the group has just left: its characters are still on that map while their
@@ -29599,7 +33255,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         {
             run.fresh = true;
             // (Repairs and room in the bags before a raid, as between two runs of a dungeon.)
-            DungeonUpkeep(guild, bot, group);
+            DungeonUpkeep(guild, bot, entering);
             if (sInstanceSaveMgr->PlayerGetInstanceSave(player->GetGUID(), plan->mapId, player->GetDifficulty(true)))
                 LOG_INFO(ActivityLog, "activity: {}'s raid goes into its saved instance of {} (the raid's lockout holds for the week: what "
                     "fell there stays dead)", bot.name, plan->name);
@@ -29656,30 +33312,8 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         Player* recovering = nullptr;
         if (getMSTimeDiff(run.readySince, now) < ReadyWaitMs)
             for (Player* member : movers)
-            {
-                // (Its mana only when it has something to drink, or it is the healer: a hunter with nothing to drink
-                // held the start for three minutes, "At the entrance of Deadmines: Hunterbm recovers".)
-                GuildBot const* memberBot = guild.FindMember(member->GetGUID());
-                bool const healer = memberBot && sRoleService.EffectiveRole(*memberBot) == DungeonRole::Healer;
-                bool const waitsForMana = healer || CarriesDrink(member) || StorageSupply::HasDrink(member);
-                bool const shortHealth = member->GetHealthPct() < ReadyHealth;
-                bool const shortMana = waitsForMana && member->getPowerType() == POWER_MANA &&
-                    member->GetMaxPower(POWER_MANA) && member->GetPowerPct(POWER_MANA) < ReadyMana;
-                if (shortHealth || shortMana)
-                {
-                    if (!recovering)
-                        recovering = member;
-                    if (sGuildBotHolder.IsAIPlayed(member->GetGUID()))
-                        if (BotRuntime* other = member == player ? &rt : FindRuntime(member->GetGUID()))
-                        {
-                            other->gateHealth = shortHealth ? uint8(ReadyHealth) : 0;
-                            other->gateMana = shortMana ? uint8(ReadyMana) : 0;
-                            other->gateUntil = now + 6000;
-                        }
-                }
-                // (No wait for a drink out of the guild storage any more: a character takes one piece there at the
-                // moment it drinks, StorageSupply::TakeOne; the old wait for a stack held every start for three minutes.)
-            }
+                if (RecoversForEntry(guild, member) && !recovering)
+                    recovering = member;
         if (recovering)
         {
             rt.why = Acore::StringFormat("At the entrance of {}: {} recovers", plan->name, recovering->GetName());
@@ -29687,13 +33321,14 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         }
         // Put away any fishing pole BEFORE dungeon role sets are swapped or anyone enters the instance (prevents
         // EnterDungeonMode from stashing a fishing pole as levelling gear and ensures DPS bots bring real weapons).
-        for (Player* member : group)
+        for (Player* member : entering)
             if (BotRuntime* memberRt = FindRuntime(member->GetGUID()))
                 if (memberRt->fishWeapon || memberRt->fishOffHand || Fishing::HasPoleEquipped(member))
                     RestoreWeapon(member, *memberRt);
         // Tanks and healers by their dungeon role: the talents of the role and the dungeon set, here at the entrance
         // (include the guild leader when AI-controlled in watch mode via FindMember, never when played by hand; F-63).
-        for (Player* member : group)
+        // (A latecomer changes at its first quiet moment inside, as a member that joins a run does.)
+        for (Player* member : entering)
             if (BotDriver::GetAI(member))
                 if (GuildBot const* memberBot = guild.FindMember(member->GetGUID()))
                     if (!sRoleService.EnterDungeonMode(guild, *memberBot, member))
@@ -29705,15 +33340,20 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         run.suppliesPending.clear();
         run.suppliesGiven.clear();
         run.lateGathered.clear();
-        for (Player* member : group)
+        for (Player* member : entering)
             run.suppliesPending.push_back(member->GetGUID());
         // (A mana user that goes in with nothing to drink is the slowest way through a dungeon: the log says so.)
         std::string thirsty;
-        for (Player* member : group)
+        for (Player* member : entering)
             if (member->getPowerType() == POWER_MANA && !CarriesDrink(member) && !StorageSupply::HasDrink(member))
                 thirsty += (thirsty.empty() ? "" : ", ") + member->GetName();
-        LOG_INFO(ActivityLog, "activity: {} goes into {} with {} character{}{}", bot.name, plan->name, group.size(),
-            group.size() == 1 ? "" : "s", thirsty.empty() ? std::string() : " (nothing to drink: " + thirsty + ")");
+        std::string after;
+        for (Player* member : group)
+            if (isLate(member))
+            {
+                char const* block = EntryBlock(member);
+                after += Acore::StringFormat("{}{} ({})", after.empty() ? "" : ", ", member->GetName(), block ? block : "it recovers");
+            }
         if (takeGuest && teleport)
         {
             TellGuest(guest, Acore::StringFormat("Your group goes into {} now.", plan->name));
@@ -29743,9 +33383,12 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             }
             run.raidWaitSince = 0;
         }
+        LOG_INFO(ActivityLog, "activity: {} goes into {} with {} character{}{}{}", bot.name, plan->name, entering.size(),
+            entering.size() == 1 ? "" : "s", thirsty.empty() ? std::string() : " (nothing to drink: " + thirsty + ")",
+            after.empty() ? std::string() : Acore::StringFormat("; {} of {} come after it: {}", late.size(), group.size(), after));
         // Repair damaged gear (< 90% durability) and clear full bags before EVERY run entry (Run #1, repeats, raids)
         // after dungeon role sets are equipped so nobody enters a 5-man with 30% levelling gear (F-63).
-        DungeonUpkeep(guild, bot, group);
+        DungeonUpkeep(guild, bot, entering);
         // The leader goes in first, the others once it is inside (StepDungeonEnter): the core gives a character the
         // instance of its party leader only when that leader is bound to one, and a character it cannot place so a new
         // instance of its own. All went in in the same second, and an Uldaman group stood in three instances (the owner
@@ -29766,6 +33409,11 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         }
         run.phase = PhaseInside;
         run.bossStuckSince = 0;
+        for (ObjectGuid guid : late)
+            run.latecomers[guid].since = now;
+        if (!late.empty())
+            RecordEvent(guild, "DUNGEON", bot.guid, Acore::StringFormat("{}'s raid goes into {} with {} of {} characters; the others follow.",
+                bot.name, plan->name, entering.size(), group.size()), player->GetLevel(), player->GetZoneId());
         return;
     }
 
@@ -29924,6 +33572,8 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         // "got no nearer in 112 s" on the first step after waiting for a resting/fighting member (F-66).
         if (busy || gap > StepGapMs)
         {
+            if (run.roomApproachAt)
+                run.roomApproachAt = anyRealCombat ? 0 : now;
             rt.task.navBestAt = 0;
             rt.task.navStillSince = 0;
             if (busy)
@@ -29954,7 +33604,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         player->IsAlive() && !player->IsBeingTeleported())
     {
         DungeonBoss const& curBoss = RunBoss(run, *plan, run.boss);
-        PullPlace const* curPlace = ApproachPlaceOf(curBoss.entry);
+        PullPlace const* curPlace = ApproachPlaceOf(curBoss.entry, player);
         if (!curPlace)
             curPlace = PullPlaceOf(curBoss.entry);
         float const tx = curPlace ? curPlace->x : curBoss.x;
@@ -29967,21 +33617,9 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             sLastDungeonFloor[player->GetGUID()] = { plan->mapId, player->GetInstanceId(),
                 player->GetPositionX(), player->GetPositionY(), player->GetPositionZ() };
             sLeaderOffFloorSince.erase(player->GetGUID());
-            auto& path = run.regroupPath;
-            if (!path.empty() && (path.back().entry != curBoss.entry || path.back().instance != player->GetInstanceId()))
-                path.clear();
-            if (plan->raid && !run.bossEngagedThisAttempt && !player->IsInCombat() && !rt.pull.active &&
-                !player->GetTransport() && !player->IsInFlight() &&
-                (path.empty() || player->GetExactDist2d(path.back().x, path.back().y) >= 10.0f) &&
-                std::none_of(group.begin(), group.end(), [](Player* p) { return p && p->IsInCombat(); }))
-            {
-                if (path.size() >= 24)
-                    path.erase(path.begin());
-                path.push_back({ player->GetInstanceId(), curBoss.entry, player->GetPositionX(), player->GetPositionY(),
-                    player->GetPositionZ(), player->GetOrientation() });
-            }
         }
-        else if (!player->IsInCombat() && !rt.pull.active && !run.eventSince && !curBoss.IsEvent() && !curBoss.summoned &&
+        // (Gothik's own place is a balcony no walk leads to, his fight and the way on are on the floor.)
+        else if (!player->IsInCombat() && !rt.pull.active && !run.eventSince && !curBoss.IsEvent() && !curBoss.summoned && curBoss.entry != 16060 &&
             NoWayOnFoot(player, tx, ty, tz))
         {
             uint32& offSince = sLeaderOffFloorSince[player->GetGUID()];
@@ -30129,7 +33767,8 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
     }
     // The buff plan (package P8).
     StepDungeonBuffPlan(guild, bot, player, rt, *plan, group, guest);
-    // What the group uses out of the guild storage: each character once at the start of a run and once after a wipe
+    // What the group uses out of the guild storage: each character once at the start of a run and once after a wipe (a raid
+    // renews its elixirs before a hard boss too: RenewRaidElixirs)
     // (the owner, 2026-11-14: [quote left out]), at its first
     // quiet moment inside, and only what fits it best by the stat weights of its role (DungeonSupplies::Use).
     // A member that is in the group now and had no round yet gets it: the guild leader's character, played by hand
@@ -31037,6 +34676,50 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         if (boss.summoned && !creature && !run.summonSeen)
             if (Creature* fallen = player->FindNearestCreature(boss.entry, 150.0f, false); fallen && !fallen->IsAlive())
                 run.summonSeen = true;
+        // Ouro: out of his sight until everybody is there and has rested, then the tanks wake him (StepRaidOuro).
+        if (boss.entry == 15517 && !creature && !run.summonSeen && !player->IsInCombat() &&
+            player->GetExactDist2d(-9131.0f, 2056.0f) <= 32.0f && player->FindNearestCreature(15957, 120.0f, true))
+        {
+            constexpr uint32 WaitMs = 150 * IN_MILLISECONDS;
+            if (!run.summonWaitSince)
+            {
+                run.summonWaitSince = now;
+                LOG_INFO(ActivityLog, "activity: {}'s raid gathers before Ouro's mound in {}, out of his sight", bot.name, plan->name);
+            }
+            std::string missing;
+            for (Player* member : group)
+            {
+                GuildBot const* memberBot = guild.FindMember(member->GetGUID());
+                bool const healer = memberBot && sRoleService.EffectiveRole(*memberBot) == DungeonRole::Healer;
+                if (member->GetMapId() != plan->mapId || !member->IsAlive() || member->GetExactDist2d(player) > 35.0f ||
+                    member->GetHealthPct() < 90.0f || (member->getPowerType() == POWER_MANA && member->GetPowerPct(POWER_MANA) < (healer ? 92.0f : 85.0f)))
+                {
+                    missing = member->GetName();
+                    break;
+                }
+            }
+            uint32 const waited = getMSTimeDiff(run.summonWaitSince, now);
+            PauseStuck(rt);
+            run.bossStuckSince = now;
+            // (On its horse it was past the place before it stood.)
+            if (!run.ouro.goAt)
+            {
+                bool const past = player->GetExactDist2d(-9131.0f, 2056.0f) > 6.0f;
+                if (past && !player->isMoving() && !sGroundGuard.WouldCancel(player, -9131.0f, 2056.0f, -63.5f))
+                    player->GetMotionMaster()->MovePoint(0, -9131.0f, 2056.0f, -63.5f, FORCED_MOVEMENT_RUN);
+                else if (player->isMoving() && player->GetExactDist2d(-9173.0f, 2107.0f) < 62.0f && waited < 1500)
+                    BotDriver::Rest(player);
+            }
+            if (!run.ouro.goAt && waited > 6 * IN_MILLISECONDS && (missing.empty() || waited > WaitMs))
+            {
+                run.ouro.goAt = now;
+                LOG_INFO(ActivityLog, "activity: {}'s raid is ready for Ouro after {} s{}: the tanks wake him", bot.name, waited / IN_MILLISECONDS,
+                    missing.empty() ? "" : " (without " + missing + ")");
+            }
+            rt.why = run.ouro.goAt ? Acore::StringFormat("In {}: the tanks wake Ouro", plan->name) :
+                Acore::StringFormat("In {}: gathering before Ouro{}", plan->name, missing.empty() ? "" : " (" + missing + " is not ready)");
+            return;
+        }
         if (boss.summoned && !creature && !run.summonSeen && !player->IsInCombat() && distance <= BossReached &&
             std::fabs(player->GetPositionZ() - boss.z) <= 25.0f)
         {
@@ -31069,7 +34752,9 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         }
         // A boss that fell in this instance away from its place (pulled to the group) or before a restart of the server: the
         // map holds a long respawn time for its spawn, and the group does not walk to its place to see it is gone.
-        bool const fellHere = !creature && !boss.IsEvent() && BossDefeatedByRespawn(player->GetMap(), boss.spawnId);
+        // (One the instance brings has no spawn: its encounter counts. A raid that came back after Ouro waited at his mound.)
+        bool const fellHere = !creature && !boss.IsEvent() && (BossDefeatedByRespawn(player->GetMap(), boss.spawnId) ||
+            (boss.summoned && !boss.spawnId && EncounterDone(player, boss.entry)));
         // (While the group is after the boss's loot the leader may stand farther from its place: at a corpse.)
         if (!boss.IsEvent() && !creature && (fellHere || triggerCorpse || (distance <= (run.lootSince ? BossReached + LootLookYards : BossReached) &&
             std::fabs(player->GetPositionZ() - boss.z) <= 25.0f)))
@@ -31172,6 +34857,13 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                 ++rt.dungeon.metrics.bossUnseen;
             LOG_INFO(ActivityLog, "activity: {}'s group is done with {} in {} ({} of {})", bot.name, boss.name, plan->name,
                 uint32(run.boss + 1), RunBossCount(run, *plan));
+            if (player->IsAlive() && distance < 80.0f && std::fabs(player->GetPositionZ() - boss.z) < 25.0f)
+            {
+                run.checkpointEntry = boss.entry;
+                run.checkpointX = player->GetPositionX();
+                run.checkpointY = player->GetPositionY();
+                run.checkpointZ = player->GetPositionZ();
+            }
             ReportBossTelemetry(player->GetInstanceId(), guild, group, plan->name, boss.name, now);
             ++run.boss;
             run.bossStuckSince = 0;
@@ -31187,7 +34879,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         PullPlace const* walkPlace = nullptr;
         if (!creature || !creature->IsInCombat())
         {
-            walkPlace = ApproachPlaceOf(boss.entry);
+            walkPlace = ApproachPlaceOf(boss.entry, player);
             if (!walkPlace)
                 walkPlace = PullPlaceOf(boss.entry);
         }
@@ -31229,7 +34921,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             // Ossirian had him on it at once, 2026-11-22.)
             PullPlace const* place = PullPlaceOf(boss.entry);
             if (!place)
-                place = ApproachPlaceOf(boss.entry);
+                place = ApproachPlaceOf(boss.entry, player);
             if (place ? FindHopSpot(player, place->x, place->y, place->z, x, y, z, 4.0f, 10.0f) :
                 FindHopSpot(player, boss.x, boss.y, boss.z, x, y, z))
             {
@@ -31255,6 +34947,14 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             LOG_INFO(ActivityLog, "activity: {}'s group finds no way on foot to {} in {} ({:.0f} yd away), but no hop spot was found yet",
                 bot.name, boss.name, plan->name, distance);
             run.stillSince = now;
+        }
+        // (All others of his wing are behind Patchwerk's corridor. The raid went on to Grobbulus past him, he came, it made room for him
+        // in the rows of Living Poisons, and twenty died, 2026-12-29.)
+        else if (getMSTimeDiff(run.bossStuckSince, now) >= BossStuckMs && boss.entry == 16028 && run.retried.insert(run.order[run.boss]).second)
+        {
+            LOG_INFO(ActivityLog, "activity: {}'s group does not get to {} in {} ({:.0f} yd away): it tries it again, the way to the others leads past it",
+                bot.name, boss.name, plan->name, distance);
+            run.bossStuckSince = 0;
         }
         else if (getMSTimeDiff(run.bossStuckSince, now) >= BossStuckMs)
         {
@@ -31302,6 +35002,222 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                 std::fabs(player->GetPositionZ() - walkPlace->z) <= 6.0f) ||
                 (boss.entry == 15275 && inTwinsHall &&
                     (run.twinBugsSince || run.twinPlacesSince || run.twinPulledAt || run.twinGuards)));
+        // The raid gathers there: whoever's elixir or flask is about to end uses the next. (Eight bosses have a pull of their
+        // own and never come to the gate below, C'Thun, the Twin Emperors and six in Naxxramas.)
+        constexpr uint32 ElixirsEveryMs = 20 * IN_MILLISECONDS;
+        if (plan->raid && atApproach && !player->IsInCombat() && !groupBusy && IsHardRaidBoss(plan->mapId, boss.entry) &&
+            (!run.elixirsAt || getMSTimeDiff(run.elixirsAt, now) >= ElixirsEveryMs))
+        {
+            run.elixirsAt = now;
+            RenewRaidElixirs(guild, bot, *plan, group, player, boss.name);
+        }
+        // C'Thun: the raid holds on the terrace and a tank pulls the Eye from there (StepCthunPull), before the room and
+        // the gate below: those walked the leader up into the chamber, where the Eye took the raid on its way in
+        // (five tries, 2026-11-24).
+        // (Once it lines up the leader is the first of the line, 32 yd from the approach place: it lost this step there,
+        // walked on into the room with the raid behind it, and the first beam jumped through 34 of them, 2026-12-26.)
+        // (And on its mount it rode past the place while the raid gathered.)
+        PullPlace const* const terrace = plan->raid && (boss.entry == 15727 || boss.entry == 15589) ? ApproachPlaceOf(15589) : nullptr;
+        bool const gathers = terrace && run.cthunGatherAt && player->GetExactDist2d(terrace->x, terrace->y) < 60.0f &&
+            std::fabs(player->GetPositionZ() - terrace->z) < 12.0f;
+        if (terrace && (atApproach || gathers || !run.cthunSlot.empty()))
+            if (Creature* eye = player->FindNearestCreature(15589, 150.0f, true))
+                if (StepCthunPull(rt, group, eye, plan->name))
+                {
+                    if (run.cthunSlot.empty() && !player->IsInCombat())
+                    {
+                        if (player->GetExactDist2d(terrace->x, terrace->y) > 6.0f)
+                        {
+                            BotDriver::PauseAI(player, 1500);
+                            player->GetMotionMaster()->MovePoint(0, terrace->x, terrace->y, terrace->z, FORCED_MOVEMENT_RUN);
+                        }
+                        else if (player->isMoving())
+                            BotDriver::Rest(player);
+                    }
+                    if (rt.task.kind == TaskKind::Travel)
+                        ClearTask(rt, IN_MILLISECONDS, "lines up before the door");
+                    PauseStuck(rt);
+                    run.bossStuckSince = now;
+                    return;
+                }
+        // Naxxramas: the rows of Living Poisons on the way to Grobbulus' hall.
+        if (plan->raid && HoldForPoisonLanes(player, rt, boss.entry))
+        {
+            if (rt.task.kind == TaskKind::Travel)
+                ClearTask(rt, IN_MILLISECONDS, "runs through between the Living Poisons");
+            PauseStuck(rt);
+            run.bossStuckSince = now;
+            return;
+        }
+        // Patchwerk's wing first: all of it comes with him.
+        if (plan->raid && boss.entry == 16028 && (atApproach || run.patchwerk.sweepAt) && !run.patchwerk.swept && !run.patchwerk.crossAt &&
+            !run.patchwerk.since && !player->IsInCombat() && !groupBusy && !run.deadSince)
+        {
+            bool wait = false;
+            if (rt.pull.active)
+                return;
+            if (Creature* next = PatchwerkSweepTarget(player, rt, wait))
+            {
+                if (rt.task.kind != TaskKind::Travel || !rt.task.dungeonWalk || rt.task.spot.entry != boss.entry)
+                {
+                    BotTask task;
+                    task.kind = TaskKind::Travel;
+                    task.dungeonWalk = true;
+                    task.hasSpot = true;
+                    task.spot.mapId = plan->mapId;
+                    task.spot.entry = boss.entry;
+                    task.spot.x = next->GetPositionX();
+                    task.spot.y = next->GetPositionY();
+                    task.spot.z = next->GetPositionZ();
+                    task.targetName = next->GetName();
+                    StartTask(player, rt, task);
+                }
+                HoldOpenWorldStuck(rt);
+                PauseStuck(rt);
+                run.bossStuckSince = now;
+                rt.why = Acore::StringFormat("In {}: clearing the wing of {} ({})", plan->name, boss.name, next->GetName());
+                if (wait)
+                {
+                    rt.why = Acore::StringFormat("In {}: waiting for {} to walk away", plan->name, boss.name);
+                    if (player->isMoving())
+                        BotDriver::Rest(player);
+                    return;
+                }
+                bool const dry = !Escape::SlimeNear(player, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), 5.0f);
+                // What stands within a tank's walk of the raid's dry place is brought there: the outer ring lies between two packs and
+                // three rounds, and the raid that fought there had ten on it at once.
+                PullPlace const* const harbour = ApproachPlaceOf(boss.entry, player);
+                bool const failed = next->GetGUID() == rt.pullFailedTarget && now < rt.pullFailedUntil;
+                if (harbour && !failed && next->GetExactDist2d(harbour->x, harbour->y) < 80.0f && player->GetExactDist2d(harbour->x, harbour->y) < 90.0f)
+                {
+                    float const camp[3] = { harbour->x, harbour->y, harbour->z };
+                    if (!atApproach)
+                    {
+                        if (BotDriver::GetRpgState(player) != RpgState::GoCamp || getMSTimeDiff(rt.task.lastAssert, now) >= 2 * AssertMs)
+                        {
+                            DungeonGoTo(player, plan->mapId, harbour->x, harbour->y, harbour->z);
+                            rt.task.lastAssert = now;
+                        }
+                        return;
+                    }
+                    if (player->isMoving())
+                        BotDriver::Rest(player);
+                    if (!DungeonGate(guild, bot, player, rt, *plan, group, guest, Acore::StringFormat("{}'s wing", boss.name), 7300 + run.boss, false))
+                        return;
+                    if (Escape::BeginPull(player, rt, next, camp))
+                        return;
+                    rt.pullFailedTarget = next->GetGUID();
+                    rt.pullFailedUntil = now + 2 * MINUTE * IN_MILLISECONDS;
+                    return;
+                }
+                if (player->IsWithinDistInMap(next, dry ? 34.0f : 10.0f) && player->IsWithinLOSInMap(next))
+                {
+                    if (player->isMoving())
+                        BotDriver::Rest(player);
+                    if (!DungeonGate(guild, bot, player, rt, *plan, group, guest, Acore::StringFormat("{}'s wing", boss.name), 7300 + run.boss, false))
+                        return;
+                    float const camp[3] = { player->GetPositionX(), player->GetPositionY(), player->GetPositionZ() };
+                    if (player->IsWithinDistInMap(next, 12.0f) || (next->GetGUID() == rt.pullFailedTarget && now < rt.pullFailedUntil) ||
+                        !Escape::BeginPull(player, rt, next, camp))
+                        BotDriver::Attack(player, next, false);
+                    return;
+                }
+                float wayX = next->GetPositionX(), wayY = next->GetPositionY(), wayZ = next->GetPositionZ();
+                if (StepDungeonWay(guild, bot, player, rt, *plan, group, guest, wayX, wayY, wayZ, wayX, wayY, wayZ, boss.entry))
+                    return;
+                if (BotDriver::GetRpgState(player) != RpgState::GoCamp || getMSTimeDiff(rt.task.lastAssert, now) >= 2 * AssertMs ||
+                    std::fabs(wayX - run.wayX) + std::fabs(wayY - run.wayY) > 6.0f)
+                {
+                    DungeonGoTo(player, plan->mapId, wayX, wayY, wayZ);
+                    rt.task.lastAssert = now;
+                    run.wayX = wayX;
+                    run.wayY = wayY;
+                }
+                return;
+            }
+        }
+        // Patchwerk: the raid waits before his corridor and goes in behind him. (His strikes take nine tenths of a tank's health: a
+        // potion for its armor when he comes, another one when that wears off.)
+        if (plan->raid && boss.entry == 16028 && run.patchwerk.crossAt && !run.patchwerk.since)
+            if (Creature const* patchwerk = player->FindNearestCreature(16028, 55.0f, true); patchwerk && player->IsWithinLOSInMap(patchwerk))
+                DrinkStoneshield(group, run.patchwerk.potionAt, std::max<uint32>(getMSTime(), 1));
+        if (plan->raid && boss.entry == 16028 && (atApproach || run.patchwerk.crossAt))
+            if (Creature* patchwerk = player->FindNearestCreature(16028, 300.0f, true); StepPatchwerkPull(guild, player, rt, group, patchwerk))
+            {
+                if (rt.task.kind == TaskKind::Travel)
+                    ClearTask(rt, IN_MILLISECONDS, "waits for Patchwerk");
+                if (!run.patchwerk.crossAt && player->isMoving())
+                    BotDriver::Rest(player);
+                PauseStuck(rt);
+                run.bossStuckSince = now;
+                return;
+            }
+        // Instructor Razuvious: the raid rests on the landing above his room, a tank calls him when his round brings him near.
+        if (plan->raid && boss.entry == 16061 && creature && (atApproach || run.razuvious.goAt) && StepRazuviousPull(player, rt, group))
+        {
+            if (rt.task.kind == TaskKind::Travel)
+                ClearTask(rt, IN_MILLISECONDS, "waits above Instructor Razuvious");
+            if (!run.razuvious.goAt && player->isMoving())
+                BotDriver::Rest(player);
+            PauseStuck(rt);
+            run.bossStuckSince = now;
+            return;
+        }
+        // Gothik the Harvester: the raid rests on the floor, a tank challenges him from below.
+        if (plan->raid && boss.entry == 16060 && creature && (atApproach || run.gothik.goAt) && StepGothikPull(player, rt, group))
+        {
+            if (rt.task.kind == TaskKind::Travel)
+                ClearTask(rt, IN_MILLISECONDS, "waits below Gothik");
+            if (!run.gothik.goAt && player->isMoving())
+                BotDriver::Rest(player);
+            PauseStuck(rt);
+            run.bossStuckSince = now;
+            return;
+        }
+        // The Four Horsemen: the raid rests inside their door, then tanks and soakers take their places.
+        if (plan->raid && boss.entry == 16063 && (atApproach || run.horsemen.goAt) && StepHorsemenPull(player, rt, group))
+        {
+            if (rt.task.kind == TaskKind::Travel)
+                ClearTask(rt, IN_MILLISECONDS, "waits for the Four Horsemen");
+            if (!run.horsemen.goAt && player->isMoving())
+                BotDriver::Rest(player);
+            PauseStuck(rt);
+            run.bossStuckSince = now;
+            return;
+        }
+        // Thaddius: the raid rests before the slime and goes up to his two in halves.
+        if (plan->raid && boss.entry == 15928 && (atApproach || run.thaddius.goAt) && StepThaddiusPull(player, rt, group))
+        {
+            if (rt.task.kind == TaskKind::Travel)
+                ClearTask(rt, IN_MILLISECONDS, "goes up to Stalagg and Feugen");
+            if (!run.thaddius.goAt && player->isMoving())
+                BotDriver::Rest(player);
+            PauseStuck(rt);
+            run.bossStuckSince = now;
+            return;
+        }
+        // Grobbulus, his giants dead: the raid waits at the hall's entrance until he stands in its middle.
+        if (plan->raid && boss.entry == 15931 && creature && (atApproach || run.grobbulus.goAt) && StepGrobbulusPull(guild, player, rt, group, creature))
+        {
+            if (rt.task.kind == TaskKind::Travel)
+                ClearTask(rt, IN_MILLISECONDS, "waits for Grobbulus");
+            if (!run.grobbulus.goAt && player->isMoving())
+                BotDriver::Rest(player);
+            PauseStuck(rt);
+            run.bossStuckSince = now;
+            return;
+        }
+        // (To that place first. His round brings him within sight of the way there, and the room and the gate below took
+        // over, 80 yd short of it: the leader walked up to him with the raid behind it and rested in the slime, 2026-12-27.
+        // Heigan: the gate opened 47 yd from him with most of the raid still outside his room, and he went back at once.)
+        if (boss.entry == 15931 && atApproach)
+            run.grobbulus.arrived = true;
+        // (And back to it when his last giant is dead. The raid stood up the hall then, pulled him from there as any boss and had his
+        // slime in its faces: 32 of them, a slime for each, and all were dead in five seconds, 2026-12-27.)
+        else if (boss.entry == 15931 && run.grobbulus.arrived && !run.grobbulus.goAt && creature && !player->FindNearestCreature(16025, 250.0f, true))
+            run.grobbulus.arrived = false;
+        bool const toHarbour = plan->raid && (boss.entry == 16028 || boss.entry == 15936 || boss.entry == 15928 || boss.entry == 16063 || boss.entry == 16060 || (boss.entry == 15931 && !run.grobbulus.arrived)) && walkPlace && !atApproach && !run.patchwerk.crossAt &&
+            !player->IsInCombat() && (!creature || (creature->IsAlive() && !creature->IsInCombat())) && !run.deadSince;
         if (!atApproach && (rt.task.kind != TaskKind::Travel || !rt.task.dungeonWalk || rt.task.spot.entry != boss.entry))
         {
             BotTask task;
@@ -31326,6 +35242,23 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             StartTask(player, rt, task);
         }
         HoldOpenWorldStuck(rt);
+        if (toHarbour)
+        {
+            rt.why = Acore::StringFormat("In {}: on the way to the place to pull {} from", plan->name, boss.name);
+            float wayX = walkPlace->x, wayY = walkPlace->y, wayZ = walkPlace->z;
+            if (StepDungeonWay(guild, bot, player, rt, *plan, group, guest, walkPlace->x, walkPlace->y, walkPlace->z, wayX, wayY, wayZ,
+                boss.entry))
+                return;
+            if (BotDriver::GetRpgState(player) != RpgState::GoCamp || getMSTimeDiff(rt.task.lastAssert, now) >= 2 * AssertMs ||
+                std::fabs(wayX - run.wayX) + std::fabs(wayY - run.wayY) > 6.0f)
+            {
+                DungeonGoTo(player, plan->mapId, wayX, wayY, wayZ);
+                rt.task.lastAssert = now;
+                run.wayX = wayX;
+                run.wayY = wayY;
+            }
+            return;
+        }
         // Twin Emperors: once at ApproachPlace (-8958, 1280) with all 5 Defenders dead and the initial gate open
         // (or once bug clearing / two-sided placement is already under way), StepTwinsPull owns bug clearing, rest/mana
         // gating, two-sided placement, and the split pull — run it here (mirroring StepCthunPull below) BEFORE
@@ -31334,13 +35267,6 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             (run.gateOpenFor == run.boss + 1 || run.twinBugsSince || run.twinPlacesSince || run.twinPulledAt))
             if (StepTwinsPull(guild, bot, player, rt, group, creature))
                 return;
-        // C'Thun: the raid holds on the ramp and a hunter pulls the Eye from there (StepCthunPull), before the room and
-        // the gate below: those walked the leader up into the chamber, where the Eye took the raid on its way in
-        // (five tries, 2026-11-24).
-        if (plan->raid && atApproach && (boss.entry == 15727 || boss.entry == 15589))
-            if (Creature* eye = player->FindNearestCreature(15589, 150.0f, true))
-                if (StepCthunPull(rt, group, eye, plan->name))
-                    return;
         // The room of the boss (below) is cleared before the group comes near it, from a place out of the boss's
         // reach: the group turns to it as soon as it is within the room and that distance of the boss.
         // (A boss whose script calls a bigger room: Mograine's engage sends every monk, abbot, champion, centurion,
@@ -31409,9 +35335,14 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         // before gathering & pulling so all 40 raiders stand completely off the west ramp within heal range.
         bool const nearBoss = creature && !farByWay && player->IsWithinDistInMap(creature, BossReached) &&
             !(boss.entry == 10184 && !creature->IsInCombat() && player->GetPositionX() < -52.0f);
-        bool const clearingRoom = run.roomLogged == run.boss + 1 && !run.roomDone && (!farByWay || distantFormation);
-        bool const roomAhead = creature && (!farByWay || distantFormation) && run.roomLogged != run.boss + 1 && creature->IsAlive() && !creature->IsInCombat() &&
-            (player->IsWithinDistInMap(creature, std::max({ RoomYards, std::min(CallYards, 100.0f), std::min(WideYards, 100.0f) }) + keep + 20.0f) ||
+        // (Grobbulus on the upper half of his round is far by the way there. The raid walked on after him then, past five living Stitched
+        // Giants, and met him on the ramp: he turned with his slime over all of it, 38 dead in a second, 2026-12-30. From the entrance
+        // of his hall on the giants are its business wherever he is.)
+        bool const giantsLeft = plan->raid && boss.entry == GrobbulusEntry && run.grobbulus.arrived && creature && creature->IsAlive() &&
+            !creature->IsInCombat() && player->FindNearestCreature(16025, 250.0f, true);
+        bool const clearingRoom = run.roomLogged == run.boss + 1 && !run.roomDone && (!farByWay || distantFormation || giantsLeft);
+        bool const roomAhead = creature && (!farByWay || distantFormation || giantsLeft) && run.roomLogged != run.boss + 1 && creature->IsAlive() && !creature->IsInCombat() &&
+            (giantsLeft || player->IsWithinDistInMap(creature, std::max({ RoomYards, std::min(CallYards, 100.0f), std::min(WideYards, 100.0f) }) + keep + 20.0f) ||
                 (distantFormation && player->IsWithinDistInMap(creature, formationSpread + 60.0f)));
         // The gate before the boss (package P1): once open it holds until the boss is pulled, unless the group fights
         // something else first (a patrol): then it gathers again.
@@ -31948,7 +35879,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             // him one by one and died): the group is put on the boss's floor out of its reach first, once per boss.
             // (Not for a boss that cannot be fought yet: Rend Blackhand waits on a balcony over the stadium, and the
             // group was put up there to him before his event.)
-            if (!creature->IsInCombat() && run.levelHopFor != run.boss + 1 && GetSettings().dungeonsHopWhenNoWay &&
+            if (!creature->IsInCombat() && boss.entry != 16060 && run.levelHopFor != run.boss + 1 && GetSettings().dungeonsHopWhenNoWay &&
                 !CatchUpInCombat(player, group, guest) &&
                 player->IsValidAttackTarget(creature) && !creature->HasUnitFlag(UnitFlags(UNIT_FLAG_NON_ATTACKABLE |
                     UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_IMMUNE_TO_PC)) &&
@@ -31957,7 +35888,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
             {
                 run.levelHopFor = run.boss + 1;
                 float x = 0.0f, y = 0.0f, z = 0.0f;
-                PullPlace const* approach = ApproachPlaceOf(boss.entry);
+                PullPlace const* approach = ApproachPlaceOf(boss.entry, player);
                 if (approach ? FindHopSpot(player, approach->x, approach->y, approach->z, x, y, z, 4.0f, 10.0f) :
                     FindHopSpot(player, creature->GetPositionX(), creature->GetPositionY(), creature->GetPositionZ(), x, y, z,
                         std::max(20.0f, keep - 15.0f), keep, true))
@@ -32005,6 +35936,9 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                     joiners.emplace_back(11340, 83.0f);
                     joiners.emplace_back(11359, 83.0f);
                 }
+                // (His pull turns every living Stitched Giant within 300 yd on the raid; three came at once, 2026-12-27.)
+                if (boss.entry == 15931)
+                    joiners.emplace_back(16025, 300.0f);
                 float joinYards = 0.0f;
                 for (auto const& [entry, yards] : joiners)
                     joinYards = std::max(joinYards, yards);
@@ -32106,7 +36040,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                     if (StepThroughDoor(bot, player, rt, group, *plan, boss.x, boss.y, boss.z, boss.name))
                         return;
                     float x = 0.0f, y = 0.0f, z = 0.0f;
-                    PullPlace const* approach = ApproachPlaceOf(boss.entry);
+                    PullPlace const* approach = ApproachPlaceOf(boss.entry, player);
                     if (!approach)
                         approach = PullPlaceOf(boss.entry);
                     if (approach ? FindHopSpot(player, approach->x, approach->y, approach->z, x, y, z, 4.0f, 10.0f) :
@@ -32232,7 +36166,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                     run.roomY = player->GetPositionY();
                     run.roomZ = player->GetPositionZ();
                     float x = 0.0f, y = 0.0f, z = 0.0f;
-                    PullPlace const* approach = ApproachPlaceOf(boss.entry);
+                    PullPlace const* approach = ApproachPlaceOf(boss.entry, player);
                     if (approach ? FindHopSpot(player, approach->x, approach->y, approach->z, x, y, z, 2.0f, 6.0f) :
                         player->GetExactDist2d(creature) < keep + 3.0f &&
                         FindHopSpot(player, creature->GetPositionX(), creature->GetPositionY(), creature->GetPositionZ(), x, y, z, keep + 5.0f,
@@ -32256,6 +36190,12 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                     getMSTimeDiff(run.roomSince, now) < RoomMaxMs;
                 if (!run.roomDone && !room.empty() && !creature->IsInCombat() && roomTimeLeft)
                 {
+                    if (plan->mapId == 531 && plan->raid && !rt.pull.active && !player->IsInCombat() &&
+                        StepQirajiPatrols(guild, bot, player, rt, *plan, group, guest))
+                    {
+                        run.roomProgressAt = now;
+                        return;
+                    }
                     constexpr float RoomWalkInYards = 20.0f;
                     auto fromPlace = [&](Creature const* other) { return other->GetExactDist(run.roomX, run.roomY, run.roomZ); };
                     // The one it chose stays its next until it is dead or left (package P4: the room is worked through one
@@ -32268,6 +36208,31 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                         for (Creature* other : room)
                             if (!first || fromPlace(other) < fromPlace(first))
                                 first = other;
+                    if (boss.entry == 15931 && !player->IsInCombat() && !rt.pull.active)
+                    {
+                        first = ChooseGrobbulusGiant(rt, creature, room, first);
+                        if (!first)
+                        {
+                            PullPlace const* entrance = ApproachPlaceOf(boss.entry, player);
+                            rt.why = Acore::StringFormat("In {}: the raid waits until {} has gone up again before it takes the next Stitched Giant", plan->name, boss.name);
+                            run.bossStuckSince = run.roomProgressAt = now;
+                            run.roomSince = now;
+                            PauseStuck(rt);
+                            if (player->GetExactDist2d(entrance->x, entrance->y) <= 6.0f)
+                            {
+                                if (player->isMoving())
+                                    BotDriver::Rest(player);
+                            }
+                            else if (BotDriver::GetRpgState(player) != RpgState::GoCamp || getMSTimeDiff(rt.task.lastAssert, now) >= AssertMs)
+                            {
+                                DungeonGoTo(player, plan->mapId, entrance->x, entrance->y, entrance->z);
+                                rt.task.lastAssert = now;
+                            }
+                            return;
+                        }
+                    }
+                    if (starting || run.roomTarget != first->GetGUID())
+                        run.roomApproachAt = 0;
                     run.roomTarget = first->GetGUID();
                     if (starting)
                     {
@@ -32358,6 +36323,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                     // One beside the group (it came, or the group went to it): fought where it is.
                     if (player->IsWithinDistInMap(first, 10.0f) && player->IsWithinLOSInMap(first))
                     {
+                        run.roomApproachAt = 0;
                         if (run.walkInWalking)
                         {
                             run.walkInWalking = false;
@@ -32429,6 +36395,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                     bool const formationFirst = bossFormation && first->GetFormation() == bossFormation;
                     if (fromPlace(first) > (joinerFirst ? 75.0f : PullFromYards))
                     {
+                        run.roomApproachAt = 0;
                         float x = 0.0f, y = 0.0f, z = 0.0f;
                         // (Away from the dungeon's other bosses as well: the place in Vectus's room lay 12 yd from Marduk
                         // Blackpool, neutral like him; the fights there drew Marduk in, and his pull brought all 32
@@ -32560,9 +36527,13 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                             run.roomZ = z;
                         }
                     }
-                    // The group to its place first. (Within 12 yd: the long walk stops about 10 yd short of its point,
-                    // and a leader that waited to come within 6 yd stood there for six minutes.)
-                    if (player->GetExactDist2d(run.roomX, run.roomY) > 12.0f)
+                    // Gather within 12 yd before a pull (long walks can stop 10 yd short). Once the group has
+                    // committed to walking to this target, recalling it to camp can keep it below a balcony forever.
+                    bool const canApproach = !plan->raid && !run.eventSince && !player->IsInCombat() && !first->IsInCombat() &&
+                        first->GetExactDist(creature) >= keep;
+                    if (!canApproach)
+                        run.roomApproachAt = 0;
+                    if (!run.roomApproachAt && player->GetExactDist2d(run.roomX, run.roomY) > 12.0f)
                     {
                         // (A far place along the way with its look ahead, as to a boss: Scholomance's group walked
                         // straight through the hall before the Viewing Room to the place it had moved to beyond it, and
@@ -32590,7 +36561,8 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                     bool const pullFromAfar = callsRoom && besideBoss > std::min(besideYards, callBeside) && besideBoss <= besideYards;
                     auto leaveBeside = [&]()
                     {
-                        run.roomSkip[first->GetGUID()] = now + (callsRoom ? RoomCallMaxMs : RoomMaxMs);
+                        // (Grobbulus walks on: left for the whole room's time the last Stitched Giant stopped the raid for good, 2026-12-30.)
+                        run.roomSkip[first->GetGUID()] = now + (boss.entry == GrobbulusEntry ? MINUTE * IN_MILLISECONDS : callsRoom ? RoomCallMaxMs : RoomMaxMs);
                         LOG_INFO(ActivityLog, "activity: {}'s group leaves {} (level {}) beside {} in {} for the boss fight: it stands {:.0f} yd "
                             "from it, and its pull would bring the boss", bot.name, first->GetName(), uint32(first->GetLevel()), boss.name,
                             plan->name, first->GetExactDist2d(creature));
@@ -32600,8 +36572,8 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                         leaveBeside();
                         return;
                     }
-                    // P4: Count the full linked room pack (10 yd proximity + CreatureGroup formation + transitive
-                    // call-for-help chain) identically to StepDungeonWay: if any chained packmate stands within the
+                    // Count the linked room pack (10 yd proximity, the target's formation call and the transitive
+                    // call-for-help chain). If any chained packmate stands within the
                     // sleeping boss's aggro reach (and !pullFromAfar), leave the pack for the boss fight; if the
                     // linked pack has >= 4 creatures, require full ready-raid DungeonGate (90 / 80 / 60%).
                     std::vector<Creature*> roomPack{ first };
@@ -32610,17 +36582,11 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                         if (c != first && c != creature && c->IsAlive() && !c->IsInCombat() && !IsFastRespawnFodder(c) &&
                             c->GetExactDist(first) <= 10.0f && std::find(roomPack.begin(), roomPack.end(), c) == roomPack.end())
                             roomPack.push_back(c);
-                    if (CreatureGroup const* form = first->GetFormation())
-                    {
-                        bool assist = false;
+                    if (CreatureGroup const* form = Escape::AssistingFormation(first))
                         for (auto const& [m, info] : form->GetMembers())
-                            assist = assist || info.HasGroupFlag(uint16(GroupAIFlags::GROUP_AI_FLAG_ASSIST_MASK));
-                        if (assist)
-                            for (auto const& [m, info] : form->GetMembers())
-                                if (m && m != creature && m->IsAlive() && !m->IsInCombat() && !IsFastRespawnFodder(m) &&
-                                    std::find(roomPack.begin(), roomPack.end(), m) == roomPack.end())
-                                    roomPack.push_back(m);
-                    }
+                            if (m && m != creature && m->IsAlive() && !m->IsInCombat() && !IsFastRespawnFodder(m) &&
+                                std::find(roomPack.begin(), roomPack.end(), m) == roomPack.end())
+                                roomPack.push_back(m);
                     float const roomAssist = sWorld->getFloatConfig(CONFIG_CREATURE_FAMILY_ASSISTANCE_RADIUS);
                     for (std::size_t i = 0; i < roomPack.size() && roomPack.size() < 40 && roomAssist > 0.0f; ++i)
                         for (Creature* c : roomAround)
@@ -32644,12 +36610,16 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                     // (e.g. after a partial wipe in a boss cavern); linked packs >= 4 require full boss-gate thresholds.
                     if (!DungeonGate(guild, bot, player, rt, *plan, group, guest,
                             Acore::StringFormat("the room pack of {} ({} creatures)", first->GetName(), roomPack.size()),
-                            5000 + run.boss + 1, bigRoomPack))
+                            5000 + run.boss + 1, bigRoomPack, true, false))
+                    {
+                        if (run.roomApproachAt)
+                            run.roomApproachAt = now;
                         return;
+                    }
                     // From there: pulled to it (the leader opens on it from a distance, and the group fights it at
                     // its place), ...
                     float const at[3] = { run.roomX, run.roomY, run.roomZ };
-                    if (Escape::BeginPull(player, rt, first, at))
+                    if (!run.roomApproachAt && Escape::BeginPull(player, rt, first, at))
                     {
                         // (One beside a boss that brings its room: only with a ranged opener cast from out of the boss's
                         // reach; the walk into its sight would bring the boss.)
@@ -32679,7 +36649,7 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                                 player->StopMoving();
                                 player->GetMotionMaster()->Clear();
                                 if (!DungeonGate(guild, bot, player, rt, *plan, group, guest, Acore::StringFormat("the pack of {}", first->GetName()),
-                                    4000 + run.wayKey))
+                                    4000 + run.wayKey, true, true, false))
                                     return;
                                 run.wayBlocker = first->GetGUID();
                                 run.wayBlockerAt = now;
@@ -32717,7 +36687,40 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                     // already), the group goes to it; one beside the boss that cannot be pulled out is left for a minute.
                     if (first->GetExactDist(creature) >= keep || fromPlace(first) <= 20.0f)
                     {
-                        goTo(first->GetPositionX(), first->GetPositionY(), first->GetPositionZ());
+                        float wayX = first->GetPositionX(), wayY = first->GetPositionY(), wayZ = first->GetPositionZ();
+                        float remaining = 0.0f;
+                        if (canApproach &&
+                            sDungeonNav.FindWay(plan->mapId, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
+                                wayX, wayY, wayZ, nullptr, &remaining, player->GetMap()))
+                        {
+                            // The ramp can lead away from the pack. Measure progress along the route, and keep
+                            // checking the next stretch for intervening packs just as on a distant room approach.
+                            if (!run.roomApproachAt && remaining > PullFromYards)
+                                LOG_INFO(ActivityLog, "activity: {}'s group approaches {} in the room of {} in {} on foot "
+                                    "({:.0f} yd by the path, {:.0f} yd straight)", bot.name, first->GetName(), boss.name, plan->name,
+                                    remaining, player->GetExactDist(first));
+                            if (!run.roomApproachAt || remaining + 2.0f < run.roomApproachBest)
+                            {
+                                run.roomApproachAt = now;
+                                run.roomApproachBest = remaining;
+                            }
+                            else if (getMSTimeDiff(run.roomApproachAt, now) >= 20 * IN_MILLISECONDS)
+                            {
+                                run.roomApproachAt = 0;
+                                skipRoomCreature(first);
+                                LOG_INFO(ActivityLog, "activity: {} made no progress towards {} in the room of {} in {} for 20 s "
+                                    "({:.0f} yd left on foot)", bot.name, first->GetName(), boss.name, plan->name, remaining);
+                                return;
+                            }
+                            if (StepDungeonWay(guild, bot, player, rt, *plan, group, guest, wayX, wayY, wayZ, wayX, wayY, wayZ, boss.entry))
+                            {
+                                run.roomApproachAt = now; // another pack or a patrol has priority
+                                return;
+                            }
+                        }
+                        else
+                            run.roomApproachAt = 0;
+                        goTo(wayX, wayY, wayZ);
                         return;
                     }
                     skipRoomCreature(first);
@@ -32750,6 +36753,28 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
                                 (cnt == run.roomSkipCount.end() || cnt->second < 2))
                                 hasTempSkippedJoiner = true;
                         }
+                    // Grobbulus calls every Stitched Giant of his hall to him. One that could not be fought while his round brought
+                    // him near it is taken a minute later, and he waits. (With two of six left the tank pulled him from the ledge
+                    // above, 2026-12-27.)
+                    if (boss.entry == 15931 && !creature->IsInCombat() && std::any_of(wholeRoom.begin(), wholeRoom.end(), [&](Creature const* other)
+                        {
+                            auto const count = run.roomSkipCount.find(other->GetGUID());
+                            return other->GetEntry() == 16025 && other->IsAlive() && run.roomSkip.count(other->GetGUID()) &&
+                                (count == run.roomSkipCount.end() || count->second < 8);
+                        }))
+                    {
+                        PullPlace const* entrance = ApproachPlaceOf(boss.entry, player);
+                        PauseStuck(rt);
+                        run.bossStuckSince = run.roomProgressAt = run.roomSince = now;
+                        rt.why = Acore::StringFormat("In {}: the raid waits until {} has moved on before it takes the next Stitched Giant", plan->name, boss.name);
+                        if (entrance && player->GetExactDist2d(entrance->x, entrance->y) > 6.0f && !player->IsInCombat() &&
+                            (BotDriver::GetRpgState(player) != RpgState::GoCamp || getMSTimeDiff(rt.task.lastAssert, now) >= AssertMs))
+                        {
+                            DungeonGoTo(player, plan->mapId, entrance->x, entrance->y, entrance->z);
+                            rt.task.lastAssert = now;
+                        }
+                        return;
+                    }
                     // Do not pass over a room-calling boss (e.g. Shade of Eranikus) while roomTimeLeft still holds and
                     // remaining joiners are only on their first 1-minute temporary skip.
                     if (joinersLeft >= 6 && !creature->IsInCombat() && roomTimeLeft && hasTempSkippedJoiner)
@@ -33101,6 +37126,9 @@ void OrderService::RunDungeon(AdventureGuild& guild, GuildBot& bot, Player* play
         return;
     // A tribute run: Mizzle, the tribute, the guards' buffs first.
     if (run.tribute && run.bossesDown && StepTributeEnd(guild, bot, player, rt, *plan, group, guest))
+        return;
+    // Zul'Gurub: the raid passes by Zanza the Restless before it leaves.
+    if (run.bossesDown && StepZanza(guild, bot, player, rt, *plan, group, guest))
         return;
     bool const farmProgress = run.farmItem ? (run.bossesDown > 0 || run.farmKills > 0) : (run.bossesDown > 0);
     // Through: the group stays for its loot, then it leaves (the owner: 30 seconds after the end boss; targeted item farm

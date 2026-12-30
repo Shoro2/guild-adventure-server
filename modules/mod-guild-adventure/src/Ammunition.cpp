@@ -19,7 +19,9 @@
 #include "Log.h"
 #include "Map.h"
 #include "ObjectMgr.h"
+#include "OrderService.h"
 #include "Player.h"
+#include "RaidPreparation.h"
 #include "Professions.h"
 #include "QuestDef.h"
 #include "ScriptMgr.h"
@@ -61,6 +63,7 @@ namespace
     // The levels below which a hunter stocks less (the owner: [quote left out]).
     constexpr uint8 StarterLevel = 5;
     constexpr uint8 LowLevel = 20;
+    constexpr uint8 RaidLevel = 60;
     constexpr uint32 DefaultStackSize = 1000;
 
     template <typename Visit>
@@ -228,14 +231,29 @@ bool Ammo::CanSwitchWeapon(Player const* player, ItemTemplate const* weapon)
     return available;
 }
 
+bool Ammo::ForRaid(Player const* player)
+{
+    return player && player->getClass() == CLASS_HUNTER && (sRaidPreparation.IsForRaid(player) || sOrderService.IsOnRaidRun(player));
+}
+
+bool Ammo::EnoughForRaid(Player const* player)
+{
+    return !player || player->getClass() != CLASS_HUNTER || Count(player) * 4 >= sBotSettings.For(player).ammoHunterStockRaid * 3;
+}
+
 uint32 Ammo::Stock(Player const* player, ItemTemplate const* proto)
 {
     if (!player)
         return 0;
     Settings const settings = sBotSettings.For(player);
     if (player->getClass() == CLASS_HUNTER)
-        return player->GetLevel() < StarterLevel ? settings.ammoHunterStockBelow5 :
+    {
+        uint32 const stock = player->GetLevel() < StarterLevel ? settings.ammoHunterStockBelow5 :
             player->GetLevel() < LowLevel ? settings.ammoHunterStockBelow20 : settings.ammoHunterStock;
+        // (A raid takes several times what a day of levelling takes: 6000 to 8000 rounds a hunter in the Temple of Ahn'Qiraj
+        // and in Naxxramas.)
+        return ForRaid(player) ? std::max(stock, settings.ammoHunterStockRaid) : stock;
+    }
     return settings.ammoOthersStacks * (proto ? std::max<uint32>(1, proto->GetMaxStackSize()) : DefaultStackSize);
 }
 
@@ -683,7 +701,9 @@ std::string Ammo::Trim(Player* player)
     for (Stack const& stack : fitting)
         if (!bestProto || Ammo::Better(stack.proto, bestProto))
             bestProto = stack.proto;
-    uint32 const stock = Stock(player, bestProto);
+    // (What a hunter has left of a raid's rounds, or has bought for a raid that has not begun yet, it keeps.)
+    uint32 const stock = player->getClass() == CLASS_HUNTER && player->GetLevel() >= RaidLevel ?
+        std::max(Stock(player, bestProto), sBotSettings.For(player).ammoHunterStockRaid) : Stock(player, bestProto);
     uint32 fixed = 0;
     if (PreferenceOf(player, &fixed) != Preference::Fixed)
         fixed = 0;

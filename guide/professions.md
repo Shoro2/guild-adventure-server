@@ -24,7 +24,7 @@ A bot on the Autopilot raises its professions on the way:
   orange and yellow recipes first, green ones only when nothing better can be made there. It buys materials vendors sell
   and walks to an anvil, forge or fire next to the hub when a recipe needs one.
 - **Recipes:** it buys the recipes of its professions it can learn now at vendors it visits or that stand nearby (up to
-  1 gold each), and learns recipes the guild storage holds (the bot with the highest skill gets them).
+  10 gold each), and learns recipes the guild storage holds (the bot with the highest skill gets them).
 - Whatever it makes goes into the guild storage, except a tool, what its own quests need and gear it puts on.
 
 ## The profession mode
