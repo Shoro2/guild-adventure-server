@@ -1768,6 +1768,40 @@ end
 -- Craft orders: "make N x item" (docs/orders.md "Craft orders")
 -------------------------------------------------------------------------------
 
+-- Both lists show the item's icon, its name in the rarity colour and, on hover, the item's own tooltip.
+local function ShowCraftTooltip(row)
+    if not row.craftItem or row.craftItem <= 0 then
+        return
+    end
+    GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
+    GameTooltip:SetHyperlink("item:" .. row.craftItem .. ":0:0:0:0:0:0:0")
+    GameTooltip:Show()
+end
+
+local function AddCraftTooltip(row)
+    row:EnableMouse(true)
+    row:SetScript("OnEnter", ShowCraftTooltip)
+    row:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
+end
+
+-- Sets the row's icon; returns the name in its rarity colour. The server's name stays until the client knows the item.
+local function SetCraftItem(row, item, name)
+    local changed = row.craftItem ~= item
+    row.craftItem = item
+    local quality, texture = 1, QUESTION
+    if item and item > 0 then
+        local _
+        _, _, quality, _, texture = ItemInfo(item, 0)
+    end
+    row.icon:SetTexture(texture)
+    if changed and GameTooltip:IsOwned(row) then
+        ShowCraftTooltip(row)
+    end
+    return QualityColor(quality) .. name .. "|r"
+end
+
 local function CreateOrderRow(list)
     local row = CreateFrame("Frame", nil, list)
     row.shade = row:CreateTexture(nil, "BACKGROUND")
@@ -1776,9 +1810,12 @@ local function CreateOrderRow(list)
     row.count = W.Label(row, "", "GameFontHighlightSmall")
     row.count:SetPoint("LEFT", row, "LEFT", 4, 0)
     row.count:SetWidth(60)
+    row.icon = W.Icon(row, 18, QUESTION)
+    row.icon:SetPoint("LEFT", row.count, "RIGHT", 4, 0)
     row.item = W.Label(row, "", "GameFontNormalSmall")
-    row.item:SetPoint("LEFT", row.count, "RIGHT", 4, 0)
+    row.item:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
     row.item:SetWidth(170)
+    AddCraftTooltip(row)
     row.remove = W.Button(row, "Remove", 64, 18, function()
         if row.order then
             Protocol.DeleteCraftOrder(row.order.id, UI.RequestCallback(nil))
@@ -1795,7 +1832,7 @@ local function UpdateOrderRow(row, order, index)
     row.order = order
     row.shade:SetVertexColor(1, 1, 1, index % 2 == 0 and 0.05 or 0)
     row.count:SetText((order.made or 0) .. " / " .. (order.amt or 0))
-    row.item:SetText(order.n or ("item " .. (order.item or 0)))
+    row.item:SetText(SetCraftItem(row, order.item, order.n or ("item " .. (order.item or 0))))
     row.note:SetText(order.note or "")
     W.SetEnabled(row.remove, State.IsConnected())
 end
@@ -1805,12 +1842,15 @@ local function CreateCraftableRow(list)
     row.highlight = row:CreateTexture(nil, "BACKGROUND")
     row.highlight:SetAllPoints(row)
     row.highlight:SetTexture("Interface\\Buttons\\WHITE8X8")
+    row.icon = W.Icon(row, 16, QUESTION)
+    row.icon:SetPoint("LEFT", row, "LEFT", 4, 0)
     row.label = W.Label(row, "", "GameFontHighlightSmall")
-    row.label:SetPoint("LEFT", row, "LEFT", 6, 0)
+    row.label:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
     row.label:SetWidth(220)
     row.by = W.Label(row, "", "GameFontDisableSmall", "RIGHT")
     row.by:SetPoint("RIGHT", row, "RIGHT", -4, 0)
     row.by:SetPoint("LEFT", row.label, "RIGHT", 6, 0)
+    AddCraftTooltip(row)
     row:SetScript("OnClick", function(self)
         list.view.selected = self.entry and self.entry.item or nil
         UI.RequestRefresh()
@@ -1821,8 +1861,8 @@ end
 local function UpdateCraftableRow(row, entry)
     row.entry = entry
     local selected = row:GetParent().view.selected == entry.item
-    row.highlight:SetVertexColor(1, 0.82, 0, selected and 0.18 or 0)
-    row.label:SetText((selected and "|cffffd100" or "|cffffffff") .. (entry.n or "?") .. "|r")
+    row.highlight:SetVertexColor(1, 0.82, 0, selected and 0.25 or 0)
+    row.label:SetText(SetCraftItem(row, entry.item, entry.n or "?"))
     row.by:SetText(entry.by or "")
 end
 
