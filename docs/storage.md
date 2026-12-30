@@ -500,7 +500,10 @@ bot); the leader the owner plays himself is not served.
     the best kind the storage has for its level. What it carries is used up first, whatever its kind (the stacks
     bought at vendors before this rule, looted food). While the storage has that kind for a bot it buys none: the
     planner's purchase, its trips for provisions and mod-playerbots' own purchase (the vendor hook in
-    `Ammunition.cpp`) all ask `StorageSupply::Has`. A vendor is what is left when the storage has none.
+    `Ammunition.cpp`) all ask `StorageSupply::Has`. A vendor is what is left when the storage has none. What the core
+    refuses where the bot is (`StorageSupply::WorksHere`: the use spell's location) is neither eaten, counted nor
+    bought: a Highlander's Iron Ration works only in Arathi Basin, though the item names no place. The same check
+    holds for potions and bandages.
   - **Potions** (`Storage.Supply.Potions`): in a fight below `Fight.PotionBelowHealth` (35 %) health a healing
     potion, and for a mana user below `Fight.PotionBelowMana` (15 %) mana a mana potion while its target still has
     more than a quarter of its health (`OrderService::StepPotion`). The best the bot can use, by what the potion

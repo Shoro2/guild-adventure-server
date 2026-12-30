@@ -15,7 +15,7 @@
  *
  * Storing is unchanged: the loot filter already keeps what a bot will use itself (S3) and sends the rest to the storage.
  *
- * World thread only, except Has and Conjures (any thread: the vendor hook asks them).
+ * World thread only, except Has, Conjures and WorksHere (any thread: the vendor hook asks them).
  */
 
 #ifndef MOD_GUILD_ADVENTURE_STORAGE_SUPPLY_H
@@ -26,6 +26,7 @@
 
 class Item;
 class Player;
+struct ItemTemplate;
 
 namespace GuildAdventure::StorageSupply
 {
@@ -48,6 +49,11 @@ namespace GuildAdventure::StorageSupply
     // storage for this use when the bot carries none (food, drink) or the storage has a better kind (potions,
     // bandages). A piece taken out is a line of the activity log with `purpose` ("to eat"). nullptr: neither has one.
     Item* TakeOne(Player* bot, Kind kind, char const* purpose);
+
+    // Whether the core lets the character use that consumable where it is now (its use spell's AreaGroupId and the
+    // spell_area table, as Spell::CheckCast judges it). The item itself names no place: the rations and bandages of the
+    // battleground quartermasters have neither Area nor Map, but work only in their battleground.
+    bool WorksHere(Player const* bot, ItemTemplate const* proto);
 
     // Whether the guild storage holds a piece of that kind the character can use and may take (its settings; not a
     // mage for what it conjures). Bags do not count. Answers are kept for some seconds.
