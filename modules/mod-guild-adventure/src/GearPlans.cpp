@@ -380,6 +380,53 @@ uint32 GearPlan::CopiesForGuild(uint32 owner, uint32 entry)
     return copies;
 }
 
+std::vector<uint32> GearPlan::Pins(ObjectGuid bot)
+{
+    std::vector<uint32> entries;
+    std::shared_lock lock(guard);
+    auto it = profiles.find(bot.GetCounter());
+    if (it != profiles.end())
+        for (auto const& r : it->second.data)
+            for (uint32 entry : r.plan.pins)
+                if (entry && std::find(entries.begin(), entries.end(), entry) == entries.end())
+                    entries.push_back(entry);
+    return entries;
+}
+
+namespace
+{
+    // How many copies of an item the fixed slots of the bot's plans ask for (the greater of the two), and how many it has.
+    std::pair<uint32, uint32> PinnedAndHeld(Player const* bot, uint32 entry)
+    {
+        uint32 wanted = 0;
+        {
+            std::shared_lock lock(guard);
+            auto it = profiles.find(bot->GetGUID().GetCounter());
+            if (it != profiles.end())
+                for (auto const& r : it->second.data)
+                    wanted = std::max(wanted, uint32(std::count(r.plan.pins.begin(), r.plan.pins.end(), entry)));
+        }
+        if (!wanted)
+            return {};
+        uint32 held = bot->GetItemCount(entry, true);
+        if (auto store = sRoleService.GetStore(bot->GetGUID()))
+            held += uint32(std::count_if(store->begin(), store->end(), [entry](auto const& piece) { return piece.entry == entry; }));
+        return { wanted, held };
+    }
+}
+
+uint32 GearPlan::PinsMissing(Player const* bot, uint32 entry)
+{
+    auto const [wanted, held] = PinnedAndHeld(bot, entry);
+    return wanted > held ? wanted - held : 0;
+}
+
+bool GearPlan::PinsCovered(Player const* bot, uint32 entry)
+{
+    auto const [wanted, held] = PinnedAndHeld(bot, entry);
+    return wanted && held <= wanted;
+}
+
 bool GearPlan::HeldForOther(Player* bot, uint32 owner, uint32 entry)
 {
     // A faster automatic upgrade must not take the last copy promised to a guildmate.

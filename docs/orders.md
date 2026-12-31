@@ -578,7 +578,8 @@ in the world knows a recipe for it (Enchanting)").
      new craft order is placed.
 
   *The need tree.* The roots of the tree are the guild's own open craft orders (the leader's and those for quest
-  items), never an order the resolver made. Each root's remaining casts ask for reagents; what the guild storage holds
+  items) and, with `Professions.CraftPlanned`, the planned gear a crafter can make, never an order the resolver made.
+  Each root's remaining casts ask for reagents; what the guild storage holds
   is handed to one need only (the plan keeps its own count of the storage), and what is short is classified once: a
   material a guild character in the world can make is a craft order (never a farm order), a disenchant product is
   converted or disenchanted, a pigment milled, a vendor-only material goes on the shopping list, and only a material
@@ -3081,15 +3082,17 @@ activity: <bot> made Gray Woolen Robe for <bot>: it lies in the guild storage fo
 activity: <bot> took from the guild storage: 12 Melon Juice, Gray Woolen Robe
 ```
 
-The storage hands a piece to whoever looks first and rates it an upgrade, which need not be the character it was
-made for.
+The storage handed a piece to whoever looked first and rated it an upgrade, which need not have been the character it
+was made for. Since the pieces are made by who gains most ("Gear by stats and by plan" below) that character has ten
+minutes for it.
 
 **Second version.** The option was on for his guild and made 25 pieces in 14 hours, item level 10 to 35, for
 characters that wear 28 to 37 on average. What is built for it:
 
 - **Whose piece.** Of all the pieces the crafter can get to (below), the one whose wearer gains most: the item
   levels above what that character has in the piece's place (a bare place: all of them). At the same gain a piece
-  that can be made now comes first, then the higher item level. The log line names the gain.
+  that can be made now comes first, then the higher item level. The log line names the gain. (Since then by stats and by
+  gear plan: "Gear by stats and by plan" below.)
 - **What a piece lacks comes first**, as far as the crafter can get it by itself (`WayToCast` in Professions.cpp,
   two steps deep): a material it has a recipe for is made out of the storage (`makes a material first for gear for
   the guild: .. crafts 6 x Bronze Bar`: bars out of ore, bolts out of cloth, cured hides, a jeweller's wire and
@@ -3124,6 +3127,74 @@ activity: <bot> used 10 x Bronze Bar from the guild storage as a reagent for Sil
 activity: <bot> made Silvered Bronze Breastplate for <bot>'s dungeon set: it lies in the guild storage for it
 activity: <bot> took from the guild storage: for its dungeon set (into its role store): Silvered Bronze Breastplate
 ```
+
+**Gear by stats and by plan.** The stat weights said whether a piece was an upgrade, but of all upgrades the one with the
+most item levels above the worn piece was made: a Felcloth Robe (61, +32 % for a warlock) before a Dreamweave Vest (45,
++56 %). A gear plan had no say in what was made. `Professions::RankGear` puts the pieces in this order
+(`GearRanking.h`, tested by `tests/test_gear_ranking.cpp`):
+
+1. what a **fixed slot** of the wearer's gear plan still waits for (`GearPlan::PinsMissing`), whatever its stats: a plan is
+   how the leader says that a proc or a set is worth more than the weights know. Both plans count, so a piece of the
+   dungeon plan is made while its wearer levels. Flexible set goals do not count here;
+2. the pieces somebody would level in, by **how much better** the piece is than what the wearer has in that place, by the
+   score its gear is chosen with (`BotDriver::PieceScores`; weapon damage is part of that score). It is a share of the worn
+   piece's score: by the plain difference a weapon would always come first. Of two fingers, trinkets or weapon hands the
+   weaker one is compared, a two-hand weapon with both hands. A bare place gains most;
+3. the pieces for a dungeon set, by the same share of the role's score against what the set has there
+   (`RoleService::IsRoleUpgrade`).
+
+The better score, then the higher item level settle a draw. The first piece the crafter can get to is made. When a material
+cannot be bought here, every piece whose next step is to buy it is passed over for that look, not only the one. The log
+line gives the reason: `crafts gear for the guild: Dreamweave Vest (item level 45) for Magefrost (+48 % by its stat
+weights)`, `(in its gear plan)`, `(nothing of worth there now)`. `.ga admin craftorder gear <crafter>` lists what a crafter
+would make, best first, with what each piece lacks.
+
+The piece then lies in the storage **for that wearer** (`Professions::KeepMadeFor`): for ten minutes no other bot takes it by
+itself, as long as the wearer is in the world and has none yet. The storage used to hand it to whoever looked first: on a
+test server a breastplate made for one warrior (+75 %) was taken by a paladin twelve seconds later.
+
+A crafter keeps what it made for its own plan. A piece for its dungeon plan is not worn while it levels: as unworn gear it
+would go into the storage, and come back at the crafter's next look there.
+
+**Materials for planned gear** (bot setting `Professions.CraftPlanned`, per guild, off by default). A piece whose materials
+nobody sells or makes is no choice for a crafter, so a planned piece could wait for ever. With the setting on the fixed
+slots that a crafter in the world can fill (`CraftOrders::PlannedNeeds`) are roots of the need tree beside the open craft
+orders ("Craft orders", *The need tree*): what they lack becomes sub-craft orders, guild farm orders and shopping list
+entries, and those go when the piece is made or the slot is cleared. No craft order is made for the piece itself, because
+one that binds when it is made cannot go through the guild storage; its crafter makes it as in 1. above. It needs
+`Professions.CraftGear` for that crafter and `Professions.CraftOrderAutoSupply`. The leader's own character has no gear
+plan; for it the order by stats applies.
+
+**The best craftable gear by itself** (`GearGoals.h`, guild setting `Professions.CraftBest`, off by default). A gear plan has to
+be filled in by the leader. With this setting the guild does it for every character at the level cap, the leader's own too:
+
+- **What can be made** (`ListProducts`, every ten minutes): every green or better piece a character in the world with
+  `Professions.CraftGear` knows a recipe for, if the guild can get all it takes: from the storage, another recipe, a
+  vendor, creatures at `Farm.MinDropChance`, or nodes and waters somebody has the skill for. Not what only a dungeon or raid
+  gives, not more than 60 of one farmed material for a piece, no more than four casts that take a day.
+- **For whom** (`Rate`, three characters per look): each piece the character would put on, by the score its gear is chosen
+  with, at least 5 % better than what it has; for a tank or healer the same for the dungeon set.
+- **Which** (`Choose`): the best score for each place on the body. When that cannot be had, the next best. At most 15 pieces
+  and 6 farmed materials are under way at once, the greatest gain first; what was begun stays, unless another piece is more
+  than 10 % better. Two fingers are one place: the second ring follows when the first is worn. A trinket is no goal
+  while both places hold one and the weaker scores nothing: it is worn for an effect the weights do not know.
+- **The orders** (`CraftOrders::OrderGoals`): a craft order per piece, marked in `ga_supply_order` with kind 3, so it follows
+  the goals and the leader's own orders are left alone. It is a root of the need tree. A piece that binds when it is made
+  gets no order; its materials are asked for and its wearer makes it (`RankGear`). Fixed slots of gear plans get orders the
+  same way. An order the leader removes does not come back until he asks for the item again.
+- **When a farm order brings nothing for two hours** its material counts as out of reach for a day (`NoteFarm`).
+
+A **Salt Shaker** has no recipe the resolver could follow: Refined Deeprock Salt (for Cured Rugged Hide) is made of Deeprock
+Salt from the storage when a leatherworker of 250 is in the world and the guild has the tool. An engineer who knows the
+recipe makes it first.
+
+**To the anvil for an order** (`CraftOrders::FocusWanted`, `OrderService::WalkForCraftOrder`): a craft order whose recipe needs an
+anvil, forge or fire was made only when the crafter happened to stand at one. A crafter that has everything else walks there
+now, in the profession mode and from a hub, once in five minutes at most.
+
+`Farming` listed creatures and vendors of Outland and Northrend as sources although the level cap keeps everybody out (only
+the choice of a hunting ground knew), so Knothide Leather Scraps became a farm order that waited for good. Those are left out
+now.
 
 **Readiness** (`Readiness.h`, `.ga readiness <character>`). One number per character and dungeon, 0 to 100, the
 entry condition of the dungeon orders (package K6):

@@ -66,7 +66,17 @@ automatically through sub-crafts, guild farm orders and guild disenchanting.
 | Enchanters | Crafted gear the guild has more of than it wears, disenchanted |
 
 Crafting gear for other guild members (the best piece a crafter can make for whoever would wear it, from the storage's
-materials) is off by default; switch it on with the bot setting **Professions.CraftGear**.
+materials) is off by default; switch it on with the bot setting **Professions.CraftGear**. A crafter first makes what a
+fixed slot of somebody's [gear plan](talents-roles-combat.md#gear-plans) names, then the piece that is the biggest step up
+by the wearer's stat weights. Item level only settles a draw.
+
+With **Professions.CraftPlanned** (also off by default) your guild gathers what such a planned piece lacks, the same way it
+does for a craft order. A crafter still needs the recipe and the skill for it.
+
+With **Professions.CraftBest** (off by default) you need no plan at all: for every character at level 60 your guild finds the
+best piece it can craft for each slot, makes a craft order for it and gathers what it lacks. The craft orders say for whom
+they are. When a piece is worn, the next best one follows. Pieces that need a recipe nobody knows, or something only a
+dungeon or raid drops, are left out.
 
 ## Crafting yourself
 

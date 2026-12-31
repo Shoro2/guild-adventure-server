@@ -38,6 +38,7 @@ class SpellInfo;
 namespace GuildAdventure
 {
     struct AdventureGuild;
+    struct FarmItem;
     struct GuildBot;
 
     struct CraftOrder
@@ -114,6 +115,9 @@ public:
     // A town trip: the bot starts on an open order it knows a recipe for (the tool first when it lacks it). True when
     // a craft was started; `text` says what.
     bool Work(GuildAdventure::AdventureGuild& guild, Player* player, std::string& text);
+    // An anvil, forge or fire this character should go to for an open order: it knows the recipe and has all it takes, but
+    // for the place. 0 when there is no such order. `item` gets what the order is for.
+    [[nodiscard]] uint32 FocusWanted(GuildAdventure::AdventureGuild const& guild, Player* player, uint32& item) const;
     // Every planner step: what the bot made (for an order, or for anything else) leaves its bags for the guild
     // storage once its crafting ends.
     void Step(GuildAdventure::AdventureGuild& guild, Player* player);
@@ -154,6 +158,9 @@ public:
     // enchanters, mills stored herbs via scribes, creates sub-craft orders for craftable reagents, adds vendor-only
     // reagents to the shopping list, and creates guild farm orders for non-craftable farmable items. Throttled to
     // once every 30 s per guild unless `force` is true.
+    // Beside the open orders it sees to what a fixed slot of a bot's gear plan waits for, when somebody of the guild can
+    // make it (guild setting Professions.CraftPlanned; PlannedNeeds). With Professions.CraftBest it also makes craft
+    // orders of the best gear the guild can craft for its characters at the level cap (GearGoals).
     void ResolveSupply(GuildAdventure::AdventureGuild& guild, bool force = false);
     // User explicitly removed an order: do not auto-recreate it until a new craft order is added.
     void NoteDismissedCraft(uint32 owner, uint32 item);
@@ -182,6 +189,29 @@ public:
     // "<crafter> can make <wand>" for the best wand a guild character in the world can make that `caster` could
     // use at its level; empty when nobody can.
     [[nodiscard]] std::string WandMaker(GuildAdventure::AdventureGuild const& guild, Player const* caster) const;
+
+    // What `player` would make as gear for the guild, best first (Professions::RankGear), for ".ga admin craftorder gear".
+    [[nodiscard]] std::vector<std::string> GearLines(GuildAdventure::AdventureGuild const& guild, Player* player) const;
+    // The recipe for `item` this character knows, nullptr when none.
+    static SpellInfo const* KnownRecipe(Player const* player, uint32 item);
+    // What one cast of the recipe makes: the item, and how many of `item`.
+    static uint32 CreatedItem(SpellInfo const* spell);
+    static uint32 CreatedPerCast(SpellInfo const* spell, uint32 item);
+    // Creatures of the open world drop it (or their skin gives it) at `minChance` at least, or a bot of the guild has the
+    // skill for a node or the fishing that does.
+    static bool FarmsInWorld(GuildAdventure::AdventureGuild const& guild, GuildAdventure::FarmItem const& info, float minChance);
+    // A disenchanted green or blue piece gives it (not only an epic one).
+    [[nodiscard]] bool IsCommonDisenchantProduct(uint32 material) const { return _commonDisenchantProducts.count(material) != 0; }
+    // Refined Deeprock Salt has no recipe: the Salt Shaker, a tool engineers make, turns Deeprock Salt into it for a
+    // leatherworker. nullptr without such a leatherworker or without a shaker in its bags or the guild storage.
+    static constexpr uint32 RawSalt = 8150;
+    static constexpr uint32 RefinedSalt = 15409;
+    static constexpr uint32 SaltShaker = 15846;
+    Player* SaltShakerUser(GuildAdventure::AdventureGuild const& guild, std::vector<Player*> const& members, bool withShaker = true) const;
+    // An open craft order for the best craftable gear asks for it.
+    [[nodiscard]] bool HasGearOrder(uint32 owner, uint32 item) const;
+    // Somebody is making it for a craft order right now.
+    [[nodiscard]] bool IsBeingMade(uint32 owner, uint32 item) const;
 
     // Lines for ".ga craftorders".
     [[nodiscard]] std::vector<std::string> Lines(GuildAdventure::AdventureGuild const& guild) const;
@@ -217,8 +247,17 @@ private:
     [[nodiscard]] bool InWork(uint32 orderId) const;
     // The characters of the guild that are in the world (the leader and the roster bots).
     static std::vector<Player*> Members(GuildAdventure::AdventureGuild const& guild);
-    // The recipe for `item` this character knows, nullptr when none.
-    static SpellInfo const* KnownRecipe(Player const* player, uint32 item);
+    // A piece the fixed slots of the guild's gear plans wait for and a character of `members` can make.
+    struct PlannedNeed
+    {
+        uint32 item = 0;
+        uint32 count = 0;
+        SpellInfo const* spell = nullptr;
+        Player* crafter = nullptr; // who makes it (what binds to that one is in its bags)
+    };
+    // `unknown` is set when somebody who could change the answer is not in the world: a bot with a plan (what it holds
+    // is not known), or a bot that may know a recipe nobody here knows.
+    static std::vector<PlannedNeed> PlannedNeeds(GuildAdventure::AdventureGuild const& guild, std::vector<Player*> const& members, bool& unknown);
     // What the recipe lacks for one cast ("1 x Simple Wood, 1 x Lesser Magic Essence"), empty when nothing.
     static std::string MissingMaterials(Player* player, SpellInfo const* spell);
     // The tool (a totem item or a totem category) the recipe asks for and the character lacks: its name, empty when
@@ -235,6 +274,7 @@ private:
     std::map<uint32, std::vector<GuildAdventure::CraftOrder>> _orders; // by owner account
     std::unordered_map<ObjectGuid, Job> _jobs;                          // by crafter
     std::map<uint32, std::map<uint32, float>> _disenchantGives;        // disenchant table -> its materials and their chances
+    std::set<uint32> _commonDisenchantProducts;                         // ... of those what green and blue pieces give
     std::set<uint32> _disenchantProducts;                               // every material a disenchant table holds
     std::mutex _createdLock;
     std::vector<Created> _created;                                      // what characters made, until their next step
@@ -247,9 +287,15 @@ private:
     // kept at the remaining demand of the guild's own orders and taken away when it is met.
     std::unordered_map<uint32, std::set<uint32>> _supplyCraft;
     std::unordered_map<uint32, std::set<uint32>> _supplyFarm;
+    std::unordered_map<uint32, std::set<uint32>> _supplyGear;
     void MarkSupply(uint32 owner, uint8 kind, uint32 orderId, uint32 item);
     void UnmarkSupply(uint32 owner, uint8 kind, uint32 orderId);
     // Takes a supply craft order away without marking its item as dismissed by the leader.
+    // The supply resolver's mark on a craft order: 1 a material, 3 a piece of gear (GearGoals); 0 the leader's own.
+    [[nodiscard]] uint8 SupplyKind(uint32 owner, uint32 orderId) const;
+    // The craft orders of the best craftable gear follow the goals (guild setting Professions.CraftBest). What binds when
+    // it is made gets none: `bound` gets those goals.
+    bool OrderGoals(GuildAdventure::AdventureGuild& guild, std::vector<Player*> const& members, std::vector<PlannedNeed>& bound, bool& unknown, bool force);
     void RemoveSupplyCraft(uint32 owner, uint32 orderId);
     uint32 _nextId = 1;
 };

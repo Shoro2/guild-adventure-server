@@ -3216,6 +3216,61 @@ void BotDriver::ItemScores(Player* bot, std::vector<std::pair<uint32, int32>> co
             scores[i] = calculator.CalculateItem(items[i].first, items[i].second);
 }
 
+void BotDriver::PieceScores(Player* bot, std::vector<ItemTemplate const*> const& pieces, std::vector<PieceScore>& scores)
+{
+    scores.assign(pieces.size(), PieceScore());
+    if (!GetAI(bot) || pieces.empty())
+        return;
+    StatsWeightCalculator calculator(bot);
+    calculator.SetItemSetBonus(false);
+    calculator.SetOverflowPenalty(false);
+    std::array<float, EQUIPMENT_SLOT_END> worn;
+    worn.fill(-1.0f);
+    auto at = [&](uint8 slot)
+    {
+        if (slot >= EQUIPMENT_SLOT_END)
+            return 0.0f;
+        if (worn[slot] < 0.0f)
+        {
+            Item const* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            worn[slot] = item ? std::max(calculator.CalculateItem(item->GetEntry(), item->GetItemRandomPropertyId()), 0.0f) : 0.0f;
+        }
+        return worn[slot];
+    };
+    auto weaker = [&](uint8 first, uint8 second) { return std::min(at(first), at(second)); };
+    for (std::size_t i = 0; i < pieces.size(); ++i)
+    {
+        ItemTemplate const* proto = pieces[i];
+        if (!proto)
+            continue;
+        scores[i].piece = calculator.CalculateItem(proto->ItemId, 0);
+        switch (proto->InventoryType)
+        {
+            case INVTYPE_FINGER:
+                scores[i].worn = weaker(EQUIPMENT_SLOT_FINGER1, EQUIPMENT_SLOT_FINGER2);
+                break;
+            case INVTYPE_TRINKET:
+                scores[i].worn = weaker(EQUIPMENT_SLOT_TRINKET1, EQUIPMENT_SLOT_TRINKET2);
+                break;
+            case INVTYPE_2HWEAPON:
+                scores[i].worn = bot->CanTitanGrip() ? weaker(EQUIPMENT_SLOT_MAINHAND, EQUIPMENT_SLOT_OFFHAND) :
+                    at(EQUIPMENT_SLOT_MAINHAND) + at(EQUIPMENT_SLOT_OFFHAND);
+                break;
+            case INVTYPE_WEAPON:
+            {
+                // (Not in place of a shield or an off-hand piece: that is no second weapon.)
+                Item const* off = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND);
+                bool const second = bot->CanDualWield() && !bot->IsTwoHandUsed() && (!off || off->GetTemplate()->Class == ITEM_CLASS_WEAPON);
+                scores[i].worn = second ? weaker(EQUIPMENT_SLOT_MAINHAND, EQUIPMENT_SLOT_OFFHAND) : at(EQUIPMENT_SLOT_MAINHAND);
+                break;
+            }
+            default:
+                scores[i].worn = at(bot->FindEquipSlot(proto, NULL_SLOT, true));
+                break;
+        }
+    }
+}
+
 uint8 BotDriver::SpecTab(Player* bot)
 {
     return bot ? AiFactory::GetPlayerSpecTab(bot) : 0;

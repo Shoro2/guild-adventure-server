@@ -9199,6 +9199,8 @@ void OrderService::RunAdventure(AdventureGuild& guild, GuildBot& bot, Player* pl
             rt.why = "Crafting for the guild's order: " + text;
             return;
         }
+        if (quiet && WalkForCraftOrder(guild, bot, player, rt))
+            return;
         // Its professions take turns, each with its own look (WorkOnProfessions): at most MaxHubBatches batches per
         // hand-in, the next one when the batch before is made.
         constexpr uint8 MaxHubBatches = 3;
@@ -13872,6 +13874,8 @@ void OrderService::RunProfessions(AdventureGuild& guild, GuildBot& bot, Player* 
             rt.nextCraftCheck = 0;
             return;
         }
+        if (crafts && WalkForCraftOrder(guild, bot, player, rt, true))
+            return;
         // A piece of gear for the guild, once in five minutes, before what only gives skill (as at a hub).
         if (crafts && CraftGearForGuild(guild, bot, player, rt, true))
         {
@@ -14790,6 +14794,30 @@ bool OrderService::IsPlaceUsable(Player const* player, BotRuntime const& rt, uin
     return Risk::JudgeSpot(player, rt, place).usable;
 }
 
+// A craft order was made only when the crafter happened to stand at an anvil or forge: a smith's and an engineer's orders
+// waited with everything there. It walks to one now, as it does for its gear and its skill.
+bool OrderService::WalkForCraftOrder(AdventureGuild& guild, GuildBot const& bot, Player* player, BotRuntime& rt, bool professionMode)
+{
+    constexpr uint32 WalkGapMs = 5 * MINUTE * IN_MILLISECONDS;
+    constexpr float HubFocusYards = 200.0f; // as for gear (CraftGearForGuild)
+    constexpr uint8 MaxHubFocusTrips = 2;
+    uint32 const now = getMSTime();
+    if (now < rt.nextOrderFocus || (!professionMode && rt.hubFocusTrips >= MaxHubFocusTrips))
+        return false;
+    uint32 item = 0;
+    uint32 const focus = sCraftOrders.FocusWanted(guild, player, item);
+    if (!focus || !(professionMode ? PlanFocusTrip(bot, player, rt, focus) : PlanFocusTrip(bot, player, rt, focus, HubFocusYards)))
+        return false;
+    if (!professionMode)
+        ++rt.hubFocusTrips;
+    rt.nextOrderFocus = now + WalkGapMs;
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
+    std::string const what = proto ? proto->Name1 : "it";
+    LOG_INFO(ActivityLog, "activity: {} walks to {} for the guild's craft order: {}", bot.name, rt.task.targetName, what);
+    rt.why = Acore::StringFormat("On the way to {} for the guild's order: {}", rt.task.targetName, what);
+    return true;
+}
+
 bool OrderService::CraftGearForGuild(AdventureGuild& guild, GuildBot const& bot, Player* player, BotRuntime& rt, bool professionMode)
 {
     // One piece per look, and a look every few minutes: the materials are the guild's. What a piece lacks is seen to
@@ -14829,15 +14857,14 @@ bool OrderService::CraftGearForGuild(AdventureGuild& guild, GuildBot const& bot,
     for (uint8 look = 0; look < 4; ++look)
     {
         std::string text;
-        uint32 item = 0;
-        Player* wearer = nullptr;
-        bool forRole = false;
+        GearChoice made;
         GearStep step;
-        bool const started = sProfessions.CraftGearFor(bot, player, wearers, text, item, wearer, forRole, &step, true, &skip);
-        if (step.kind == GearStep::Kind::None || !wearer || !item)
+        bool const started = sProfessions.CraftGearFor(bot, player, wearers, text, made, &step, true, &skip);
+        if (step.kind == GearStep::Kind::None || !made.wearer || !made.proto)
             return false;
-        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
-        std::string const piece = proto ? proto->Name1 : "a piece";
+        Player* const wearer = made.wearer;
+        uint32 const item = made.proto->ItemId;
+        std::string const piece = made.proto->Name1;
         std::string const whom = wearer == player ? std::string("itself") : wearer->GetName();
         auto standStill = [&]()
         {
@@ -14853,12 +14880,11 @@ bool OrderService::CraftGearForGuild(AdventureGuild& guild, GuildBot const& bot,
                     break; // the queue did not take it (it is busy, the bot fights): the next best piece
                 rt.gearCraftItem = item;
                 rt.gearCraftFor = wearer->GetGUID();
-                rt.gearCraftRole = forRole;
+                rt.gearCraftRole = made.forRole;
                 rt.gearCraftHad = player->GetItemCount(item, true) + sStorageService.GetAmount(sStorageService.GetStorageOwnerOf(player), item, 0);
-                LOG_INFO(ActivityLog, "activity: {} crafts gear for the guild: {} (item level {}) for {}{} ({} item levels above what it "
-                    "has there)", bot.name, piece, proto ? proto->ItemLevel : 0, whom,
-                    forRole ? Acore::StringFormat(": for its dungeon set as {}", ToText(sRoleService.GetRole(wearer->GetGUID()))) : std::string(),
-                    step.gain);
+                LOG_INFO(ActivityLog, "activity: {} crafts gear for the guild: {} (item level {}) for {}{} ({})", bot.name, piece,
+                    made.proto->ItemLevel, whom, made.forRole ? Acore::StringFormat(": for its dungeon set as {}", ToText(sRoleService.GetRole(wearer->GetGUID()))) : std::string(),
+                    made.Reason());
                 standStill();
                 rt.why = Acore::StringFormat("Crafting {} for {}", piece, whom);
                 return true;
@@ -14886,6 +14912,9 @@ bool OrderService::CraftGearForGuild(AdventureGuild& guild, GuildBot const& bot,
                     rt.nextGearCraft = now + GearStepGapMs;
                     return true;
                 }
+                // (Nor any other piece that has to buy it first: much of what a tailor makes at 60 asks for the same Rune
+                // Thread, and this look goes four pieces deep.)
+                skip.insert(step.item);
                 break;
             case GearStep::Kind::Focus:
                 // (On a town trip: an anvil or forge next to the hub, twice per hand-in at most.)
@@ -14950,8 +14979,11 @@ void OrderService::FinishGearCraft(GuildBot const& bot, Player* player, BotRunti
     sCharacterCache->GetCharacterNameByGuid(forWhom, name);
     std::string error;
     if (sStorageService.DepositItem(player, made, error))
+    {
+        sProfessions.KeepMadeFor(forWhom, sStorageService.GetStorageOwnerOf(player), entry);
         LOG_INFO(ActivityLog, "activity: {} made {} for {}{}: it lies in the guild storage for it", bot.name, proto->Name1, name,
             forRole ? "'s dungeon set" : "");
+    }
     else
         LOG_INFO(ActivityLog, "activity: {} made {} for {} and keeps it: {}", bot.name, proto->Name1, name, error);
 }
