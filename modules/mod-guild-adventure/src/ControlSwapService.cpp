@@ -493,7 +493,7 @@ SwapRequestResult ControlSwapService::CanSwap(WorldSession* owner, Player* from,
     // A character playerbots itself drives ("self bot") or one that holds stock .playerbots altbots would lose
     // them: HandToAI replaces its playerbots master manager (GuildBotHolder.cpp). The watch-mode AI is the module's
     // own; the swap ends watch mode (RequestSwap).
-    if (GET_PLAYERBOT_AI(from) && !sGuildBotHolder.IsWatched(from->GetGUID()) && !sGuildBotHolder.HasPlaceholder(from->GetGUID()))
+    if (GET_PLAYERBOT_AI(from) && !sGuildBotHolder.IsWatched(from->GetGUID()) && !sGuildBotHolder.HasIdleAI(from->GetGUID()))
         return Refuse(SwapRefusal::SelfBot, "your current character is driven by playerbots (self bot); turn that off first");
 
     if (PlayerbotMgr* mgr = GET_PLAYERBOT_MGR(from))
@@ -741,7 +741,7 @@ SwapRequestResult ControlSwapService::RequestWatch(WorldSession* owner, bool on)
         return Refuse(SwapRefusal::Loading, "you are logging in or out");
 
     // (A placeholder AI, GuildBotHolder::StartPlaceholder, is the module's own: StartWatch replaces it.)
-    if (GET_PLAYERBOT_AI(player) && !sGuildBotHolder.HasPlaceholder(guid))
+    if (GET_PLAYERBOT_AI(player) && !sGuildBotHolder.HasIdleAI(guid))
         return Refuse(SwapRefusal::SelfBot, "your character is driven by playerbots (self bot); turn that off first");
 
     if (PlayerbotMgr* mgr = GET_PLAYERBOT_MGR(player))

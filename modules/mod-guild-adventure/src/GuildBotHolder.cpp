@@ -8,6 +8,7 @@
 #include "Event.h"
 #include "GossipDef.h"
 #include "Group.h"
+#include "GuildAdventureConfig.h"
 #include "Log.h"
 #include "Map.h"
 #include "MoveSpline.h"
@@ -19,6 +20,7 @@
 #include "PlayerbotRepository.h"
 #include "Playerbots.h"
 #include "RandomPlayerbotMgr.h"
+#include "RotationAssist.h"
 #include "SpellAuraDefines.h"
 #include "StringFormat.h"
 #include "Timer.h"
@@ -558,14 +560,14 @@ void GuildBotHolder::EndWatch(Player* player, Entry& entry, bool restoreClientCo
         StartPlaceholder(player);
 }
 
-bool GuildBotHolder::StartPlaceholder(Player* player)
+GuildBotHolder::Entry* GuildBotHolder::StartIdleAI(Player* player)
 {
     if (!player || !IdleAI::Available())
-        return false;
+        return nullptr;
 
     WorldSession* session = player->GetSession();
     if (!session || session->IsHeadless() || session->GetPlayer() != player)
-        return false;
+        return nullptr;
 
     ObjectGuid const guid = player->GetGUID();
     auto itr = _entries.find(guid);
@@ -581,14 +583,14 @@ bool GuildBotHolder::StartPlaceholder(Player* player)
     }
     Entry& entry = itr->second;
     if (entry.state != ManagedState::Controlled || entry.watched || session == entry.homeSession)
-        return false;
+        return nullptr;
     if (entry.placeholder)
-        return true;
+        return &entry;
     if (GET_PLAYERBOT_AI(player))
     {
-        LOG_ERROR("module", "mod-guild-adventure: StartPlaceholder({}) refused, the character already has a playerbots AI",
+        LOG_ERROR("module", "mod-guild-adventure: StartIdleAI({}) refused, the character already has a playerbots AI",
             player->GetName());
-        return false;
+        return nullptr;
     }
 
     // Idle before it exists: playerbots never updates it (ObjectUpdateScripts.cpp), so nothing of it ever acts. It
@@ -599,11 +601,26 @@ bool GuildBotHolder::StartPlaceholder(Player* player)
     if (!botAI)
     {
         IdleAI::Set(guid, false);
-        return false;
+        return nullptr;
     }
     botAI->SetMaster(nullptr);
     entry.placeholder = true;
-    entry.placeholderForRun = _placeholderPolicy && _placeholderPolicy(guid);
+    return &entry;
+}
+
+bool GuildBotHolder::StartPlaceholder(Player* player)
+{
+    Entry* entry = StartIdleAI(player);
+    if (!entry)
+        return false;
+    if (entry->guest)
+        return true;
+    entry->guest = true;
+    entry->placeholderForRun = _placeholderPolicy && _placeholderPolicy(player->GetGUID());
+    // (The rotation assist makes the character its own master, a person at the keyboard. In the group it is a bot among
+    // bots.)
+    if (PlayerbotAI* botAI = GET_PLAYERBOT_AI(player))
+        botAI->SetMaster(nullptr);
 
     LOG_INFO("module", "mod-guild-adventure: {} is played by hand inside a group of bots: it carries a placeholder AI that "
         "never runs, so the bots keep their own leader", player->GetName());
@@ -616,10 +633,13 @@ bool GuildBotHolder::StopPlaceholder(Player* player)
         return false;
 
     auto itr = _entries.find(player->GetGUID());
-    if (itr == _entries.end() || !itr->second.placeholder)
+    if (itr == _entries.end() || !itr->second.placeholder || !itr->second.guest)
         return false;
 
-    EndPlaceholder(player->GetGUID(), player, itr->second);
+    itr->second.guest = false;
+    itr->second.placeholderForRun = false;
+    if (!itr->second.assist)
+        EndPlaceholder(player->GetGUID(), player, itr->second);
     return true;
 }
 
@@ -627,6 +647,9 @@ void GuildBotHolder::EndPlaceholder(ObjectGuid guid, Player* player, Entry& entr
 {
     entry.placeholder = false;
     entry.placeholderForRun = false;
+    entry.guest = false;
+    entry.assist = false;
+    Assist::Set(guid, false);
     if (player)
         if (PlayerbotAI* botAI = GET_PLAYERBOT_AI(player))
             delete botAI; // unregisters itself from PlayerbotsMgr
@@ -634,6 +657,12 @@ void GuildBotHolder::EndPlaceholder(ObjectGuid guid, Player* player, Entry& entr
 }
 
 bool GuildBotHolder::HasPlaceholder(ObjectGuid guid) const
+{
+    auto itr = _entries.find(guid);
+    return itr != _entries.end() && itr->second.placeholder && itr->second.guest;
+}
+
+bool GuildBotHolder::HasIdleAI(ObjectGuid guid) const
 {
     auto itr = _entries.find(guid);
     return itr != _entries.end() && itr->second.placeholder;
@@ -661,20 +690,96 @@ bool GuildBotHolder::NeedsPlaceholder(Player const* player) const
 
 void GuildBotHolder::StartPlaceholderInPartyOfBots(Player* player)
 {
-    if (player && !IsAIPlayed(player->GetGUID()) && !HasPlaceholder(player->GetGUID()) && !GET_PLAYERBOT_AI(player) &&
-        IsInPartyOfBots(player))
+    if (player && !IsAIPlayed(player->GetGUID()) && !HasPlaceholder(player->GetGUID()) &&
+        (!GET_PLAYERBOT_AI(player) || HasIdleAI(player->GetGUID())) && IsInPartyOfBots(player))
         StartPlaceholder(player);
+}
+
+void GuildBotHolder::SetAssistWanted(uint32 ownerAccountId, bool wanted)
+{
+    if (wanted)
+        _assistWanted.insert(ownerAccountId);
+    else
+        _assistWanted.erase(ownerAccountId);
+    UpdateAssist();
+}
+
+void GuildBotHolder::UpdateAssist()
+{
+    constexpr uint32 KeepMs = 1000;
+
+    // Off again: the AI goes, unless a party of bots needs it.
+    for (auto& [guid, entry] : _entries)
+    {
+        if (!entry.assist || (IsAssistWanted(entry.ownerAccountId) && IsModuleEnabled()))
+            continue;
+        Player* player = ObjectAccessor::FindConnectedPlayer(guid);
+        entry.assist = false;
+        Assist::Set(guid, false);
+        // (A group's placeholder is made new: the one that goes has the assist's gate on its engine.)
+        bool const guest = entry.guest;
+        bool const forRun = entry.placeholderForRun;
+        EndPlaceholder(guid, player, entry);
+        if (guest && player && StartIdleAI(player))
+        {
+            entry.guest = true;
+            entry.placeholderForRun = forRun;
+        }
+        if (player)
+            LOG_INFO("module", "mod-guild-adventure: rotation assist off for {}", player->GetName());
+    }
+
+    if (!IsModuleEnabled())
+        return;
+
+    for (uint32 account : _assistWanted)
+    {
+        WorldSession* session = sWorldSessionMgr->FindSession(account);
+        Player* player = session ? session->GetPlayer() : nullptr;
+        if (!player || !player->IsInWorld() || player->IsBeingTeleported() || session->PlayerLoading() || session->IsLoggingOut())
+            continue;
+        ObjectGuid const guid = player->GetGUID();
+        auto itr = _entries.find(guid);
+        if (itr == _entries.end() || !itr->second.assist)
+        {
+            // The AI plays it already (watch mode), playerbots' own "self bot" sits on it, or it is no guild character.
+            if (IsWatched(guid) || (GET_PLAYERBOT_AI(player) && !HasIdleAI(guid)) || !_assistPolicy || !_assistPolicy(guid))
+                continue;
+            Entry* entry = StartIdleAI(player);
+            if (!entry)
+                continue;
+            entry->assist = true;
+            entry->assistKeptAt = 0;
+            Assist::Set(guid, true);
+            itr = _entries.find(guid);
+            LOG_INFO("module", "mod-guild-adventure: rotation assist on for {}: account {} moves it and picks the target, the AI "
+                "casts", player->GetName(), account);
+        }
+
+        Entry& entry = itr->second;
+        // Outside a party of bots it is a person at the keyboard for playerbots (IsSelfBot): bots that follow it
+        // keep it as their master.
+        if (PlayerbotAI* botAI = GET_PLAYERBOT_AI(player))
+            if (Player* master = entry.guest ? nullptr : player; botAI->GetMaster() != master)
+                botAI->SetMaster(master);
+        uint32 const now = getMSTime();
+        if (!entry.assistKeptAt || getMSTimeDiff(entry.assistKeptAt, now) >= KeepMs)
+        {
+            entry.assistKeptAt = std::max<uint32>(now, 1);
+            Assist::Prepare(player);
+        }
+    }
 }
 
 void GuildBotHolder::UpdatePlaceholders()
 {
     for (auto& [guid, entry] : _entries)
     {
-        if (entry.state != ManagedState::Controlled && !entry.placeholder)
+        if (entry.state != ManagedState::Controlled && !entry.guest)
             continue;
 
         Player* player = ObjectAccessor::FindConnectedPlayer(guid);
-        if (!entry.placeholder)
+        if (!entry.guest)
         {
             // (Its party came to be while its owner played it, or a bot leads it since then.)
             if (player && player->IsInWorld() && !entry.watched)
@@ -706,6 +811,10 @@ void GuildBotHolder::UpdatePlaceholders()
                 if (bots)
                     player->RemoveFromGroup();
             }
+        entry.guest = false;
+        entry.placeholderForRun = false;
+        if (entry.assist)
+            continue;
         EndPlaceholder(guid, player, entry);
         if (player)
             LOG_INFO("module", "mod-guild-adventure: {} is out of the group of bots: its placeholder AI is gone", player->GetName());
@@ -1168,4 +1277,7 @@ void GuildBotHolder::Update()
 
     // 5. Placeholder AIs nobody needs any more.
     UpdatePlaceholders();
+
+    // 6. Rotation assist on the characters played by hand whose owner wants it.
+    UpdateAssist();
 }

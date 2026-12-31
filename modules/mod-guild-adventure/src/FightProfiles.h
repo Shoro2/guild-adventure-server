@@ -92,7 +92,9 @@ namespace GuildAdventure::FightProfiles
 
     // Every planner step of an AI-played character out of a fight: puts the profile of its slot in (groupSlot: on a
     // dungeon or raid map, or a member of a dungeon run), takes it out, or puts it in again after a strategy reset.
-    void Keep(Player* player, bool groupSlot);
+    // Changes wait for the end of a fight, but for an AI that is new in it and has nothing running (inFight: the rotation
+    // assist switched on in the middle of one).
+    void Keep(Player* player, bool groupSlot, bool inFight = false);
     // Every planner step of an AI-played character in a fight: the fallback of FC9.
     void WatchFight(Player* player);
     // Mid-cast hygiene (combat and OOC): cancels resurrection if target is already alive/gone, and cancels

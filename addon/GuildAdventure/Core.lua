@@ -227,6 +227,7 @@ local HELP = {
     "/ga roster | overview | recruit | progression - open a tab",
     "/ga reconnect - send a new handshake to the server",
     "/ga watch [on|off] - let the AI play the bot you control while you watch, or take over again",
+    "/ga assist [on|off] - rotation assist: you move and pick the target, the AI casts",
     "/ga bug - open the in-game bug reporter",
     "/ga reset - reset window size and position to default",
     "/ga mock on|off - demo mode with a simulated server",
@@ -261,6 +262,15 @@ local function SlashHandler(input)
         else
             GA.UI.ToggleWatch()
         end
+    elseif cmd == "assist" then
+        local arg = (rest or ""):lower()
+        if arg == "on" then
+            GA.UI.SetAssist(true)
+        elseif arg == "off" then
+            GA.UI.SetAssist(false)
+        else
+            GA.UI.ToggleAssist()
+        end
     elseif cmd == "debug" then
         GA.db.debug = not GA.db.debug
         GA.Print("Debug output " .. (GA.db.debug and "on" or "off") .. ".")
@@ -290,4 +300,5 @@ BINDING_NAME_GUILDADVENTURE_TOGGLE = "Open or close the window"
 BINDING_NAME_GUILDADVENTURE_ROSTER = "Open the roster"
 BINDING_NAME_GUILDADVENTURE_RETURN = "Return to your leader"
 BINDING_NAME_GUILDADVENTURE_WATCH = "Watch mode: let the AI play / take over"
+BINDING_NAME_GUILDADVENTURE_ASSIST = "Rotation assist on / off"
 BINDING_NAME_GUILDADVENTURE_BUGREPORT = "Open the bug reporter"

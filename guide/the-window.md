@@ -68,6 +68,7 @@ While you play a bot, a bar at the top of the screen shows "Playing: *bot*" and 
 - **Return to leader** and a quick switch to another bot;
 - **Watch / Take over**: let the AI play the bot while you watch, or take the controls back
   ([Taking control](taking-control.md#watch-mode));
+- **Assist**: you move and pick the target, the AI casts ([Taking control](taking-control.md#rotation-assist));
 - **Details**: a window that says what is going on, updated every two seconds while it is open:
   - **Now**: what the bot does this moment, and what it waits for with the value that ends the wait ("Mira drinks: mana 40%,
     goes on at 95%"). For a member of a squad or a dungeon group also what its leader does.
@@ -107,12 +108,13 @@ renown and unlocks. The **Overview** tab opens it again.
 | `/ga` | Open or close the window |
 | `/ga roster`, `/ga overview`, `/ga recruit`, `/ga progression`, `/ga settings` | Open that tab |
 | `/ga watch [on\|off]` | Watch mode on, off, or toggled |
+| `/ga assist [on\|off]` | Rotation assist on, off, or toggled |
 | `/ga bug` | Open the in-game bug reporter |
 | `/ga reconnect` | Ask the server again when the window says it has no connection |
 | `/ga mock on` / `/ga mock off` | A demo with a simulated server, to look around without one |
 
 Key bindings (Key Bindings, section "Guild Adventure"): open the window, open the roster, return to your leader, watch
-mode, open the bug reporter.
+mode, rotation assist, open the bug reporter.
 
 Chat commands that start with `.ga` are for the server's game masters; they are listed in the technical
 documentation.

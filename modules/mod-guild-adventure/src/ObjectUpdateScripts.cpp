@@ -28,6 +28,7 @@
 #include "GuildBotHolder.h"
 #include "Log.h"
 #include "Player.h"
+#include "RotationAssist.h"
 #include "ScriptMgr.h"
 #include "WorldSession.h"
 
@@ -87,8 +88,14 @@ public:
     // Map threads. Until TakeOver ran, playerbots' script is still in the list and updates for itself.
     void OnPlayerAfterUpdate(Player* player, uint32 diff) override
     {
-        if (!_playerbots || GuildAdventure::IdleAI::IsSet(player->GetGUID()))
+        if (!_playerbots)
             return;
+        if (GuildAdventure::IdleAI::IsSet(player->GetGUID()))
+        {
+            // Rotation assist: the fight list of that AI and nothing else of it (RotationAssist.h).
+            GuildAdventure::Assist::Step(player, diff);
+            return;
+        }
         _playerbots->OnPlayerAfterUpdate(player, diff);
     }
 

@@ -417,6 +417,8 @@ void GadvProtocol::HandleMessage(uint32 accountId, Player* player, Message const
         OnControl(accountId, player, *guild, message, false);
     else if (op == "CONTROL_WATCH")
         OnControlWatch(accountId, player, *guild, message);
+    else if (op == "CONTROL_ASSIST")
+        OnControlAssist(accountId, *guild, message);
     else if (op == "UNLOCK_BUY")
         OnUnlockBuy(accountId, *guild, message);
     else if (op == "AWAY_ACK")
@@ -1383,6 +1385,21 @@ void GadvProtocol::OnControlWatch(uint32 accountId, Player* player, AdventureGui
     Ack(accountId, r);
 }
 
+void GadvProtocol::OnControlAssist(uint32 accountId, AdventureGuild& guild, Message const& message)
+{
+    std::optional<int64> const r = RequestId(message);
+    std::optional<bool> const on = message.GetBool("on");
+    if (!on)
+    {
+        Error(accountId, r, "BAD_REQUEST", "CONTROL_ASSIST needs on.");
+        return;
+    }
+
+    sGuildBotHolder.SetAssistWanted(accountId, *on);
+    PushControl(guild);
+    Ack(accountId, r);
+}
+
 void GadvProtocol::OnUnlockBuy(uint32 accountId, AdventureGuild& guild, Message const& message)
 {
     std::optional<int64> const r = RequestId(message);
@@ -2026,6 +2043,14 @@ void GadvProtocol::PushState(AdventureGuild const& guild)
         Send(guild.ownerAccount, BuildState(guild));
 }
 
+void GadvProtocol::PushControl(AdventureGuild const& guild)
+{
+    if (!FindConnectedLink(guild.ownerAccount))
+        return;
+    if (Player* player = GetClientPlayer(guild.ownerAccount))
+        Send(guild.ownerAccount, BuildControlState(guild, player, sControlSwapService.GetSwapPhase(guild.ownerAccount).has_value()));
+}
+
 void GadvProtocol::PushUnlocks(AdventureGuild const& guild)
 {
     if (FindConnectedLink(guild.ownerAccount))
@@ -2232,7 +2257,8 @@ Message GadvProtocol::BuildControlState(AdventureGuild const& guild, Player* cur
         .Set("cn", current ? current->GetName() : leaderName)
         .Set("busy", busy)
         .Set("watch", current && sGuildBotHolder.IsWatched(current->GetGUID()))
-        .Set("wend", current && sControlSwapService.IsTakeOverPending(current->GetGUID()));
+        .Set("wend", current && sControlSwapService.IsTakeOverPending(current->GetGUID()))
+        .Set("assist", sGuildBotHolder.IsAssistWanted(guild.ownerAccount));
 }
 
 GadvProtocol::FieldMap GadvProtocol::BuildBotFields(AdventureGuild const& guild, GuildBot const& bot) const

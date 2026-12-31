@@ -32,6 +32,7 @@ UI\Behaviour.lua
 UI\Extras.lua
 UI\ControlBar.lua
 UI\WatchMode.lua
+UI\RotationAssist.lua
 UI\Spectator.lua
 UI\AwaySummary.lua
 UI\RaidPrep.lua

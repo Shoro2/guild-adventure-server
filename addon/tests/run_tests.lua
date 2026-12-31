@@ -446,7 +446,7 @@ Test("key bindings", function()
             body[#body + 1] = line
         end
     end
-    Equal(names, 5, "five bindings")
+    Equal(names, 6, "six bindings")
     Check(type(BINDING_HEADER_GUILDADVENTURE) == "string", "binding header label")
     for _, code in ipairs(body) do
         local chunk = assert(loadstring(code))
@@ -2774,6 +2774,75 @@ Test("watch mode", function()
     Equal(GA.State.control.g, GA.State.control.leader, "back on the leader")
     Check(not GA.State.IsWatching(), "a swap ends watch mode")
     Check(not _G.GuildAdventureControlBar:IsShown(), "control bar hidden")
+end)
+
+Test("rotation assist", function()
+    local function Button(onBar)
+        for _, o in ipairs(Stub.Objects()) do
+            if rawget(o, "__type") == "Button" and string.find(o:GetText() or "", "^Assist: ") and o:IsVisible()
+                and (o:GetParent() == _G.GuildAdventureControlBar) == onBar then
+                return o
+            end
+        end
+    end
+    Equal(GA.State.IsAssistOn(), false, "off by default")
+    GA.UI.ShowPage("overview")
+    Pump(0.3)
+    local panel = Button(false)
+    Check(panel ~= nil and panel:IsEnabled(), "Assist button in the leader panel")
+    panel:Click()
+    Check(not panel:IsEnabled(), "disabled until the server answers")
+    Pump(1)
+    Check(GA.State.IsAssistOn() and MockState().assist == true, "on after the click")
+    Equal(panel:GetText(), "Assist: on", "the button says so")
+    local fresh = GA.UI.CreateLeaderPanel(UIParent)
+    Check(fresh.assist:IsShown() and fresh.assist:GetText() == "Assist: on", "a panel made later starts with the state")
+    fresh:Hide()
+
+    local bot
+    for _, b in ipairs(Bots()) do
+        if b.s == "active" and not b.dead and not b.combat and not bot then
+            bot = b
+        end
+    end
+    GA.Protocol.TakeControl(bot.g, function() end)
+    Pump(2)
+    Equal(GA.State.control.g, bot.g, "controlling the bot")
+    local onBar = Button(true)
+    Check(onBar ~= nil, "Assist button on the control bar")
+    Equal(onBar and onBar:GetText(), "Assist: on", "a swap keeps it on")
+    GA.UI.SetWatch(true)
+    Pump(1)
+    Check(GA.State.IsWatching() and GA.State.IsAssistOn(), "watch mode keeps it on")
+    GA.UI.SetWatch(false)
+    Pump(1)
+
+    SlashCmdList["GUILDADVENTURE"]("assist off")
+    Pump(1)
+    Check(not GA.State.IsAssistOn(), "/ga assist off")
+    Equal(onBar and onBar:GetText(), "Assist: off", "the bar's button follows")
+    SlashCmdList["GUILDADVENTURE"]("assist")
+    Pump(1)
+    Check(GA.State.IsAssistOn(), "/ga assist toggles it")
+    SlashCmdList["GUILDADVENTURE"]("assist off")
+    Pump(1)
+
+    -- a server from before the assist
+    GA.State.control.assist = nil
+    GA.Fire("CONTROL")
+    Check(onBar and not onBar:IsShown() and not panel:IsShown(), "no button without the server's support")
+    local asked
+    local assist = GA.Protocol.Assist
+    GA.Protocol.Assist = function() asked = true end
+    GA.UI.ToggleAssist()
+    GA.Protocol.Assist = assist
+    Check(not asked, "and no request")
+    GA.State.MergeControl({ assist = false })
+    Check(onBar and onBar:IsShown(), "back with it")
+
+    GA.Protocol.ReturnControl(function() end)
+    Pump(2)
+    Equal(GA.State.control.g, GA.State.control.leader, "back on the leader")
 end)
 
 Test("leader order and watch mode on the leader", function()

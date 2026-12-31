@@ -134,6 +134,9 @@ function UI.CreateLeaderPanel(parent)
             "Needs an order other than Hold position." }
     end)
 
+    p.assist = UI.CreateAssistButton(p, 80, 20)
+    p.assist:SetPoint("RIGHT", p.watch, "LEFT", -4, 0)
+
     p.why = W.Label(p, "", "GameFontNormalSmall")
     p.why:SetPoint("TOPLEFT", orderLabel, "BOTTOMLEFT", 0, -12)
     p.why:SetPoint("RIGHT", p, "RIGHT", -10, 0)

@@ -312,6 +312,9 @@ namespace GuildAdventure
         // Talents changed (SpecService): mod-playerbots chooses its strategies (damage, tank, healer) from the talent
         // tree with the most points again. The planner puts its strategy profile back on its next tick.
         void ResetStrategies(Player* bot);
+        // The strategies of its talents for a character the rotation assist plays (RotationAssist.h). Nothing is stored:
+        // what playerbots keeps for the character belongs to its own AI.
+        void ResetAssistStrategies(Player* bot);
         // A shaman's totems follow the place: in the open world one Searing Totem per fight, in a dungeon what its
         // talents give (mod-playerbots sets four totems for every fight: Strength of Earth, Magma, Healing Stream
         // and Windfury for an enhancement shaman, about a third of its mana each time it has walked 30 yards; a

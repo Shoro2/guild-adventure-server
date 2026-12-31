@@ -145,6 +145,26 @@ character stands in a party that a guild bot leads (`GuildBotHolder::IsInPartyOf
 chat commands from their own leader only. After a dungeon run the character leaves the bots' party; in a levelling
 squad it stays. In a party the owner's character leads itself there is no placeholder: there the bots follow the owner.
 
+### 5.15 Rotation assist
+
+The owner moves, turns and picks the target; the AI casts. The addon's **Assist** button (`CONTROL_ASSIST`,
+docs/protocol.md §9), or `.ga assist [on|off|status]`, open to every player, because it only touches the character he
+plays. The wish belongs to the account and holds through swaps and watch mode until it is taken back or the server
+stops; `GuildBotHolder::UpdateAssist` puts it on whichever guild character he plays by hand.
+
+- **The AI** is that of §5.14: it exists and playerbots never updates it, so it does not follow, loot, trade, chat, eat
+  or start a fight. `RotationAssist.cpp` runs only its combat engine, every 100 ms from the player's own update, with
+  the owner's selected unit as its target and the fight profile a bot of the same slot would play.
+- **The gate** on that engine lets through spells, the auto attacks and trinkets, and refuses everything else: every
+  movement and target action, potions, spells that move the character (Charge, Blink, Disengage, Killing Spree), pet
+  autocast switches, and a foe that is not in front. `status` counts what was refused and what got past it (which should
+  stay 0).
+- **It never starts a fight:** the target has to fight the owner's side already, or the owner attacks it.
+- **The owner's own keys go first:** after a cast or an item of his client it waits 1.5 s, and it leaves a queued cast
+  alone.
+- **Outside a dungeon group** the character is its own playerbots master (`IsSelfBot`), a person at the keyboard; as a
+  guest of a dungeon group it has none, as in §5.14.
+
 ## 6. State that moves with the character
 
 ### 6.4 Account-scoped data

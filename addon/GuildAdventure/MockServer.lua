@@ -362,6 +362,7 @@ local function ControlFields(busy)
         busy = busy and true or false, path = busy and "switch" or nil,
         watch = S.watching and true or false,
         wend = false,
+        assist = S.assist and true or false,
     }
 end
 
@@ -2908,6 +2909,18 @@ INTENTS.CONTROL_WATCH = function(f)
     Ack(r)
 end
 
+-- Rotation assist (docs/protocol.md §9 "Rotation assist"): the owner's wish, whoever he plays.
+INTENTS.CONTROL_ASSIST = function(f)
+    local r = Codec.Int(f.r)
+    local on = Codec.Bool(f.on)
+    if on == nil then
+        return ReplyError(r, "BAD_REQUEST", "CONTROL_ASSIST needs on.")
+    end
+    S.assist = on
+    Reply("CONTROL_STATE", ControlFields(false))
+    Ack(r)
+end
+
 INTENTS.UNLOCK_BUY = function(f)
     local r = Codec.Int(f.r)
     local u = UNLOCK_BY_ID[Codec.Int(f.id, 0)]
@@ -3576,6 +3589,7 @@ local function LoadWorld()
     S.leader.n = UnitName("player")
     S.swapping = false
     S.watching = false
+    S.assist = false
     -- like a real login: the client starts on the leader, every bot is a bot again
     S.controlled = Mock.LEADER_GUID
     for _, bot in pairs(S.bots) do

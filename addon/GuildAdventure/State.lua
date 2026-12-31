@@ -133,6 +133,15 @@ function State.IsWatchEnding()
     return State.IsWatching() and State.control.wend == true
 end
 
+-- Rotation assist (docs/take-control.md §5.15): you move and pick the target, the AI casts. nil: this server has none.
+function State.HasAssist()
+    return State.control.assist ~= nil
+end
+
+function State.IsAssistOn()
+    return State.control.assist == true
+end
+
 function State.MergeLeader(fields)
     Merge(State.leader, fields)
     GA.Fire("LEADER")
